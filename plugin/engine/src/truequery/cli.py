@@ -128,7 +128,7 @@ def _unverified_reason(results) -> str:
 
 
 def _summary_line(results, findings) -> str:
-    """Never print 'clean' unless every file was verified."""
+    """Summarize checked files and findings without claiming semantic correctness."""
     macros = sum(1 for r in results if r.kind == "macro")
     embedded = sum(1 for r in results if E.is_embedded(r))
     results = [r for r in results if r.kind not in ("macro", "embedded")]
@@ -150,9 +150,7 @@ def _summary_line(results, findings) -> str:
         if skipped or embedded_note:
             return (f"no findings in {checked} checked offline{ignored}"
                     f"{skipped}{embedded_note}")
-        if hidden:
-            return f"no findings in {checked} checked offline{ignored}"
-        return f"clean: {checked} checked offline, no findings"
+        return f"no findings in {checked} checked offline{ignored}"
     counts = [RP._plural(sum(1 for f in findings if f.severity == sev), sev)
               for sev in ("error", "warning")]
     advisories = sum(1 for f in findings if f.severity == "advisory")
@@ -288,12 +286,10 @@ def cmd_review(args: argparse.Namespace) -> int:
             print()
         else:
             line = _summary_line(results, RP.all_findings(results))
-            if data_doc is not None and line.startswith("clean: "):
-                # "clean" is about the code; the data's verdict is in the
-                # receipt, and may be partial. Never let one read as both.
-                line = ("no findings in the code: "
-                        + line[len("clean: "):].replace(", no findings", "")
-                        + " (the data is in the receipt)")
+            if data_doc is not None:
+                # The summary line is about the code; the data's verdict is in
+                # the receipt, and may be partial. Never let one read as both.
+                line += " (the data is in the receipt)"
             print(line)
             print()
         print(RP.render_receipt(receipt))
@@ -794,7 +790,7 @@ def cmd_contract_validate(args: argparse.Namespace) -> int:
                 print("truequery contract validate: no contract or metric "
                       "files found")
             else:
-                print(f"clean: {checked_str} validated, no errors")
+                print(f"no errors in {checked_str} validated")
         else:
             print(f"{RP._plural(len(problems), 'error')} in "
                   f"{checked_str} checked")
@@ -949,6 +945,24 @@ def cmd_rules(args: argparse.Namespace) -> int:
 
 def cmd_hook(args: argparse.Namespace) -> int:
     return hook.main(args)
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from truequery import mcp_server
+
+    if args.print_config is not None:
+        try:
+            print(mcp_server.format_client_config(args.print_config))
+        except ValueError as exc:
+            print(f"truequery mcp: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        return EXIT_CLEAN
+    try:
+        server = mcp_server.MCPServer(root=args.root)
+    except ValueError as exc:
+        print(f"truequery mcp: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    return server.serve()
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -1264,6 +1278,18 @@ def build_parser() -> argparse.ArgumentParser:
     cval_out.add_argument("--sarif", action="store_true",
                           help="SARIF 2.1.0 report")
     p_cval.set_defaults(func=cmd_contract_validate)
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="run the read-only stdio MCP server, or print client config")
+    p_mcp.add_argument(
+        "--root", default=None, metavar="DIR",
+        help="project root directory (defaults to the current working directory)")
+    p_mcp.add_argument(
+        "--print-config", default=None, metavar="CLIENT",
+        help="print copy-paste MCP config for a client without writing files "
+             "(claude, cursor, vscode, codex, antigravity, windsurf; alias: gemini)")
+    p_mcp.set_defaults(func=cmd_mcp)
     return parser
 
 

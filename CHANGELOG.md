@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- **`truequery mcp` adds a read-only stdio MCP server** (stdlib only, zero new
+  core dependencies), exposing five tools (`truequery_context`,
+  `truequery_detect`, `truequery_review`, `truequery_rules`,
+  `truequery_verify`) for agents that speak MCP. Supports the stateless
+  `2026-07-28` specification (`server/discover` and per-request `_meta`
+  versioning) alongside handshake versions `2025-11-25`, `2025-06-18`,
+  `2025-03-26`, and `2024-11-05`.
+- **`truequery mcp --print-config <client>`** prints copy-paste MCP
+  configuration snippets pinned to the running version for `claude`, `cursor`,
+  `vscode`, `codex`, `antigravity` (alias `gemini`), and `windsurf`, without
+  modifying any file. See `docs/mcp.md`.
+- **Offline guard tests** (`tests/test_offline_guards.py`) verify at import
+  time and call time that the checker, hooks, and MCP server never load remote
+  database drivers or open network sockets.
+- **Honest "no findings" wording:** `truequery detect`, `truequery review`,
+  `truequery contract validate`, and the TrueQuery receipt no longer print
+  `clean:` or `no problems` when checks find nothing. The CLI prints
+  `no findings in N files checked offline` (and `no errors in … validated`),
+  and the receipt prints `Found        no findings by the checks that ran`.
+
 ## 0.2.1 (2026-11-28)
 
 - Fixed: TrueQuery no longer writes through symbolic links inside a
