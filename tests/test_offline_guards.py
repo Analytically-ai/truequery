@@ -229,4 +229,4 @@ sys.exit(main(["mcp", "--root", {str(proj)!r}]))
     for frame in frames[1:]:
         assert frame["result"]["isError"] is False, frame
     if duckdb_ready:
-        assert "verified: local data matches contracts" in frames[-1]["result"]["content"][0]["text"]
+        assert "verified: 1 dataset matches its contract" in frames[-1]["result"]["content"][0]["text"]

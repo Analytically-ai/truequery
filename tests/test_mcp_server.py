@@ -561,6 +561,9 @@ def test_print_config_all_clients_valid_pinned_and_readonly(tmp_path, monkeypatc
         if client in ("cursor", "vscode"):
             assert "${workspaceFolder}" in uvx_cfg["args"]
             assert uvx_cfg["type"] == "stdio"
+        if client == "vscode":
+            assert "MCP: Open User Configuration" in out
+            assert "GitHub Copilot CLI" in out
         if client == "claude":
             assert f"claude mcp add --transport stdio truequery -- uvx --from truequery=={__version__} truequery mcp" in out
 
@@ -617,3 +620,226 @@ def test_wording_no_clean_or_no_problems(tmp_path, monkeypatch, capsys):
     val_out = capsys.readouterr().out
     assert val_out.strip() == "no errors in 1 contract validated"
     assert "clean:" not in val_out
+
+
+# ---------------------------------------------------------------------------
+# Fix round: honest verify status & walked symlink jail
+# ---------------------------------------------------------------------------
+
+
+def _make_sqlite_project(root: Path, tables: list[str]) -> None:
+    import sqlite3
+
+    (root / "models").mkdir(exist_ok=True)
+    (root / "models" / "q.sql").write_text("SELECT id FROM orders;\n", encoding="utf-8")
+    (root / "contracts").mkdir(exist_ok=True)
+    db_path = root / "local.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        for table in tables:
+            conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
+            conn.execute(f"INSERT INTO {table} (id) VALUES (1), (2)")
+        conn.commit()
+    finally:
+        conn.close()
+    for table in tables:
+        (root / "contracts" / f"{table}.yaml").write_text(
+            f"version: 2\n"
+            f"dataset: {table}\n"
+            f"grain: one row per {table}\n"
+            f"keys: [id]\n"
+            f"location:\n"
+            f"  database: local.db\n"
+            f"  relation: {table}\n",
+            encoding="utf-8",
+        )
+
+
+def test_verify_and_review_data_no_false_verified_without_contracts(tmp_path):
+    (tmp_path / "only.sql").write_text("SELECT id FROM orders;\n", encoding="utf-8")
+    srv = mcp_server.MCPServer(root=str(tmp_path))
+    srv.handle_message(_init_msg(1))
+
+    # truequery_verify on a SQL-only folder must not say "verified"
+    ver = srv.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "truequery_verify", "arguments": {}},
+    })["result"]
+    assert ver["isError"] is False
+    ver_first = ver["content"][0]["text"].splitlines()[0]
+    assert ver_first == "nothing verified: no contract points at local data"
+
+    # truequery_review with data=true on the same folder must also say nothing verified
+    rev = srv.handle_message({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "truequery_review", "arguments": {"data": True}},
+    })["result"]
+    assert rev["isError"] is False
+    rev_first = rev["content"][0]["text"].splitlines()[0]
+    assert "nothing verified: no contract points at local data" in rev_first
+    assert not rev_first.lower().startswith("verified")
+
+
+def test_verify_and_review_data_report_verified_count_when_datasets_read(tmp_path):
+    p1 = tmp_path / "one"
+    p1.mkdir()
+    _make_sqlite_project(p1, ["orders"])
+    srv1 = mcp_server.MCPServer(root=str(p1))
+    srv1.handle_message(_init_msg(1))
+
+    ver1 = srv1.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "truequery_verify", "arguments": {}},
+    })["result"]
+    assert ver1["isError"] is False
+    assert ver1["content"][0]["text"].splitlines()[0] == "verified: 1 dataset matches its contract"
+
+    rev1 = srv1.handle_message({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "truequery_review", "arguments": {"data": True}},
+    })["result"]
+    assert rev1["isError"] is False
+    assert (
+        rev1["content"][0]["text"].splitlines()[0]
+        == "no findings by the checks that ran; verified: 1 dataset matches its contract"
+    )
+
+    p2 = tmp_path / "two"
+    p2.mkdir()
+    _make_sqlite_project(p2, ["orders", "customers"])
+    srv2 = mcp_server.MCPServer(root=str(p2))
+    srv2.handle_message(_init_msg(1))
+
+    ver2 = srv2.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "truequery_verify", "arguments": {}},
+    })["result"]
+    assert ver2["isError"] is False
+    assert ver2["content"][0]["text"].splitlines()[0] == "verified: 2 datasets match their contracts"
+
+
+def test_walked_symlinks_outside_root_skipped_and_listed_as_not_checked(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_sql = outside / "secret.sql"
+    secret_sql.write_text(
+        "SELECT id FROM secret_marker_table WHERE id NOT IN (SELECT x FROM secret_sub_table);\n",
+        encoding="utf-8",
+    )
+    secret_py = outside / "secret.py"
+    secret_py.write_text(
+        "import pandas as pd\ndf = pd.DataFrame({'a': [1]})\ndf.groupby('a').first()\n",
+        encoding="utf-8",
+    )
+
+    proj = tmp_path / "proj"
+    models = proj / "models"
+    models.mkdir(parents=True)
+    (models / "ok.sql").write_text("SELECT id FROM local_orders;\n", encoding="utf-8")
+    (models / "link-out.sql").symlink_to(secret_sql)
+    (models / "link-out.py").symlink_to(secret_py)
+
+    srv = mcp_server.MCPServer(root=str(proj))
+    srv.handle_message(_init_msg(1))
+
+    # 1. truequery_review with no paths
+    rev = srv.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "truequery_review", "arguments": {}},
+    })["result"]
+    assert rev["isError"] is False
+    rev_text = rev["content"][0]["text"]
+    assert "secret_marker_table" not in rev_text
+    assert "secret_sub_table" not in rev_text
+    assert "local_orders" in rev_text
+    assert "outside the project root" in rev_text
+    assert "models/link-out.sql" in rev_text
+    assert "models/link-out.py" in rev_text
+    assert rev_text.splitlines()[0] == "not everything could be checked: see Not checked below"
+
+    # 2. truequery_detect with ["."]
+    det = srv.handle_message({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "truequery_detect", "arguments": {"paths": ["."]}},
+    })["result"]
+    assert det["isError"] is False
+    det_text = det["content"][0]["text"]
+    assert "secret_marker_table" not in det_text
+    assert "not-in-nullable-subquery" not in det_text
+    assert "pandas-groupby-first" not in det_text
+    assert "outside the project root" in det_text
+    assert "models/link-out.sql" in det_text
+    assert det_text.splitlines()[0] == "not everything could be checked: see Not checked below"
+
+    # 3. truequery_context with folder target and with no target
+    for req_id, arguments in ((4, {"target": "models"}), (5, {})):
+        ctx = srv.handle_message({
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "truequery_context", "arguments": arguments},
+        })["result"]
+        assert ctx["isError"] is False
+        ctx_text = ctx["content"][0]["text"]
+        assert "secret_marker_table" not in ctx_text
+        assert "outside the project root" in ctx_text
+        assert "models/link-out.sql" in ctx_text
+
+
+def test_mcp_output_speaks_mcp_for_rules_context_and_review(tmp_path):
+    # 1. truequery_rules: says `all: true` (never `--all`) and includes legend
+    (tmp_path / "q.sql").write_text("SELECT id FROM orders;\n", encoding="utf-8")
+    srv = mcp_server.MCPServer(root=str(tmp_path))
+    srv.handle_message(_init_msg(1))
+
+    rules_res = srv.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "truequery_rules", "arguments": {}},
+    })["result"]
+    assert rules_res["isError"] is False
+    rules_text = rules_res["content"][0]["text"]
+    assert "use --all" not in rules_text
+    assert "pass all: true" in rules_text
+    assert "Legend:" in rules_text
+    assert "immediate =" in rules_text
+    assert "stop =" in rules_text
+
+    # 2. truequery_context with no target, no DATA.md, no contracts:
+    #    no raw CONTEXT_STALE, no "(target references no tables)", explicit init hint
+    ctx_res = srv.handle_message({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "truequery_context", "arguments": {}},
+    })["result"]
+    assert ctx_res["isError"] is False
+    ctx_text = ctx_res["content"][0]["text"]
+    assert "CONTEXT_STALE" not in ctx_text
+    assert "(target references no tables)" not in ctx_text
+    assert "no target passed" in ctx_text
+    assert "No DATA.md and no contracts found" in ctx_text
+    assert "truequery init" in ctx_text
+
+    # 3. truequery_review with local SQLite contract (data=false):
+    #    receipt hint names truequery_review / data: true instead of CLI `--data`
+    proj_db = tmp_path / "with_db"
+    proj_db.mkdir()
+    _make_sqlite_project(proj_db, ["orders"])
+    srv_db = mcp_server.MCPServer(root=str(proj_db))
+    srv_db.handle_message(_init_msg(1))
+
+    rev_res = srv_db.handle_message({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "truequery_review", "arguments": {}},
+    })["result"]
+    assert rev_res["isError"] is False
+    rev_text = rev_res["content"][0]["text"]
+    assert "truequery review --data" not in rev_text
+    assert "data: true" in rev_text
+
+    ctx_db = srv_db.handle_message({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "truequery_context", "arguments": {}},
+    })["result"]
+    assert ctx_db["isError"] is False
+    ctx_db_text = ctx_db["content"][0]["text"]
+    assert "truequery verify " not in ctx_db_text
+    assert "truequery_verify" in ctx_db_text
+    assert "No DATA.md found" in ctx_db_text
+    assert "1 contract loaded" in ctx_db_text

@@ -312,14 +312,44 @@ def resolve_in_root(raw_path: Any, real_root: str) -> str:
     return rel
 
 
+def _is_in_root(path: str, real_root: str) -> bool:
+    """True when ``path`` resolves (following symlinks) inside ``real_root``."""
+    try:
+        real_target = os.path.realpath(path)
+        return os.path.commonpath([real_root, real_target]) == real_root
+    except ValueError:
+        return False
+
+
+def _root_rel_link(path: str, real_root: str) -> str:
+    """Display path of a symlinked file relative to ``real_root`` without
+    following the final symlink itself."""
+    abs_p = os.path.abspath(path)
+    parent_real = os.path.realpath(os.path.dirname(abs_p))
+    try:
+        if os.path.commonpath([real_root, parent_real]) == real_root:
+            rel_parent = os.path.relpath(parent_real, real_root)
+            joined = (
+                os.path.basename(abs_p) if rel_parent == "."
+                else os.path.join(rel_parent, os.path.basename(abs_p))
+            )
+            return joined.replace(os.sep, "/")
+    except ValueError:
+        pass
+    return os.path.relpath(abs_p, real_root).replace(os.sep, "/")
+
+
 def has_project_files(real_root: str) -> bool:
     """True when ``real_root`` looks like a project TrueQuery can inspect:
     has ``DATA.md``, ``contracts/``, ``dbt_project.yml``, or any SQL/Python
-    file (matching how ``truequery context`` judges a project)."""
+    file inside ``real_root`` (matching how ``truequery context`` judges a
+    project, while ignoring symlinks pointing outside ``real_root``)."""
     for marker in ("DATA.md", "dbt_project.yml"):
-        if os.path.isfile(os.path.join(real_root, marker)):
+        cand = os.path.join(real_root, marker)
+        if os.path.isfile(cand) and _is_in_root(cand, real_root):
             return True
-    if os.path.isdir(os.path.join(real_root, "contracts")):
+    contracts_dir = os.path.join(real_root, "contracts")
+    if os.path.isdir(contracts_dir) and _is_in_root(contracts_dir, real_root):
         return True
     checked_dirs = 0
     for dirpath, dirnames, filenames in os.walk(real_root):
@@ -329,7 +359,8 @@ def has_project_files(real_root: str) -> bool:
         )
         for name in filenames:
             if name.lower().endswith(_PROJECT_CODE_SUFFIXES):
-                return True
+                if _is_in_root(os.path.join(dirpath, name), real_root):
+                    return True
         checked_dirs += 1
         if checked_dirs >= 500:
             break
@@ -402,8 +433,84 @@ def _validate_datasets(value: Any) -> list[str]:
     return out
 
 
-def _status_line(tool_name: str, exit_code: int, real_root: str) -> tuple[str, bool]:
-    """Translate a CLI exit code into a plain-English header line and ``isError``."""
+def _count_verify_verified(out: str) -> int:
+    """Count datasets that actually had passing checks in ``truequery verify``."""
+    return sum(1 for ln in out.splitlines() if ln.startswith("Verified     "))
+
+
+def _count_receipt_verified(out: str) -> int:
+    """Count datasets verified against data in a ``TrueQuery receipt``."""
+    lines = out.splitlines()
+    count = 0
+    in_verified = False
+    for ln in lines:
+        if ln.startswith("Verified     against the data:"):
+            count = 1
+            in_verified = True
+        elif in_verified:
+            if ln.startswith(" " * 13) and ln.strip():
+                count += 1
+            else:
+                break
+    return count
+
+
+def _verify_zero_status(out: str) -> str:
+    """Honest status phrase for data verification when exit code is 0."""
+    n = _count_verify_verified(out)
+    if n == 0:
+        if "the data reader isn't installed" in out or "the data reader is too old" in out:
+            return "nothing verified: the data reader isn't available (see Not checked below)"
+        if (
+            "no contract points at local data" in out
+            or "skipped (no location)" in out
+        ):
+            return "nothing verified: no contract points at local data"
+        return "nothing verified: no local data was read"
+    ds = "1 dataset matches its contract" if n == 1 else f"{n} datasets match their contracts"
+    has_unchecked = any(
+        ln.startswith(("Not checked  ", "Not verified "))
+        for ln in out.splitlines()
+    )
+    if has_unchecked:
+        return f"verified: {ds}; other data was not checked"
+    return f"verified: {ds}"
+
+
+def _review_data_zero_suffix(out: str) -> str:
+    """Honest data-verification phrase appended to ``truequery_review`` (data=true)."""
+    n = _count_receipt_verified(out)
+    if n == 0:
+        if "the data reader isn't installed" in out or "the data reader is too old" in out:
+            return "nothing verified: the data reader isn't available"
+        if (
+            "no contract points at a local data file" in out
+            or "no contract points at local data" in out
+            or "the contract doesn't say where the data is" in out
+        ):
+            return "nothing verified: no contract points at local data"
+        return "nothing verified: no local data was read"
+    ds = "1 dataset matches its contract" if n == 1 else f"{n} datasets match their contracts"
+    has_unchecked_data = any(
+        ln.startswith(("Not verified ", "Not checked  data files:"))
+        for ln in out.splitlines()
+    )
+    if has_unchecked_data:
+        return f"verified: {ds} (other data was not checked)"
+    return f"verified: {ds}"
+
+
+def _status_line(
+    tool_name: str,
+    exit_code: int,
+    real_root: str,
+    out: str = "",
+    *,
+    data_requested: bool = False,
+) -> tuple[str, bool]:
+    """Translate a CLI exit code and actual output into a plain-English
+    header line and ``isError``. Never claims data was verified unless at
+    least one dataset was actually checked against its contract."""
     if exit_code == 2:
         return "tool could not run: invalid input or configuration error", True
     if tool_name == "truequery_context":
@@ -412,20 +519,136 @@ def _status_line(tool_name: str, exit_code: int, real_root: str) -> tuple[str, b
         return "rules loaded", False
     if tool_name == "truequery_verify":
         if exit_code == 0:
-            return "verified: local data matches contracts", False
+            return _verify_zero_status(out), False
         if exit_code == 1:
             return "data failures found: data breaks one or more contracts", False
         if exit_code == 3:
             return "not everything could be verified: see Not checked below", False
         return "verification finished with an unexpected status", True
     # truequery_detect / truequery_review
+    skipped_outside = "outside the project root:" in out
     if exit_code == 0:
-        return "no findings by the checks that ran", False
+        base = (
+            "not everything could be checked: see Not checked below"
+            if skipped_outside
+            else "no findings by the checks that ran"
+        )
+        if tool_name == "truequery_review" and data_requested:
+            return f"{base}; {_review_data_zero_suffix(out)}", False
+        return base, False
     if exit_code == 1:
         return "findings reported: review the details below", False
     if exit_code == 3:
         return "not everything could be checked: see Not checked below", False
     return "check finished with an unexpected status", True
+
+
+def _adapt_mcp_output(
+    tool_name: str, out: str, argv: list[str], real_root: str
+) -> str:
+    """Rewrite CLI-only flags/hints in tool output to MCP arguments and add
+    context that an MCP agent needs (rules legend, missing DATA.md/contracts)."""
+    if not out:
+        return out
+
+    if tool_name == "truequery_rules":
+        out = out.replace("; use --all)", "; pass all: true)")
+        # Listing rules (no specific slug passed): prepend a one-line legend.
+        has_slug = any(not a.startswith("-") for a in argv[1:])
+        if not has_slug and out.strip():
+            legend = (
+                "Legend: [on/off] = whether the rule runs; "
+                "immediate = runs after each edit, stop = runs at the end of the turn."
+            )
+            out = f"{legend}\n{out}"
+        return out
+
+    if tool_name == "truequery_context":
+        from truequery import project as P
+
+        out = re.sub(
+            r"check it before writing code: truequery verify ([^)]+)\)",
+            lambda m: (
+                "check it before writing code with truequery_verify "
+                f"(datasets: {json.dumps(m.group(1).split())}))"
+            ),
+            out,
+        )
+        out = out.replace(
+            "run truequery verify before writing code",
+            "call truequery_verify before writing code",
+        )
+        out = out.replace(
+            "(truequery verify checks them all)",
+            "(truequery_verify checks them all)",
+        )
+        has_target = "--target" in argv
+        lines = out.splitlines()
+        new_lines: list[str] = []
+        had_stale = False
+        outside_lines: list[str] = []
+        for ln in lines:
+            if ln == "CONTEXT_STALE":
+                had_stale = True
+                continue
+            if not has_target and ln == "(target references no tables)":
+                new_lines.append(
+                    "(no target passed; pass target to inspect contracts "
+                    "and tables for a specific file or folder)"
+                )
+                continue
+            if ln.startswith("Not checked  ") and "outside the project root:" in ln:
+                outside_lines.append(ln)
+                continue
+            new_lines.append(ln)
+
+        data_md = os.path.join(real_root, "DATA.md")
+        has_data_md = os.path.isfile(data_md) and _is_in_root(data_md, real_root)
+        try:
+            contracts = P.load_contracts(real_root)
+        except Exception:
+            contracts = {}
+
+        if not has_data_md and not contracts:
+            new_lines.append(
+                "No DATA.md and no contracts found: run `truequery init` "
+                "on the CLI to create them."
+            )
+        elif not has_data_md and contracts:
+            n = len(contracts)
+            word = "1 contract" if n == 1 else f"{n} contracts"
+            new_lines.append(
+                f"No DATA.md found (using defaults; {word} loaded): "
+                "run `truequery init` on the CLI to create DATA.md."
+            )
+        elif has_data_md and not contracts:
+            if had_stale:
+                new_lines.append(
+                    "DATA.md has no tq-config block and no contracts were found: "
+                    "run `truequery init` on the CLI."
+                )
+            else:
+                new_lines.append(
+                    "No contracts found in contracts/: add contracts/*.yaml "
+                    "(or run `truequery init --from <data>` on the CLI)."
+                )
+        elif had_stale:
+            new_lines.append(
+                "DATA.md has no tq-config block (using defaults): "
+                "run `truequery init` on the CLI to configure stack and dialect."
+            )
+
+        new_lines.extend(outside_lines)
+        return "\n".join(new_lines) + ("\n" if out.endswith("\n") else "")
+
+    # truequery_review / truequery_detect / truequery_verify
+    out = out.replace(
+        "Run `truequery review --data` to check",
+        "Call `truequery_review` with `data: true` (or `truequery_verify`) to check",
+    )
+    out = out.replace("(--json lists all)", "(pass narrower paths to see the rest)")
+    out = out.replace("`truequery verify`", "`truequery_verify`")
+    return out
 
 
 def _cap_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -440,15 +663,77 @@ def _cap_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     return text[:limit] + notice
 
 
+def _insert_outside_root_notice(out: str, skipped: list[str]) -> str:
+    """List walked symlinks that resolved outside the project root under
+    ``Not checked`` (inside the receipt when present, otherwise appended)."""
+    if not skipped:
+        return out
+    count = len(skipped)
+    noun = "1 file" if count == 1 else f"{count} files"
+    notice = f"{'Not checked':<13}{noun} outside the project root: {', '.join(skipped)}"
+    lines = out.splitlines()
+    receipt_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if ln == "TrueQuery receipt":
+            receipt_idx = idx
+            break
+    if receipt_idx is not None:
+        insert_at = len(lines)
+        for idx in range(receipt_idx + 1, len(lines)):
+            if lines[idx].startswith(("Not checked  ", "No contract  ")):
+                insert_at = idx
+                break
+        lines.insert(insert_at, notice)
+        return "\n".join(lines) + ("\n" if out.endswith("\n") else "")
+    if not out.strip():
+        return notice + "\n"
+    sep = "" if out.endswith("\n") else "\n"
+    return out + sep + notice + "\n"
+
+
 def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
     """Run ``truequery.cli.main(argv)`` in-process with cwd=``real_root``,
-    capturing both stdout and stderr so nothing ever reaches the MCP stream."""
-    from truequery import cli
+    capturing both stdout and stderr so nothing ever reaches the MCP stream
+    and jailing walked files so symlinks pointing outside ``real_root`` are
+    skipped and reported as not checked."""
+    from truequery import cli, engine as E, keylookup, project as P
+
+    skipped_outside: set[str] = set()
+    orig_discover = P.discover
+    orig_discover_aux = E.discover_aux
+    orig_models_ymls = keylookup._models_ymls
+
+    def _jailed_discover(paths: list[str]) -> list[str]:
+        kept: list[str] = []
+        for path in orig_discover(paths):
+            if _is_in_root(path, real_root):
+                kept.append(path)
+            else:
+                skipped_outside.add(_root_rel_link(path, real_root))
+        return kept
+
+    def _jailed_discover_aux(paths: list[str]) -> list[str]:
+        kept: list[str] = []
+        for path in orig_discover_aux(paths):
+            if _is_in_root(path, real_root):
+                kept.append(path)
+            else:
+                skipped_outside.add(_root_rel_link(path, real_root))
+        return kept
+
+    def _jailed_models_ymls(root: str) -> list[str]:
+        return [
+            path for path in orig_models_ymls(root)
+            if _is_in_root(path, real_root)
+        ]
 
     buf_out = io.StringIO()
     buf_err = io.StringIO()
     old_cwd = os.getcwd()
     try:
+        P.discover = _jailed_discover
+        E.discover_aux = _jailed_discover_aux
+        keylookup._models_ymls = _jailed_models_ymls
         os.chdir(real_root)
         with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
             try:
@@ -457,8 +742,12 @@ def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
                 raw_code = exc.code
                 code = raw_code if isinstance(raw_code, int) else 2
     finally:
+        P.discover = orig_discover
+        E.discover_aux = orig_discover_aux
+        keylookup._models_ymls = orig_models_ymls
         os.chdir(old_cwd)
-    return int(code), buf_out.getvalue(), buf_err.getvalue()
+    out = _insert_outside_root_notice(buf_out.getvalue(), sorted(skipped_outside))
+    return int(code), out, buf_err.getvalue()
 
 
 class MCPServer:
@@ -640,7 +929,14 @@ class MCPServer:
                 "isError": True,
             }
 
-        header, is_error = _status_line(tool_name, code, self.root)
+        out = _adapt_mcp_output(tool_name, out, argv, self.root)
+        header, is_error = _status_line(
+            tool_name,
+            code,
+            self.root,
+            out,
+            data_requested=("--data" in argv),
+        )
         parts: list[str] = [header]
         if tool_name != "truequery_rules" and not has_project_files(self.root):
             parts.append(
@@ -997,8 +1293,9 @@ def format_client_config(client: str) -> str:
         )
         return "\n".join([
             f"# {meta['label']} MCP config (docs: {doc_url})",
-            "# Project scope: `.vscode/mcp.json` (uses top-level `servers`).",
-            "# User scope: `~/.copilot/mcp-config.json` (uses top-level `mcpServers` instead of `servers`).",
+            "# Workspace scope: `.vscode/mcp.json` (uses top-level `servers`).",
+            "# VS Code user scope: run `MCP: Open User Configuration` to open your profile's `mcp.json` (uses `servers`).",
+            "# GitHub Copilot CLI (user-wide): `~/.copilot/mcp-config.json` (uses top-level `mcpServers` instead of `servers`).",
             block_uvx,
             "# Or if installed with pip:",
             block_pip,

@@ -89,7 +89,7 @@ With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mc
 
 Docs: <https://code.visualstudio.com/docs/agent-customization/mcp-servers> (checked 2026-11-28)
 
-Paste into project `.vscode/mcp.json` (VS Code workspace configs use top-level `servers`):
+Paste into workspace `.vscode/mcp.json`, or into your VS Code user profile's `mcp.json` (open via Command Palette: `MCP: Open User Configuration`). Both VS Code scopes use top-level `servers`:
 
 ```json
 {
@@ -110,7 +110,7 @@ Paste into project `.vscode/mcp.json` (VS Code workspace configs use top-level `
 }
 ```
 
-For user-wide Copilot CLI config (`~/.copilot/mcp-config.json`), use top-level `mcpServers` instead of `servers`. With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mcp", "--root", "${workspaceFolder}"]`.
+For user-wide GitHub Copilot CLI config (`~/.copilot/mcp-config.json`), use top-level `mcpServers` instead of `servers`. With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mcp", "--root", "${workspaceFolder}"]`.
 
 ### Codex — Early access
 
@@ -178,6 +178,7 @@ With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mc
 
 - `truequery mcp [--root DIR]` defaults to the working directory the client starts the server in.
 - Every path argument is resolved with `os.path.realpath` and verified with `os.path.commonpath` to stay inside the root, including symlinks. Paths starting with `-` or escaping the root are refused.
+- Walked files are jailed too: when `truequery_review`, `truequery_detect`, or `truequery_context` walks a folder under the root, any symlinked file whose real path resolves outside the root is never read; it is skipped and listed under `Not checked` (`outside the project root`).
 - If the root contains no project files (`DATA.md`, `contracts/`, `dbt_project.yml`, `.sql`, or `.py`), the tool says so and explains how to pass `--root`.
 
 Files a tool can write (verified from the code):
