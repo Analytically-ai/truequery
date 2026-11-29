@@ -413,7 +413,10 @@ def render_receipt(receipt: dict) -> str:
         lines.append(f"{'Found':<13}" + " · ".join(parts) + ":")
         lines.extend(f"{'':<13}{text}" for text in data_found)
     else:
-        lines.append(f"{'Found':<13}" + (" · ".join(parts) or "no problems"))
+        lines.append(
+            f"{'Found':<13}"
+            + (" · ".join(parts) or "no findings by the checks that ran")
+        )
     for text in (data_lines or {}).get("not_verified", []):
         lines.append(f"{'Not verified':<13}{text}")
     unverified = nc.get("unparsed_files", nc["unverified_files"])

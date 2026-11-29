@@ -94,7 +94,7 @@ def test_v1_contracts_keep_exact_0_1_6_name_rules(tmp_path):
 
     code, out, err = run_cli("contract", "validate", cwd=tmp_path)
     assert code == 0, err
-    assert "3 contracts validated, no errors" in out
+    assert "no errors in 3 contracts validated" in out
 
 
 def test_v2_and_metric_names_allow_unicode_spaces_hyphens_dollar_and_reject_syntax():
@@ -786,7 +786,7 @@ def test_first_contract_wins_across_context_validate_and_metrics(tmp_path):
     code_a, out_a, _ = run_cli(
         "contract", "validate", "contracts/a.yaml", cwd=tmp_path)
     assert code_a == 0
-    assert out_a.strip() == "clean: 1 contract validated, no errors"
+    assert out_a.strip() == "no errors in 1 contract validated"
 
     code_b, out_b, _ = run_cli(
         "contract", "validate", "contracts/b.yaml", cwd=tmp_path)
@@ -853,7 +853,7 @@ def test_cross_file_validation_and_cli_contract_validate(tmp_path):
 
     code, out, err = run_cli("contract", "validate", cwd=tmp_path)
     assert code == 0, err
-    assert out.strip() == "clean: 1 contract and 1 metric validated, no errors"
+    assert out.strip() == "no errors in 1 contract and 1 metric validated"
 
     code, jout, _ = run_cli("contract", "validate", "--json", cwd=tmp_path)
     assert code == 0
@@ -1356,13 +1356,13 @@ def test_cli_edge_cases_project_dir_and_explicit_metric_order(tmp_path):
     # 1. `truequery contract validate .` ignores dbt_project.yml
     code, out, err = run_cli("contract", "validate", ".", cwd=tmp_path)
     assert code == 0, err
-    assert out.strip() == "clean: 1 contract and 1 metric validated, no errors"
+    assert out.strip() == "no errors in 1 contract and 1 metric validated"
 
     # 2. Validating only a metric file prints `1 metric validated` (not `0 contracts`)
     code, out, _ = run_cli(
         "contract", "validate", "metrics/a_rev.yaml", cwd=tmp_path)
     assert code == 0
-    assert out.strip() == "clean: 1 metric validated, no errors"
+    assert out.strip() == "no errors in 1 metric validated"
 
     # 3. Passing metric before contract in standalone folder still validates contract first
     standalone = tmp_path / "standalone"
@@ -1383,4 +1383,4 @@ def test_cli_edge_cases_project_dir_and_explicit_metric_order(tmp_path):
         cwd=tmp_path,
     )
     assert code == 0
-    assert out.strip() == "clean: 1 contract and 1 metric validated, no errors"
+    assert out.strip() == "no errors in 1 contract and 1 metric validated"

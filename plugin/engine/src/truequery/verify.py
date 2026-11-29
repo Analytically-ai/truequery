@@ -11,10 +11,12 @@ Safety guarantees (PLAN-0.2 §3):
    stays inside the project root or declared base, set
    `autoinstall_known_extensions = false`, `autoload_known_extensions = false`,
    `allowed_paths = [<exact resolved files>]`,
-   `enable_external_access = false`, and `lock_configuration = true`.
+   `enable_external_access = false`, `enable_progress_bar = false`, and
+   `lock_configuration = true`.
 3. DuckDB connections for `.duckdb` files connect directly with
    `duckdb.connect(real_db_path, read_only=True)`, set `allowed_paths = []`,
-   `enable_external_access = false`, and `lock_configuration = true`.
+   `enable_external_access = false`, `enable_progress_bar = false`, and
+   `lock_configuration = true`.
 4. SQLite connections build their URI via
    `pathlib.Path(real_db_path).resolve().as_uri() + "?mode=ro"` (safe when `#`
    or special characters appear in paths) and set `PRAGMA query_only = ON;`.
@@ -252,6 +254,9 @@ def open_duckdb_for_files(file_paths: list[str], threads: int | None = None):
     con.execute("SET autoload_known_extensions = false;")
     con.execute(f"SET allowed_paths = {paths_sql};")
     con.execute("SET enable_external_access = false;")
+    # DuckDB prints a progress bar to fd 1 on long queries, which would
+    # land in the MCP server's frame stream (and in piped CLI output).
+    con.execute("SET enable_progress_bar = false;")
     con.execute("SET lock_configuration = true;")
     return con
 
@@ -267,6 +272,7 @@ def open_duckdb_database(db_path: str):
     con.execute("SET autoload_known_extensions = false;")
     con.execute("SET allowed_paths = [];")
     con.execute("SET enable_external_access = false;")
+    con.execute("SET enable_progress_bar = false;")
     con.execute("SET lock_configuration = true;")
     return con
 

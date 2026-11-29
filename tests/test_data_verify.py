@@ -434,7 +434,7 @@ class TestReceipt:
         code, out, _ = tq(capsys, root, "review", "--data", "--now", NOW)
         assert code == 1
         lines = out.splitlines()
-        assert lines[0] == ("no findings in the code: 1 file checked offline "
+        assert lines[0] == ("no findings in 1 file checked offline "
                             "(the data is in the receipt)")
         assert ("Verified     against the data: shards (1 file, 2 rows): "
                 "no empty shard_id, key shard_id unique, every local_path "
@@ -450,7 +450,7 @@ class TestReceipt:
         code, out, _ = tq(capsys, root, "review", "--data", "--now", NOW)
         assert code == 0
         assert "Verified     against the data: shards (1 file, 2 rows)" in out
-        assert "Found        no problems" in out
+        assert "Found        no findings by the checks that ran" in out
 
     def test_without_data_the_line_says_how_to_read_it(self, tmp_path, capsys):
         root = R2.build(tmp_path / "p", "sizes", True)
@@ -469,7 +469,7 @@ class TestReceipt:
             _, out, _ = tq(capsys, root, *argv)
             assert "OLD FAILURE" not in out
         _, out, _ = tq(capsys, root, "review", "--data", "--now", NOW)
-        assert "Found        no problems" in out
+        assert "Found        no findings by the checks that ran" in out
 
     def test_review_data_json_and_unreadable(self, tmp_path, capsys, monkeypatch):
         orders_csv(tmp_path)
