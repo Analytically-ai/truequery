@@ -153,15 +153,51 @@ runs:
         if proc.stderr:
             sys.stderr.write(proc.stderr)
 
+        def sarif_refusal(path):
+            """Why the SARIF file can't be written, or None. Inside the
+            workspace, never through a symbolic link (the file or any
+            folder above it) and never to a real path outside it. A path
+            named outside the workspace is written as named."""
+            if ".." in path.replace("\\", "/").split("/"):
+                return "the path contains `..`"
+            workspace = os.path.abspath(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
+            target = os.path.abspath(path)
+            try:
+                inside = os.path.commonpath([workspace, target]) == workspace
+            except ValueError:  # another drive on Windows
+                inside = False
+            if not inside:
+                return None
+            current = workspace
+            isjunction = getattr(os.path, "isjunction", lambda _p: False)
+            for part in os.path.relpath(target, workspace).split(os.sep):
+                current = os.path.join(current, part)
+                if os.path.islink(current) or isjunction(current):
+                    shown = os.path.relpath(current, workspace).replace(os.sep, "/")
+                    return f"`{shown}` is a symbolic link"
+            real_ws = os.path.realpath(workspace)
+            real = os.path.realpath(target)
+            try:
+                if os.path.commonpath([real_ws, real]) != real_ws:
+                    return "it leads outside the workspace"
+            except ValueError:
+                return "it leads outside the workspace"
+            return None
+
         sarif_path = os.environ.get("TQ_SARIF_FILE", "").strip()
         sarif_written = ""
         if sarif_path:
             sarif_proc = run_truequery(base_args + ["--sarif"] + paths)
-            if sarif_proc.stdout and sarif_proc.stdout.strip():
-                parent = os.path.dirname(os.path.abspath(sarif_path))
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                with open(sarif_path, "w", encoding="utf-8") as handle:
+            refused = sarif_refusal(sarif_path) if sarif_proc.stdout and sarif_proc.stdout.strip() else None
+            if refused:
+                # The findings decide the job's result, not this.
+                print(f"truequery action: did not write {sarif_path}: {refused}", file=sys.stderr)
+            elif sarif_proc.stdout and sarif_proc.stdout.strip():
+                target = os.path.abspath(sarif_path)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o666)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     handle.write(sarif_proc.stdout)
                 sarif_written = sarif_path
             else:

@@ -34,6 +34,7 @@ import yaml
 
 from truequery import contract_v2 as C2
 from truequery import project as P
+from truequery import safewrite
 
 SAMPLE_ROWS = 2_000          # rows read per dataset, at most
 MAX_LINE_CHARS = 1_048_576   # one physical line, at most
@@ -1840,15 +1841,26 @@ def _finish(entry: dict, root: str, config: dict | None) -> str:
     return text
 
 
+def targets(root: str, result: dict) -> list[str]:
+    """Every path `write` may create."""
+    return [os.path.join(root, "contracts")] + [
+        os.path.join(root, entry["file"]) for entry in result["drafts"]]
+
+
 def write(root: str, result: dict) -> list[str]:
     """Write the drafts; never over an existing file."""
     written = []
     cdir = os.path.join(root, "contracts")
-    os.makedirs(cdir, exist_ok=True)
+    # Never through a link: every target is checked before any write
+    # (raises safewrite.UnsafePathError).
+    for path in targets(root, result):
+        safewrite.check(root, path)
+    safewrite.makedirs(root, cdir)
     for entry in result["drafts"]:
         dest = os.path.join(root, entry["file"])
         try:
-            with open(dest, "x", encoding="utf-8", newline="\n") as handle:
+            with safewrite.open_text(root, dest, "x",
+                                     newline="\n") as handle:
                 handle.write(entry["text"])
         except FileExistsError:
             entry["skipped"] = True

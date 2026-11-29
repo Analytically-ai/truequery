@@ -37,6 +37,7 @@ from typing import Any
 import yaml
 
 from truequery import project as P
+from truequery import safewrite
 from truequery import verify as V
 
 SPEC = V.DUCKDB_SPEC
@@ -263,7 +264,8 @@ def record_answer(root: str, wanted: bool) -> str | None:
     if not ok:
         return UNSAFE
     out = text[:match.start(1)] + new_body + text[match.end(1):]
-    with open(path, "w", encoding="utf-8", newline="") as handle:
+    # Never through a link (raises safewrite.UnsafePathError).
+    with safewrite.open_text(root, path, "w", newline="") as handle:
         handle.write(out.replace("\n", "\r\n") if crlf else out)
     return path
 
@@ -412,6 +414,14 @@ def status_lines(root: str, env: dict | None = None) -> list[str]:
 def run_setup(args, root: str, env: dict | None = None,
               runner=subprocess.run) -> int:
     """`truequery setup data [--yes | --no]`."""
+    data_md = os.path.join(root, "DATA.md")
+    if (args.yes or args.no) and os.path.lexists(data_md):
+        try:  # checked before anything is installed or written
+            safewrite.check(root, data_md)
+        except safewrite.UnsafePathError as exc:
+            print(f"truequery: setup data: nothing changed: {exc}",
+                  file=sys.stderr)
+            return 2
     if args.no:
         where = record_answer(root, False)
         print("Not installing the data reader.")

@@ -455,3 +455,39 @@ def test_github_action_error_edges(tmp_path):
     assert "sarif_file=\n" in out2.read_text(encoding="utf-8")
     assert "SARIF output was empty" in proc2.stderr
     assert not sarif2.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt",
+                    reason="needs POSIX symbolic links")
+@pytest.mark.parametrize("sarif,link,shown", [
+    ("truequery.sarif", "truequery.sarif", "truequery.sarif"),
+    ("reports/truequery.sarif", "reports", "reports"),
+])
+def test_action_does_not_write_sarif_through_a_link(tmp_path, sarif, link,
+                                                    shown):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "target.txt").write_text("the user's own file\n",
+                                        encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "bad.sql").write_text("SELECT * FROM a WHERE x = NULL;\n",
+                                  encoding="utf-8")
+    os.symlink("../outside/target.txt" if link.endswith(".sarif")
+               else "../outside", proj / link)
+    venv_dir = _make_fake_venv(tmp_path)
+    output_file = tmp_path / "output.txt"
+    env = {**os.environ, "TQ_VENV_DIR": str(venv_dir), "PATH": "/usr/bin:/bin",
+           "TQ_PATH": ".", "TQ_COMMAND": "review", "TQ_FAIL_ON": "error",
+           "TQ_SARIF_FILE": sarif, "TQ_SUMMARY": "false",
+           "GITHUB_WORKSPACE": str(proj), "GITHUB_OUTPUT": str(output_file)}
+    proc = subprocess.run([sys.executable, "-c", _extract_action_python()],
+                          cwd=proj, env=env, capture_output=True, text=True,
+                          timeout=60)
+    assert proc.returncode == 1  # the finding decides, not the refusal
+    assert (f"truequery action: did not write {sarif}: `{shown}` is a "
+            "symbolic link") in proc.stderr
+    assert sorted(os.listdir(outside)) == ["target.txt"]
+    assert (outside / "target.txt").read_text(encoding="utf-8") == \
+        "the user's own file\n"
+    assert "sarif_file=\n" in output_file.read_text(encoding="utf-8")
