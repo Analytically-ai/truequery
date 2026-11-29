@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-11-28)
 
 - Fixed: TrueQuery no longer writes through symbolic links inside a
   project (`.truequery/`, `DATA.md`, contracts, scaffold output); it skips
