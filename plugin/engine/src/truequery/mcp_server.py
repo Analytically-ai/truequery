@@ -16,9 +16,16 @@ Protocol versions supported:
   ``2025-11-25``, ``2025-06-18``, ``2025-03-26``, ``2024-11-05``
 
 Stdout isolation:
-- At server startup, a private handle to the real binary stdout is kept
-  exclusively for JSON-RPC frames, and ``sys.stdout`` is redirected to
-  ``sys.stderr``. No stray ``print`` can ever corrupt the protocol stream.
+- At server startup, file descriptor 1 is duplicated into a private handle
+  kept exclusively for JSON-RPC frames, then fd 1 is pointed at stderr and
+  ``sys.stdout`` at ``sys.stderr``. Neither a stray ``print`` nor a C
+  library writing to fd 1 (DuckDB's progress bar) can corrupt the stream.
+
+Root jail (under ``truequery mcp`` only; the CLI is unchanged):
+- path arguments, walked code files, dbt YAML, ``DATA.md``,
+  ``contracts/*`` and ``metrics/*`` whose real path is outside the root are
+  never read, and the upward lookups for contracts, metrics and ``DATA.md``
+  stop at the root.
 """
 
 from __future__ import annotations
@@ -60,14 +67,24 @@ ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
 ERR_METHOD_NOT_FOUND = -32601
 ERR_INVALID_PARAMS = -32602
-ERR_NOT_INITIALIZED = -32002
+ERR_INTERNAL = -32603
+# The spec defines no code for a request before `initialize`; -32002 means
+# "resource not found" in 2025-11-25, so use the generic Invalid Request.
+ERR_NOT_INITIALIZED = -32600
 ERR_UNSUPPORTED_VERSION = -32022
+
+# 2026-07-28: every result carries `resultType`; `server/discover` and
+# `tools/list` also carry caching hints. 0 ms = "immediately stale".
+RESULT_TYPE_COMPLETE = "complete"
+CACHE_HINTS: dict[str, Any] = {"ttlMs": 0, "cacheScope": "private"}
 
 MAX_LINE_BYTES = 2 * 1024 * 1024  # 2 MB cap per JSON-RPC request frame
 MAX_OUTPUT_CHARS = 50_000         # cap tool result text
 
-_SLUG_RE = re.compile(r"^[a-z]+/[a-z0-9-]+$")
-_DATASET_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SLUG_RE = re.compile(r"[a-z]+/[a-z0-9-]+")        # used with fullmatch
+_DATASET_RE = re.compile(r"[A-Za-z0-9_.-]+")          # used with fullmatch
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_OUTSIDE_MARK = "(outside the project root: not read)"
 _PROJECT_SCAN_SKIP = frozenset({
     "target", "dbt_packages", "node_modules", ".venv", "venv",
     ".git", ".truequery", "__pycache__",
@@ -80,7 +97,6 @@ CLIENTS: tuple[str, ...] = (
     "vscode",
     "codex",
     "antigravity",
-    "windsurf",
 )
 
 CLIENT_ALIASES: dict[str, str] = {
@@ -98,19 +114,15 @@ CLIENT_DOCS: dict[str, dict[str, str]] = {
     },
     "vscode": {
         "label": "VS Code (GitHub Copilot)",
-        "url": "https://code.visualstudio.com/docs/agent-customization/mcp-servers",
+        "url": "https://code.visualstudio.com/docs/agents/reference/mcp-configuration",
     },
     "codex": {
         "label": "Codex",
-        "url": "https://developers.openai.com/codex/mcp",
+        "url": "https://learn.chatgpt.com/docs/extend/mcp",
     },
     "antigravity": {
         "label": "Antigravity (IDE and CLI)",
         "url": "https://antigravity.google/docs/mcp",
-    },
-    "windsurf": {
-        "label": "Windsurf",
-        "url": "https://docs.windsurf.com/windsurf/cascade/mcp",
     },
 }
 
@@ -276,27 +288,49 @@ def validate_root(root: str | None) -> str:
     return real
 
 
+def _check_text(value: str, what: str) -> None:
+    """Refuse text that can't be passed on safely: a lone surrogate (not
+    encodable, and a crash further down) or a control character such as a
+    newline (it would add lines to the text the agent reads)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ToolInputError(
+            f"{what} {value!r} is not valid text (it contains a lone "
+            "surrogate)"
+        ) from None
+    if _CONTROL_RE.search(value):
+        raise ToolInputError(
+            f"{what} {value!r} contains a control character (such as a "
+            "newline or a null byte)"
+        )
+
+
 def resolve_in_root(raw_path: Any, real_root: str) -> str:
     """Resolve a user-supplied path and verify it stays inside ``real_root``.
 
     Returns a relative path under ``real_root`` (``"."`` when equal to root).
-    Rejects paths starting with ``"-"``, null bytes, ``..`` escapes, and
-    symlinks pointing outside ``real_root``.
+    Rejects paths starting with ``"-"``, control characters, lone
+    surrogates, ``..`` escapes, and symlinks pointing outside ``real_root``.
     """
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ToolInputError("path must be a non-empty string")
-    if "\x00" in raw_path:
-        raise ToolInputError("path must not contain null bytes")
+    _check_text(raw_path, "path")
     if raw_path.startswith("-"):
         raise ToolInputError(
             f"path {raw_path!r} must not start with '-' "
             "(prefix relative paths with './')"
         )
-    candidate = (
-        raw_path if os.path.isabs(raw_path)
-        else os.path.join(real_root, raw_path)
-    )
-    real_target = os.path.realpath(candidate)
+    try:
+        candidate = (
+            raw_path if os.path.isabs(raw_path)
+            else os.path.join(real_root, raw_path)
+        )
+        real_target = os.path.realpath(candidate)
+    except (OSError, ValueError) as exc:
+        raise ToolInputError(
+            f"path {raw_path!r} can't be resolved: {type(exc).__name__}"
+        ) from None
     try:
         common = os.path.commonpath([real_root, real_target])
     except ValueError:
@@ -409,7 +443,8 @@ def _validate_slug(value: Any) -> str:
         raise ToolInputError(
             "rule settings are human-only and cannot be changed through MCP"
         )
-    if value.startswith("-") or not _SLUG_RE.match(value):
+    _check_text(value, "slug")
+    if value.startswith("-") or not _SLUG_RE.fullmatch(value):
         raise ToolInputError(
             f"invalid rule slug {value!r} (expected '<domain>/<name>', "
             "for example 'sql/not-in-nullable-subquery')"
@@ -424,7 +459,8 @@ def _validate_datasets(value: Any) -> list[str]:
     for item in value:
         if not isinstance(item, str) or not item.strip():
             raise ToolInputError("each dataset name must be a non-empty string")
-        if item.startswith("-") or not _DATASET_RE.match(item):
+        _check_text(item, "dataset name")
+        if item.startswith("-") or not _DATASET_RE.fullmatch(item):
             raise ToolInputError(
                 f"invalid dataset name {item!r} "
                 "(must not start with '-' or contain path separators)"
@@ -500,6 +536,16 @@ def _review_data_zero_suffix(out: str) -> str:
     return f"verified: {ds}"
 
 
+def _nothing_checked(out: str, stats: dict[str, Any]) -> bool:
+    """True when the run read no code file at all."""
+    files = stats.get("files")
+    if files is not None:
+        return files == 0
+    # A runner that gives no counts (tests): read the CLI's own words.
+    return ("no SQL files found" in out
+            or re.search(r"\bin 0 files checked\b", out) is not None)
+
+
 def _status_line(
     tool_name: str,
     exit_code: int,
@@ -507,10 +553,16 @@ def _status_line(
     out: str = "",
     *,
     data_requested: bool = False,
+    stats: dict[str, Any] | None = None,
+    scope: str = "under the project root",
 ) -> tuple[str, bool]:
     """Translate a CLI exit code and actual output into a plain-English
     header line and ``isError``. Never claims data was verified unless at
-    least one dataset was actually checked against its contract."""
+    least one dataset was actually checked against its contract, and never
+    says "no findings" when there are any (``detect`` and ``review`` run with
+    ``--fail-on advisory``, so exit 1 means any finding) or when no file was
+    checked."""
+    stats = stats or {}
     if exit_code == 2:
         return "tool could not run: invalid input or configuration error", True
     if tool_name == "truequery_context":
@@ -526,19 +578,30 @@ def _status_line(
             return "not everything could be verified: see Not checked below", False
         return "verification finished with an unexpected status", True
     # truequery_detect / truequery_review
-    skipped_outside = "outside the project root:" in out
+    with_data = tool_name == "truequery_review" and data_requested
+    nothing = _nothing_checked(out, stats)
+    nothing_line = f"nothing checked: no SQL or Python files {scope}"
     if exit_code == 0:
-        base = (
-            "not everything could be checked: see Not checked below"
-            if skipped_outside
-            else "no findings by the checks that ran"
-        )
-        if tool_name == "truequery_review" and data_requested:
+        if nothing:
+            base = nothing_line
+        elif "outside the project root:" in out:
+            base = "not everything could be checked: see Not checked below"
+        else:
+            base = "no findings by the checks that ran"
+        if with_data:
             return f"{base}; {_review_data_zero_suffix(out)}", False
         return base, False
     if exit_code == 1:
+        if with_data and stats.get("findings") == 0:
+            # No code finding, so the 1 came from the data.
+            prefix = f"{nothing_line}; " if nothing else ""
+            return (f"{prefix}data failures found: data breaks one or more "
+                    "contracts (see the receipt)"), False
         return "findings reported: review the details below", False
     if exit_code == 3:
+        if nothing:
+            return (f"{nothing_line}; not everything could be verified: "
+                    "see Not checked below"), False
         return "not everything could be checked: see Not checked below", False
     return "check finished with an unexpected status", True
 
@@ -558,7 +621,9 @@ def _adapt_mcp_output(
         if not has_slug and out.strip():
             legend = (
                 "Legend: [on/off] = whether the rule runs; "
-                "immediate = runs after each edit, stop = runs at the end of the turn."
+                "immediate = runs after each edit, stop = runs at the end of the turn.\n"
+                "Rules are switched on or off in DATA.md (`rules:` in its "
+                "tq-config block), which the MCP tools never edit."
             )
             out = f"{legend}\n{out}"
         return out
@@ -602,44 +667,76 @@ def _adapt_mcp_output(
                 continue
             new_lines.append(ln)
 
-        data_md = os.path.join(real_root, "DATA.md")
-        has_data_md = os.path.isfile(data_md) and _is_in_root(data_md, real_root)
-        try:
-            contracts = P.load_contracts(real_root)
-        except Exception:
-            contracts = {}
-
-        if not has_data_md and not contracts:
-            new_lines.append(
-                "No DATA.md and no contracts found: run `truequery init` "
-                "on the CLI to create them."
-            )
-        elif not has_data_md and contracts:
-            n = len(contracts)
-            word = "1 contract" if n == 1 else f"{n} contracts"
-            new_lines.append(
-                f"No DATA.md found (using defaults; {word} loaded): "
-                "run `truequery init` on the CLI to create DATA.md."
-            )
-        elif has_data_md and not contracts:
-            if had_stale:
+        # Read what the project declares under the same jail as the run, so
+        # a DATA.md or contract that links out of the root never counts.
+        with _jail(real_root):
+            data_md = os.path.join(real_root, "DATA.md")
+            has_data_md = os.path.isfile(data_md) and _is_in_root(data_md, real_root)
+            try:
+                contracts, problems = P.load_contracts_reporting(real_root)
+            except Exception:
+                contracts, problems = {}, []
+        init_note = "it writes files, which the MCP tools never do"
+        if not has_data_md:
+            if contracts:
+                n = len(contracts)
+                word = "1 contract" if n == 1 else f"{n} contracts"
                 new_lines.append(
-                    "DATA.md has no tq-config block and no contracts were found: "
-                    "run `truequery init` on the CLI."
+                    f"No DATA.md found (using defaults; {word} loaded): ask "
+                    f"the user to run `truequery init` to create it ({init_note})."
+                )
+            elif problems:
+                new_lines.append(
+                    "No DATA.md found (using defaults): ask the user to run "
+                    f"`truequery init` to create it ({init_note})."
                 )
             else:
                 new_lines.append(
-                    "No contracts found in contracts/: add contracts/*.yaml "
-                    "(or run `truequery init --from <data>` on the CLI)."
+                    "No DATA.md and no contracts found: ask the user to run "
+                    f"`truequery init` to create them ({init_note})."
                 )
         elif had_stale:
             new_lines.append(
-                "DATA.md has no tq-config block (using defaults): "
-                "run `truequery init` on the CLI to configure stack and dialect."
+                "DATA.md has no tq-config block (using defaults): ask the user "
+                "to run `truequery init` to set the stack and dialect "
+                f"({init_note})."
+            )
+        if problems:
+            n = len(problems)
+            noun = ("1 contract file is" if n == 1
+                    else f"{n} contract files are")
+            new_lines.append(
+                f"{noun} invalid or a duplicate, so not used: run `truequery "
+                "contract validate` (read-only) to see why; truequery_review "
+                "lists them under Not checked."
+            )
+        elif has_data_md and not contracts:
+            new_lines.append(
+                "No contracts found in contracts/: add contracts/*.yaml, or ask "
+                "the user to run `truequery init --from <data folder>` to "
+                "draft them."
             )
 
         new_lines.extend(outside_lines)
         return "\n".join(new_lines) + ("\n" if out.endswith("\n") else "")
+
+    if tool_name == "truequery_verify":
+        lines = out.splitlines()
+        if any(ln.startswith("Not checked  no contract points at local data")
+               for ln in lines):
+            # The first line already says it: say it once, then what to do.
+            lines = [
+                ln for ln in lines
+                if not ln.startswith("Not checked  no contract points at local data")
+                and ln != "no data read"
+            ]
+            lines.append(
+                "To verify data, a contract must point at it (`kind: files`, "
+                "or a table with `location.database`). Ask the user to run "
+                "`truequery init --from <data folder>` to draft contracts "
+                "(it writes files, which the MCP tools never do)."
+            )
+            out = "\n".join(lines) + ("\n" if out.endswith("\n") else "")
 
     # truequery_review / truequery_detect / truequery_verify
     out = out.replace(
@@ -651,16 +748,57 @@ def _adapt_mcp_output(
     return out
 
 
-def _cap_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+_NARROW_HINT: dict[str, str] = {
+    "truequery_detect": "pass fewer or narrower `paths`",
+    "truequery_review": "pass fewer or narrower `paths`",
+    "truequery_verify": "pass fewer `datasets`",
+    "truequery_context": "pass a narrower `target`",
+    "truequery_rules": "pass a `slug` to see one rule",
+}
+_FINDING_LINE_RE = re.compile(r"^\S.*:\d+(:\d+)? \[(error|warning|advisory)\] ")
+
+
+def _cap_output(text: str, limit: int = MAX_OUTPUT_CHARS,
+                tool_name: str = "") -> str:
+    """Cap ``text`` at about ``limit`` characters. The first line (the
+    status) and the end (the receipt, or the summary line, which say what
+    wasn't checked) are kept whole; lines are cut from the middle, and the
+    text says how many and how to narrow the call."""
     if len(text) <= limit:
         return text
-    total = len(text)
-    notice = (
-        f"\n\n[Output truncated at {limit:,} characters "
-        f"(total {total:,} characters). Narrow the call by passing specific "
-        "file paths, a target path, or dataset names.]"
-    )
-    return text[:limit] + notice
+    lines = text.split("\n")
+    tail_start = None
+    for idx in range(len(lines) - 1, 0, -1):
+        if lines[idx] == "TrueQuery receipt":
+            tail_start = idx
+            break
+    if tail_start is None:  # no receipt: keep the last non-empty line
+        tail_start = len(lines) - 1
+        while tail_start > 1 and not lines[tail_start].strip():
+            tail_start -= 1
+    head, middle_and_tail = lines[:1], lines[1:]
+    tail = middle_and_tail[tail_start - 1:]
+    middle = middle_and_tail[:tail_start - 1]
+    tail_text = "\n".join(tail)
+    if len(tail_text) > limit // 2:  # a huge receipt: keep its start
+        tail_text = tail_text[: limit // 2] + "\n[receipt cut here]"
+    hint = _NARROW_HINT.get(tool_name, "narrow the call")
+    budget = max(0, limit - len(head[0]) - len(tail_text) - 300)
+    kept: list[str] = []
+    used = 0
+    for ln in middle:
+        if used + len(ln) + 1 > budget:
+            break
+        kept.append(ln)
+        used += len(ln) + 1
+    dropped = middle[len(kept):]
+    n_find = sum(1 for ln in dropped if _FINDING_LINE_RE.match(ln))
+    what = (f"{n_find:,} finding{'s' if n_find != 1 else ''} "
+            f"({len(dropped):,} lines)" if n_find
+            else f"{len(dropped):,} lines")
+    notice = (f"[Output capped at {limit:,} characters: {what} left out "
+              f"here; the end is kept whole. To see the rest, {hint}.]")
+    return "\n".join(head + kept + ["", notice, ""]) + tail_text
 
 
 def _insert_outside_root_notice(out: str, skipped: list[str]) -> str:
@@ -691,60 +829,170 @@ def _insert_outside_root_notice(out: str, skipped: list[str]) -> str:
     return out + sep + notice + "\n"
 
 
-def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
-    """Run ``truequery.cli.main(argv)`` in-process with cwd=``real_root``,
-    capturing both stdout and stderr so nothing ever reaches the MCP stream
-    and jailing walked files so symlinks pointing outside ``real_root`` are
-    skipped and reported as not checked."""
-    from truequery import cli, engine as E, keylookup, project as P
+def _record_outside(skipped: set[str], path: str, real_root: str) -> None:
+    try:
+        skipped.add(_root_rel_link(path, real_root))
+    except (OSError, ValueError):
+        skipped.add(os.path.basename(path))
 
-    skipped_outside: set[str] = set()
+
+@contextlib.contextmanager
+def _jail(real_root: str):
+    """Under ``truequery mcp`` only: patch the engine's loaders so nothing
+    whose real path is outside ``real_root`` is read. Yields
+    ``(skipped, stats)``: the root-relative names that were skipped, and
+    counts from the run (files checked, findings).
+
+    - walked code files (``discover``, ``discover_aux``) and dbt YAML;
+    - ``DATA.md``, ``contracts/*`` and ``metrics/*`` (a link out of the
+      root, or a folder above the root);
+    - the upward lookups (``keylookup._nearest``) stop at the root.
+    The CLI never enters this, so its behaviour is unchanged."""
+    from truequery import cli, contract_v2, engine as E, keylookup
+    from truequery import project as P
+    from truequery import report as RP
+
+    skipped: set[str] = set()
+    stats: dict[str, Any] = {}
+    saved: list[tuple[Any, str, Any]] = []
+
+    def patch(mod: Any, name: str, fn: Any) -> None:
+        saved.append((mod, name, getattr(mod, name)))
+        setattr(mod, name, fn)
+
+    def inside(path: str) -> bool:
+        return _is_in_root(path, real_root)
+
     orig_discover = P.discover
     orig_discover_aux = E.discover_aux
     orig_models_ymls = keylookup._models_ymls
+    orig_load_config = P.load_config
+    orig_load_contract = P.load_contract
+    orig_lcr = P.load_contracts_reporting
+    orig_load_metric = contract_v2.load_metric
+    orig_lmr = contract_v2.load_metrics_reporting
+    orig_run = cli.run
 
-    def _jailed_discover(paths: list[str]) -> list[str]:
+    def _keep_inside(paths: list[str]) -> list[str]:
         kept: list[str] = []
-        for path in orig_discover(paths):
-            if _is_in_root(path, real_root):
+        for path in paths:
+            if inside(path):
                 kept.append(path)
             else:
-                skipped_outside.add(_root_rel_link(path, real_root))
+                _record_outside(skipped, path, real_root)
         return kept
 
-    def _jailed_discover_aux(paths: list[str]) -> list[str]:
-        kept: list[str] = []
-        for path in orig_discover_aux(paths):
-            if _is_in_root(path, real_root):
-                kept.append(path)
-            else:
-                skipped_outside.add(_root_rel_link(path, real_root))
-        return kept
+    def jailed_discover(paths: list[str]) -> list[str]:
+        return _keep_inside(orig_discover(paths))
 
-    def _jailed_models_ymls(root: str) -> list[str]:
-        return [
-            path for path in orig_models_ymls(root)
-            if _is_in_root(path, real_root)
-        ]
+    def jailed_discover_aux(paths: list[str]) -> list[str]:
+        return _keep_inside(orig_discover_aux(paths))
 
+    def jailed_models_ymls(root: str) -> list[str]:
+        return [path for path in orig_models_ymls(root) if inside(path)]
+
+    def jailed_load_config(root: str) -> dict | None:
+        if not inside(root):  # a folder above the root
+            return None
+        data_md = os.path.join(root, "DATA.md")
+        if os.path.lexists(data_md) and not inside(data_md):
+            _record_outside(skipped, data_md, real_root)
+            return None
+        return orig_load_config(root)
+
+    def jailed_load_contract(path: str) -> dict:
+        if not inside(path):
+            _record_outside(skipped, path, real_root)
+            raise P.ContractError(f"{path}: {_OUTSIDE_MARK}")
+        return orig_load_contract(path)
+
+    def jailed_lcr(root: str) -> tuple[dict, list[str]]:
+        if not inside(root):
+            return {}, []
+        out, problems = orig_lcr(root)
+        return out, [p for p in problems if _OUTSIDE_MARK not in p]
+
+    def jailed_load_metric(path: str, *args: Any, **kwargs: Any) -> dict:
+        if not inside(path):
+            _record_outside(skipped, path, real_root)
+            raise ValueError(f"{path}: {_OUTSIDE_MARK}")
+        return orig_load_metric(path, *args, **kwargs)
+
+    def jailed_lmr(root: str, *args: Any, **kwargs: Any):
+        if not inside(root):
+            return {}, []
+        out, problems = orig_lmr(root, *args, **kwargs)
+        return out, [p for p in problems if _OUTSIDE_MARK not in p]
+
+    def jailed_nearest(path: str, test: Any) -> str | None:
+        directory = os.path.dirname(os.path.abspath(path))
+        while True:
+            try:
+                in_root = os.path.commonpath([real_root, directory]) == real_root
+            except ValueError:
+                in_root = False
+            if not in_root:
+                return None
+            if test(directory):
+                return directory
+            parent = os.path.dirname(directory)
+            if directory == real_root or parent == directory:
+                return None
+            directory = parent
+
+    def counting_run(*args: Any, **kwargs: Any):
+        results = orig_run(*args, **kwargs)
+        stats["files"] = sum(1 for r in results if r.kind != "macro")
+        stats["findings"] = len(RP.all_findings(results))
+        return results
+
+    try:
+        patch(P, "discover", jailed_discover)
+        patch(E, "discover_aux", jailed_discover_aux)
+        patch(keylookup, "_models_ymls", jailed_models_ymls)
+        patch(P, "load_config", jailed_load_config)
+        patch(keylookup, "load_config", jailed_load_config)
+        patch(P, "load_contract", jailed_load_contract)
+        patch(P, "load_contracts_reporting", jailed_lcr)
+        patch(keylookup, "load_contracts_reporting", jailed_lcr)
+        patch(contract_v2, "load_metric", jailed_load_metric)
+        patch(contract_v2, "load_metrics_reporting", jailed_lmr)
+        patch(keylookup, "_nearest", jailed_nearest)
+        patch(cli, "run", counting_run)
+        yield skipped, stats
+    finally:
+        for mod, name, value in reversed(saved):
+            setattr(mod, name, value)
+
+
+# Counts from the last default run (files checked, findings); the server
+# handles one request at a time, so one slot is enough.
+LAST_RUN_STATS: dict[str, Any] = {}
+
+
+def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
+    """Run ``truequery.cli.main(argv)`` in-process with cwd=``real_root``,
+    capturing both stdout and stderr so nothing ever reaches the MCP stream,
+    inside the root jail (``_jail``): anything outside ``real_root`` is
+    skipped and reported as not checked."""
+    from truequery import cli
+
+    LAST_RUN_STATS.clear()
     buf_out = io.StringIO()
     buf_err = io.StringIO()
     old_cwd = os.getcwd()
     try:
-        P.discover = _jailed_discover
-        E.discover_aux = _jailed_discover_aux
-        keylookup._models_ymls = _jailed_models_ymls
-        os.chdir(real_root)
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            try:
-                code = cli.main(argv)
-            except SystemExit as exc:
-                raw_code = exc.code
-                code = raw_code if isinstance(raw_code, int) else 2
+        with _jail(real_root) as (skipped_outside, stats):
+            os.chdir(real_root)
+            with contextlib.redirect_stdout(buf_out), \
+                    contextlib.redirect_stderr(buf_err):
+                try:
+                    code = cli.main(argv)
+                except SystemExit as exc:
+                    raw_code = exc.code
+                    code = raw_code if isinstance(raw_code, int) else 2
+            LAST_RUN_STATS.update(stats)
     finally:
-        P.discover = orig_discover
-        E.discover_aux = orig_discover_aux
-        keylookup._models_ymls = orig_models_ymls
         os.chdir(old_cwd)
     out = _insert_outside_root_notice(buf_out.getvalue(), sorted(skipped_outside))
     return int(code), out, buf_err.getvalue()
@@ -796,15 +1044,7 @@ class MCPServer:
         meta_ver = self._meta_version(params)
         if meta_ver is not None:
             if meta_ver not in SUPPORTED_VERSIONS:
-                return None, self._error(
-                    req_id,
-                    ERR_UNSUPPORTED_VERSION,
-                    "Unsupported protocol version",
-                    data={
-                        "supported": list(SUPPORTED_VERSIONS),
-                        "requested": meta_ver,
-                    },
-                )
+                return None, self._unsupported(req_id, meta_ver)
             if meta_ver in STATELESS_VERSIONS:
                 return meta_ver, None
             if not self.initialized:
@@ -841,6 +1081,9 @@ class MCPServer:
     def _build_argv(self, tool_name: str, arguments: Any) -> list[str]:
         if tool_name == "truequery_context":
             args = _validate_args_dict(arguments, frozenset({"target"}))
+            if "target" in args and args["target"] is not None \
+                    and not isinstance(args["target"], str):
+                raise ToolInputError("argument 'target' must be a path string")
             argv = ["context"]
             if "target" in args and args["target"] is not None:
                 rel = resolve_in_root(args["target"], self.root)
@@ -853,11 +1096,13 @@ class MCPServer:
             )
             paths = _validate_path_list(args["paths"], "paths", self.root,
                                         allow_empty=False)
-            return ["detect", "--", *paths]
+            # --fail-on advisory: exit 1 means any finding, so the first
+            # line never says "no findings" above a warning.
+            return ["detect", "--fail-on", "advisory", "--", *paths]
 
         if tool_name == "truequery_review":
             args = _validate_args_dict(arguments, frozenset({"paths", "data"}))
-            argv = ["review"]
+            argv = ["review", "--fail-on", "advisory"]
             if "data" in args:
                 if _validate_bool(args["data"], "data"):
                     argv.append("--data")
@@ -911,32 +1156,27 @@ class MCPServer:
                 "content": [{"type": "text", "text": str(exc)}],
                 "isError": True,
             }
+        except Exception as exc:  # never let an argument kill the server
+            return self._crash_result(tool_name, exc)
 
         try:
             code, out, err = self._runner(argv, self.root)
+            stats = (dict(LAST_RUN_STATS)
+                     if self._runner is _run_cli_in_root else {})
+            # The status reads the CLI's own text, before it is reworded.
+            header, is_error = _status_line(
+                tool_name,
+                code,
+                self.root,
+                out,
+                data_requested=("--data" in argv),
+                stats=stats,
+                scope=("in those paths" if "--" in argv
+                       else "under the project root"),
+            )
+            out = _adapt_mcp_output(tool_name, out, argv, self.root)
         except Exception as exc:
-            traceback.print_exc(file=self.stderr)
-            self.stderr.flush()
-            return {
-                "content": [{
-                    "type": "text",
-                    "text": (
-                        f"internal error running {tool_name}: "
-                        f"{type(exc).__name__}: {exc} "
-                        "(details written to stderr)"
-                    ),
-                }],
-                "isError": True,
-            }
-
-        out = _adapt_mcp_output(tool_name, out, argv, self.root)
-        header, is_error = _status_line(
-            tool_name,
-            code,
-            self.root,
-            out,
-            data_requested=("--data" in argv),
-        )
+            return self._crash_result(tool_name, exc)
         parts: list[str] = [header]
         if tool_name != "truequery_rules" and not has_project_files(self.root):
             parts.append(
@@ -948,11 +1188,47 @@ class MCPServer:
         body_chunks = [chunk.rstrip() for chunk in (out, err) if chunk and chunk.strip()]
         if body_chunks:
             parts.append("\n".join(body_chunks))
-        text = _cap_output("\n\n".join(parts), limit=self.max_output_chars)
+        text = _cap_output("\n\n".join(parts), limit=self.max_output_chars,
+                           tool_name=tool_name)
         return {
             "content": [{"type": "text", "text": text}],
             "isError": is_error,
         }
+
+    def _crash_result(self, tool_name: str, exc: BaseException) -> dict[str, Any]:
+        traceback.print_exception(type(exc), exc, exc.__traceback__,
+                                  file=self.stderr)
+        self.stderr.flush()
+        return {
+            "content": [{
+                "type": "text",
+                "text": (
+                    f"internal error running {tool_name}: "
+                    f"{type(exc).__name__}: {exc} "
+                    "(details written to stderr)"
+                ).replace("\n", " "),
+            }],
+            "isError": True,
+        }
+
+    def _complete(self, result: dict[str, Any], version: str | None,
+                  *, cacheable: bool = False) -> dict[str, Any]:
+        """Add the 2026-07-28 result fields (``resultType``, and caching
+        hints on ``server/discover`` and ``tools/list``) for that version
+        only; older versions get the result unchanged."""
+        if version in STATELESS_VERSIONS:
+            result = {"resultType": RESULT_TYPE_COMPLETE, **result}
+            if cacheable:
+                result.update(CACHE_HINTS)
+        return result
+
+    def _unsupported(self, req_id: Any, requested: str) -> dict[str, Any]:
+        return self._error(
+            req_id,
+            ERR_UNSUPPORTED_VERSION,
+            "Unsupported protocol version",
+            data={"supported": list(SUPPORTED_VERSIONS), "requested": requested},
+        )
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
         """Process one decoded JSON value. Returns a JSON-RPC response dict,
@@ -973,11 +1249,13 @@ class MCPServer:
         has_id = "id" in msg
         req_id = msg.get("id")
         if has_id and (isinstance(req_id, bool)
-                       or not isinstance(req_id, (str, int, type(None)))):
+                       or not isinstance(req_id, (str, int))):
+            # MCP: "the ID MUST NOT be null"; JSON-RPC: a string or a number.
             return self._error(
                 None,
                 ERR_INVALID_REQUEST,
-                "Invalid Request: 'id' must be a string, integer, or null",
+                "Invalid Request: 'id' must be a string or an integer "
+                "(MCP does not allow null)",
             )
 
         method = msg.get("method")
@@ -1028,49 +1306,39 @@ class MCPServer:
         if method == "server/discover":
             meta_ver = self._meta_version(params)
             if meta_ver is not None and meta_ver not in SUPPORTED_VERSIONS:
-                return self._error(
-                    req_id,
-                    ERR_UNSUPPORTED_VERSION,
-                    "Unsupported protocol version",
-                    data={
-                        "supported": list(SUPPORTED_VERSIONS),
-                        "requested": meta_ver,
-                    },
-                )
+                return self._unsupported(req_id, meta_ver)
+            # server/discover exists only in 2026-07-28 and later.
             return self._ok(
                 req_id,
-                {
-                    "resultType": "complete",
-                    "supportedVersions": list(SUPPORTED_VERSIONS),
-                    "capabilities": {"tools": {}},
-                    "_meta": {
-                        META_SERVER_INFO_KEY: {
-                            "name": SERVER_NAME,
-                            "version": __version__,
-                        }
+                self._complete(
+                    {
+                        "supportedVersions": list(SUPPORTED_VERSIONS),
+                        "capabilities": {"tools": {}},
+                        "_meta": {
+                            META_SERVER_INFO_KEY: {
+                                "name": SERVER_NAME,
+                                "version": __version__,
+                            }
+                        },
                     },
-                },
+                    STATELESS_VERSIONS[0],
+                    cacheable=True,
+                ),
             )
 
         if method == "ping":
             meta_ver = self._meta_version(params)
             if meta_ver is not None and meta_ver not in SUPPORTED_VERSIONS:
-                return self._error(
-                    req_id,
-                    ERR_UNSUPPORTED_VERSION,
-                    "Unsupported protocol version",
-                    data={
-                        "supported": list(SUPPORTED_VERSIONS),
-                        "requested": meta_ver,
-                    },
-                )
-            return self._ok(req_id, {})
+                return self._unsupported(req_id, meta_ver)
+            return self._ok(req_id, self._complete({}, meta_ver))
 
         if method == "tools/list":
             version, err_frame = self._resolve_active_version(req_id, params)
             if err_frame is not None:
                 return err_frame
-            return self._ok(req_id, {"tools": self._tools_for_version(version)})
+            return self._ok(req_id, self._complete(
+                {"tools": self._tools_for_version(version)}, version,
+                cacheable=True))
 
         if method == "tools/call":
             version, err_frame = self._resolve_active_version(req_id, params)
@@ -1085,7 +1353,8 @@ class MCPServer:
                 return self._error(
                     req_id, ERR_INVALID_PARAMS, "tools/call params.name must be a string"
                 )
-            return self._ok(req_id, self._call_tool(name, params.get("arguments")))
+            return self._ok(req_id, self._complete(
+                self._call_tool(name, params.get("arguments")), version))
 
         return self._error(
             req_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method}"
@@ -1110,17 +1379,52 @@ class MCPServer:
             return b"", True
         return chunk, False
 
+    def _safe_handle(self, msg: Any) -> dict[str, Any] | None:
+        """``handle_message``, but any exception becomes a ``-32603`` frame
+        with the request's id: one bad request never stops the server."""
+        try:
+            return self.handle_message(msg)
+        except Exception as exc:
+            traceback.print_exception(type(exc), exc, exc.__traceback__,
+                                      file=self.stderr)
+            self.stderr.flush()
+            req_id = msg.get("id") if isinstance(msg, dict) else None
+            if isinstance(req_id, bool) or not isinstance(req_id, (str, int)):
+                req_id = None
+            if isinstance(msg, dict) and "id" not in msg:
+                return None  # a notification never gets an answer
+            return self._error(req_id, ERR_INTERNAL,
+                               f"Internal error: {type(exc).__name__}")
+
     def serve(self, stdin: BinaryIO | None = None,
               stdout: BinaryIO | None = None) -> int:
         """Serve newline-delimited JSON-RPC 2.0 requests until EOF on stdin."""
         in_stream = stdin if stdin is not None else sys.stdin.buffer
-        out_stream = stdout if stdout is not None else sys.stdout.buffer
+        frames_fd: int | None = None
+        if stdout is not None:
+            out_stream = stdout
+        else:
+            # Keep a private copy of fd 1 for frames, then point fd 1 at
+            # stderr: C code that writes to fd 1 (DuckDB's progress bar)
+            # can't reach the frame stream either.
+            sys.stdout.flush()
+            frames_fd = os.dup(1)
+            os.dup2(2, 1)
+            if sys.platform == "win32":  # pragma: no cover - Windows only
+                import msvcrt
+                msvcrt.setmode(frames_fd, os.O_BINARY)
+            out_stream = os.fdopen(frames_fd, "wb", buffering=0)
 
         def _write_frame(frame: dict[str, Any]) -> None:
-            raw = (
-                json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n"
-            ).encode("utf-8")
-            out_stream.write(raw)
+            # ensure_ascii: a lone surrogate echoed from a request (a method
+            # name, a path) is written as a \\u escape, never a UnicodeEncodeError.
+            try:
+                raw = json.dumps(frame, ensure_ascii=True, separators=(",", ":"))
+            except (TypeError, ValueError, RecursionError):
+                raw = json.dumps(self._error(
+                    frame.get("id") if isinstance(frame, dict) else None,
+                    ERR_INTERNAL, "Internal error: the answer couldn't be encoded"))
+            out_stream.write((raw + "\n").encode("ascii"))
             out_stream.flush()
 
         saved_stdout = sys.stdout
@@ -1156,6 +1460,10 @@ class MCPServer:
                     continue
                 try:
                     msg = json.loads(text)
+                except RecursionError:
+                    _write_frame(self._error(
+                        None, ERR_PARSE, "Parse error: JSON nested too deeply"))
+                    continue
                 except ValueError:
                     _write_frame(
                         self._error(
@@ -1163,11 +1471,15 @@ class MCPServer:
                         )
                     )
                     continue
-                response = self.handle_message(msg)
+                response = self._safe_handle(msg)
                 if response is not None:
                     _write_frame(response)
         finally:
             sys.stdout = saved_stdout
+            if frames_fd is not None:
+                out_stream.flush()
+                os.dup2(frames_fd, 1)  # give fd 1 back (closed with the handle)
+                out_stream.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1207,98 +1519,62 @@ def format_client_config(client: str) -> str:
     meta = CLIENT_DOCS[key]
     doc_url = meta["url"]
 
+    def servers_block(top: str, command: str, args: list[str],
+                      typed: bool) -> str:
+        entry: dict[str, Any] = {"type": "stdio"} if typed else {}
+        entry.update({"command": command, "args": args})
+        return json.dumps({top: {"truequery": entry}}, indent=2)
+
     if key == "claude":
         uvx_cmd = " ".join(["uvx", *_uvx_args()])
         pip_cmd = "truequery mcp"
-        block_uvx = json.dumps(
-            {"mcpServers": {"truequery": {"command": "uvx", "args": _uvx_args()}}},
-            indent=2,
-        )
-        block_pip = json.dumps(
-            {"mcpServers": {"truequery": {"command": "truequery", "args": _pip_args()}}},
-            indent=2,
-        )
         return "\n".join([
             f"# {meta['label']} MCP config (docs: {doc_url})",
             "# Note: if you already use the TrueQuery Claude Code plugin, you don't need MCP too.",
-            "# CLI (adds to local/project scope; add --scope user for user scope):",
+            "# CLI: adds to local scope (you only, this project; stored in ~/.claude.json).",
+            "# Add --scope project to write the project's .mcp.json instead, or --scope user for all your projects.",
             f"claude mcp add --transport stdio truequery -- {uvx_cmd}",
             "# Or if installed with pip:",
             f"claude mcp add --transport stdio truequery -- {pip_cmd}",
             "#",
-            "# Or paste into project `.mcp.json` (or user `~/.claude.json`):",
-            "# Uses the folder Claude Code starts the server in (pass --root <dir> if needed).",
-            block_uvx,
+            "# Or paste into the project's `.mcp.json` (shared with your team):",
+            "# Claude Code sets CLAUDE_PROJECT_DIR for the server, and `truequery mcp`",
+            "# uses it as the root when --root isn't given.",
+            servers_block("mcpServers", "uvx", _uvx_args(), typed=False),
             "# Or with pip-installed `truequery`:",
-            block_pip,
+            servers_block("mcpServers", "truequery", _pip_args(), typed=False),
         ])
 
     if key == "cursor":
-        block_uvx = json.dumps(
-            {
-                "mcpServers": {
-                    "truequery": {
-                        "type": "stdio",
-                        "command": "uvx",
-                        "args": _uvx_args(["--root", "${workspaceFolder}"]),
-                    }
-                }
-            },
-            indent=2,
-        )
-        block_pip = json.dumps(
-            {
-                "mcpServers": {
-                    "truequery": {
-                        "type": "stdio",
-                        "command": "truequery",
-                        "args": _pip_args(["--root", "${workspaceFolder}"]),
-                    }
-                }
-            },
-            indent=2,
-        )
+        root_args = ["--root", "${workspaceFolder}"]
         return "\n".join([
             f"# {meta['label']} MCP config (docs: {doc_url})",
-            "# Project scope: `.cursor/mcp.json` · User scope: `~/.cursor/mcp.json`",
-            block_uvx,
+            "# Project file `.cursor/mcp.json` (Cursor fills in the project folder for --root):",
+            servers_block("mcpServers", "uvx", _uvx_args(root_args), typed=True),
             "# Or if installed with pip:",
-            block_pip,
+            servers_block("mcpServers", "truequery", _pip_args(root_args), typed=True),
+            "#",
+            "# User file `~/.cursor/mcp.json`: no --root, so the server uses the folder",
+            "# Cursor starts it in (pass --root <dir> if that's the wrong folder):",
+            servers_block("mcpServers", "uvx", _uvx_args(), typed=True),
         ])
 
     if key == "vscode":
-        block_uvx = json.dumps(
-            {
-                "servers": {
-                    "truequery": {
-                        "type": "stdio",
-                        "command": "uvx",
-                        "args": _uvx_args(["--root", "${workspaceFolder}"]),
-                    }
-                }
-            },
-            indent=2,
-        )
-        block_pip = json.dumps(
-            {
-                "servers": {
-                    "truequery": {
-                        "type": "stdio",
-                        "command": "truequery",
-                        "args": _pip_args(["--root", "${workspaceFolder}"]),
-                    }
-                }
-            },
-            indent=2,
-        )
+        old_args = ["--root", "${workspaceFolder}"]
         return "\n".join([
             f"# {meta['label']} MCP config (docs: {doc_url})",
-            "# Workspace scope: `.vscode/mcp.json` (uses top-level `servers`).",
-            "# VS Code user scope: run `MCP: Open User Configuration` to open your profile's `mcp.json` (uses `servers`).",
-            "# GitHub Copilot CLI (user-wide): `~/.copilot/mcp-config.json` (uses top-level `mcpServers` instead of `servers`).",
-            block_uvx,
+            "# Personal: `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mcp-config.json`).",
+            "# Team: `.mcp.json` at the workspace root (offered when the experimental",
+            "# setting `chat.mcp.workspaceRootConfig.enabled` is on).",
+            "# Uses the folder Copilot starts the server in (pass `--root <dir>` if needed).",
+            servers_block("mcpServers", "uvx", _uvx_args(), typed=True),
             "# Or if installed with pip:",
-            block_pip,
+            servers_block("mcpServers", "truequery", _pip_args(), typed=True),
+            "#",
+            "# Older VS Code setups (deprecated by VS Code, to be removed in February 2027):",
+            "# `.vscode/mcp.json` or your profile's `mcp.json` (`MCP: Open User Configuration`),",
+            "# with top-level `servers`:",
+            servers_block("servers", "uvx", _uvx_args(old_args), typed=True),
         ])
 
     if key == "codex":
@@ -1307,7 +1583,7 @@ def format_client_config(client: str) -> str:
         uvx_cli = " ".join(["uvx", *_uvx_args()])
         return "\n".join([
             f"# {meta['label']} MCP config (docs: {doc_url})",
-            "# Project scope: `.codex/config.toml` · User scope: `~/.codex/config.toml`",
+            "# Project scope: `.codex/config.toml` (trusted projects only) · User scope: `~/.codex/config.toml`",
             "# Uses the folder Codex starts the server in (pass `--root <dir>` if needed).",
             f"# CLI alternative: codex mcp add truequery -- {uvx_cli}",
             "[mcp_servers.truequery]",
@@ -1341,20 +1617,4 @@ def format_client_config(client: str) -> str:
             lines.insert(0, alias_note)
         return "\n".join(lines)
 
-    # windsurf
-    block_uvx = json.dumps(
-        {"mcpServers": {"truequery": {"command": "uvx", "args": _uvx_args()}}},
-        indent=2,
-    )
-    block_pip = json.dumps(
-        {"mcpServers": {"truequery": {"command": "truequery", "args": _pip_args()}}},
-        indent=2,
-    )
-    return "\n".join([
-        f"# {meta['label']} MCP config (docs: {doc_url})",
-        "# User scope: `~/.codeium/windsurf/mcp_config.json` (Windows: `%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json`)",
-        "# Uses the folder Windsurf starts the server in (pass `--root <dir>` if needed).",
-        block_uvx,
-        "# Or if installed with pip:",
-        block_pip,
-    ])
+    raise ValueError(f"no config template for client {key!r}")  # pragma: no cover

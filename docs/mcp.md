@@ -8,7 +8,7 @@ If you already use the TrueQuery plugin in Claude Code or Muse Code, you do not 
 
 ## What the tools do
 
-Every tool runs the same code as its CLI command and returns the same plain-text output, with the status in plain words on the first line. Findings are returned as normal tool output (`isError: false`); `isError: true` is reserved for invalid arguments, paths outside the project root, or unexpected crashes. Responses are capped at 50,000 characters with a truncation note explaining how to narrow the call.
+Every tool runs the same code as its CLI command and returns the same plain-text output, with the status in plain words on the first line. The first line says `findings reported` for any finding (warnings and advisories too), `nothing checked` when no SQL or Python file was read, and `nothing verified` when no data was read. Findings are returned as normal tool output (`isError: false`); `isError: true` is reserved for invalid arguments, paths outside the project root, or unexpected crashes. Responses are capped at about 50,000 characters: the first line and the receipt (which says what wasn't checked) are kept whole, findings are cut from the middle, and a note says how many were left out and which argument narrows the call.
 
 | Tool | CLI equivalent | Arguments | What it does |
 |---|---|---|---|
@@ -24,11 +24,13 @@ Commands that write project files or change machine setup (`init`, `scaffold`, `
 
 Run `truequery mcp --print-config <client>` to print the exact block pinned to your installed version without modifying any file. Every client below is **Early access** until verified in a live session.
 
+The `uvx --from truequery==…` form downloads TrueQuery from PyPI the first time the client starts it (then `uv` uses its cache). The server itself makes no network calls. The `pip` form uses the copy you installed.
+
 ### Claude Code — Early access
 
 Docs: <https://code.claude.com/docs/en/mcp> (checked 2026-11-28)
 
-For Claude Code users without the TrueQuery plugin, add the server from the CLI (project/local scope; add `--scope user` for user scope):
+For Claude Code users without the TrueQuery plugin, add the server from the CLI. This adds it to local scope (you only, in this project, stored in `~/.claude.json`); add `--scope project` to write the project's `.mcp.json` instead, or `--scope user` for all your projects:
 
 ```sh
 claude mcp add --transport stdio truequery -- uvx --from truequery==0.3.0b1 truequery mcp
@@ -40,7 +42,7 @@ Or with a `pip`-installed `truequery`:
 claude mcp add --transport stdio truequery -- truequery mcp
 ```
 
-Or paste into project `.mcp.json` (or user `~/.claude.json`; uses the folder Claude Code starts the server in, or pass `--root <dir>`):
+Or paste into the project's `.mcp.json` (shared with your team):
 
 ```json
 {
@@ -58,11 +60,13 @@ Or paste into project `.mcp.json` (or user `~/.claude.json`; uses the folder Cla
 }
 ```
 
+Claude Code sets `CLAUDE_PROJECT_DIR` for the servers it starts, and `truequery mcp` uses it as the root when `--root` isn't given.
+
 ### Cursor — Early access
 
 Docs: <https://cursor.com/docs/mcp> (checked 2026-11-28)
 
-Paste into project `.cursor/mcp.json` (or user `~/.cursor/mcp.json`):
+Paste into the project file `.cursor/mcp.json` (`${workspaceFolder}` is the project folder):
 
 ```json
 {
@@ -85,15 +89,17 @@ Paste into project `.cursor/mcp.json` (or user `~/.cursor/mcp.json`):
 
 With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mcp", "--root", "${workspaceFolder}"]`.
 
+For the user file `~/.cursor/mcp.json`, leave out `--root` and `${workspaceFolder}`: the server then uses the folder Cursor starts it in (pass `--root <dir>` if that's the wrong folder). `--print-config cursor` prints both blocks.
+
 ### VS Code (GitHub Copilot) — Early access
 
-Docs: <https://code.visualstudio.com/docs/agent-customization/mcp-servers> (checked 2026-11-28)
+Docs: <https://code.visualstudio.com/docs/agents/reference/mcp-configuration> (checked 2026-11-28)
 
-Paste into workspace `.vscode/mcp.json`, or into your VS Code user profile's `mcp.json` (open via Command Palette: `MCP: Open User Configuration`). Both VS Code scopes use top-level `servers`:
+Paste into your personal file `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mcp-config.json`), or for a team into `.mcp.json` at the workspace root (VS Code offers that file when the experimental setting `chat.mcp.workspaceRootConfig.enabled` is on). Both use top-level `mcpServers`. The server uses the folder Copilot starts it in; pass `--root <dir>` if needed:
 
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "truequery": {
       "type": "stdio",
       "command": "uvx",
@@ -101,20 +107,20 @@ Paste into workspace `.vscode/mcp.json`, or into your VS Code user profile's `mc
         "--from",
         "truequery==0.3.0b1",
         "truequery",
-        "mcp",
-        "--root",
-        "${workspaceFolder}"
+        "mcp"
       ]
     }
   }
 }
 ```
 
-For user-wide GitHub Copilot CLI config (`~/.copilot/mcp-config.json`), use top-level `mcpServers` instead of `servers`. With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mcp", "--root", "${workspaceFolder}"]`.
+With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mcp"]`.
+
+Older VS Code setups use `.vscode/mcp.json` or the profile's `mcp.json` (`MCP: Open User Configuration`), with top-level `servers` and `"args": [..., "mcp", "--root", "${workspaceFolder}"]`. VS Code calls that format deprecated and says it will be removed in February 2027. `--print-config vscode` prints both.
 
 ### Codex — Early access
 
-Docs: <https://developers.openai.com/codex/mcp> (checked 2026-11-28)
+Docs: <https://learn.chatgpt.com/docs/extend/mcp> (checked 2026-11-28)
 
 Paste into project `.codex/config.toml` (trusted projects) or user `~/.codex/config.toml` (or run `codex mcp add truequery -- uvx --from truequery==0.3.0b1 truequery mcp`). Uses the folder Codex starts the server in; pass `--root <dir>` if needed:
 
@@ -130,7 +136,7 @@ With `pip`-installed `truequery`, set `command = "truequery"` and `args = ["mcp"
 
 Docs: <https://antigravity.google/docs/mcp> (checked 2026-11-28)
 
-Antigravity (CLI: `agy`) replaced Gemini CLI; `truequery mcp --print-config gemini` works as an alias for `antigravity`. Paste into workspace `.agents/mcp_config.json` or global `~/.gemini/config/mcp_config.json` (Windows: `%USERPROFILE%\.gemini\config\mcp_config.json`). Uses the folder Antigravity starts the server in; pass `--root <dir>` if needed:
+Antigravity (CLI: `agy`) replaced Gemini CLI; `truequery mcp --print-config gemini` works as an alias for `antigravity`. Paste into workspace `.agents/mcp_config.json` or global `~/.gemini/config/mcp_config.json`. Uses the folder Antigravity starts the server in; pass `--root <dir>` if needed:
 
 ```json
 {
@@ -150,35 +156,19 @@ Antigravity (CLI: `agy`) replaced Gemini CLI; `truequery mcp --print-config gemi
 
 With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mcp"]`.
 
-### Windsurf — Early access
+### Other clients
 
-Docs: <https://docs.windsurf.com/windsurf/cascade/mcp> (checked 2026-11-28)
-
-Paste into user `~/.codeium/windsurf/mcp_config.json` (Windows: `%USERPROFILE%\.codeium\windsurf\mcp_config.json`). Uses the folder Windsurf starts the server in; pass `--root <dir>` if needed:
-
-```json
-{
-  "mcpServers": {
-    "truequery": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "truequery==0.3.0b1",
-        "truequery",
-        "mcp"
-      ]
-    }
-  }
-}
-```
-
-With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mcp"]`.
+Windsurf isn't listed for beta.1: its documentation now redirects to Devin's, and no current official page confirms its config file (checked 2026-11-28). Any client that starts a stdio server with a command and arguments can run `uvx --from truequery==0.3.0b1 truequery mcp --root <project>`.
 
 ## The project root and what can be written
 
-- `truequery mcp [--root DIR]` defaults to the working directory the client starts the server in.
-- Every path argument is resolved with `os.path.realpath` and verified with `os.path.commonpath` to stay inside the root, including symlinks. Paths starting with `-` or escaping the root are refused.
-- Walked files are jailed too: when `truequery_review`, `truequery_detect`, or `truequery_context` walks a folder under the root, any symlinked file whose real path resolves outside the root is never read; it is skipped and listed under `Not checked` (`outside the project root`).
+- `truequery mcp [--root DIR]` defaults to `CLAUDE_PROJECT_DIR` when that is set (Claude Code sets it), else the working directory the client starts the server in.
+- Every path argument is resolved with `os.path.realpath` and verified with `os.path.commonpath` to stay inside the root, including symlinks. Paths starting with `-`, paths with a control character (such as a newline), and paths escaping the root are refused.
+- Nothing else outside the root is read either. When a file's real path is outside the root, it is skipped and listed under `Not checked` (`outside the project root`). This covers:
+  - code files found by walking a folder, and dbt schema YAML;
+  - `DATA.md`, `contracts/*.yaml` and `metrics/*.yaml` that are links out of the root (or inside a `contracts/` or `metrics/` folder that is one);
+  - the lookups for contracts, metrics and `DATA.md` in parent folders: they stop at the root.
+- Two files outside the root are read on purpose, as on the CLI: your user settings (`~/.config/truequery/config.yaml`), and in a dbt project without its own `profiles.yml`, `~/.dbt/profiles.yml` (TrueQuery uses only its adapter type, to pick the SQL dialect).
 - If the root contains no project files (`DATA.md`, `contracts/`, `dbt_project.yml`, `.sql`, or `.py`), the tool says so and explains how to pass `--root`.
 
 Files a tool can write (verified from the code):
@@ -193,20 +183,21 @@ No MCP tool ever writes to `DATA.md`, `contracts/`, `metrics/`, `.truequery/igno
 
 ## What it never does
 
-- **No network calls.** The server communicates only over stdin/stdout and never imports remote database drivers or opens sockets.
+- **No network calls.** The server communicates only over stdin/stdout and never imports remote database drivers or opens sockets. (The `uvx` launcher downloads the package once; see Setup.)
 - **No remote database connections.** `truequery_verify` and `truequery_review` (`data: true`) read only local files and local SQLite/DuckDB databases declared in `contracts/*.yaml`.
 - **No model calls.** Every check is deterministic Python (`sqlglot` and `ast`).
 
 ## Protocol versions
 
-Transport: stdio, newline-delimited JSON-RPC 2.0, UTF-8, LF-only (`\n`, never `\r\n`). Real stdout is reserved exclusively for JSON-RPC frames; `sys.stdout` is redirected to `sys.stderr` while the server runs.
+Transport: stdio, newline-delimited JSON-RPC 2.0, UTF-8, LF-only (`\n`, never `\r\n`). Frames are written as ASCII JSON (other characters as `\u` escapes). The frame stream is a private copy of the real stdout; file descriptor 1 and `sys.stdout` point at stderr while the server runs, so neither a stray `print` nor a C library (DuckDB's progress bar, which TrueQuery also switches off) can reach it.
 
 Supported MCP protocol versions (spec checked 2026-11-28 at <https://modelcontextprotocol.io/specification/2026-07-28>):
 
-- **Stateless (`2026-07-28`):** supports `server/discover` and per-request `params._meta["io.modelcontextprotocol/protocolVersion"]` without an `initialize` handshake. An unsupported `_meta` protocol version returns JSON-RPC error `-32022` with `data.supported`.
-- **Handshake (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`):** echoes any supported version requested in `initialize`, or answers with `2025-11-25` when the client requests an unrecognized version.
+- **Stateless (`2026-07-28`):** `server/discover`, and per-request `params._meta["io.modelcontextprotocol/protocolVersion"]` without an `initialize` handshake. Results for that version carry `resultType: "complete"`; `server/discover` and `tools/list` also carry `ttlMs: 0` and `cacheScope: "private"` (always re-fetch). An unsupported `_meta` version gets JSON-RPC error `-32022` with `data.supported` and `data.requested`.
+- **Handshake (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`):** echoes any supported version requested in `initialize`, or answers with `2025-11-25` when the client requests another one.
 - **Feature gating:** tool `annotations` (`readOnlyHint: true`, `openWorldHint: false`, `idempotentHint: true`) are included on `2025-03-26` and later, and omitted on `2024-11-05`.
 - **Capabilities advertised:** `{"tools": {}}` only (no resources, prompts, or sampling).
+- **Errors:** a request before `initialize` (without a 2026-07-28 `_meta`) gets `-32600`; an `id` of `null` gets `-32600` (MCP doesn't allow it); invalid JSON, including JSON nested too deeply, gets `-32700`; a batch gets `-32600`; an unexpected failure while handling a request gets `-32603`, and the server keeps running.
 
 ## Measured timings
 
@@ -231,6 +222,6 @@ To verify `truequery mcp` live in Claude Code without the TrueQuery plugin:
 ## Troubleshooting
 
 - **`uvx` not found:** install `uv` (<https://docs.astral.sh/uv/>), or install TrueQuery with `pip install --pre "truequery==0.3.0b1"` and use the `"command": "truequery"` form shown above.
-- **Wrong project root:** if a tool reports no project files under the root, pass `--root <path-to-your-project>` in `args` (or use `${workspaceFolder}` in Cursor and VS Code).
+- **Wrong project root:** if a tool reports no project files under the root, pass `--root <path-to-your-project>` in `args` (or use `${workspaceFolder}` in Cursor's project file; Claude Code passes `CLAUDE_PROJECT_DIR`).
 - **`invalid choice: 'mcp'`:** an unpinned `uvx truequery` or `pip install truequery` skips pre-releases and installs `0.2.0`, which predates `mcp`. Pin the pre-release version (`truequery==0.3.0b1` or later).
 - **Local Parquet/CSV verification says the data reader isn't installed:** install DuckDB (`pip install "truequery[data]==0.3.0b1"`, or with `uvx`, add `--with "duckdb>=1.2.0"`). SQLite needs no extra.

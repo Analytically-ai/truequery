@@ -957,8 +957,11 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             print(f"truequery mcp: {exc}", file=sys.stderr)
             return EXIT_ERROR
         return EXIT_CLEAN
+    # Claude Code puts the project folder in CLAUDE_PROJECT_DIR for the
+    # servers it starts; use it when --root isn't given.
+    root = args.root or os.environ.get("CLAUDE_PROJECT_DIR") or None
     try:
-        server = mcp_server.MCPServer(root=args.root)
+        server = mcp_server.MCPServer(root=root)
     except ValueError as exc:
         print(f"truequery mcp: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -1284,11 +1287,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="run the read-only stdio MCP server, or print client config")
     p_mcp.add_argument(
         "--root", default=None, metavar="DIR",
-        help="project root directory (defaults to the current working directory)")
+        help="project root directory (default: $CLAUDE_PROJECT_DIR when set, "
+             "else the current working directory)")
     p_mcp.add_argument(
         "--print-config", default=None, metavar="CLIENT",
         help="print copy-paste MCP config for a client without writing files "
-             "(claude, cursor, vscode, codex, antigravity, windsurf; alias: gemini)")
+             "(claude, cursor, vscode, codex, antigravity; alias: gemini)")
     p_mcp.set_defaults(func=cmd_mcp)
     return parser
 

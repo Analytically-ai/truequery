@@ -438,8 +438,8 @@ def test_output_capping():
         "params": {"name": "truequery_rules", "arguments": {}},
     })
     text = resp["result"]["content"][0]["text"]
-    assert "Output truncated at 200 characters" in text
-    assert "Narrow the call" in text
+    assert "Output capped at 200 characters" in text
+    assert "pass a `slug` to see one rule" in text
 
 
 def test_oversized_request_line_rejected_and_server_recovers():
@@ -462,7 +462,7 @@ def test_call_before_initialize_and_double_initialize():
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "truequery_rules", "arguments": {}},
     })
-    assert early["error"]["code"] == mcp_server.ERR_NOT_INITIALIZED
+    assert early["error"]["code"] == mcp_server.ERR_NOT_INITIALIZED == -32600
 
     first = srv.handle_message(_init_msg(2, "2025-03-26"))
     second = srv.handle_message(_init_msg(3, "2025-11-25"))
@@ -550,20 +550,26 @@ def test_print_config_all_clients_valid_pinned_and_readonly(tmp_path, monkeypatc
         assert "mcp" in entry["args"]
     else:
         blocks = _extract_json_blocks(out)
-        assert len(blocks) == 2  # uvx form + pip form
-        top_key = "servers" if client == "vscode" else "mcpServers"
+        # uvx form + pip form (+ Cursor's user-file block, VS Code's old format)
+        assert len(blocks) == (3 if client in ("cursor", "vscode") else 2)
+        top_key = "mcpServers"
         uvx_cfg = blocks[0][top_key]["truequery"]
         pip_cfg = blocks[1][top_key]["truequery"]
         assert uvx_cfg["command"] == "uvx"
         assert f"truequery=={__version__}" in uvx_cfg["args"]
         assert pip_cfg["command"] == "truequery"
         assert "mcp" in pip_cfg["args"]
-        if client in ("cursor", "vscode"):
+        if client == "cursor":
             assert "${workspaceFolder}" in uvx_cfg["args"]
             assert uvx_cfg["type"] == "stdio"
+            assert "--root" not in blocks[2]["mcpServers"]["truequery"]["args"]
         if client == "vscode":
-            assert "MCP: Open User Configuration" in out
-            assert "GitHub Copilot CLI" in out
+            assert uvx_cfg["type"] == "stdio"
+            assert "--root" not in uvx_cfg["args"]
+            assert "~/.copilot/mcp-config.json" in out
+            assert "deprecated" in out
+            old = blocks[2]["servers"]["truequery"]
+            assert "${workspaceFolder}" in old["args"]
         if client == "claude":
             assert f"claude mcp add --transport stdio truequery -- uvx --from truequery=={__version__} truequery mcp" in out
 
