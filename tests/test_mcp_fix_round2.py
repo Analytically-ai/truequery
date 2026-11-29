@@ -117,15 +117,29 @@ def test_nothing_checked_from_cli_text_when_runner_gives_no_counts():
 # --- Blocker 2: one malformed frame never kills the server ----------------
 
 
-@pytest.mark.parametrize("line", [
-    b"[" * 100_000 + b"]" * 100_000 + b"\n",
-    b'{"jsonrpc":"2.0","id":5,"method":"ping","params":'
-    + b'{"a":' * 50_000 + b"1" + b"}" * 50_000 + b"}\n",
+# Whether json.loads hits its recursion limit on these depends on the
+# Python build (3.14 on Linux and macOS parses them; Windows and older
+# versions raise RecursionError). Either way the server must answer the
+# frame properly and keep serving: a parse error when parsing fails, or
+# exactly what the parsed message deserves when it succeeds.
+@pytest.mark.parametrize("line,if_parsed", [
+    (b"[" * 100_000 + b"]" * 100_000 + b"\n",
+     {"id": None, "code": mcp_server.ERR_INVALID_REQUEST}),   # a batch
+    (b'{"jsonrpc":"2.0","id":5,"method":"ping","params":'
+     + b'{"a":' * 50_000 + b"1" + b"}" * 50_000 + b"}\n",
+     {"id": 5, "result": {}}),                                  # a ping
 ], ids=["nested-brackets", "deep-params"])
-def test_deep_json_is_a_parse_error_and_server_continues(line):
+def test_deep_json_is_answered_and_server_continues(line, if_parsed):
     frames = _serve_bytes(mcp_server.MCPServer(root=str(REPO)), line + _PING)
-    assert frames[0]["error"]["code"] == mcp_server.ERR_PARSE
-    assert frames[0]["id"] is None
+    first = frames[0]
+    if first.get("error", {}).get("code") == mcp_server.ERR_PARSE:
+        assert first["id"] is None
+    elif "code" in if_parsed:
+        assert first["id"] is if_parsed["id"]
+        assert first["error"]["code"] == if_parsed["code"]
+    else:
+        assert first["id"] == if_parsed["id"]
+        assert first["result"] == if_parsed["result"]
     assert frames[1] == {"jsonrpc": "2.0", "id": 99, "result": {}}
 
 
