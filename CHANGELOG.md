@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0b1 (2026-11-29)
 
 - **`truequery mcp` adds a read-only stdio MCP server** (stdlib only, zero new
   core dependencies), exposing five tools (`truequery_context`,
