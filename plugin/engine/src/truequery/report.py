@@ -460,6 +460,8 @@ def render_receipt(receipt: dict) -> str:
             data_nc = [DATA_LIMIT]
         for text in data_nc:
             lines.append(f"{'Not checked':<13}{text}")
+        if data_lines.get("evidence"):
+            lines.append(f"{'Evidence':<13}{data_lines['evidence']}")
     elif receipt.get("local_data"):
         names = receipt["local_data"]
         shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more"

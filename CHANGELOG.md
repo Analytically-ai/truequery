@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1 (2026-11-28)
+
+- Fixed: TrueQuery no longer writes through symbolic links inside a
+  project (`.truequery/`, `DATA.md`, contracts, scaffold output); it skips
+  the write and says so. `init` now refuses to write through a linked
+  folder such as `contracts/`, and skips a dbt model whose name can't be a
+  file name, with one line saying so.
+- Fixed: the GitHub Action doesn't write its SARIF file through a symbolic
+  link in the workspace; it says so in the log, and the findings still
+  decide the job's result.
+- Fixed: `verify` says "not written" instead of stopping when the evidence
+  log can't be written, and `review --data`'s receipt names the evidence
+  line, as `verify`'s does.
+
 ## 0.2.0 (2026-11-26)
 
 Contracts for your data, checked against the data itself.

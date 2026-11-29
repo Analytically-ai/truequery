@@ -12,6 +12,7 @@ from truequery import engine as E
 from truequery import hook
 from truequery import project as P
 from truequery import report as RP
+from truequery import safewrite
 from truequery import schema
 from truequery import settings as S
 from truequery import std_registry
@@ -372,23 +373,45 @@ def cmd_init(args: argparse.Namespace) -> int:
     config = P.default_config(stack, dialect)
     wrote, kept = [], []
     data_md = os.path.join(root, "DATA.md")
-    if not os.path.exists(data_md) or args.force:
-        with open(data_md, "w", encoding="utf-8") as handle:
-            handle.write(P.render_data_md(config))
-        wrote.append(data_md)
-    else:
-        kept.append(data_md)
+    write_data_md = args.force or not os.path.exists(data_md)
     contracts_dir = os.path.join(root, "contracts")
-    os.makedirs(contracts_dir, exist_ok=True)
-    # Contracts hold the team's confirmed answers: seeded when missing,
-    # never overwritten, not even with --force.
-    for path in P.seed_contracts(root):
-        wrote.append(path)
+    skipped_models: list[tuple[str, str, str]] = []
+    seeds = P.seed_plan(root, skipped_models)
+    try:
+        # Never through a link: every target is checked before anything
+        # is written.
+        if write_data_md:
+            safewrite.check(root, data_md)
+        safewrite.check(root, contracts_dir)
+        for dest, _spec, _source in seeds:
+            safewrite.check(root, dest)
+        if drafts is not None:
+            for dest in initfrom.targets(root, drafts):
+                safewrite.check(root, dest)
+        if write_data_md:
+            with safewrite.open_text(root, data_md, "w") as handle:
+                handle.write(P.render_data_md(config))
+            wrote.append(data_md)
+        else:
+            kept.append(data_md)
+        safewrite.makedirs(root, contracts_dir)
+        # Contracts hold the team's confirmed answers: seeded when missing,
+        # never overwritten, not even with --force.
+        for path in P.seed_contracts(root, seeds):
+            wrote.append(path)
+        drafted: list[str] = []
+        if drafts is not None:
+            drafted = initfrom.write(root, drafts)
+    except safewrite.UnsafePathError as exc:
+        print(f"truequery: init: nothing written: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     summary = {"stack": stack, "dialect": dialect, "wrote": wrote,
                "kept": kept}
-    drafted: list[str] = []
+    if skipped_models:
+        summary["skipped_models"] = [
+            {"name": n, "source": src, "reason": why}
+            for n, src, why in skipped_models]
     if drafts is not None:
-        drafted = initfrom.write(root, drafts)
         summary["from"] = initfrom.public(drafts, drafted)
     if args.sarif:
         print(RP.render_sarif([], ENGINE_VERSION))
@@ -399,6 +422,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             print(f"wrote {path}")
         for path in kept:
             print(f"kept existing {path} (use --force to overwrite)")
+        for name, src, why in skipped_models:
+            print(f"skipped dbt model {json.dumps(name)} in {src}: {why}, "
+                  "so it can't be a contract file name")
         print(f"init: stack={stack} dialect={dialect or 'auto'} "
               f"({len(wrote)} wrote, {len(kept)} kept)")
         if drafts is not None:
@@ -412,7 +438,7 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     root = os.path.abspath(".")
     try:
         result = SC.plan(args.contracts, args.out, root)
-        written = SC.write(result, args.force)
+        written = SC.write(result, args.force, root)
     except SC.ScaffoldError as exc:
         print(f"truequery: scaffold: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -803,8 +829,14 @@ def _rules_set(args: argparse.Namespace, root) -> int:
                 print("truequery: no DATA.md here; run `truequery init` first "
                       "(or use --scope user)", file=sys.stderr)
                 return EXIT_ERROR
-            with open(data_md, "w", encoding="utf-8") as handle:
-                handle.write(S.data_md_with_rule(text, slug, updates))
+            new_text = S.data_md_with_rule(text, slug, updates)
+            try:
+                with safewrite.open_text(root, data_md, "w") as handle:
+                    handle.write(new_text)
+            except safewrite.UnsafePathError as exc:
+                print(f"truequery: rules set: not written: {exc}",
+                      file=sys.stderr)
+                return EXIT_ERROR
             where = data_md
     except ValueError as exc:
         print(f"truequery: {exc}", file=sys.stderr)
@@ -981,8 +1013,12 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return EXIT_ERROR
     state_dir = os.path.join(root, ".truequery")
-    os.makedirs(state_dir, exist_ok=True)
     ignores_path = os.path.join(state_dir, "ignores.json")
+    try:
+        safewrite.check(root, ignores_path)  # never through a link
+    except safewrite.UnsafePathError as exc:
+        print(f"truequery: ignore add: not written: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     try:
         with open(ignores_path, encoding="utf-8") as handle:
             data = json.load(handle)
@@ -1000,8 +1036,13 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
         del entry["stmt"], entry["offset"]
     if entry not in entries:
         entries.append(entry)
-    with open(ignores_path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2)
+    try:
+        safewrite.makedirs(root, state_dir)
+        with safewrite.open_text(root, ignores_path, "w") as handle:
+            json.dump(data, handle, indent=2)
+    except safewrite.UnsafePathError as exc:
+        print(f"truequery: ignore add: not written: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     print(f"ignore added: {args.rule} on {path}:{line} "
           f"(reason recorded)")
     return EXIT_CLEAN

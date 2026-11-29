@@ -29,6 +29,7 @@ import time
 from truequery import engine as E
 from truequery import project as P
 from truequery import report as RP
+from truequery import safewrite
 from truequery import settings as S
 from truequery.analyzers import pandas_checks
 from truequery.analyzers import sql as analyzer
@@ -325,19 +326,19 @@ def save_session(root: str, session: dict) -> None:
     state never lands in the user's repo. ignores.json stays committable."""
     state_dir = os.path.join(root, ".truequery")
     try:
-        os.makedirs(state_dir, exist_ok=True)
+        # Never through a link (safewrite.UnsafePathError is an OSError):
+        # skipped silently; dedup then degrades to "said again".
+        safewrite.makedirs(root, state_dir)
         ignore = os.path.join(state_dir, ".gitignore")
-        if not os.path.exists(ignore):
-            with open(ignore, "w", encoding="utf-8") as handle:
+        if not os.path.lexists(ignore):
+            with safewrite.open_text(root, ignore, "x") as handle:
                 handle.write("# TrueQuery session state (ignores.json is meant "
                              "to be committed)\nsession.json\nhook.log\n")
-        tmp = _session_path(root) + f".{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump({"version": 2,
-                       **{name: session.get(name, _fresh_session()[name])
-                          for name in SESSION_FIELDS}},
-                      handle, indent=2, sort_keys=True)
-        os.replace(tmp, _session_path(root))
+        safewrite.replace_text(root, _session_path(root), json.dumps(
+            {"version": 2,
+             **{name: session.get(name, _fresh_session()[name])
+                for name in SESSION_FIELDS}},
+            indent=2, sort_keys=True))
     except OSError:
         pass
 
@@ -725,13 +726,24 @@ def _read_config(path: str) -> dict:
     return data
 
 
-def _write_config(path: str, data: dict) -> None:
+def _write_config(path: str, data: dict, root: str | None = None) -> None:
+    """`root` given (project scope): never through a link under it
+    (raises safewrite.UnsafePathError). Global scope writes the user's own
+    home config, which may well be a link they made (dotfiles)."""
+    text = json.dumps(data, indent=2) + "\n"
+    if root is not None:
+        safewrite.makedirs(root, os.path.dirname(path) or root)
+        safewrite.replace_text(root, path, text)
+        return
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2)
-        handle.write("\n")
+        handle.write(text)
     os.replace(tmp, path)
+
+
+def _guard_root(args) -> str | None:
+    return None if args.scope == "global" else _scope_root(args)
 
 
 def _our_commands(config: dict) -> list[str]:
@@ -794,8 +806,13 @@ def install(args) -> int:
                   "and run install again.", file=sys.stderr)
             return 2
         command = _hook_command(name)
-        _write_config(path, _with_our_hooks(config, HARNESSES[name][1],
-                                            command))
+        try:
+            _write_config(path, _with_our_hooks(config, HARNESSES[name][1],
+                                                command), _guard_root(args))
+        except safewrite.UnsafePathError as exc:
+            print(f"truequery install: not written: {exc}. Nothing was "
+                  "changed.", file=sys.stderr)
+            return 2
         print(f"truequery install: wrote {path}")
         print(f"truequery install: hook command is {command}")
         print(f"truequery install: {HARNESSES[name][2]}")
@@ -881,7 +898,12 @@ def uninstall(args) -> int:
                 continue
             count = _without_our_hooks(config) if config else 0
             if count:
-                _write_config(path, config)
+                try:
+                    _write_config(path, config, _guard_root(args))
+                except safewrite.UnsafePathError as exc:
+                    print(f"truequery uninstall: skipped {path}: {exc}",
+                          file=sys.stderr)
+                    continue
                 removed += count
     if _plugin_enabled(args):
         print("truequery uninstall: the truequery plugin is enabled; its hooks are "
