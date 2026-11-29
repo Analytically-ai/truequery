@@ -26,6 +26,18 @@ agent.
 [Install for your agent →](#install) ·
 [Read the docs →](https://analytically.ai/truequery/docs)
 
+**New:**
+- **0.3 beta: TrueQuery in any agent that speaks MCP.** `truequery mcp`
+  gives Cursor, VS Code with GitHub Copilot, Codex and Antigravity five
+  read-only tools: the checker, the receipt and your data checks.
+  [Set it up →](#any-mcp-agent-early-access-03-beta)
+- **0.2: contracts for your data.** Draft contracts from the CSV, JSONL and
+  Parquet files you already have, check the data against them, and
+  scaffold a pipeline from them.
+  [Checking your data →](docs/data.md)
+- **0.2.1: safer by default.** TrueQuery writes only inside your project,
+  and never through a symbolic link.
+
 ## One question, two answers
 
 Someone at an online shop asks their agent: **"how much money did we make
@@ -122,6 +134,18 @@ Ask in your own words; TrueQuery picks up the task. A few examples:
   checker on its own, in any terminal or CI.
 - **"Check this pandas pipeline."** pandas code is checked too: writes that
   never land, rows mixed by `groupby().first()`, table loads that drop keys.
+- **"Here are our log files: what's in them?"** `truequery init --from
+  logs/` drafts a contract for each dataset: keys, types, time zones,
+  statuses, units. Every guess is marked as a draft, and what needs a person
+  becomes a question. Personal data is marked, and its values are never
+  written.
+- **"Is the data what the contract says?"** `truequery verify` reads your
+  local files and SQLite or DuckDB databases, read-only, and says in plain
+  words what holds and what doesn't, such as duplicate keys, an undeclared
+  status or timestamps in the wrong zone.
+- **"I use Cursor (or Copilot, Codex, Antigravity)."** Add TrueQuery as an
+  MCP server with one command, and your agent can check its SQL and pandas
+  code, and get the receipt, before it says it's done.
 
 ## Commands
 
@@ -188,6 +212,14 @@ also run it on its own.
   declared zone, paths under the declared folder, sizes in the declared
   unit. Files and DuckDB need the data reader, installed only when you say
   yes (`truequery setup data`). See [Checking your data](docs/data.md).
+- **Runs as an MCP server too (0.3 beta).** `truequery mcp` offers the
+  same checks to any MCP client as five read-only tools: context, detect,
+  review, rules and verify. It never runs your SQL or edits your project,
+  and it skips anything that links outside the project folder. See [the
+  MCP setup](docs/mcp.md).
+- **Writes only inside your project.** The few files TrueQuery writes
+  (`DATA.md`, contracts, its own `.truequery/` state, scaffold output) are
+  never written through a symbolic link or outside the project folder.
 - **Starts from the data you have, and builds on it.** `truequery init
   --from logs/` drafts contracts from CSV, JSONL and Parquet files (types,
   keys, time zones, statuses, units and path folders, each marked as a
@@ -309,8 +341,9 @@ truequery install --harness codex
 ```
 
 This sets up the checks as the agent works (being verified live). Approve
-them once in Codex with `/hooks`. The full skill (the procedure, the
-commands and `init`) is coming next.
+them once in Codex with `/hooks`. Codex can also use the MCP tools (next
+section). The full skill (the procedure, the commands and `init`) is coming
+next.
 
 ### Any MCP agent (early access, 0.3 beta)
 
