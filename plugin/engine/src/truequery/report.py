@@ -549,7 +549,7 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     lines.append(f"{'Checked':<13}{report.target}: static checks "
                  f"({static or 'no findings'}), run read-only on "
                  f"{report.connection} ({report.dialect}), attempt "
-                 f"{report.attempt}/{report.retry_cap}")
+                 f"{min(report.attempt, report.retry_cap)}/{report.retry_cap}")
     checks = report.result_checks
     line = result_line(report.target, report.connection, report.dialect,
                        checks, report.row_count)

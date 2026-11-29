@@ -671,7 +671,7 @@ def result_stop_text(root: str, session: dict, config: dict | None
     - a connection is declared and the file never ran: nudge;
     - an override hid a finding: a note (an override is never a pass);
     - cap reached: silent."""
-    from truequery.resultcheck import RETRY_CAP
+    from truequery.resultcheck import RETRY_CAP, shown_attempt
     entries = session.get("result_checks") or {}
     has_connection = bool((config or {}).get("connections"))
     said = session.setdefault("result_said", [])
@@ -705,8 +705,7 @@ def result_stop_text(root: str, session: dict, config: dict | None
             continue
         open_ = [s for s in entry.get("open_findings") or []
                  if isinstance(s, str)]
-        attempt = entry.get("attempts") if isinstance(
-            entry.get("attempts"), int) else 1
+        attempt = shown_attempt(entry.get("attempts"))
         if open_ and once(f"block\0{rel}\0{sha}"):
             blocks.append(
                 f"[TrueQuery] open result finding on {rel} (attempt "

@@ -115,6 +115,100 @@ def test_new_session_resets_the_cap(shop, monkeypatch):
     assert entry["attempts"] == 1 and entry["cap_reached"] is False
 
 
+def _age_entry(root, target, minutes):
+    """Move a target's last check `minutes` into the past."""
+    from datetime import datetime, timedelta, timezone
+    path = root / ".truequery" / "session.json"
+    data = json.loads(path.read_text())
+    then = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    data["result_checks"][target]["checked_at"] = then.replace(
+        microsecond=0).isoformat()
+    path.write_text(json.dumps(data))
+
+
+def _cap_ad_hoc(root, monkeypatch, n=3):
+    for i in range(n):
+        run_cli(["verify", "--sql", FAN + f" -- q{i}"], monkeypatch, root)
+    return session(root)["result_checks"]["ad-hoc"]
+
+
+def test_twenty_ad_hoc_runs_never_show_past_the_cap(shop, monkeypatch):
+    monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
+    for i in range(20):
+        code, out, _ = run_cli(["verify", "--sql", FAN + f" -- q{i}"],
+                               monkeypatch, shop)
+        shown = min(i + 1, 3)
+        assert f"attempt {shown}/3" in out, out
+        for n in range(4, 21):
+            assert f"{n}/3" not in out
+        if i >= 2:
+            assert "retry cap reached (3/3)" in out
+    assert session(shop)["result_checks"]["ad-hoc"]["attempts"] == 20
+    code, out, _ = run_cli(["verify", "--sql", FAN + " -- json", "--json"],
+                           monkeypatch, shop)
+    assert json.loads(out)["attempt"] == 3
+
+
+def test_stop_never_shows_past_the_cap(shop, monkeypatch):
+    write(shop, FAN)
+    edit(shop, monkeypatch)
+    verify(shop, monkeypatch)
+    path = shop / ".truequery" / "session.json"
+    data = json.loads(path.read_text())
+    data["result_checks"]["models/rev.sql"].update(attempts=19,
+                                                   cap_reached=False)
+    path.write_text(json.dumps(data))
+    reason = stop(shop, monkeypatch)["reason"]
+    assert "attempt 3/3" in reason and "19/3" not in reason
+
+
+def test_entry_31_minutes_old_resets(shop, monkeypatch):
+    monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
+    assert _cap_ad_hoc(shop, monkeypatch)["cap_reached"] is True
+    _age_entry(shop, "ad-hoc", 31)
+    code, out, _ = run_cli(["verify", "--sql", FAN + " -- later"],
+                           monkeypatch, shop)
+    entry = session(shop)["result_checks"]["ad-hoc"]
+    assert entry["attempts"] == 1 and entry["cap_reached"] is False
+    assert entry["open_findings"] == ["result/join-fanout"]
+    assert "attempt 1/3" in out and "retry cap reached" not in out
+    # A hook-less run after the reset counts on from 1.
+    run_cli(["verify", "--sql", FAN + " -- later 2"], monkeypatch, shop)
+    assert session(shop)["result_checks"]["ad-hoc"]["attempts"] == 2
+
+
+def test_entry_29_minutes_old_does_not_reset(shop, monkeypatch):
+    monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
+    _cap_ad_hoc(shop, monkeypatch)
+    _age_entry(shop, "ad-hoc", 29)
+    code, out, _ = run_cli(["verify", "--sql", FAN + " -- soon"],
+                           monkeypatch, shop)
+    entry = session(shop)["result_checks"]["ad-hoc"]
+    assert entry["attempts"] == 4 and entry["cap_reached"] is True
+    assert "attempt 3/3" in out and "retry cap reached (3/3)" in out
+
+
+def test_idle_reset_clears_open_findings_on_a_pass(shop, monkeypatch):
+    from truequery import resultcheck as RC
+    old = {"sql_sha256": "a", "attempts": 7, "open_findings": ["x"],
+           "cap_reached": True, "checked_at": "2026-11-29T10:00:00+00:00"}
+    fresh = RC.record_attempt(old, "b", [], "2026-11-29T10:31:00+00:00")
+    assert fresh["attempts"] == 1 and fresh["open_findings"] == []
+    assert fresh["cap_reached"] is False
+    kept = RC.record_attempt(old, "b", [], "2026-11-29T10:29:00+00:00")
+    assert kept["attempts"] == 8
+    assert RC.record_attempt({**old, "checked_at": "junk"}, "b", ["x"],
+                             "2026-11-29T10:01:00+00:00")["attempts"] == 1
+
+
+def test_target_help_names_the_ad_hoc_split(shop, monkeypatch, capsys):
+    from truequery import cli
+    with pytest.raises(SystemExit):
+        cli.main(["verify", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "naming ad-hoc queries keeps their retry counts apart" in help_text
+
+
 def test_stop_blocks_once_on_open_findings(shop, monkeypatch):
     write(shop, FAN)
     edit(shop, monkeypatch)

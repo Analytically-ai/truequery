@@ -617,7 +617,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
     report = RC.QueryCheckReport(
         target=target, connection=name, dialect=dialect, sql_sha256=sha,
-        attempt=entry["attempts"], retry_cap=RC.RETRY_CAP,
+        attempt=RC.shown_attempt(entry["attempts"]), retry_cap=RC.RETRY_CAP,
         cap_reached=entry["cap_reached"], static_findings=static_dicts,
         result_checks=checks, row_count=result.row_count,
         bytes_scanned=result.bytes_scanned, duration_ms=result.duration_ms,
@@ -1581,7 +1581,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="with --query: zero rows is a finding")
     p_verify.add_argument("--target", default=None,
                           help="with --sql: the name the retry count is "
-                               "kept under (default: --dataset, else ad-hoc)")
+                               "kept under (default: --dataset, else ad-hoc; "
+                               "naming ad-hoc queries keeps their retry "
+                               "counts apart)")
     p_verify.add_argument("--allow-result", action="append", default=None,
                           metavar="RULE",
                           help="with --sql: a result rule the user asked to "

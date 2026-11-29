@@ -34,6 +34,7 @@ EMPTY = "result/empty-result"
 ALL_NULL = "result/all-null-column"
 RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL)
 RETRY_CAP = 3
+IDLE_RESET_MINUTES = 30   # a target's retry count starts again after this idle
 DEFAULT_MAX_ROWS = 10_000
 DEFAULT_TIMEOUT_MS = 15_000
 CAP_MESSAGE = ("retry cap reached ({cap}/{cap}): stop fixing and report the "
@@ -604,7 +605,11 @@ def record_attempt(entry: dict | None, sha: str, open_findings: list[str],
                    now: str) -> dict:
     """The next result_checks entry for a target. A new SQL text is a new
     attempt; re-running the same text doesn't use one up. The cap is
-    reached on the RETRY_CAP-th attempt that still fails."""
+    reached on the RETRY_CAP-th attempt that still fails. An entry whose
+    last check is more than IDLE_RESET_MINUTES old starts again from 1, so
+    runs without hooks (a terminal, MCP) never stay capped for good."""
+    if isinstance(entry, dict) and is_idle(entry.get("checked_at"), now):
+        entry = None
     attempts = 1
     if isinstance(entry, dict) and isinstance(entry.get("attempts"), int):
         attempts = entry["attempts"] + (entry.get("sql_sha256") != sha)
@@ -612,6 +617,23 @@ def record_attempt(entry: dict | None, sha: str, open_findings: list[str],
             "open_findings": sorted(set(open_findings)),
             "cap_reached": bool(open_findings) and attempts >= RETRY_CAP,
             "checked_at": now}
+
+
+def is_idle(checked_at, now: str) -> bool:
+    """True when `checked_at` is more than IDLE_RESET_MINUTES before `now`.
+    An unreadable time counts as idle (start again rather than stay capped)."""
+    from datetime import datetime, timedelta
+    try:
+        then = datetime.fromisoformat(str(checked_at))
+        return datetime.fromisoformat(now) - then > timedelta(
+            minutes=IDLE_RESET_MINUTES)
+    except (TypeError, ValueError):
+        return True
+
+
+def shown_attempt(attempts) -> int:
+    """The attempt number to show: never past the cap."""
+    return min(attempts, RETRY_CAP) if isinstance(attempts, int) else 1
 
 
 # -- the result table (stdout only) and the catalog list -------------------------

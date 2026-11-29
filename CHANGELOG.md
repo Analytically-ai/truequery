@@ -48,7 +48,9 @@
   names, and `--json` adds the rows only with `--rows`.
 - **The loop.** Each run is recorded in `.truequery/session.json`; after
   3 attempts on the same file (or `--target`) it says "retry cap reached
-  (3/3)". The count starts again in a new agent session. At the end of a
+  (3/3)". The count never shows past 3/3; it starts again in a new
+  agent session or when the target's last check is more than 30 minutes
+  old, so runs without hooks (a terminal, MCP) never stay capped. At the end of a
   turn, the hook says once when a touched SQL file has open result
   findings, changed since its last check, or was never checked while a
   connection is declared. Overrides (`--allow-result` for `--sql`,

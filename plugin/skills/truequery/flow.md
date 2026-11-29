@@ -83,7 +83,8 @@ what came back. Fix mechanical failures (a fan-out under an aggregate, a
 duplicate grain) and run it again. Ask about intent-dependent ones (an
 empty result, an all-NULL column, a fan-out where row-level counts may be
 wanted) under the conflict rule. At "retry cap reached (3/3)", stop fixing
-and quote its receipt. Never pass `--allow-result` unless the user said so.
+and quote its receipt. The count starts again in a new agent session, or
+when the target's last check is more than 30 minutes old. Never pass `--allow-result` unless the user said so.
 Take the numbers you report from its `Result:` table (the checked result),
 not from a separate run; a column shown as `<pii>` stays hidden. Write
 queries against the column names in the `TABLES on` line; don't guess.
