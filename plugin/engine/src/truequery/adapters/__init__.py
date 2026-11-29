@@ -1,0 +1,53 @@
+"""Read-only database adapters (0.3).
+
+Only commands that read a database import this package, and they import it
+inside the function that needs it: the checker, the hooks and the MCP
+server never load it (`tests/test_offline_guards.py`).
+
+- `base`: the frozen interface (`DatabaseAdapter`, `QueryResult`, …);
+- `sql_gate`: only one read-only statement gets through;
+- `errors`: driver errors with no data in them;
+- `sqlite`, `duckdb`: local adapters over `verify`'s read-only openers.
+"""
+
+from __future__ import annotations
+
+import os
+
+from truequery.adapters.base import DatabaseAdapter
+from truequery.adapters.errors import AdapterError
+
+LOCAL_KINDS = ("sqlite", "duckdb")
+
+
+def resolve_local_path(project_root: str, rel_path: str) -> str:
+    """The real path of a connection's `path`, under the project, by
+    `verify`'s rules: no absolute path, `~` or `..`, and no link that leads
+    out of the project."""
+    from truequery import verify
+    real_root = os.path.realpath(project_root)
+    real = verify.resolve_path_within_base(rel_path, real_root)
+    if real is None:
+        raise AdapterError(
+            "the connection's path must stay inside the project (no "
+            "absolute path, ~, .. or link that leads out)")
+    return real
+
+
+def connect(project_root: str, name: str, connections: dict) -> DatabaseAdapter:
+    """Open the connection `name` from `DATA.md`'s validated `connections:`
+    (`project.load_config`). Local kinds only in this version."""
+    spec = (connections or {}).get(name)
+    if not isinstance(spec, dict):
+        raise AdapterError(
+            "no such connection in DATA.md (declare it under `connections:`)")
+    kind = spec.get("kind")
+    if kind not in LOCAL_KINDS:
+        raise AdapterError(
+            f"this version of TrueQuery can't open {kind} connections yet")
+    path = resolve_local_path(project_root, spec["path"])
+    if kind == "sqlite":
+        from truequery.adapters.sqlite import SQLiteAdapter
+        return SQLiteAdapter(path, connection_name=name)
+    from truequery.adapters.duckdb import DuckDBAdapter
+    return DuckDBAdapter(path, connection_name=name)

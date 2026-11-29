@@ -67,6 +67,50 @@
         ]
       }
     },
+    "connections": {
+      "type": "object",
+      "description": "Named databases TrueQuery may read, read-only. No secrets: a local file is a path inside the project; a Postgres connection is named only through an environment variable. Keys such as password, token, secret, private_key or passphrase, and values like scheme://user:pass@host, are refused.",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "path"],
+            "properties": {
+              "kind": {"enum": ["sqlite", "duckdb"]},
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Database file, relative to the project: no absolute path, '~', '..', wildcards or link that leads out.",
+                "not": {"pattern": "(^[/~\\\\])|(^[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)|[*?\\[]"}
+              },
+              "allow_write_role": {"type": "boolean"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "dsn_env"],
+            "properties": {
+              "kind": {"const": "postgres"},
+              "dsn_env": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                "description": "Environment variable that holds the connection string."
+              },
+              "allow_write_role": {
+                "type": "boolean",
+                "description": "Allow a role that can write (refused by default). Read-only transactions and the read-only gate still apply."
+              }
+            }
+          }
+        ]
+      }
+    },
+    "default_connection": {
+      "type": "string",
+      "description": "The connection used when a command or contract names none. Must be a name under `connections:`."
+    },
     "setup": {
       "type": "object",
       "description": "The project's answer for each optional part, so nobody is asked twice. Written by `truequery setup <part> --yes` (true) or `--no` (false).",

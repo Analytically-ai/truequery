@@ -138,6 +138,12 @@ def is_unconfirmed_grain(grain) -> bool:
     return bool(_TODO_WORD_RE.search(norm) or norm.lower() == "unknown")
 
 
+def is_safe_rel_path(val: str) -> bool:
+    """True when val is a relative path/glob without '..' or '~' (the rule
+    for `location.path`, `location.database` and connection paths)."""
+    return _is_safe_rel_path(val)
+
+
 def _is_safe_rel_path(val: str) -> bool:
     """True when val is a relative path/glob that does not traverse '..' or '~'."""
     if not _non_empty_str(val):
@@ -307,7 +313,7 @@ def _validate_location_v2(loc, kind: str, path: str) -> None:
             return
         if not isinstance(loc, dict):
             raise ValueError(f"{path}: location must be a mapping or null")
-        unknown = set(loc) - {"database", "relation", "base"}
+        unknown = set(loc) - {"database", "relation", "base", "connection"}
         if unknown:
             raise ValueError(
                 f"{path}: location has unknown keys {sorted(unknown)}")
@@ -326,6 +332,16 @@ def _validate_location_v2(loc, kind: str, path: str) -> None:
         if base is not None and not is_valid_ident(base):
             raise ValueError(
                 f"{path}: location.base must be a valid base identifier or null")
+        conn = loc.get("connection")
+        if conn is not None:
+            if not is_valid_ident(conn):
+                raise ValueError(
+                    f"{path}: location.connection must be the name of a "
+                    "connection in DATA.md")
+            if db is not None:
+                raise ValueError(
+                    f"{path}: location sets both database and connection; "
+                    "keep one (a connection names the database in DATA.md)")
 
 
 def _validate_freshness_v2(freshness, columns: dict, path: str) -> None:
@@ -1008,6 +1024,21 @@ def check_contract_bases(contract: dict, declared_bases: dict,
                 f"undeclared base {rel_to!r} (declare it under `bases:` "
                 "in DATA.md tq-config)")
     return problems
+
+
+def check_contract_connection(contract: dict, declared: dict,
+                              rel_path: str) -> list[str]:
+    """`location.connection` in a v2 contract must name a connection in
+    DATA.md tq-config `connections:`."""
+    if contract.get("version") != 2:
+        return []
+    loc = contract.get("location")
+    conn = loc.get("connection") if isinstance(loc, dict) else None
+    if conn and conn not in (declared or {}):
+        return [f"{rel_path}: location.connection references undeclared "
+                f"connection {conn!r} (declare it under `connections:` in "
+                "DATA.md tq-config)"]
+    return []
 
 
 def load_metrics_reporting(

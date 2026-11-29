@@ -245,6 +245,20 @@
             {"type": "null"},
             {"$ref": "#/$defs/identifier"}
           ]
+        },
+        "connection": {
+          "description": "Name of a connection under `connections:` in DATA.md tq-config. Not together with `database`.",
+          "oneOf": [
+            {"type": "null"},
+            {"$ref": "#/$defs/identifier"}
+          ]
+        }
+      },
+      "not": {
+        "required": ["database", "connection"],
+        "properties": {
+          "database": {"type": "string"},
+          "connection": {"type": "string"}
         }
       }
     },
