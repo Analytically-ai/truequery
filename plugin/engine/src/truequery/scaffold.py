@@ -904,14 +904,16 @@ def write(result: list[dict], force: bool,
             if guarded:
                 safewrite.makedirs(root, folder)
             else:
-                os.makedirs(folder, exist_ok=True)
+                # Outside the project: the folder as named, normalised once
+                # and used as checked by `inside`.
+                os.makedirs(os.path.abspath(folder), exist_ok=True)
             for key in ("module", "tests"):
                 if guarded:
                     handle = safewrite.open_text(root, item[key], "w",
                                                  newline="\n")
                 else:
-                    handle = open(item[key], "w", encoding="utf-8",
-                                  newline="\n")
+                    handle = open(os.path.abspath(item[key]), "w",
+                                  encoding="utf-8", newline="\n")
                 with handle:
                     handle.write(item[f"{key}_text"])
                 written.append(item[key])

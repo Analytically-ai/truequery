@@ -896,13 +896,16 @@ def seed_contracts(root: str, plan: list | None = None) -> list[str]:
     return created
 
 
-def seed_plan(root: str) -> list[tuple[str, dict, str]]:
+def seed_plan(root: str, skipped: list | None = None
+              ) -> list[tuple[str, dict, str]]:
     """Seed contracts/ from dbt schema YAML (models: - name: ...).
 
     Grain/keys/allowed_values come from declared uniqueness and
     accepted-values tests; everything else is an explicit TODO, never
     invented. Existing contracts are always kept. Returns
-    [(target path, spec, source)] for `seed_contracts`.
+    [(target path, spec, source)] for `seed_contracts`. A model whose
+    name can't be a file name is left out, with (name, source, reason)
+    added to `skipped`.
     """
     specs: list[tuple[dict, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -921,12 +924,17 @@ def seed_plan(root: str) -> list[tuple[str, dict, str]]:
             except (OSError, ValueError, yaml.YAMLError):
                 continue
             if isinstance(data, dict):
+                source = os.path.relpath(path, root).replace(os.sep, "/")
                 for spec in _dbt_models(data):
-                    specs.append((spec, os.path.relpath(
-                        path, root).replace(os.sep, "/")))
+                    reason = safewrite.bad_name(spec["name"])
+                    if reason:
+                        if skipped is not None:
+                            skipped.append((str(spec["name"]), source, reason))
+                        continue
+                    specs.append((spec, source))
     cdir = os.path.join(root, "contracts")
     todo = [(os.path.join(cdir, f"{spec['name']}.yaml"), spec, source)
-            for spec, source in sorted(specs, key=lambda s: s[0]["name"])]
+            for spec, source in sorted(specs, key=lambda s: str(s[0]["name"]))]
     # Kept: a real file already there. A link there is refused below.
     todo = [t for t in todo
             if os.path.islink(t[0]) or not os.path.lexists(t[0])]

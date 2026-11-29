@@ -375,7 +375,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     data_md = os.path.join(root, "DATA.md")
     write_data_md = args.force or not os.path.exists(data_md)
     contracts_dir = os.path.join(root, "contracts")
-    seeds = P.seed_plan(root)
+    skipped_models: list[tuple[str, str, str]] = []
+    seeds = P.seed_plan(root, skipped_models)
     try:
         # Never through a link: every target is checked before anything
         # is written.
@@ -406,6 +407,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     summary = {"stack": stack, "dialect": dialect, "wrote": wrote,
                "kept": kept}
+    if skipped_models:
+        summary["skipped_models"] = [
+            {"name": n, "source": src, "reason": why}
+            for n, src, why in skipped_models]
     if drafts is not None:
         summary["from"] = initfrom.public(drafts, drafted)
     if args.sarif:
@@ -417,6 +422,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             print(f"wrote {path}")
         for path in kept:
             print(f"kept existing {path} (use --force to overwrite)")
+        for name, src, why in skipped_models:
+            print(f"skipped dbt model {json.dumps(name)} in {src}: {why}, "
+                  "so it can't be a contract file name")
         print(f"init: stack={stack} dialect={dialect or 'auto'} "
               f"({len(wrote)} wrote, {len(kept)} kept)")
         if drafts is not None:

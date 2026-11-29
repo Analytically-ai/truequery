@@ -373,3 +373,126 @@ def test_install_refuses_a_linked_project_config(tmp_path, capsys, outside,
     assert err == (f"truequery install: not written: `{shown}` is a "
                    "symbolic link. Nothing was changed.\n")
     assert snapshot(folder) == before
+
+
+# -- fix round: `..` below the root, repository-supplied names ------------------
+
+def _outside_a(tmp_path: Path):
+    """outside/ with a sub-folder a/ and one file, and its snapshot."""
+    folder = tmp_path / "outside"
+    (folder / "a").mkdir(parents=True)
+    (folder / "target.txt").write_text(ORIGINAL, encoding="utf-8")
+    return folder, snapshot(folder)
+
+
+def test_helper_refuses_dotdot_below_the_root(tmp_path):
+    root = tmp_path / "proj"
+    (root / "contracts").mkdir(parents=True)
+    folder, before = _outside_a(tmp_path)
+    os.symlink("../outside/a", root / "lnk")
+    sneaky = os.path.join(str(root), "contracts", "..", "lnk", "..", "x.yaml")
+    with pytest.raises(SW.UnsafePathError, match=r"contains `\.\.`"):
+        SW.check(str(root), sneaky)
+    with pytest.raises(SW.UnsafePathError):
+        SW.open_text(str(root), sneaky, "x")
+    with pytest.raises(SW.UnsafePathError):
+        SW.makedirs(str(root), os.path.join(str(root), "lnk", "..", "y"))
+    assert snapshot(folder) == before and sorted(os.listdir(folder)) == [
+        "a", "target.txt"]
+    assert sorted(os.listdir(root)) == ["contracts", "lnk"]
+    # The path checked is the one used; a root spelled with `..` still works.
+    old = os.getcwd()
+    os.chdir(root / "contracts")
+    try:
+        assert SW.check("..", os.path.join("..", "contracts", "ok.yaml")) == \
+            str(root / "contracts" / "ok.yaml")
+    finally:
+        os.chdir(old)
+
+
+@pytest.mark.parametrize("name,reason", [
+    ("../lnk/../pwn", "contains `/`"), ("a\\b", "contains `\\`"),
+    ("a..b", "contains `..`"), (".hidden", "starts with `.`"),
+    ("c:x", "contains `:`"), ("orders", None)])
+def test_bad_name(name, reason):
+    got = SW.bad_name(name)
+    assert (got is None) if reason is None else (reason in got)
+
+
+def test_init_skips_a_dbt_model_name_that_leaves_contracts(tmp_path, capsys):
+    root = tmp_path / "proj"
+    (root / "models").mkdir(parents=True)
+    folder, before = _outside_a(tmp_path)
+    os.symlink("../outside/a", root / "lnk")
+    (root / "models" / "schema.yml").write_text(
+        "version: 2\nmodels:\n"
+        "  - name: \"../lnk/../pwn\"\n"
+        "    columns: [{name: id, tests: [unique]}]\n"
+        "  - name: orders\n"
+        "    columns: [{name: order_id, tests: [unique]}]\n",
+        encoding="utf-8")
+    code, out, err = tq(capsys, root, "init")
+    assert code == 0, out + err
+    assert ('skipped dbt model "../lnk/../pwn" in models/schema.yml: it '
+            "contains `/`, so it can't be a contract file name") in out
+    assert "pwn" not in out.replace('"../lnk/../pwn"', "")
+    assert snapshot(folder) == before
+    assert sorted(os.listdir(folder)) == ["a", "target.txt"]
+    assert os.listdir(folder / "a") == []
+    assert sorted(os.listdir(root / "contracts")) == ["orders.yaml"]
+    code, out, _ = tq(capsys, root, "init", "--json")
+    assert json.loads(out)["skipped_models"] == [{
+        "name": "../lnk/../pwn", "source": "models/schema.yml",
+        "reason": "it contains `/`"}]
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_scaffold_out_with_dotdot_through_a_link(tmp_path, capsys, force):
+    root = project(tmp_path)
+    folder, _ = _outside_a(tmp_path)
+    (folder / "y").mkdir()
+    (folder / "y" / "orders_io.py").write_text(ORIGINAL, encoding="utf-8")
+    before = snapshot(folder)
+    os.symlink("../outside/a", root / "l")
+    entries = sorted(os.listdir(root))
+    argv = ["scaffold", "orders", "--out", "l/../y"] + (["--force"] if force
+                                                         else [])
+    code, out, err = tq(capsys, root, *argv)
+    assert code == 2 and out == ""
+    assert err == ("truequery: scaffold: nothing written: "
+                   "`l/../y/orders_io.py` contains `..`\n")
+    assert snapshot(folder) == before
+    assert sorted(os.listdir(folder)) == ["a", "target.txt", "y"]
+    assert sorted(os.listdir(root)) == entries  # no stray empty folder
+
+
+def test_verify_says_not_written_when_the_log_is_a_folder(tmp_path, capsys):
+    pytest.importorskip("duckdb")
+    root = project(tmp_path)
+    (root / ".truequery" / "evidence.jsonl").mkdir(parents=True)
+    code, out, err = tq(capsys, root, "verify", "--now", NOW)
+    assert code == 0, out + err
+    assert ("Evidence     not written: `.truequery/evidence.jsonl` can't be "
+            "written (Is a directory)") in out
+    assert "Traceback" not in err
+
+
+def test_review_data_names_the_evidence_line(tmp_path, capsys, outside):
+    pytest.importorskip("duckdb")
+    root = project(tmp_path)
+    (root / "q.sql").write_text("SELECT order_id FROM orders;\n",
+                                encoding="utf-8")
+    code, out, err = tq(capsys, root, "review", "--data", "q.sql",
+                        "--now", NOW)
+    assert "Evidence     .truequery/evidence.jsonl (+2 records)" in out, out + err
+    root2 = tmp_path / "p2"
+    root2.mkdir()
+    for item in ("data", "contracts", "DATA.md", "q.sql"):
+        os.rename(root / item, root2 / item)
+    folder, _target, _ = outside
+    os.symlink(folder, root2 / ".truequery")
+    code, out, err = tq(capsys, root2, "review", "--data", "q.sql",
+                        "--now", NOW)
+    assert "Evidence     not written: `.truequery` is a symbolic link" in out, \
+        out + err
+    assert unchanged(outside)

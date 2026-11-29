@@ -73,11 +73,15 @@ def run(root: str, datasets: list[str] | None = None,
     if write_evidence and records:
         try:
             path = V.append_evidence(root, records)
-        except safewrite.UnsafePathError as exc:
-            # A link in `.truequery/`: nothing written, and the receipt
-            # says so. Exit codes don't change.
+        except OSError as exc:
+            # A link in `.truequery/` (UnsafePathError), or a folder where
+            # the log should be: nothing written, and the receipt says so.
+            # Exit codes don't change.
+            reason = str(exc) if isinstance(exc, safewrite.UnsafePathError) \
+                else (f"`.truequery/{V.EVIDENCE_FILE}` can't be written "
+                      f"({exc.strerror or type(exc).__name__})")
             evidence = {"path": None, "records": len(records),
-                        "not_written": str(exc)}
+                        "not_written": reason}
         else:
             if path:
                 evidence = {"path": P._rel(path, root),
@@ -690,12 +694,9 @@ def render_text(doc: dict, verbose: bool = False) -> str:
         lines.append(f"{'Not checked':<{LABEL}}no contract points at local "
                      "data (`kind: files`, or a table with "
                      "`location.database`), so no data was read")
-    ev = doc.get("evidence")
-    if ev and ev.get("not_written"):
-        lines.append(f"{'Evidence':<{LABEL}}not written: {ev['not_written']}")
-    elif ev:
-        lines.append(f"{'Evidence':<{LABEL}}{ev['path']} "
-                     f"(+{_plural(ev['records'], 'record')})")
+    note = evidence_note(doc)
+    if note:
+        lines.append(f"{'Evidence':<{LABEL}}{note}")
     lines.append(summary(doc))
     return "\n".join(lines)
 
@@ -736,6 +737,17 @@ def summary(doc: dict) -> str:
     return " · ".join(parts)
 
 
+def evidence_note(doc: dict) -> str | None:
+    """Where the evidence went: `<path> (+N records)`, `not written:
+    <reason>`, or None when there was nothing to write."""
+    ev = doc.get("evidence")
+    if ev and ev.get("not_written"):
+        return f"not written: {ev['not_written']}"
+    if ev:
+        return f"{ev['path']} (+{_plural(ev['records'], 'record')})"
+    return None
+
+
 def receipt_lines(doc: dict) -> dict[str, list[str]]:
     """Texts the receipt places under its own labels."""
     verified = [e["line"] for e in doc["datasets"] if e["line"]]
@@ -745,6 +757,7 @@ def receipt_lines(doc: dict) -> dict[str, list[str]]:
                   for f in failures(doc)],
         "not_verified": not_verified_lines(doc),
         "not_checked": not_checked_lines(doc, include_invalid=False),
+        "evidence": evidence_note(doc),
     }
 
 

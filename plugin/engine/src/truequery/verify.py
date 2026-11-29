@@ -1647,8 +1647,8 @@ def verify_contract(
     if write_evidence and evidence_records:
         try:
             append_evidence(project_root, evidence_records)
-        except safewrite.UnsafePathError:
-            pass  # a link in `.truequery/`: not written
+        except OSError:
+            pass  # a link in `.truequery/`, or a folder there: not written
 
     summary_bits = [
         r["message"]

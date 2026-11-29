@@ -14,14 +14,23 @@ is acceptable here. The case guarded against is a link that is already in
 the repository when TrueQuery runs; anyone who can rewrite the folders
 while TrueQuery runs can already write those files themselves.
 
+A `..` part below the root is refused before anything is normalised, and
+the one path that was checked is the one handed to `os.open`, `os.mkdir`
+and `os.replace`. (The kernel follows a link before it applies a later
+`..`, so a path normalised by name for the check but opened raw could
+land somewhere else.)
+
 Stdlib only. The project root itself, and the folders above it, are not
-checked: the user chose to work there.
+checked: the user chose to work there. For the hooks the root is the
+harness's `cwd` from the payload, set by the harness, not the repository.
+Hard links are out of scope: Git never makes one.
 """
 
 from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -61,17 +70,67 @@ def inside(root: str, path: str) -> bool:
         return False
 
 
-def check(root: str, path: str) -> None:
-    """Raise UnsafePathError when `path`, or any folder between `root` and
-    it, is a symbolic link, or when it lies outside `root`. Parts that
-    don't exist yet are fine (they will be made by `makedirs`)."""
+def _parts(path: str) -> list[str]:
+    seps = os.sep + (os.altsep or "")
+    return [p for p in re.split("[" + re.escape(seps) + "]", path)
+            if p not in ("", os.curdir)]
+
+
+def bad_name(name: object) -> str | None:
+    """Why a repository-supplied name can't become a file name (a `/`,
+    `\\`, `..`, `:`, a NUL or a leading `.`), or None when it can."""
+    text = str(name)
+    if not text.strip():
+        return "it is empty"
+    for bad in ("/", "\\", ":", "\0"):
+        if bad in text:
+            return f"it contains `{bad}`" if bad != "\0" else \
+                "it contains a NUL character"
+    if ".." in text:
+        return "it contains `..`"
+    if text.startswith("."):
+        return "it starts with `.`"
+    return None
+
+
+def _target(root: str, path: str) -> str:
+    """The one absolute path to check and use for `path`. Refuses a `..`
+    part below the root, before anything is normalised."""
+    cwd = os.getcwd()
+    raw = _parts(path if os.path.isabs(path) else os.path.join(cwd, path))
+    root_abs = os.path.abspath(root)
+    rest = None
+    for base in (root if os.path.isabs(root) else os.path.join(cwd, root),
+                 root_abs):
+        base_parts = _parts(base)
+        if raw[:len(base_parts)] == base_parts:
+            rest = raw[len(base_parts):]
+            break
+    if rest is None:
+        # Not spelled from the root: no `..` anywhere, so normalising by
+        # name means the same as the kernel's walk.
+        if os.pardir in raw:
+            raise UnsafePathError(
+                f"`{path.replace(os.sep, '/')}` contains `..`")
+        return os.path.abspath(path)
+    if os.pardir in rest:
+        raise UnsafePathError(f"`{'/'.join(rest)}` contains `..`")
+    return os.path.join(root_abs, *rest) if rest else root_abs
+
+
+def check(root: str, path: str) -> str:
+    """Raise UnsafePathError when `path` has a `..` part below `root`, or
+    `path` or any folder between `root` and it is a symbolic link, or it
+    lies outside `root`. Parts that don't exist yet are fine (they will be
+    made by `makedirs`). Returns the absolute path that was checked: use
+    that one for the write."""
+    path = _target(root, path)
     root = os.path.abspath(root)
-    path = os.path.abspath(path)
     if not inside(root, path):
         raise UnsafePathError(f"`{path}` is outside the project")
     rel = os.path.relpath(path, root)
     if rel == os.curdir:
-        return
+        return path
     current = root
     for part in rel.split(os.sep):
         current = os.path.join(current, part)
@@ -90,14 +149,15 @@ def check(root: str, path: str) -> None:
     real_root = os.path.realpath(root)
     if not inside(real_root, os.path.realpath(path)):
         raise UnsafePathError(f"`{_shown(root, path)}` leads outside the project")
+    return path
 
 
 def makedirs(root: str, path: str) -> None:
     """`os.makedirs(path, exist_ok=True)`, one folder at a time, refusing
     a link at every step."""
-    check(root, path)
+    path = check(root, path)
     root = os.path.abspath(root)
-    rel = os.path.relpath(os.path.abspath(path), root)
+    rel = os.path.relpath(path, root)
     if rel == os.curdir:
         return
     current = root
@@ -120,13 +180,13 @@ def open_text(root: str, path: str, mode: str = "w", *,
     """Like `open(path, mode, encoding=…, newline=…)` for mode "w", "a" or
     "x", after `check`, and with `O_NOFOLLOW` where the OS has it. The
     parent folder must exist (see `makedirs`)."""
-    check(root, path)
+    path = check(root, path)
     try:
         fd = os.open(path, _FLAGS[mode] | _NOFOLLOW | _BINARY, 0o666)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)) and _NOFOLLOW:
             raise UnsafePathError(
-                f"`{_shown(os.path.abspath(root), os.path.abspath(path))}` "
+                f"`{_shown(os.path.abspath(root), path)}` "
                 "is a symbolic link") from None
         raise
     return os.fdopen(fd, mode, encoding=encoding, newline=newline)
@@ -136,7 +196,7 @@ def replace_text(root: str, path: str, text: str, *,
                  encoding: str = "utf-8", newline: str | None = None) -> None:
     """Write `text` to `path` atomically (a temp file beside it, then
     `os.replace`). The temp file is made with `O_EXCL | O_NOFOLLOW`."""
-    check(root, path)
+    path = check(root, path)
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         handle = open_text(root, tmp, "x", encoding=encoding, newline=newline)
@@ -148,8 +208,7 @@ def replace_text(root: str, path: str, text: str, *,
     try:
         with handle:
             handle.write(text)
-        check(root, path)
-        os.replace(tmp, path)
+        os.replace(tmp, check(root, path))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -160,6 +219,4 @@ def replace_text(root: str, path: str, text: str, *,
 
 def rename(root: str, src: str, dst: str) -> None:
     """`os.replace(src, dst)` with both ends checked."""
-    check(root, src)
-    check(root, dst)
-    os.replace(src, dst)
+    os.replace(check(root, src), check(root, dst))
