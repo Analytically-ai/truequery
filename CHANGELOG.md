@@ -17,6 +17,22 @@
   `implemented=False`, and stops printing `implemented=True`. Hook messages,
   the receipt, `verify`, `setup data`, contract validation and the MCP
   server's argument errors say `1 file` / `2 files`, never `file(s)`.
+- **Connections in `DATA.md`.** The tq-config block takes `connections:`
+  (`kind: sqlite` or `duckdb` with a `path` inside the project, or
+  `kind: postgres` named only through an environment variable, `dsn_env`)
+  and `default_connection:`. Inline secrets are refused: keys such as
+  `password`, `token`, `secret`, `private_key` and `passphrase`, and values
+  like `scheme://user:pass@host`. The error names the key and the
+  connection, never the value. Nothing reads a connection yet.
+- **`location.connection`** is accepted on a `kind: table` contract, and
+  `truequery contract validate` reports a name that isn't declared under
+  `connections:`.
+- **Groundwork for reading databases (no new command, no network):** a
+  read-only gate that lets through only one `SELECT` (or a set operation,
+  with or without `WITH`) and refuses anything that changes data, the
+  session or the engine, or reads files; error messages with every quoted
+  value removed; and read-only SQLite and DuckDB adapters with row caps and
+  time limits. The checker, the hooks and the MCP server don't load them.
 
 ## 0.3.0b1 (2026-11-29)
 
