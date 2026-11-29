@@ -85,6 +85,10 @@ _NATIVE_NAIVE_TS_TYPES = frozenset({
     "TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS",
     "DATETIME", "TIMESTAMP WITHOUT TIME ZONE",
 })
+# False while the MCP server runs a tool: the MCP tools don't open
+# database connections yet (the join PR wires them).
+CONNECTIONS_ALLOWED = True
+
 _NATIVE_TZ_TS_TYPES = frozenset({
     "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ",
 })
@@ -154,11 +158,12 @@ def needs_duckdb(contract: dict) -> bool:
 
 def has_local_data(contract: dict) -> bool:
     """True when the contract points at data TrueQuery can read here: files,
-    or a table with `location.database`."""
+    a table with `location.database`, or a table on a `location.connection`
+    declared in DATA.md."""
     if (contract.get("kind") or "table") == "files":
         return True
     loc = contract.get("location") if isinstance(contract.get("location"), dict) else {}
-    return bool(loc.get("database"))
+    return bool(loc.get("database") or loc.get("connection"))
 
 
 def local_data_contracts(contracts: dict) -> list[str]:
@@ -784,6 +789,52 @@ def _sample_phrase(params: dict[str, Any], rows_checked: int) -> str:
     return f"in the first {rows_checked:,} rows by {order_by}"
 
 
+class AdapterCursor:
+    """A database adapter (`truequery.adapters`) behind the small part of
+    the DB-API the runner uses: `execute(sql).fetchall()` and `close()`.
+    Every query goes through the adapter's read-only gate, row cap,
+    timeout and error scrubbing."""
+
+    MAX_ROWS = 100_000
+
+    def __init__(self, adapter) -> None:
+        self.adapter = adapter
+        self._rows: list[tuple] = []
+
+    def execute(self, sql_text: str):
+        res = self.adapter.execute_readonly(sql_text, max_rows=self.MAX_ROWS)
+        if res.truncated:
+            raise VerificationError(
+                f"a check returned more than {self.MAX_ROWS:,} rows, so it "
+                "wasn't finished")
+        self._rows = list(res.rows)
+        return self
+
+    def fetchall(self) -> list[tuple]:
+        return self._rows
+
+    def close(self) -> None:
+        """The adapter stays open for the run's other datasets."""
+
+
+def _adapter_columns(adapter, relation: str) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Column order and upper-cased native types from the catalog."""
+    parts = [A._clean_ident_part(p) for p in relation.split(".")]
+    schema = parts[-2] if len(parts) > 1 else None
+    tables = adapter.introspect_schema(schema=schema, tables=[parts[-1]])
+    if schema is None and len(tables) > 1:
+        raise VerificationError(
+            f"table {relation!r} is in more than one schema; name it as "
+            "schema.table in location.relation")
+    if not tables:
+        return (), {}
+    cols = tables[0].columns
+    # `timestamp(3) with time zone` is still a timestamp with a zone.
+    return (tuple(c.name for c in cols),
+            {c.name.lower(): re.sub(r"\(\d+\)", "", c.native_type).upper()
+             for c in cols})
+
+
 def _execute_single_select(con, sql_text: str, dialect: str) -> list[tuple]:
     """Verify `sql_text` is a single `exp.Select` and execute it."""
     A.assert_single_select(sql_text, dialect=dialect)
@@ -808,15 +859,15 @@ def _run_sql_assertion(
 
     # Special case: `tz_marker` on real native TIMESTAMP columns (Parquet and
     # DuckDB tables only; SQLite and text columns always check values).
-    if comp.assertion == "tz_marker" and source_format in ("parquet", "duckdb"):
+    if comp.assertion == "tz_marker" and source_format in (
+            "parquet", "duckdb", "postgres"):
         col_name = str(comp.target)
         tz = str(params["time_zone"])
         phys = physical_types.get(col_name.lower(), "VARCHAR")
-        src_col_label = (
-            f"Parquet column {col_name!r}"
-            if source_format == "parquet"
-            else f"DuckDB table column {col_name!r}"
-        )
+        src_col_label = {
+            "parquet": f"Parquet column {col_name!r}",
+            "postgres": f"Postgres column {col_name!r}",
+        }.get(source_format, f"DuckDB table column {col_name!r}")
         if phys in _NATIVE_TZ_TS_TYPES:
             if tz == "UTC":
                 return {
@@ -1475,8 +1526,12 @@ def verify_contract(
     max_rows: int = DEFAULT_MAX_ROWS,
     max_bytes: int = DEFAULT_MAX_BYTES,
     write_evidence: bool = False,
+    adapter=None,
 ) -> dict[str, Any]:
     """Run all compiled SQL and filesystem assertions for `contract`.
+
+    `adapter` is the open database adapter for a contract with
+    `location.connection` (`verify_project` opens one per connection).
 
     Returns a deterministic report dictionary and optionally appends audit
     records to `<project_root>/.truequery/evidence.jsonl`.
@@ -1517,6 +1572,21 @@ def verify_contract(
             discovered_cols, physical_types = _describe_relation_columns_and_types(
                 con, dialect, relation
             )
+        elif loc.get("connection"):
+            if adapter is None:
+                raise VerificationError(
+                    f"connection {loc['connection']} isn't open")
+            dialect = adapter.dialect
+            source_format = adapter.dialect
+            relation = str(loc.get("relation") or dataset)
+            total_bytes = 0
+            source_files = []
+            con = AdapterCursor(adapter)
+            discovered_cols, physical_types = _adapter_columns(adapter, relation)
+            if not discovered_cols:
+                raise VerificationError(
+                    f"table {relation!r} isn't in connection "
+                    f"{loc['connection']} (or this role can't read it)")
         else:
             db_rel = loc.get("database")
             if not db_rel:
@@ -1669,8 +1739,11 @@ def verify_contract(
         for r in assertion_results
         if r["status"] in ("passed", "not_verified")
     ]
+    where_words = (f"connection {loc['connection']}, table {relation}"
+                   if loc.get("connection") and kind != "files"
+                   else plural(len(source_files), 'file'))
     summary = (
-        f"{dataset} ({plural(len(source_files), 'file')}, "
+        f"{dataset} ({where_words}, "
         f"{plural(total_rows, 'row')}): "
         + (", ".join(summary_bits) if summary_bits else "checked")
     )
@@ -1708,6 +1781,9 @@ def _runner_errors() -> tuple[type[BaseException], ...]:
         UnicodeDecodeError,
     ]
     import sys
+    adapter_errors = sys.modules.get("truequery.adapters.errors")
+    if adapter_errors is not None:
+        errs.append(adapter_errors.AdapterError)
     duckdb = sys.modules.get("duckdb")
     if duckdb is not None and isinstance(getattr(duckdb, "Error", None), type):
         errs.append(duckdb.Error)
@@ -1722,6 +1798,11 @@ def error_text(exc: BaseException) -> str:
     Our own errors and OS errors name paths, never values."""
     if isinstance(exc, (VerificationError, DuckDBMissingError)):
         return str(exc)
+    import sys
+    adapter_errors = sys.modules.get("truequery.adapters.errors")
+    if adapter_errors is not None and isinstance(exc, adapter_errors.AdapterError):
+        # Already scrubbed: the error class and SQLSTATE, no values.
+        return f"the database couldn't run a check ({exc})"
     if isinstance(exc, FileNotFoundError):
         name = os.path.basename(exc.filename) if exc.filename else "a file"
         return f"{name} disappeared while it was being read"
@@ -1737,6 +1818,31 @@ def error_text(exc: BaseException) -> str:
     return f"the data reader couldn't read it ({category})"
 
 
+def _stops_the_run(exc: BaseException) -> bool:
+    """A refused role or a missing database driver: the whole run stops
+    (exit 2), rather than one dataset being "not checked"."""
+    import sys
+    pg = sys.modules.get("truequery.adapters.postgres")
+    return pg is not None and isinstance(exc, (pg.RoleRefused, pg.DriverMissing))
+
+
+def _open_adapter(project_root: str, name: str, connections: dict,
+                  failed: dict):
+    """Open connection `name`. A connection that can't be opened is
+    remembered, so its other datasets get the same reason without
+    retrying. A refused role or a missing driver propagates."""
+    from truequery import adapters
+    from truequery.adapters import errors as adapter_errors
+    from truequery.adapters import postgres as pg
+    try:
+        return adapters.connect(project_root, name, connections)
+    except (pg.RoleRefused, pg.DriverMissing):
+        raise
+    except adapter_errors.AdapterError as exc:
+        failed[name] = exc
+        raise
+
+
 def verify_project(
     project_root: str,
     datasets: list[str] | None = None,
@@ -1744,6 +1850,7 @@ def verify_project(
     write_evidence: bool = False,
     max_rows: int = DEFAULT_MAX_ROWS,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    use_connections: bool = True,
 ) -> dict[str, Any]:
     """Verify all local datasets with valid contracts in `project_root`.
 
@@ -1751,9 +1858,20 @@ def verify_project(
     `not_checked` with the reason (`reader_missing` when DuckDB isn't
     installed, else `error`). Tables with no local `location.database`
     (warehouse tables) are listed in `skipped`. `unknown` lists requested
-    dataset names that have no valid contract."""
+    dataset names that have no valid contract.
+
+    Tables on a `location.connection` are read through that connection's
+    adapter, opened once per run. A Postgres role that can write is
+    refused (`adapters.postgres.RoleRefused`), and a missing driver
+    (`DriverMissing`) stops the run: both propagate to the caller. With
+    `allow_write_role: true`, `write_role` names the connections that went
+    ahead anyway."""
     config = P.load_config(project_root) or {}
     bases = config.get("bases") or {}
+    connections = config.get("connections") or {}
+    adapters_open: dict[str, Any] = {}
+    adapter_failed: dict[str, BaseException] = {}
+    write_role: list[str] = []
     contracts, invalid_contracts = P.load_contracts_reporting(project_root)
     wanted = {d.lower() for d in datasets} if datasets else None
     reader = duckdb_status()
@@ -1775,6 +1893,13 @@ def verify_project(
                 "reason": "no location",
             })
             continue
+        c_loc = contract.get("location") if isinstance(
+            contract.get("location"), dict) else {}
+        if (not use_connections and c_loc.get("connection")
+                and (contract.get("kind") or "table") != "files"):
+            skipped.append({"dataset": ds_name, "reason": "connection",
+                            "connection": str(c_loc["connection"])})
+            continue
         prov = A._provenance_params(contract)
         if needs_duckdb(contract) and not reader["installed"]:
             not_checked.append({
@@ -1788,6 +1913,21 @@ def verify_project(
             })
             continue
         try:
+            adapter = None
+            loc = contract.get("location") if isinstance(
+                contract.get("location"), dict) else {}
+            conn_name = loc.get("connection") if (
+                contract.get("kind") or "table") != "files" else None
+            if conn_name:
+                if conn_name in adapter_failed:
+                    raise adapter_failed[conn_name]
+                adapter = adapters_open.get(conn_name)
+                if adapter is None:
+                    adapter = _open_adapter(project_root, conn_name,
+                                            connections, adapter_failed)
+                    adapters_open[conn_name] = adapter
+                    if getattr(adapter, "allow_write_role", False):
+                        write_role.append(conn_name)
             reports.append(
                 verify_contract(
                     contract,
@@ -1797,9 +1937,14 @@ def verify_project(
                     max_rows=max_rows,
                     max_bytes=max_bytes,
                     write_evidence=write_evidence,
+                    adapter=adapter,
                 )
             )
         except _runner_errors() as exc:
+            if _stops_the_run(exc):
+                for opened in adapters_open.values():
+                    opened.close()
+                raise
             not_checked.append({
                 "dataset": ds_name,
                 "reason": ("reader_missing"
@@ -1809,8 +1954,11 @@ def verify_project(
                 "provenance_note": prov["provenance_note"],
             })
 
+    for adapter in adapters_open.values():
+        adapter.close()
     unknown = sorted(wanted - matched) if wanted is not None else []
     return {
+        "write_role": write_role,
         "valid": all(r["valid"] for r in reports) and not invalid_contracts,
         "datasets": reports,
         "skipped": skipped,

@@ -148,7 +148,8 @@ right.
   warehouse, so it can't see column types, data or row counts there, and
   the receipt says so. `truequery verify` reads local data files and SQLite
   or DuckDB database files that a contract points to
-  ([Checking your data](data.md)); remote databases aren't read yet.
+  ([Checking your data](data.md)), and Postgres tables read-only
+  ([Databases](databases.md)).
 
 ## Help us fill the gaps
 

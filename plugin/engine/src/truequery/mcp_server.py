@@ -1089,6 +1089,8 @@ def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
     buf_out = io.StringIO()
     buf_err = io.StringIO()
     old_cwd = os.getcwd()
+    from truequery import verify as V
+    V.CONNECTIONS_ALLOWED = False  # no database connections from MCP yet
     try:
         with _jail(real_root) as (skipped_outside, stats):
             os.chdir(real_root)
@@ -1102,6 +1104,7 @@ def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
             LAST_RUN_STATS.update(stats)
     finally:
         os.chdir(old_cwd)
+        V.CONNECTIONS_ALLOWED = True
     out = _insert_outside_root_notice(buf_out.getvalue(), sorted(skipped_outside))
     return int(code), out, buf_err.getvalue()
 

@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **Postgres, read-only.** `pip install "truequery[postgres]"` adds the
+  driver (psycopg 3). A `kind: postgres` connection in `DATA.md` names its
+  connection string through `dsn_env`, or reads it from dbt's
+  `profiles.yml` with `dbt_profile: {profile, target}` (only
+  `{{ env_var('NAME') }}` and `{{ env_var('NAME', 'default') }}` are
+  resolved; any other template is refused, and no Jinja runs).
+  - **The role check, on every connect.** TrueQuery asks Postgres what the
+    role can do (`has_table_privilege`, so writes through role membership
+    and `pg_write_all_data` count; schema and database CREATE; superuser;
+    BYPASSRLS). A role that can write is refused (exit 2), with the SQL
+    for a read-only role. `allow_write_role: true` on the connection lets
+    a local development database through, and every run and receipt says so.
+  - **Every session** is a read-only transaction with a statement and lock
+    timeout, rolled back after each query; every query passes the
+    read-only gate first; errors keep the SQLSTATE and drop the values.
+  - **`truequery init --from-db <connection> [--schema s] [--tables a,b]`**
+    drafts contracts from the catalog (keys from the primary and unique
+    keys, NOT NULL, `timestamptz` as UTC, a question for a plain
+    `timestamp`, `pii: true` by column name). No table is scanned, and no
+    contract is overwritten.
+  - **`truequery verify`** checks tables on a connection against their
+    contracts, with the same lines and evidence as local data.
+  - **`truequery verify --schema [--connection c]`** compares the catalog
+    with the contracts: missing and extra columns, types, NOT NULL, and
+    keys the database does or doesn't enforce. Exit 1 on a difference.
+  - Not yet: `verify --query` on Postgres, the MCP tools on a connection
+    (they skip such tables and say so), BigQuery and Snowflake.
+  See `docs/databases.md`.
 - **Claude Code: SQL written through the shell is checked.** A `cat > q.sql
   <<EOF`, `printf … > q.sql` or `… | tee q.sql` in the Bash tool now gets the
   same per-edit check as in Muse Code. A shell command with no `>` or `tee`

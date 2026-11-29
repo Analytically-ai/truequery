@@ -90,9 +90,16 @@
           {
             "type": "object",
             "additionalProperties": false,
-            "required": ["kind", "dsn_env"],
+            "oneOf": [{"required": ["kind", "dsn_env"]}, {"required": ["kind", "dbt_profile"]}],
             "properties": {
               "kind": {"const": "postgres"},
+              "dbt_profile": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["profile"],
+                "properties": {"profile": {"type": "string"}, "target": {"type": "string"}},
+                "description": "Read the connection from dbt's profiles.yml ($DBT_PROFILES_DIR or ~/.dbt). Only {{ env_var('NAME') }} and {{ env_var('NAME', 'default') }} are resolved; any other template is refused."
+              },
               "dsn_env": {
                 "type": "string",
                 "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",

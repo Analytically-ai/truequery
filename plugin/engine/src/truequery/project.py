@@ -295,7 +295,7 @@ CONNECTION_KINDS = ("sqlite", "duckdb", "postgres")
 _CONNECTION_KEYS = {
     "sqlite": ("kind", "path", "allow_write_role"),
     "duckdb": ("kind", "path", "allow_write_role"),
-    "postgres": ("kind", "dsn_env", "allow_write_role"),
+    "postgres": ("kind", "dsn_env", "dbt_profile", "allow_write_role"),
 }
 # DATA.md is committed: a key with one of these in its name holds a secret.
 _SECRET_KEY_PARTS = ("password", "passwd", "token", "secret", "private_key",
@@ -385,12 +385,28 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
         entry: dict = {"kind": kind, "allow_write_role": allow}
         if kind == "postgres":
             env = spec.get("dsn_env")
-            if not isinstance(env, str) or not re.fullmatch(
+            prof = spec.get("dbt_profile")
+            if env is not None and prof is not None:
+                raise ValueError(f"{where} sets both dsn_env and dbt_profile; "
+                                 "keep one")
+            if prof is not None:
+                if not isinstance(prof, dict) or set(prof) - {"profile", "target"} \
+                        or not contract_v2.is_valid_ident(prof.get("profile")) \
+                        or not (prof.get("target") is None
+                                or contract_v2.is_valid_ident(prof["target"])):
+                    raise ValueError(
+                        f"{where}.dbt_profile must be {{profile: <name>, "
+                        "target: <name>}} (target is optional)")
+                entry["dbt_profile"] = {k: str(v) for k, v in prof.items()
+                                        if v is not None}
+            elif not isinstance(env, str) or not re.fullmatch(
                     r"[A-Za-z_][A-Za-z0-9_]*", env):
                 raise ValueError(
                     f"{where}.dsn_env must name the environment variable that "
-                    "holds the connection string, such as TRUEQUERY_PG_DSN")
-            entry["dsn_env"] = env
+                    "holds the connection string, such as TRUEQUERY_PG_DSN "
+                    "(or use dbt_profile: {profile: …, target: …})")
+            else:
+                entry["dsn_env"] = env
         else:
             path = spec.get("path")
             if not isinstance(path, str) or not contract_v2.is_safe_rel_path(path) \
