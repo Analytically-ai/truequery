@@ -5,9 +5,15 @@ Code only delivers a plugin update when `plugin.json`'s `version`
 changes. The hook shim runs the checker whose version matches the plugin,
 so the engine version has to change in step.
 
+Work lands on `next`; `main` holds released code only (see
+[`CONTRIBUTING.md`](CONTRIBUTING.md)). A release is two pull requests: a
+release PR into `next`, then `next` into `main`.
+
 1. **Pick the version** ([semver](https://semver.org/)): patch for fixes,
    minor for new checks or commands, major for anything that changes rule
-   IDs, output formats or exit codes.
+   IDs, output formats or exit codes. A beta uses the PEP 440 form
+   (`0.3.0b1`) in all three places; `pip` and `uvx` skip it unless it's
+   pinned, so its notes pin it.
 2. **Bump it in all three places** (`tests/test_plugin.py` fails if they
    disagree):
    - `plugin/.claude-plugin/plugin.json` (`version`)
@@ -25,8 +31,11 @@ so the engine version has to change in step.
 4. **Write the change** in `CHANGELOG.md`: what users will notice, with
    any new findings called out (a new check makes clean code red). Give
    the heading the release date, never "(unreleased)", before tagging.
-5. **Commit, tag `vX.Y.Z`, push.** CI must pass on all three platforms
-   before the tag is announced. Publishing the GitHub Release publishes
+5. **Merge the release PR into `next`, then open a PR from `next` into
+   `main` and merge it with "Create a merge commit"** (the `main` ruleset
+   allows only that, so the two branches never diverge). Then create the
+   GitHub Release `vX.Y.Z` on that merge commit (`--prerelease` for a
+   beta). CI must pass on all three platforms first. Publishing the GitHub Release publishes
    the checker to PyPI: the `publish` workflow builds the sdist and wheel
    from `plugin/engine`, fails if the release tag doesn't match the package
    version, and uploads with trusted publishing (no tokens). There is
