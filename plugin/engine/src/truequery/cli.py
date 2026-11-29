@@ -963,7 +963,11 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     try:
         server = mcp_server.MCPServer(root=root)
     except ValueError as exc:
-        print(f"truequery mcp: {exc}", file=sys.stderr)
+        message = str(exc)
+        if not args.root and root:  # the folder came from the variable
+            message = message.replace(
+                "--root", "CLAUDE_PROJECT_DIR (no --root given)")
+        print(f"truequery mcp: {message}", file=sys.stderr)
         return EXIT_ERROR
     return server.serve()
 

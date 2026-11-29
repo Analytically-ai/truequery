@@ -103,7 +103,7 @@ def test_nothing_checked_says_so(tmp_path):
     for name in ("truequery_detect", "truequery_review"):
         res = _call(srv, name, {"paths": ["docs"]})
         assert res["isError"] is False
-        assert _first(res) == "nothing checked: no SQL or Python files in those paths"
+        assert _first(res) == "nothing checked: no SQL found (in .sql files or inside Python) in those paths"
         assert "no findings" not in _first(res)
 
 
@@ -194,7 +194,7 @@ def test_data_md_and_contracts_dir_linked_out_are_not_read(tmp_path):
     ctx = _text(_call(srv, "truequery_context", {}))
     assert "dialect=postgres" not in ctx
     assert "secret_link_table" not in ctx
-    assert "No DATA.md and no contracts found" in ctx
+    assert "No usable DATA.md or contracts" in ctx  # round 3, nit 4
     assert "outside the project root: DATA.md, contracts/s.yaml" in ctx
 
     rev = _call(srv, "truequery_review", {})

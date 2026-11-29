@@ -121,12 +121,21 @@ def _rel(path: str, root: str) -> str:
     return rel
 
 
-def detect_stack(root: str) -> str:
-    """dbt (dbt_project.yml) > sqlmesh (config marker or MODEL block) > plain."""
-    if os.path.isfile(os.path.join(root, "dbt_project.yml")):
+def detect_stack(root: str, keep=None) -> str:
+    """dbt (dbt_project.yml) > sqlmesh (config marker or MODEL block) > plain.
+
+    ``keep`` (optional) is asked about each marker file's path before it
+    counts or is opened; a file it refuses is treated as absent."""
+    def kept(path: str) -> bool:
+        return keep is None or keep(path)
+
+    dbt_project = os.path.join(root, "dbt_project.yml")
+    if os.path.isfile(dbt_project) and kept(dbt_project):
         return "dbt"
     for name in ("config.py", "config.yaml", "config.yml"):
         probe = os.path.join(root, name)
+        if os.path.lexists(probe) and not kept(probe):
+            continue
         try:
             with open(probe, encoding="utf-8") as handle:
                 head = handle.read(4000).lower()

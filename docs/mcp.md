@@ -165,10 +165,15 @@ Windsurf isn't listed for beta.1: its documentation now redirects to Devin's, an
 - `truequery mcp [--root DIR]` defaults to `CLAUDE_PROJECT_DIR` when that is set (Claude Code sets it), else the working directory the client starts the server in.
 - Every path argument is resolved with `os.path.realpath` and verified with `os.path.commonpath` to stay inside the root, including symlinks. Paths starting with `-`, paths with a control character (such as a newline), and paths escaping the root are refused.
 - Nothing else outside the root is read either. When a file's real path is outside the root, it is skipped and listed under `Not checked` (`outside the project root`). This covers:
-  - code files found by walking a folder, and dbt schema YAML;
+  - code files found by walking a folder, and dbt schema YAML (including the `.yml` files next to a model that can set its `unique_key`);
+  - `dbt_project.yml`, `profiles.yml` and SQLMesh config files in the root, used to detect the stack and dialect;
+  - `.truequery/ignores.json`, when it or the `.truequery` folder links out of the root: no ignores are used, so a finding is never hidden by a file from outside;
   - `DATA.md`, `contracts/*.yaml` and `metrics/*.yaml` that are links out of the root (or inside a `contracts/` or `metrics/` folder that is one);
   - the lookups for contracts, metrics and `DATA.md` in parent folders: they stop at the root.
-- Two files outside the root are read on purpose, as on the CLI: your user settings (`~/.config/truequery/config.yaml`), and in a dbt project without its own `profiles.yml`, `~/.dbt/profiles.yml` (TrueQuery uses only its adapter type, to pick the SQL dialect).
+- Three things outside the root are read on purpose, as on the CLI:
+  - your user settings (`~/.config/truequery/config.yaml`);
+  - in a dbt project without its own `profiles.yml`, `~/.dbt/profiles.yml` (TrueQuery uses only its adapter type, to pick the SQL dialect);
+  - data under a base declared in `DATA.md` (`bases:`) that points outside the root (an absolute path, or the folder its environment variable names): `truequery_verify` and `truequery_review` (`data: true`) read the data files there, because that is where the project says its data lives. Only read, never written.
 - If the root contains no project files (`DATA.md`, `contracts/`, `dbt_project.yml`, `.sql`, or `.py`), the tool says so and explains how to pass `--root`.
 
 Files a tool can write (verified from the code):

@@ -36,6 +36,7 @@ import json
 import os
 import re
 import sys
+import threading
 import traceback
 from typing import Any, BinaryIO, TextIO
 
@@ -580,7 +581,11 @@ def _status_line(
     # truequery_detect / truequery_review
     with_data = tool_name == "truequery_review" and data_requested
     nothing = _nothing_checked(out, stats)
-    nothing_line = f"nothing checked: no SQL or Python files {scope}"
+    nothing_line = f"nothing checked: no SQL found (in .sql files or inside Python) {scope}"
+    # Some file wasn't fully checked, or was skipped as outside the root.
+    partial = bool(stats.get("unverified")) or "outside the project root:" in out
+    partial_tail = ("; not everything could be checked: see Not checked below"
+                    if partial else "")
     if exit_code == 0:
         if nothing:
             base = nothing_line
@@ -596,8 +601,8 @@ def _status_line(
             # No code finding, so the 1 came from the data.
             prefix = f"{nothing_line}; " if nothing else ""
             return (f"{prefix}data failures found: data breaks one or more "
-                    "contracts (see the receipt)"), False
-        return "findings reported: review the details below", False
+                    f"contracts (see the receipt){partial_tail}"), False
+        return f"findings reported: review the details below{partial_tail}", False
     if exit_code == 3:
         if nothing:
             return (f"{nothing_line}; not everything could be verified: "
@@ -669,7 +674,7 @@ def _adapt_mcp_output(
 
         # Read what the project declares under the same jail as the run, so
         # a DATA.md or contract that links out of the root never counts.
-        with _jail(real_root):
+        with _jail(real_root) as (ctx_skipped, _ctx_stats):
             data_md = os.path.join(real_root, "DATA.md")
             has_data_md = os.path.isfile(data_md) and _is_in_root(data_md, real_root)
             try:
@@ -677,18 +682,30 @@ def _adapt_mcp_output(
             except Exception:
                 contracts, problems = {}, []
         init_note = "it writes files, which the MCP tools never do"
+        data_md_out = os.path.lexists(data_md) and not has_data_md
+        contracts_out = any(name.startswith("contracts/") for name in ctx_skipped)
+        no_data_md = ("No usable DATA.md (it links out of the project root; "
+                      "see Not checked below)" if data_md_out
+                      else "No DATA.md found")
         if not has_data_md:
             if contracts:
                 n = len(contracts)
                 word = "1 contract" if n == 1 else f"{n} contracts"
                 new_lines.append(
-                    f"No DATA.md found (using defaults; {word} loaded): ask "
+                    f"{no_data_md} (using defaults; {word} loaded): ask "
                     f"the user to run `truequery init` to create it ({init_note})."
                 )
             elif problems:
                 new_lines.append(
-                    "No DATA.md found (using defaults): ask the user to run "
+                    f"{no_data_md} (using defaults): ask the user to run "
                     f"`truequery init` to create it ({init_note})."
+                )
+            elif data_md_out or contracts_out:
+                new_lines.append(
+                    "No usable DATA.md or contracts: the ones here link out of "
+                    "the project root, so they are not read (see Not checked "
+                    "below). Ask the user to run `truequery init` to create "
+                    f"them inside the project ({init_note})."
                 )
             else:
                 new_lines.append(
@@ -836,6 +853,33 @@ def _record_outside(skipped: set[str], path: str, real_root: str) -> None:
         skipped.add(os.path.basename(path))
 
 
+# Which thread holds the jail, and how deep (nested jails in one thread are
+# fine). The jail patches module attributes, so it is safe only while one
+# request runs at a time; a second thread entering it is refused.
+_JAIL_LOCK = threading.Lock()
+_JAIL_STATE: dict[str, Any] = {"thread": None, "depth": 0}
+
+
+def _jail_enter() -> None:
+    me = threading.get_ident()
+    with _JAIL_LOCK:
+        owner = _JAIL_STATE["thread"]
+        if owner is not None and owner != me:
+            raise RuntimeError(
+                "the root jail is already active in another thread: the MCP "
+                "server handles one request at a time")
+        _JAIL_STATE["thread"] = me
+        _JAIL_STATE["depth"] += 1
+
+
+def _jail_exit() -> None:
+    with _JAIL_LOCK:
+        _JAIL_STATE["depth"] -= 1
+        if _JAIL_STATE["depth"] <= 0:
+            _JAIL_STATE["depth"] = 0
+            _JAIL_STATE["thread"] = None
+
+
 @contextlib.contextmanager
 def _jail(real_root: str):
     """Under ``truequery mcp`` only: patch the engine's loaders so nothing
@@ -846,11 +890,16 @@ def _jail(real_root: str):
     - walked code files (``discover``, ``discover_aux``) and dbt YAML;
     - ``DATA.md``, ``contracts/*`` and ``metrics/*`` (a link out of the
       root, or a folder above the root);
+    - ``.truequery/ignores.json``, the dbt YAML next to a model
+      (``_yaml_unique_key``), the stack markers and project YAML
+      (``detect_stack``, ``_read_yaml_file``) when they link out;
     - the upward lookups (``keylookup._nearest``) stop at the root.
-    The CLI never enters this, so its behaviour is unchanged."""
+    The CLI never enters this, so its behaviour is unchanged. Entering it
+    while another thread holds it raises ``RuntimeError``."""
     from truequery import cli, contract_v2, engine as E, keylookup
     from truequery import project as P
     from truequery import report as RP
+    from truequery.analyzers import project_checks as PC
 
     skipped: set[str] = set()
     stats: dict[str, Any] = {}
@@ -872,6 +921,25 @@ def _jail(real_root: str):
     orig_load_metric = contract_v2.load_metric
     orig_lmr = contract_v2.load_metrics_reporting
     orig_run = cli.run
+    orig_load_ignores = E.load_ignores
+    orig_yaml_unique_key = PC._yaml_unique_key
+    orig_detect_stack = P.detect_stack
+    orig_read_yaml_file = P._read_yaml_file
+
+    def lexically_inside(path: str) -> bool:
+        try:
+            absolute = os.path.abspath(path)
+            return os.path.commonpath([real_root, absolute]) == real_root
+        except ValueError:
+            return False
+
+    def keep_recording(path: str) -> bool:
+        """For a filter: True to read ``path``; False (and listed as not
+        checked) when it is under the root but its real path is not."""
+        if inside(path):
+            return True
+        _record_outside(skipped, path, real_root)
+        return False
 
     def _keep_inside(paths: list[str]) -> list[str]:
         kept: list[str] = []
@@ -940,12 +1008,45 @@ def _jail(real_root: str):
                 return None
             directory = parent
 
+    def jailed_load_ignores(root: str) -> list[dict]:
+        if not inside(root):
+            return []
+        folder = os.path.join(root, ".truequery")
+        target = os.path.join(folder, E.IGNORES_NAME)
+        for path in (folder, target):
+            if os.path.lexists(path) and not inside(path):
+                # Ignores from outside the root would hide findings.
+                _record_outside(skipped, target, real_root)
+                return []
+        return orig_load_ignores(root)
+
+    def jailed_yaml_unique_key(path: str, keep: Any = None) -> bool:
+        def both(full: str) -> bool:
+            return keep_recording(full) and (keep is None or keep(full))
+        return orig_yaml_unique_key(path, keep=both)
+
+    def jailed_detect_stack(root: str, keep: Any = None) -> str:
+        def both(full: str) -> bool:
+            return keep_recording(full) and (keep is None or keep(full))
+        return orig_detect_stack(root, keep=both)
+
+    def jailed_read_yaml_file(path: str):
+        # A file named under the root but linking out is not read; files
+        # named outside it on purpose (~/.dbt/profiles.yml) still are.
+        if lexically_inside(path) and os.path.lexists(path) and not inside(path):
+            _record_outside(skipped, path, real_root)
+            return None
+        return orig_read_yaml_file(path)
+
     def counting_run(*args: Any, **kwargs: Any):
         results = orig_run(*args, **kwargs)
         stats["files"] = sum(1 for r in results if r.kind != "macro")
         stats["findings"] = len(RP.all_findings(results))
+        # As the CLI's exit 3: some file's SQL was not (fully) checked.
+        stats["unverified"] = any(not r.verified for r in results)
         return results
 
+    _jail_enter()  # raises (before any patch) if another thread holds it
     try:
         patch(P, "discover", jailed_discover)
         patch(E, "discover_aux", jailed_discover_aux)
@@ -959,10 +1060,15 @@ def _jail(real_root: str):
         patch(contract_v2, "load_metrics_reporting", jailed_lmr)
         patch(keylookup, "_nearest", jailed_nearest)
         patch(cli, "run", counting_run)
+        patch(E, "load_ignores", jailed_load_ignores)
+        patch(PC, "_yaml_unique_key", jailed_yaml_unique_key)
+        patch(P, "detect_stack", jailed_detect_stack)
+        patch(P, "_read_yaml_file", jailed_read_yaml_file)
         yield skipped, stats
     finally:
         for mod, name, value in reversed(saved):
             setattr(mod, name, value)
+        _jail_exit()
 
 
 # Counts from the last default run (files checked, findings); the server
@@ -1254,8 +1360,8 @@ class MCPServer:
             return self._error(
                 None,
                 ERR_INVALID_REQUEST,
-                "Invalid Request: 'id' must be a string or an integer "
-                "(MCP does not allow null)",
+                "Invalid Request: 'id' must be a string or an integer"
+                + (" (MCP does not allow null)" if req_id is None else ""),
             )
 
         method = msg.get("method")
