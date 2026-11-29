@@ -17,6 +17,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 
 from truequery import contract_v2
+from truequery import safewrite
 from truequery.analyzers import sql as analyzer
 
 SKIP_DIRS = ("target", "dbt_packages", "node_modules", ".venv", ".git",
@@ -879,14 +880,30 @@ def _contract_for_spec(spec: dict, source: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def seed_contracts(root: str) -> list[str]:
+def seed_contracts(root: str, plan: list | None = None) -> list[str]:
+    """Write the contracts `seed_plan` found (`plan`, or a fresh one)."""
+    todo = seed_plan(root) if plan is None else plan
+    created: list[str] = []
+    # Never through a link: every target is checked before any write
+    # (raises safewrite.UnsafePathError).
+    safewrite.makedirs(root, os.path.join(root, "contracts"))
+    for dest, _spec, _source in todo:
+        safewrite.check(root, dest)
+    for dest, spec, source in todo:
+        with safewrite.open_text(root, dest, "x") as handle:
+            handle.write(_contract_for_spec(spec, source))
+        created.append(dest)
+    return created
+
+
+def seed_plan(root: str) -> list[tuple[str, dict, str]]:
     """Seed contracts/ from dbt schema YAML (models: - name: ...).
 
     Grain/keys/allowed_values come from declared uniqueness and
     accepted-values tests; everything else is an explicit TODO, never
-    invented. Existing contracts are always kept. Returns created.
+    invented. Existing contracts are always kept. Returns
+    [(target path, spec, source)] for `seed_contracts`.
     """
-    created: list[str] = []
     specs: list[tuple[dict, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames
@@ -908,15 +925,12 @@ def seed_contracts(root: str) -> list[str]:
                     specs.append((spec, os.path.relpath(
                         path, root).replace(os.sep, "/")))
     cdir = os.path.join(root, "contracts")
-    os.makedirs(cdir, exist_ok=True)
-    for spec, source in sorted(specs, key=lambda s: s[0]["name"]):
-        dest = os.path.join(cdir, f"{spec['name']}.yaml")
-        if os.path.exists(dest):
-            continue
-        with open(dest, "w", encoding="utf-8") as handle:
-            handle.write(_contract_for_spec(spec, source))
-        created.append(dest)
-    return created
+    todo = [(os.path.join(cdir, f"{spec['name']}.yaml"), spec, source)
+            for spec, source in sorted(specs, key=lambda s: s[0]["name"])]
+    # Kept: a real file already there. A link there is refused below.
+    todo = [t for t in todo
+            if os.path.islink(t[0]) or not os.path.lexists(t[0])]
+    return todo
 
 
 def is_contract_or_metric_path(path: str, root: str) -> bool:

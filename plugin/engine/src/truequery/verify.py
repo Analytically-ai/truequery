@@ -48,6 +48,7 @@ from sqlglot import exp
 from truequery import assertions as A
 from truequery import contract_v2
 from truequery import project as P
+from truequery import safewrite
 
 MAX_SAMPLE_KEYS = 5
 DEFAULT_MAX_ROWS = 1_000_000
@@ -187,17 +188,22 @@ def append_evidence(project_root: str, records: list[dict[str, Any]],
     if not records:
         return None
     ev_dir = os.path.join(project_root, ".truequery")
-    os.makedirs(ev_dir, exist_ok=True)
-    _ignore_evidence(ev_dir)
     ev_path = os.path.join(ev_dir, EVIDENCE_FILE)
+    # Never through a link (raises safewrite.UnsafePathError, nothing
+    # written): the caller says "not written" on the receipt.
+    safewrite.check(project_root, ev_path)
+    safewrite.makedirs(project_root, ev_dir)
+    _ignore_evidence(project_root, ev_dir)
     try:
         if os.path.getsize(ev_path) > MAX_EVIDENCE_BYTES:
-            os.replace(ev_path, ev_path + ".1")
+            safewrite.rename(project_root, ev_path, ev_path + ".1")
+    except safewrite.UnsafePathError:
+        raise
     except OSError:
         pass
     if run_at is None:
         run_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    with open(ev_path, "a", encoding="utf-8") as handle:
+    with safewrite.open_text(project_root, ev_path, "a") as handle:
         for rec in records:
             handle.write(json.dumps({**rec, "run_at": run_at},
                                     sort_keys=True) + "\n")
@@ -207,7 +213,7 @@ def append_evidence(project_root: str, records: list[dict[str, Any]],
 _EVIDENCE_IGNORES = ("evidence.jsonl", "evidence.jsonl.1")
 
 
-def _ignore_evidence(ev_dir: str) -> None:
+def _ignore_evidence(project_root: str, ev_dir: str) -> None:
     path = os.path.join(ev_dir, ".gitignore")
     try:
         with open(path, encoding="utf-8") as handle:
@@ -223,9 +229,9 @@ def _ignore_evidence(ev_dir: str) -> None:
     if text and not text.endswith("\n"):
         text += "\n"
     try:
-        with open(path, "w", encoding="utf-8") as handle:
+        with safewrite.open_text(project_root, path, "w") as handle:
             handle.write(text + "".join(n + "\n" for n in missing))
-    except OSError:
+    except OSError:  # a link included: skipped, the evidence still goes in
         pass
 
 
@@ -1639,7 +1645,10 @@ def verify_contract(
             con.close()
 
     if write_evidence and evidence_records:
-        append_evidence(project_root, evidence_records)
+        try:
+            append_evidence(project_root, evidence_records)
+        except safewrite.UnsafePathError:
+            pass  # a link in `.truequery/`: not written
 
     summary_bits = [
         r["message"]

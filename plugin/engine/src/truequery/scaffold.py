@@ -23,6 +23,7 @@ import unicodedata
 
 from truequery import contract_v2 as C2
 from truequery import project as P
+from truequery import safewrite
 
 DEFAULT_OUT = "pipeline"
 
@@ -873,7 +874,20 @@ def plan(paths: list[str], out_dir: str, root: str) -> list[dict]:
     return result
 
 
-def write(result: list[dict], force: bool) -> list[str]:
+def write(result: list[dict], force: bool,
+          root: str | None = None) -> list[str]:
+    """Write the modules and tests. Inside the project `root`, never
+    through a link: every target is checked before any write. A folder
+    the user names outside the project (`--out`) is written as before."""
+    if root is not None:
+        for item in result:
+            for key in ("module", "tests"):
+                if safewrite.inside(root, item[key]):
+                    try:
+                        safewrite.check(root, item[key])
+                    except safewrite.UnsafePathError as exc:
+                        raise ScaffoldError(
+                            f"nothing written: {exc}") from None
     if not force:
         exists = [p for r in result for p in (r["module"], r["tests"])
                   if os.path.exists(p)]
@@ -884,9 +898,23 @@ def write(result: list[dict], force: bool) -> list[str]:
                 "them; nothing was written)")
     written = []
     for item in result:
-        os.makedirs(os.path.dirname(item["module"]) or ".", exist_ok=True)
-        for key in ("module", "tests"):
-            with open(item[key], "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(item[f"{key}_text"])
-            written.append(item[key])
+        folder = os.path.dirname(item["module"]) or "."
+        guarded = root is not None and safewrite.inside(root, item["module"])
+        try:
+            if guarded:
+                safewrite.makedirs(root, folder)
+            else:
+                os.makedirs(folder, exist_ok=True)
+            for key in ("module", "tests"):
+                if guarded:
+                    handle = safewrite.open_text(root, item[key], "w",
+                                                 newline="\n")
+                else:
+                    handle = open(item[key], "w", encoding="utf-8",
+                                  newline="\n")
+                with handle:
+                    handle.write(item[f"{key}_text"])
+                written.append(item[key])
+        except safewrite.UnsafePathError as exc:
+            raise ScaffoldError(f"not written: {exc}") from None
     return written

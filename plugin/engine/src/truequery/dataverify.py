@@ -18,6 +18,7 @@ import os
 from typing import Any
 
 from truequery import project as P
+from truequery import safewrite
 from truequery import verify as V
 
 LABEL = 13  # width of the receipt's first column
@@ -70,9 +71,17 @@ def run(root: str, datasets: list[str] | None = None,
 
     evidence = None
     if write_evidence and records:
-        path = V.append_evidence(root, records)
-        if path:
-            evidence = {"path": P._rel(path, root), "records": len(records)}
+        try:
+            path = V.append_evidence(root, records)
+        except safewrite.UnsafePathError as exc:
+            # A link in `.truequery/`: nothing written, and the receipt
+            # says so. Exit codes don't change.
+            evidence = {"path": None, "records": len(records),
+                        "not_written": str(exc)}
+        else:
+            if path:
+                evidence = {"path": P._rel(path, root),
+                            "records": len(records)}
 
     return {
         "checked_at": now_dt.isoformat(),
@@ -682,7 +691,9 @@ def render_text(doc: dict, verbose: bool = False) -> str:
                      "data (`kind: files`, or a table with "
                      "`location.database`), so no data was read")
     ev = doc.get("evidence")
-    if ev:
+    if ev and ev.get("not_written"):
+        lines.append(f"{'Evidence':<{LABEL}}not written: {ev['not_written']}")
+    elif ev:
         lines.append(f"{'Evidence':<{LABEL}}{ev['path']} "
                      f"(+{_plural(ev['records'], 'record')})")
     lines.append(summary(doc))
