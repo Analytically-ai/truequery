@@ -306,14 +306,102 @@ def cmd_review(args: argparse.Namespace) -> int:
     return code
 
 
+def _database_stop(exc: BaseException) -> bool:
+    """A refused role, a missing driver or a connection that can't be
+    opened: the adapters' errors are already free of values."""
+    mod = sys.modules.get("truequery.adapters.errors")
+    return mod is not None and isinstance(exc, mod.AdapterError)
+
+
+def _open_connection(root: str, name: str):
+    """(adapter, None) or (None, exit code) after printing why."""
+    from truequery import adapters  # not loaded by hooks
+    try:
+        config = P.load_config(root) or {}
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return None, EXIT_ERROR
+    try:
+        adapter = adapters.connect(root, name, config.get("connections") or {})
+    except Exception as exc:  # noqa: BLE001 - adapter errors are scrubbed
+        if not _database_stop(exc):
+            raise
+        print(f"truequery: connection {name}: {exc}" if not str(exc).startswith(
+            "connection ") else f"truequery: {exc}", file=sys.stderr)
+        return None, EXIT_ERROR
+    if getattr(adapter, "allow_write_role", False):
+        print(f"truequery: connection {name}: connected as a role that can "
+              "write; reads only, in a read-only transaction "
+              "(`allow_write_role: true` in DATA.md)", file=sys.stderr)
+    return adapter, None
+
+
+def cmd_verify_schema(args: argparse.Namespace) -> int:
+    from truequery import fromdb  # not loaded by hooks
+    root = os.path.abspath(".")
+    try:
+        contracts, _invalid = P.load_contracts_reporting(root)
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    wanted = {d.lower() for d in args.datasets} if args.datasets else None
+    chosen = []
+    for key, c in sorted(contracts.items()):
+        loc = c.get("location") if isinstance(c.get("location"), dict) else {}
+        if not loc.get("connection") or (c.get("kind") or "table") == "files":
+            continue
+        if args.connection and loc["connection"] != args.connection:
+            continue
+        if wanted is not None and not ({key, str(c.get("dataset")).lower()} & wanted):
+            continue
+        chosen.append(c)
+    tables_by_conn: dict = {}
+    write_role: list[str] = []
+    for name in sorted({c["location"]["connection"] for c in chosen}):
+        adapter, code = _open_connection(root, name)
+        if adapter is None:
+            return code
+        try:
+            tables_by_conn[name] = adapter.introspect_schema()
+        except Exception as exc:  # noqa: BLE001
+            if not _database_stop(exc):
+                raise
+            print(f"truequery: connection {name}: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        finally:
+            adapter.close()
+        if getattr(adapter, "allow_write_role", False):
+            write_role.append(name)
+    report = fromdb.schema_report(chosen, tables_by_conn)
+    differs = any(r["differences"] for r in report)
+    if args.json:
+        print(json.dumps({"tables": report, "write_role": write_role,
+                          "exit_code": EXIT_FINDINGS if differs else EXIT_CLEAN},
+                         indent=2, sort_keys=True))
+    else:
+        print(fromdb.render_schema(report, write_role))
+    return EXIT_FINDINGS if differs else EXIT_CLEAN
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     from truequery import dataverify as DV  # not loaded by hooks
+    if args.schema:
+        return cmd_verify_schema(args)
+    if args.connection:
+        print("truequery: verify: --connection goes with --schema",
+              file=sys.stderr)
+        return EXIT_ERROR
     root = os.path.abspath(".")
     require_data = args.require == "data"
     try:
         now = DV.parse_now(args.now)
         doc = DV.run(root, datasets=args.datasets or None, now=now)
     except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as exc:  # noqa: BLE001 - a refused role, no driver
+        if not _database_stop(exc):
+            raise
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
     if doc["unknown"]:
@@ -326,6 +414,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     if args.json:
         out = DV.public_doc(doc)
+        out["warnings"] = DV.write_role_lines(doc)
         out["exit_code"] = DV.exit_code(doc, args.allow_unverified,
                                         require_data)
         print(json.dumps(out, indent=2, sort_keys=True))
@@ -345,7 +434,70 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return datasetup.run_setup(args, os.path.abspath("."))
 
 
+def cmd_init_from_db(args: argparse.Namespace) -> int:
+    from truequery import fromdb  # not loaded by hooks
+    root = os.path.abspath(args.path or ".")
+    if args.from_paths or args.force:
+        print("truequery: init --from-db can't be used with --from or "
+              "--force (it only adds draft contracts)", file=sys.stderr)
+        return EXIT_ERROR
+    if not os.path.isfile(os.path.join(root, "DATA.md")):
+        print("truequery: init --from-db: no DATA.md here. Run `truequery "
+              "init` first, then declare the connection under `connections:`",
+              file=sys.stderr)
+        return EXIT_ERROR
+    adapter, code = _open_connection(root, args.from_db)
+    if adapter is None:
+        return code
+    tables = None
+    if args.tables:
+        tables = [t.strip() for t in args.tables.split(",") if t.strip()]
+    try:
+        metas = adapter.introspect_schema(schema=args.db_schema, tables=tables)
+    except Exception as exc:  # noqa: BLE001
+        if not _database_stop(exc):
+            raise
+        print(f"truequery: connection {args.from_db}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        adapter.close()
+    if tables:
+        found = {m.relation.lower() for m in metas} | {
+            m.relation.split(".")[-1].lower() for m in metas}
+        missing = [t for t in tables if t.lower() not in found]
+        if missing:
+            print(f"truequery: init --from-db: not in the database (or this "
+                  f"role can't read it): {', '.join(missing)}", file=sys.stderr)
+            return EXIT_ERROR
+    try:
+        result = fromdb.plan(root, args.from_db, metas)
+        written = fromdb.write(root, result)
+    except safewrite.UnsafePathError as exc:
+        print(f"truequery: init: nothing written: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: init --from-db: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.json:
+        out = fromdb.public(result, written)
+        out["write_role"] = bool(getattr(adapter, "allow_write_role", False))
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        if getattr(adapter, "allow_write_role", False):
+            print(f"Warning: connection {args.from_db}: connected as a role "
+                  "that can write; reads only, in a read-only transaction")
+        for line in fromdb.render_text(result, written):
+            print(line)
+    return EXIT_CLEAN
+
+
 def cmd_init(args: argparse.Namespace) -> int:
+    if args.from_db:
+        return cmd_init_from_db(args)
+    if args.db_schema or args.tables:
+        print("truequery: init: --schema and --tables go with --from-db",
+              file=sys.stderr)
+        return EXIT_ERROR
     root = os.path.abspath(args.path or ".")
     drafts = None
     if args.from_paths and args.force:
@@ -1137,6 +1289,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--verbose", action="store_true",
                           help="print the reader's full error text on stderr "
                                "(it can quote a line of your data)")
+    p_verify.add_argument("--schema", action="store_true",
+                          help="compare the database's catalog (columns, "
+                               "types, NOT NULL, keys) with the contracts "
+                               "that name a connection; exit 1 on a "
+                               "difference. Reads no rows")
+    p_verify.add_argument("--connection", default=None, metavar="NAME",
+                          help="with --schema: only this connection")
     p_verify.set_defaults(func=cmd_verify)
 
     p_setup = sub.add_parser(
@@ -1169,6 +1328,16 @@ def build_parser() -> argparse.ArgumentParser:
                              "the project or a base declared in DATA.md. A "
                              "relative path is looked up in the project "
                              "folder first, then in the current folder")
+    p_init.add_argument("--from-db", dest="from_db", default=None,
+                        metavar="CONNECTION",
+                        help="also write draft contracts from a database's "
+                             "catalog (a connection in DATA.md); reads no "
+                             "rows, never overwrites a contract")
+    p_init.add_argument("--schema", dest="db_schema", default=None,
+                        metavar="SCHEMA",
+                        help="with --from-db: only this schema")
+    p_init.add_argument("--tables", default=None, metavar="T1,T2",
+                        help="with --from-db: only these tables")
     p_init.add_argument("--json", action="store_true")
     p_init.add_argument("--sarif", action="store_true")
     p_init.set_defaults(func=cmd_init)

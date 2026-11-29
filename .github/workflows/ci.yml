@@ -34,6 +34,20 @@ jobs:
           python tools/generate_registry.py
           python tools/generate_skill.py
           git diff --exit-code
+      # A Postgres 16 for tests/test_postgres_*.py, on Linux only (macOS
+      # and Windows runners have no Docker service containers; the tests
+      # skip there). The tests make their own database and roles.
+      - name: Start Postgres 16 for the Postgres tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          docker run -d --name tq-pg -e POSTGRES_PASSWORD=ci-only-fixture \
+            -p 127.0.0.1:5432:5432 postgres:16
+          for i in $(seq 1 60); do
+            docker exec tq-pg pg_isready -U postgres -h 127.0.0.1 && break
+            sleep 1
+          done
+          docker exec tq-pg psql -U postgres -h 127.0.0.1 -c 'SELECT 1'
+          echo "TRUEQUERY_TEST_PG_DSN=postgresql://postgres:ci-only-fixture@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
       - name: Tests
         run: python -m pytest -q
       - name: The wheel ships the standard and the licenses

@@ -7,7 +7,9 @@ server never load it (`tests/test_offline_guards.py`).
 - `base`: the frozen interface (`DatabaseAdapter`, `QueryResult`, …);
 - `sql_gate`: only one read-only statement gets through;
 - `errors`: driver errors with no data in them;
-- `sqlite`, `duckdb`: local adapters over `verify`'s read-only openers.
+- `sqlite`, `duckdb`: local adapters over `verify`'s read-only openers;
+- `postgres`: psycopg 3, with the role check on every connect;
+- `dbt_profiles`: a Postgres connection from dbt's profiles.yml, no Jinja.
 """
 
 from __future__ import annotations
@@ -36,12 +38,17 @@ def resolve_local_path(project_root: str, rel_path: str) -> str:
 
 def connect(project_root: str, name: str, connections: dict) -> DatabaseAdapter:
     """Open the connection `name` from `DATA.md`'s validated `connections:`
-    (`project.load_config`). Local kinds only in this version."""
+    (`project.load_config`): SQLite, DuckDB or Postgres."""
     spec = (connections or {}).get(name)
     if not isinstance(spec, dict):
         raise AdapterError(
             "no such connection in DATA.md (declare it under `connections:`)")
     kind = spec.get("kind")
+    if kind == "postgres":
+        # Connects, then refuses a role that can write (unless the
+        # connection says `allow_write_role: true`).
+        from truequery.adapters.postgres import open_connection
+        return open_connection(name, spec)
     if kind not in LOCAL_KINDS:
         raise AdapterError(
             f"this version of TrueQuery can't open {kind} connections yet")

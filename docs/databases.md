@@ -1,0 +1,151 @@
+# Databases: Postgres, read-only
+
+TrueQuery can read a Postgres database to draft contracts from it and to
+check its tables against them. It can't change anything there: it checks
+the role, runs every query in a read-only transaction, and lets only one
+SELECT through.
+
+## 1. Install the driver
+
+```
+pip install "truequery[postgres]"
+```
+
+This adds `psycopg` 3. Only the database commands load it; the checker,
+the hooks and the MCP server never do. Without it, a command that needs
+Postgres prints the line above and exits 2.
+
+## 2. Make a read-only role
+
+TrueQuery refuses a role that can write. Ask an administrator to run, once
+per schema TrueQuery should read:
+
+```sql
+CREATE ROLE truequery_ro LOGIN PASSWORD '…';
+GRANT CONNECT ON DATABASE "shop" TO truequery_ro;
+GRANT USAGE ON SCHEMA "shop" TO truequery_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA "shop" TO truequery_ro;
+ALTER DEFAULT PRIVILEGES IN SCHEMA "shop" GRANT SELECT ON TABLES TO truequery_ro;
+```
+
+`ALTER DEFAULT PRIVILEGES` covers tables made later by the role that runs
+it.
+
+On every connect, TrueQuery asks Postgres what the role can do:
+
+- superuser, or BYPASSRLS;
+- `has_table_privilege(…, 'INSERT,UPDATE,DELETE,TRUNCATE')` on every
+  table, view and foreign table outside the system schemas. This sees
+  writes granted through membership in another role and through
+  `pg_write_all_data`, which `information_schema` grants miss;
+- CREATE on any schema, or on the database.
+
+If any of these is true, it stops (exit 2), says what the role can do (such
+as "it can change 1 table through its membership in another role", with no
+table names) and prints the SQL above.
+
+**A local development database.** If you connect as `postgres` to a
+database on your own machine, add `allow_write_role: true` to that
+connection. TrueQuery then goes ahead, still in a read-only transaction
+and still through the gate, and every run and receipt says "connected as a
+role that can write; reads only, in a read-only transaction".
+
+## 3. Declare the connection
+
+In `DATA.md`'s `tq-config` block:
+
+```yaml
+connections:
+  shop_pg: {kind: postgres, dsn_env: SHOP_PG_DSN}
+```
+
+and in your shell or CI secrets:
+
+```
+export SHOP_PG_DSN="postgresql://truequery_ro@db.internal:5432/shop"
+```
+
+`DATA.md` is committed, so the connection string stays in the environment.
+TrueQuery refuses a password, token or `user:pass@` URL written in
+`DATA.md`. The password itself can also live in `PGPASSWORD` or
+`~/.pgpass`, as for `psql`.
+
+**From dbt.** If you already have a dbt profile:
+
+```yaml
+connections:
+  shop_pg: {kind: postgres, dbt_profile: {profile: shop, target: dev}}
+```
+
+TrueQuery reads `$DBT_PROFILES_DIR/profiles.yml` (else
+`~/.dbt/profiles.yml`). It resolves only `{{ env_var('NAME') }}` and
+`{{ env_var('NAME', 'default') }}`. Any other template (`{{ var(…) }}`, a
+filter, `{% if %}`) is refused with the key's name: no Jinja runs.
+
+## 4. What TrueQuery runs, and what it never does
+
+It runs:
+
+- catalog queries (`pg_catalog`), to check the role and read the schema;
+- the contract checks that `truequery verify` compiles: counts, NULL
+  checks, duplicate keys, accepted values, time zones, freshness. Each is
+  a single SELECT.
+
+Every session sets `default_transaction_read_only=on`, a statement timeout
+(15 s per query), a 2 s lock timeout and an idle-in-transaction timeout,
+and rolls back after each query. The read-only gate refuses anything but
+one SELECT before it reaches the server: no INSERT, UPDATE, DELETE or DDL,
+no data-modifying `WITH`, no `COPY`, `SET`, `pg_sleep`, `set_config` or
+`dblink`.
+
+It never writes to the database, never prints a password, and never
+prints a data value in an error: errors keep their class and SQLSTATE
+(`InvalidTextRepresentation [22P02]`) and drop the quoted values. Like
+local data, a failed key check names at most five key values, and none
+for a `pii: true` column.
+
+## 5. The commands
+
+**Draft contracts from the catalog:**
+
+```
+truequery init --from-db shop_pg --schema shop --tables orders,users
+```
+
+It writes one draft contract per table in `contracts/`, with
+`location: {connection: shop_pg, relation: shop.orders}`, keys from the
+primary and unique keys, `nullable` from NOT NULL, `time_zone: UTC` for a
+`timestamptz`, and a question for a plain `timestamp` and for columns
+whose names look personal (`pii: true`). It reads no rows and never
+overwrites a contract. The questions go to the `/truequery init`
+interview.
+
+**Check the data:**
+
+```
+truequery verify            # every contract with data TrueQuery can read
+truequery verify orders     # one dataset
+```
+
+Tables on a connection get the same checks, lines and
+`.truequery/evidence.jsonl` records as local files. Exit codes: 0
+verified, 1 the data breaks a contract, 2 an error (such as a refused
+role), 3 some data not verified.
+
+**Compare the catalog with the contracts:**
+
+```
+truequery verify --schema [--connection shop_pg]
+```
+
+Per table: columns missing from the table or from the contract, type and
+NOT NULL differences, a key the contract declares that the database
+doesn't enforce, and the other way round. Exit 1 on a difference. It reads
+no rows.
+
+## 6. Not supported yet
+
+- `verify --query` on Postgres (checking a query's result);
+- the MCP tools on a connection (they skip such tables and say so: run
+  `truequery verify` in a terminal);
+- BigQuery and Snowflake.

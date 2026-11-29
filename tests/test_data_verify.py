@@ -315,8 +315,8 @@ class TestVerifyCommand:
         code, out, _ = tq(capsys, tmp_path, "verify", "--now", NOW)
         assert code == 0
         assert ("Skipped      orders: the contract doesn't say where the data "
-                "is (add `location.database` for a local database file; remote "
-                "databases aren't read yet)") in out
+                "is (add `location.database` for a local database file, or "
+                "`location.connection` for a connection in DATA.md)") in out
         assert "1 skipped (no location)" in out
         shutil.rmtree(tmp_path / "contracts")
         code, out, _ = tq(capsys, tmp_path, "verify", "--now", NOW)
