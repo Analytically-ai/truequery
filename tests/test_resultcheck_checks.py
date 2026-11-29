@@ -43,6 +43,30 @@ def test_fanout_fires(monkeypatch, shop, conn):
     assert EXP["paid_revenue_cents"] == 23_800
 
 
+@pytest.mark.parametrize("agg,effect", [
+    ("SUM(o.amount)", "SUM over orders counts some orders more than once"),
+    ("AVG(o.amount)", "AVG over orders is weighted toward the repeated rows"),
+    ("COUNT(o.id)", "COUNT over orders counts some orders more than once"),
+    ("SUM(o.amount) AS s, COUNT(o.id)",
+     "SUM and COUNT over orders count some orders more than once"),
+])
+def test_fanout_states_only_what_was_measured(monkeypatch, shop, conn, agg,
+                                              effect):
+    sql = (f"SELECT {agg} AS v FROM orders o JOIN order_items i "
+           "ON i.order_id = o.id WHERE o.status = 'paid'")
+    _, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "fail"
+    assert f["why"] == ("orders rows repeat after the join: 7 joined rows for "
+                        "4 distinct orders (id), so they are counted 1.75 "
+                        "times each on average; " + effect)
+    assert f["metrics"]["rows_per_key"] == 1.75
+    assert "inflation" not in f["metrics"]
+    # 1.75 is the row ratio, not the size of the error (SUM is 1.92x here)
+    for text in (f["why"], f["fix"]):
+        assert "too big" not in text and "x too" not in text
+
+
 def test_fanout_count_fix_hint(monkeypatch, shop, conn):
     sql = ("SELECT i.sku, COUNT(o.id) AS n FROM orders o JOIN order_items i "
            "ON i.order_id = o.id GROUP BY i.sku")
@@ -100,7 +124,8 @@ def test_right_full_quiet_duckdb(monkeypatch, shop, kind):
     ("SELECT o.id, SUM(o.amount) OVER (PARTITION BY o.user_id) AS s FROM orders o "
      "JOIN order_items i ON i.order_id = o.id", "window functions"),
     ("SELECT COUNT(DISTINCT o.id) AS n FROM orders o JOIN order_items i "
-     "ON i.order_id = o.id", "DISTINCT aggregates"),
+     "ON i.order_id = o.id",
+     "its only aggregates are DISTINCT ones, which repeated rows don't change"),
     ("SELECT o.id FROM orders o JOIN order_items i ON i.order_id = o.id UNION "
      "SELECT id FROM users", "set operations"),
     ("SELECT u.id, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS n, "
@@ -109,13 +134,16 @@ def test_right_full_quiet_duckdb(monkeypatch, shop, kind):
     ("SELECT SUM(o.amount * i.qty) AS s FROM orders o JOIN order_items i "
      "ON i.order_id = o.id", "spans tables"),
     ("SELECT SUM(amount) AS s FROM orders o JOIN order_items i ON i.order_id = o.id",
-     "isn't qualified"),
+     "amount in an aggregate isn't qualified with its table "
+     "(write o.amount or i.amount)"),
 ])
 def test_not_applicable_shapes(monkeypatch, shop, conn, sql, reason):
     _, doc, _ = q(sql, monkeypatch, shop, conn)
     fs = by_rule(doc, "result/join-fanout")
     assert [f["status"] for f in fs] == ["not_applicable"], fs
     assert reason in fs[0]["why"]
+    # the receipt prints "Not checked  <rule> on <x>: <why>"
+    assert not fs[0]["why"].lower().startswith("not checked")
 
 
 def test_contract_key_makes_raw_clicks_checkable(tmp_path, monkeypatch):

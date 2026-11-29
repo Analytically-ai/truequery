@@ -128,7 +128,7 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
     except Exception:  # noqa: BLE001 - an unreadable query: no shape
-        shape.unsupported = "the query couldn't be parsed for the rewrite"
+        shape.unsupported = "the query couldn't be parsed for the counting query"
         return shape
     while isinstance(tree, exp.Subquery):
         tree = tree.this
@@ -136,10 +136,10 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     shape.tables = sorted({t.name for t in tree.find_all(exp.Table)
                            if t.name and t.name.lower() not in cte_names})
     if isinstance(tree, exp.SetOperation):
-        shape.unsupported = "set operations (UNION, INTERSECT, EXCEPT)"
+        shape.unsupported = "it uses set operations (UNION, INTERSECT, EXCEPT)"
         return shape
     if not isinstance(tree, exp.Select):
-        shape.unsupported = "not a plain SELECT"
+        shape.unsupported = "it isn't a plain SELECT"
         return shape
     shape.select = tree
     projections = tree.expressions
@@ -157,11 +157,11 @@ def parse_shape(sql: str, dialect: str) -> Shape:
             shape.sources[alias.lower()] = (None, node)
     with_ = _arg(tree, "with")
     if with_ is not None and with_.args.get("recursive"):
-        shape.unsupported = "a recursive CTE"
+        shape.unsupported = "it has a recursive CTE"
     elif any(p.find(exp.Window) for p in projections):
-        shape.unsupported = "window functions"
+        shape.unsupported = "it uses window functions"
     elif any(p.find(exp.Subquery, exp.Select) for p in projections):
-        shape.unsupported = "a subquery in the SELECT list"
+        shape.unsupported = "it has a subquery in the SELECT list"
     return shape
 
 
@@ -185,14 +185,17 @@ def _measures(shape: Shape):
                 elif len(shape.sources) == 1:
                     aliases.add(next(iter(shape.sources)))
                 else:
-                    problem = (f"the column {col.name} in an aggregate isn't "
-                               "qualified with its table")
+                    spelled = " or ".join(f"{al}.{col.name}"
+                                          for al in shape.sources)
+                    problem = (f"{col.name} in an aggregate isn't qualified "
+                               f"with its table (write {spelled})")
             if len(aliases) > 1:
-                problem = "an aggregate over an expression that spans tables"
+                problem = "an aggregate's expression spans tables"
             elif aliases:
                 out.append((aliases.pop(), agg))
     if not out and distinct_only and problem is None:
-        problem = "only DISTINCT aggregates (repeated rows don't change them)"
+        problem = ("its only aggregates are DISTINCT ones, which repeated rows "
+                   "don't change")
     return out, problem
 
 
@@ -208,14 +211,14 @@ def _group_exprs(select: exp.Select):
         if isinstance(g, exp.Literal) and g.is_int:
             idx = int(g.this) - 1
             if not 0 <= idx < len(projections):
-                return None, "a GROUP BY position outside the SELECT list"
+                return None, "a GROUP BY position is outside the SELECT list"
             g = projections[idx]
             g = g.this if isinstance(g, exp.Alias) else g
         elif isinstance(g, exp.Column) and not g.table and \
                 g.name.lower() in by_alias:
             g = by_alias[g.name.lower()]
         if g.find(*_AGGS):
-            return None, "an aggregate in GROUP BY"
+            return None, "GROUP BY has an aggregate in it"
         out.append(g.copy())
     return out, None
 
@@ -322,7 +325,7 @@ def check_fanout(shape, runner, contract_keys, target, connection) -> list:
         return ResultFinding(FANOUT, "warning", "not_applicable", target,
                              connection, why, "", metrics)
     if shape.unsupported:
-        return [na(f"not checked for {shape.unsupported}")]
+        return [na(shape.unsupported)]
     if not shape.has_join:
         return [na("the query has no join")]
     if not shape.aggregate:
@@ -332,7 +335,7 @@ def check_fanout(shape, runner, contract_keys, target, connection) -> list:
     _, gproblem = _group_exprs(shape.select)
     problem = problem or gproblem
     if problem:
-        return [na(f"not checked for {problem}")]
+        return [na(problem)]
     if not measures:
         return [na("no SUM, AVG or COUNT over a table's column")]
     out = []
@@ -362,12 +365,14 @@ def check_fanout(shape, runner, contract_keys, target, connection) -> list:
         if distinct > 0 and joined > distinct:
             per = " per group" if shape.grouped else ""
             ratio = joined / distinct
-            metrics["inflation"] = round(ratio, 2)
+            metrics["rows_per_key"] = round(ratio, 2)
             keyname = ", ".join(key)
+            # Only the row ratio is measured: never a size or direction for
+            # the value (larger rows may repeat more; AVG can go either way).
             why = (f"{name} rows repeat after the join: {_n(joined)} joined "
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
-                   f"so {_agg_names(measures, alias)} over {name} comes out "
-                   f"about {ratio:.2f}x too big")
+                   f"so they are counted {ratio:.2f} times each on average; "
+                   + _agg_effect(measures, alias, name))
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
@@ -379,9 +384,18 @@ def check_fanout(shape, runner, contract_keys, target, connection) -> list:
     return out
 
 
-def _agg_names(measures, alias) -> str:
-    names = sorted({type(a).__name__.upper() for al, a in measures if al == alias})
-    return "/".join(names)
+def _agg_effect(measures, alias, name) -> str:
+    """What repeated rows do to each aggregate kind, as a fact, not a size."""
+    kinds = {type(a).__name__.upper() for al, a in measures if al == alias}
+    bits = []
+    counting = [k for k in ("SUM", "COUNT") if k in kinds]
+    if counting:
+        verb = "count" if len(counting) > 1 else "counts"
+        bits.append(f"{' and '.join(counting)} over {name} {verb} some {name} "
+                    "more than once")
+    if "AVG" in kinds:
+        bits.append(f"AVG over {name} is weighted toward the repeated rows")
+    return "; ".join(bits)
 
 
 def _fanout_fix(shape, alias, name, key, measures) -> str:
@@ -411,8 +425,8 @@ def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding
         return ResultFinding(GRAIN, "warning", status, target, connection, why,
                              fix, metrics or {})
     if not grain:
-        return finding("not_applicable", "no --grain, or --dataset with "
-                       "confirmed keys, given")
+        return finding("not_applicable", "no grain was given (pass --grain, "
+                       "or --dataset for a contract with confirmed keys)")
     lower = [c.lower() for c in result.columns]
     missing = [g for g in grain if g.lower() not in lower]
     label = f"grain ({', '.join(grain)})"
