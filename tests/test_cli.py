@@ -54,7 +54,7 @@ def test_detect_clean_file(tmp_path):
     root = fresh("plain", tmp_path)
     code, out, _ = run("detect", "plain/ok.sql", cwd=root)
     assert code == 0
-    assert out == "clean: 1 file checked offline, no findings\n"
+    assert out == "no findings in 1 file checked offline\n"
 
 
 def test_detect_json_shape(tmp_path):
@@ -221,7 +221,7 @@ def test_receipt_names_only_the_limits_that_apply(tmp_path):
         "-- a / in a comment is not division\nSELECT 'a/b' AS s FROM t;\n",
         encoding="utf-8")
     _, out, _ = run("review", ".", cwd=root)
-    assert "Found        no problems" in out
+    assert "Found        no findings by the checks that ran" in out
     assert "integer division" not in out
     assert "Airflow" not in out
     assert "your data: no contract points at a local data file" in out
@@ -688,7 +688,7 @@ def test_honest_counts_checks_the_sql_in_python(tmp_path):
                                        encoding="utf-8")
     code, out, _ = run("detect", ".", cwd=root)
     assert code == 0
-    assert out.strip() == "clean: 6 files checked offline, no findings"
+    assert out.strip() == "no findings in 6 files checked offline"
 
 
 def test_dag_and_schema_yaml_still_count(tmp_path):
@@ -733,7 +733,7 @@ def test_plain_py_and_yaml_are_neither_counted_nor_listed(tmp_path):
     (root / "q.sql").write_text("select a from t\n", encoding="utf-8")
     code, out, _ = run("detect", ".", cwd=root)
     assert code == 0
-    assert out == "clean: 1 file checked offline, no findings\n"
+    assert out == "no findings in 1 file checked offline\n"
     code, out, _ = run("review", ".", "--json", cwd=root)
     assert code == 0
     doc = json.loads(out)
@@ -754,7 +754,7 @@ def test_fstring_and_concatenation_are_checked(tmp_path):
     (root / "q.sql").write_text("select a from t\n", encoding="utf-8")
     code, out, _ = run("detect", ".", cwd=root)
     assert code == 0
-    assert out.strip() == "clean: 3 files checked offline, no findings"
+    assert out.strip() == "no findings in 3 files checked offline"
     code, out, _ = run("review", ".", "--json", cwd=root)
     doc = json.loads(out)
     assert doc["receipt"]["not_checked"]["embedded_sql_files"] == []

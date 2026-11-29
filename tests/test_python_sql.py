@@ -682,7 +682,7 @@ def test_streamlit_text_is_not_checked_listed_or_counted(tmp_path):
         'st.text("Select a file from the list below")\n', encoding="utf-8")
     (tmp_path / "q.sql").write_text("select a from t\n", encoding="utf-8")
     code, out, _ = cli("detect", ".", cwd=tmp_path)
-    assert (code, out) == (0, "clean: 1 file checked offline, no findings\n")
+    assert (code, out) == (0, "no findings in 1 file checked offline\n")
     code, out, _ = cli("review", ".", "--json", cwd=tmp_path)
     doc = json.loads(out)
     assert doc["python_sql"] == {}

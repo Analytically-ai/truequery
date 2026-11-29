@@ -34,10 +34,11 @@ def _finding(rule, registry, settings, mode, path, line, why, fix,
 STRATEGY = re.compile(r"incremental_strategy\s*=\s*['\"]([\w+]+)['\"]")
 
 
-def _yaml_unique_key(path):
+def _yaml_unique_key(path, keep=None):
     """True when a properties YAML next to the model sets unique_key in
     the model's config block (dbt allows config there as well as in
-    the SQL)."""
+    the SQL). ``keep`` (optional) is asked about each YAML's full path
+    before it is opened; a file it refuses is never read."""
     model = os.path.splitext(os.path.basename(path))[0]
     directory = os.path.dirname(os.path.abspath(path))
     try:
@@ -47,8 +48,11 @@ def _yaml_unique_key(path):
     for name in names:
         if not name.endswith((".yml", ".yaml")):
             continue
+        full = os.path.join(directory, name)
+        if keep is not None and not keep(full):
+            continue
         try:
-            with open(os.path.join(directory, name), encoding="utf-8") as handle:
+            with open(full, encoding="utf-8") as handle:
                 doc = yaml.safe_load(handle)
         except (OSError, ValueError, yaml.YAMLError):
             continue

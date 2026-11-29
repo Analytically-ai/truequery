@@ -62,8 +62,8 @@ When a contract points at local data files or a SQLite or DuckDB database,
   findings go back to the agent once, a clean pass is silent, and no edit
   is ever refused.
 - **Works anywhere SQL lives.** In a terminal and in CI, for any agent or
-  person: text, JSON or SARIF output. Exit codes: 0 means clean; 1 means
-  findings at or above `--fail-on` (default `error`); 2 is a usage or config
+  person: text, JSON or SARIF output. Exit codes: 0 means no findings at or above
+  `--fail-on` (default `error`); 1 means there are some; 2 is a usage or config
   error; 3 means some files couldn't be checked (`--allow-unverified` turns
   3 into 0).
 

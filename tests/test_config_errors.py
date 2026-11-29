@@ -88,7 +88,7 @@ def test_unknown_dialect_flag_is_a_usage_error(tmp_path):
 def test_dialect_names_are_normalized(tmp_path):
     (tmp_path / "a.sql").write_text("select top 1 id from t;\n", encoding="utf-8")
     code, out, _ = _tq("detect", "a.sql", "--dialect", "SQLServer", cwd=tmp_path)
-    assert code == 0 and out.startswith("clean:")
+    assert code == 0 and out.startswith("no findings in 1 file checked offline")
 
 
 def test_unknown_dialect_in_data_md_is_reported(tmp_path):

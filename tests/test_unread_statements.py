@@ -100,7 +100,7 @@ def test_repro_admin_command_stays_clean_and_quiet(tmp_path):
     root = write(tmp_path, "q.sql", REPRO)
     code, out, err = cli("check", ".", cwd=root)
     assert (code, err) == (0, "")
-    assert out == "clean: 1 file checked offline, no findings\n"
+    assert out == "no findings in 1 file checked offline\n"
     code, out, err = cli("detect", ".", cwd=root)
     assert (code, err) == (0, "")
 
@@ -140,7 +140,7 @@ def test_session_and_grant_file_stays_clean(tmp_path):
                  "GRANT SELECT ON t TO reader;\nVACUUM t;\n")
     code, out, err = cli("detect", ".", cwd=root)
     assert (code, err) == (0, "")
-    assert out == "clean: 1 file checked offline, no findings\n"
+    assert out == "no findings in 1 file checked offline\n"
 
 
 def test_other_statements_of_the_file_still_report(tmp_path):
