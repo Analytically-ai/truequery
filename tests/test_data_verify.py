@@ -692,7 +692,7 @@ class TestStatus:
         code, out, _ = tq(capsys, tmp_path, "status")
         assert code == 0
         assert "truequery status: data reader: not installed" in out
-        assert "needed here: 1 contract(s) read data files (orders)" in out
+        assert "needed here: 1 contract reads data files (orders)" in out
         assert "to install: truequery setup data" in out
         assert not (tmp_path / ".truequery").exists()  # read-only
 
@@ -712,7 +712,7 @@ class TestStatus:
         write(tmp_path / "logs" / "a.csv", "x\n1\n")
         no_reader(monkeypatch)
         _, out, _ = tq(capsys, tmp_path, "status")
-        assert ("useful here: 1 data file(s) (e.g. logs/a.csv), but no "
+        assert ("useful here: 1 data file (e.g. logs/a.csv), but no "
                 "contract points at them yet") in out
 
 

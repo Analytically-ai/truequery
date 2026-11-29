@@ -889,7 +889,7 @@ def test_cross_file_validation_and_cli_contract_validate(tmp_path):
     assert "contracts/bad_base.yaml: [error] contract:" in out
     assert "undeclared base 'missing_base'" in out
     assert "metrics/bad_metric.yaml: [error] metric:" in out
-    assert "unknown column(s) ['no_such_col']" in out
+    assert "unknown column no_such_col" in out
     assert "2 errors in 2 contracts and 2 metrics checked" in out
 
     # Review JSON receipt separates invalid_contracts and invalid_metrics

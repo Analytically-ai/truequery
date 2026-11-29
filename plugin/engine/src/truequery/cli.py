@@ -886,9 +886,9 @@ def cmd_rules(args: argparse.Namespace) -> int:
                     "note": full.proof.note} if full.proof else None),
             }, indent=2, sort_keys=True))
         else:
+            checked = "checked" if full.implemented else "not checked yet"
             print(f"{full.id} [{full.tier}] "
-                  f"(implemented={full.implemented} "
-                  f"enabled={full.enabled})")
+                  f"({checked}, {'on' if full.enabled else 'off'})")
             print(f"title: {full.title}")
             print(f"statement: {full.raw.get('statement')}")
             print(f"rationale: {full.raw.get('rationale')}")
@@ -928,12 +928,13 @@ def cmd_rules(args: argparse.Namespace) -> int:
             state = eff.rules[slug]
             head = f"{slug} [{'on' if state['enabled'] else 'off'} " \
                    f"{state['tier']}]"
-            detail = (f"(implemented={rec['implemented']}, "
-                      f"source: {state['source']})")
+            # The default list holds checked rules only; --all names the
+            # rest in words.
+            bits = [] if rec["implemented"] else ["not checked yet"]
             if state["severity"]:
-                detail = (f"(implemented={rec['implemented']}, "
-                          f"severity: {state['severity']}, "
-                          f"source: {state['source']})")
+                bits.append(f"severity: {state['severity']}")
+            bits.append(f"source: {state['source']}")
+            detail = f"({', '.join(bits)})"
             print(f"{head} {detail} {rec['title']}")
         if not args.all:
             hidden = sum(1 for rec in records.values()

@@ -63,7 +63,7 @@ def test_claude_envelope_uses_hook_specific_output(tmp_path, monkeypatch,
     assert "additionalContext" not in json.loads(out)
     assert body["hookEventName"] == "PostToolUse"
     assert body["additionalContext"].startswith(
-        "[TrueQuery] 1 new finding(s) in q.sql")
+        "[TrueQuery] 1 new finding in q.sql")
 
 
 def test_first_finding_triage_golden(tmp_path, monkeypatch,
@@ -75,7 +75,7 @@ def test_first_finding_triage_golden(tmp_path, monkeypatch,
     assert code == 0
     text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
     assert text == (
-        "[TrueQuery] 1 new finding(s) in q.sql\n"
+        "[TrueQuery] 1 new finding in q.sql\n"
         "- q.sql:1 [sql/unguarded-update-delete] no WHERE: every row is "
         "affected (fix: add a WHERE predicate, or use TRUNCATE if you mean "
         "the whole table)\n"
@@ -130,7 +130,7 @@ def test_codex_envelope_and_patch_paths(tmp_path, monkeypatch,
     assert code == 0
     body = json.loads(out)["hookSpecificOutput"]
     assert body["hookEventName"] == "PostToolUse"
-    assert "1 new finding(s) in m.sql" in body["additionalContext"]
+    assert "1 new finding in m.sql" in body["additionalContext"]
 
 
 def test_immediate_silent_without_immediate_rules(tmp_path, monkeypatch):
@@ -190,7 +190,7 @@ def test_stop_lists_every_finding_no_git(tmp_path, monkeypatch):
     _run(_event(str(old)), Args(), monkeypatch)
     _run(_event(str(new)), Args(), monkeypatch)
     text = _stop_text(new, monkeypatch)
-    assert text.startswith("[TrueQuery] stop pass · 2 file(s) touched")
+    assert text.startswith("[TrueQuery] stop pass · 2 files touched")
     # every NEW finding is listed with file:line, rule, why and fix;
     # the receipt belongs to the skill, never to the Stop hook
     assert "- old.sql:1 [sql/accidental-cross-join]" in text
@@ -374,7 +374,7 @@ def test_unified_diff_command_paths(tmp_path, monkeypatch,
     code, out = _run(payload, Args(), monkeypatch)
     assert code == 0
     text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-    assert "1 new finding(s) in d.sql" in text
+    assert "1 new finding in d.sql" in text
 
 
 def test_install_pins_absolute_tq(tmp_path, monkeypatch):
@@ -519,7 +519,7 @@ def test_muse_posttooluse_path_envelope(tmp_path, monkeypatch,
     assert code == 0
     body = json.loads(out)["hookSpecificOutput"]
     assert body["hookEventName"] == "PostToolUse"
-    assert "1 new finding(s) in q.sql" in body["additionalContext"]
+    assert "1 new finding in q.sql" in body["additionalContext"]
 
 
 def test_muse_autodetect_tool_names():
@@ -898,10 +898,12 @@ def test_shell_paths_resolve_against_workdir():
         {"tool_name": "bash",
          "tool_input": {"command": "printf 'x' > b.sql", "workdir": "/w"}}
     ) == [os.path.join("/w", "b.sql")]
-    # Claude Code's Bash (and Codex patches) aren't read as shell writes.
+    # Claude Code's Bash is read with the same parser.
     assert hook.extract_paths(
         {"tool_name": "Bash", "tool_input": {"command": "echo x > b.sql"}}
-    ) == []
+    ) == ["b.sql"]
+    assert hook.extract_paths(
+        {"tool_name": "Bash", "tool_input": {"command": "ls -la"}}) == []
 
 
 def test_muse_session_key_is_the_users_session(monkeypatch):

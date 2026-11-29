@@ -1318,7 +1318,7 @@ class TestPRBReviewFixes:
         fresh_unp = _find_assertion(rep_unp, "freshness", "ts")
         assert fresh_unp["status"] == "not_verified"
         assert fresh_unp["failed_count"] == 0
-        assert "1 value(s) could not be parsed" in fresh_unp["message"]
+        assert "1 value could not be parsed" in fresh_unp["message"]
 
         # 1e. Unknown zoneinfo zone on naive local timestamp -> `not_verified`
         csv_file.write_text("id,ts\n1,2026-10-01 23:00:00\n", encoding="utf-8")

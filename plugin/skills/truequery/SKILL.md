@@ -22,10 +22,9 @@ contracts your target references, and directives (`MODE`,
 ## Invocation
 
 `/truequery <command> …` routes on the first word (`build`, `ask`,
-`metric`, `analyze`, `review`, `init`, `harden`, `hooks`). If the harness
-installs the skill namespaced and only accepts `/truequery:build`,
-that form works too — same procedures. `model`, `ingest` and
-`orchestrate` are aliases that preset `build`'s intent.
+`metric`, `analyze`, `review`, `init`, `harden`, `hooks`); the namespaced
+`/truequery:build` form works too. `model`, `ingest` and `orchestrate` are
+aliases that preset `build`'s intent.
 
 ## Principles
 
@@ -83,19 +82,20 @@ paths and metrics only when those checks are on · `data`: local files and
 databases a contract points to, via `truequery verify` · `metadata`, remote
 data: never checked (your queries are yours). Name each claim's level.
 
-## If the engine isn't available
+## Which engine runs
 
-Run the checker as `truequery`, never `tq` (outside Claude Code, if it's
-missing, install it once: `pip install truequery`).
-If it fails, say so once, then work by reading: apply `floor.md` and the domain
-references to the code in front of you. Label every claim "reviewed
-by reading, not checked". Never print a receipt that implies checks
-ran — a reading review ends with a caveat list, not a pass.
+Run the checker as `truequery`, never `tq`. This skill ships with `truequery 0.3.0b1`: run
+`truequery --version` once. Any other answer means another install comes first on
+`PATH`: run the plugin's own launcher, `../../bin/truequery` from this skill's base
+directory (`.cmd` on Windows), for every command, and tell the user once which version
+you ran. No engine at all: `pip install truequery`. If it fails, say so once, then work
+by reading: apply `floor.md` and the domain references to the code in front of you.
+Label every claim "reviewed by reading, not checked". Never print a receipt that implies
+checks ran — a reading review ends with a caveat list, not a pass.
 
 ## When a `[TrueQuery]` message arrives
 
 Triage, in this order:
-
 1. Fix it.
 2. Or add the narrowest ignore: `truequery ignore add <rule>
    <path:line> --reason "<who>: <evidence>"`. One line, one value.
@@ -114,7 +114,7 @@ this session", stop and confirm with the user before relying on it.
 ## Reference
 
 - `floor.md`: the non-negotiables the checker enforces (generated).
-- `reference/<domain>.md`: all practices per domain (generated).
-  Load only the domains your task touches.
+- `reference/<domain>.md`: all practices per domain (generated); load
+  only the domains your task touches.
 - Judgment-only practices are taught, not checked. After
   `truequery review`, critique the in-scope ones yourself.
