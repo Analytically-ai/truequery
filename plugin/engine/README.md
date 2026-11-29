@@ -23,3 +23,10 @@ JSON and SARIF output; exit codes 0 (clean), 1 (findings), 2 (usage or config
 error) and 3 (some files couldn't be checked). See the
 [repository README](https://github.com/Analytically-ai/truequery) for the
 full guide: the skill, the receipt, hooks, and the standard behind the checks.
+
+`truequery mcp` (in the 0.3 beta: `pip install truequery==0.3.0b1`) runs
+the checker as a read-only MCP server for agents that speak MCP. Setup per
+agent: [docs/mcp.md](https://github.com/Analytically-ai/truequery/blob/main/docs/mcp.md).
+
+<!-- mcp-name: io.github.Analytically-ai/truequery -->
+<!-- mcp-name: io.github.analytically-ai/truequery -->

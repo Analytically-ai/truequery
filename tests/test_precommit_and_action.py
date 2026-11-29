@@ -41,9 +41,25 @@ def test_pre_commit_hooks_manifest_is_valid():
     assert both["types_or"] == ["sql", "python"]
 
 
+def _allowed_pins():
+    """`v` + __version__; for a pre-release (0.3.0b1), also the newest final
+    release in the CHANGELOG, so CI snippets can stay on the stable release
+    while a beta is out. Nothing older is allowed."""
+    allowed = {f"v{__version__}"}
+    if re.search(r"\d(a|b|rc)\d+$", __version__):
+        with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as h:
+            finals = re.findall(r"^## (\d+\.\d+\.\d+) \(", h.read(),
+                                re.MULTILINE)
+        assert finals, "CHANGELOG.md: no final release heading"
+        allowed.add(f"v{finals[0]}")
+    return allowed
+
+
 def test_doc_snippets_match_current_version():
-    """Every `rev:` and `@v...` in README.md and docs/ci-and-pre-commit.md must match `v` + __version__."""
-    expected = f"v{__version__}"
+    """Every `rev:` and `@v...` in README.md and docs/ci-and-pre-commit.md
+    is `v` + __version__ (or, during a pre-release, the newest final)."""
+    allowed = _allowed_pins()
+    expected = " or ".join(sorted(allowed))
     for rel in ("README.md", os.path.join("docs", "ci-and-pre-commit.md")):
         path = os.path.join(ROOT, rel)
         with open(path, encoding="utf-8") as handle:
@@ -53,9 +69,9 @@ def test_doc_snippets_match_current_version():
         assert revs, f"no rev: found in {rel}"
         assert action_refs, f"no Analytically-ai/truequery@v... found in {rel}"
         for rev in revs:
-            assert rev == expected, f"{rel} has rev: {rev}, want {expected}"
+            assert rev in allowed, f"{rel} has rev: {rev}, want {expected}"
         for ref in action_refs:
-            assert ref == expected, f"{rel} has @{ref}, want @{expected}"
+            assert ref in allowed, f"{rel} has @{ref}, want {expected}"
 
 
 # `rev: v1.2.3`, `rev: "1.2.3"`, and `@v1.2.3` with whatever comes before it.
@@ -85,8 +101,10 @@ def _newest_changelog_section():
 
 def test_version_pins_in_every_user_facing_doc_match_current_version():
     """Any `rev:` or `@v...` of ours, in the README, every doc and the
-    newest CHANGELOG section, is `v` + __version__."""
-    expected = f"v{__version__}"
+    newest CHANGELOG section, is `v` + __version__ (or, during a
+    pre-release, the newest final release)."""
+    allowed = _allowed_pins()
+    expected = " or ".join(sorted(allowed))
     documents = {"CHANGELOG.md (newest section)": _newest_changelog_section()}
     paths = glob.glob(os.path.join(ROOT, "docs", "**", "*.md"), recursive=True)
     paths.append(os.path.join(ROOT, "README.md"))
@@ -99,7 +117,7 @@ def test_version_pins_in_every_user_facing_doc_match_current_version():
         f"expected {expected}"
         for rel, text in documents.items()
         for offset, pin in _version_pins(text)
-        if pin != expected
+        if pin not in allowed
     ]
     assert not stale, "\n".join(stale)
 

@@ -19,8 +19,10 @@ checks its work with plain code, and tells you exactly what it checked and
 what it didn't.
 
 One tool for every coding agent: **Claude Code** and **Muse Code** today,
-**Gemini CLI** and **Codex** next, then **Cursor** and **GitHub Copilot**.
-The checker runs anywhere: any terminal, any CI, any agent.
+with the full skill; **Cursor**, **VS Code with GitHub Copilot**, **Codex**
+and **Antigravity** through MCP, in early access in the 0.3 beta; the full
+skill there next. The checker runs anywhere: any terminal, any CI, any
+agent.
 [Install for your agent →](#install) ·
 [Read the docs →](https://analytically.ai/truequery/docs)
 
@@ -175,8 +177,8 @@ also run it on its own.
   go back to the agent once, a clean pass is silent, and no edit is ever
   refused.
 - **Works anywhere SQL lives.** In a terminal and in CI, for any agent or
-  person: text, JSON or SARIF output. Exit codes: 0 means clean; 1 means
-  findings at or above `--fail-on` (default `error`); 2 is a usage or config
+  person: text, JSON or SARIF output. Exit codes: 0 means no findings at or
+  above `--fail-on` (default `error`); 1 means there are some; 2 is a usage or config
   error; 3 means some files couldn't be checked (`--allow-unverified` turns
   3 into 0).
 - **Checks your data too, when you ask.** `truequery verify` (or
@@ -257,9 +259,9 @@ agent:
 | Agent | What you get | Status |
 |---|---|---|
 | **Claude Code**, **Muse Code** | The full skill, all commands, checks on every edit and at the end of each turn | Ready |
-| **Codex** | Checks as the agent works, being verified live; the full skill next | Early access |
-| **Gemini CLI** | The full skill and checks | Coming next |
-| **Cursor**, **GitHub Copilot** | The full skill and checks | Planned |
+| **Cursor**, **VS Code with GitHub Copilot**, **Codex**, **Antigravity**, any MCP client | The checker as five read-only tools over MCP (`truequery mcp`, in the 0.3 beta) | Early access |
+| **Codex** | Also: checks as the agent works, through its hooks | Early access |
+| **Antigravity** (which replaced Gemini CLI), **Codex**, **Cursor**, **GitHub Copilot** | The full skill and all commands | Next |
 | **Any agent, terminal or CI** | The checker on its own: text, JSON or SARIF | Ready |
 
 Claude Code and Muse Code install the same plugin, with the same skill and
@@ -309,6 +311,24 @@ truequery install --harness codex
 This sets up the checks as the agent works (being verified live). Approve
 them once in Codex with `/hooks`. The full skill (the procedure, the
 commands and `init`) is coming next.
+
+### Any MCP agent (early access, 0.3 beta)
+
+`truequery mcp` runs the checker as a read-only MCP server with five tools:
+context, detect, review, rules and verify on local data. It never runs
+your SQL, never connects to a database and never edits your project. Print
+the block to paste for your agent:
+
+```bash
+uvx --from truequery==0.3.0b1 truequery mcp --print-config cursor
+# or: vscode, codex, antigravity, claude
+```
+
+`pip` and `uvx` skip pre-releases, so keep the version pinned
+(`truequery==0.3.0b1`). Without the pin you get 0.2.1, which has no `mcp`
+command. Claude Code and Muse Code users don't need MCP: the plugin above
+already has the checker. Setup per agent, what the tools can read and
+write, and troubleshooting: [`docs/mcp.md`](docs/mcp.md).
 
 ### Any agent, terminal or CI
 
@@ -392,8 +412,11 @@ More answers (SQLFluff, dialects, false alarms): [FAQ](docs/faq.md).
 
 ## Roadmap
 
-- **Next:** the full skill in Gemini CLI and Codex, then Cursor and GitHub
-  Copilot.
+- **Next:** read-only checks against Postgres, and checks on what a query
+  returns, not only on its code (the agent runs the query, TrueQuery checks
+  the result, and the agent fixes what's wrong); the full skill in
+  Antigravity, Codex, Cursor and GitHub Copilot, whose MCP tools are in
+  early access now.
 - **Later:** read-only checks against warehouses (local data files and
   database files are checked already: `truequery verify`); the rest
   of the lifecycle as full commands (data quality, migrations and backfills,
