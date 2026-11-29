@@ -481,6 +481,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     from datetime import datetime, timezone
     from truequery import resultcheck as RC
     root = os.path.abspath(".")
+    if args.rows and not args.json:
+        print("truequery: --rows goes with --json (the text output already "
+              "shows the result table)", file=sys.stderr)
+        return EXIT_ERROR
     bad = [a for a in (args.allow_result or []) if a not in RC.RULES]
     if bad:
         print(f"truequery: --allow-result takes a result rule "
@@ -624,11 +628,16 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     code = EXIT_FINDINGS if (
         any(c.rule in open_slugs and c.severity in levels for c in failing)
         or any(f.severity in levels for f in static)) else EXIT_CLEAN
+    # The result's values: stdout only, never evidence, session or receipt.
+    masked = RC.masked_columns(sql, dialect, result.columns, contracts)
     if args.json:
         out = report.to_dict()
         out["exit_code"] = code
         out["overridden"] = hidden
         out["session_recorded"] = recorded
+        if args.rows:
+            out["columns"] = list(result.columns)
+            out["rows"] = RC.shown_rows(result, masked)
         print(json.dumps(out, indent=2, sort_keys=True, default=str))
         return code
     for f in static:
@@ -639,6 +648,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                                                     if c.fix else ""))
     if static or failing:
         print()
+    print(RC.render_result_table(result, masked))
+    print()
     counts = {}
     for f in static:
         counts[f.severity] = counts.get(f.severity, 0) + 1
@@ -837,6 +848,23 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     return EXIT_CLEAN
 
 
+def _context_catalog(root, name, connections, tables) -> str:
+    """One TABLES line from the connection's catalog (no scans); one line
+    saying so when it can't be read. Never fails `context`."""
+    from truequery import resultcheck as RC
+    kind = connections[name]["kind"]
+    try:
+        from truequery import adapters
+        adapter = adapters.connect(root, name, connections)
+        try:
+            return RC.catalog_line(adapter, name, kind, tables)
+        finally:
+            adapter.close()
+    except Exception:  # noqa: BLE001 - context must never fail on this
+        return (f"TABLES on {name} ({kind}): the catalog couldn't be read; "
+                "check the connection's path in DATA.md")
+
+
 def cmd_context(args: argparse.Namespace) -> int:
     root = os.path.abspath(".")
     config = P.load_config(root)
@@ -886,6 +914,8 @@ def cmd_context(args: argparse.Namespace) -> int:
             f"CONNECTION: {conn_name} ({conn['kind']}); before giving any "
             "number from a query, check what it returns: truequery verify "
             "--query <file.sql> (or --sql \"...\")")
+        directives.append(_context_catalog(root, conn_name, conns,
+                                           tables if args.target else None))
     if data["readable"]:
         names = data["readable"]
         if len(names) <= CONTEXT_DATA_LIMIT:
@@ -1560,6 +1590,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="with --query: lowest severity that fails "
                                "(default warning: the result checks are "
                                "warnings)")
+    p_verify.add_argument("--rows", action="store_true",
+                          help="with --query and --json: add the first 20 "
+                               "result rows (pii columns as <pii>)")
     p_verify.set_defaults(func=cmd_verify)
 
     p_setup = sub.add_parser(

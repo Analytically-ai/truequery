@@ -41,8 +41,11 @@
   `--expect-rows`; a total without GROUP BY always returns one row, so
   `COUNT = 0` isn't covered) and `result/all-null-column`. The receipt
   lists every check under `Result`, `Found` or `Not checked`, with the
-  reason. Only counts and column names are printed or saved, never a
-  value from the data.
+  reason. Then it prints the result itself for the agent: the first 20
+  rows as a small table, with columns that a contract marks `pii` shown as
+  `<pii>` and long text cut at 80 characters. The values go to the screen
+  only: evidence, `session.json` and the receipt keep counts and column
+  names, and `--json` adds the rows only with `--rows`.
 - **The loop.** Each run is recorded in `.truequery/session.json`; after
   3 attempts on the same file (or `--target`) it says "retry cap reached
   (3/3)". The count starts again in a new agent session. At the end of a
@@ -50,7 +53,9 @@
   findings, changed since its last check, or was never checked while a
   connection is declared. Overrides (`--allow-result` for `--sql`,
   `truequery ignore add result/<slug> <path:line>` for files) are printed
-  as overrides. `truequery context` names the connection, and the skill's
+  as overrides. `truequery context` names the connection and lists its
+  tables and columns, keys marked, from the catalog only (SQLite and
+  DuckDB; at most 50 tables), and the skill's
   step 5 runs the check before giving any number.
 
 - **Claude Code: SQL written through the shell is checked.** A `cat > q.sql

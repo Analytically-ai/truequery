@@ -84,6 +84,9 @@ duplicate grain) and run it again. Ask about intent-dependent ones (an
 empty result, an all-NULL column, a fan-out where row-level counts may be
 wanted) under the conflict rule. At "retry cap reached (3/3)", stop fixing
 and quote its receipt. Never pass `--allow-result` unless the user said so.
+Take the numbers you report from its `Result:` table (the checked result),
+not from a separate run; a column shown as `<pii>` stays hidden. Write
+queries against the column names in the `TABLES on` line; don't guess.
 
 ## 6. Receipt
 

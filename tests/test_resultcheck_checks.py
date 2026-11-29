@@ -1,6 +1,7 @@
 """verify --query result checks on the fixture shop (SQLite and DuckDB):
 fan-out, outer joins, not-applicable shapes, empty results, all-NULL
-columns, grain, caps, refusals, and no data value anywhere."""
+columns, grain, caps, refusals, no pii value anywhere, and other values only in
+stdout's result table."""
 
 from __future__ import annotations
 
@@ -277,7 +278,7 @@ def test_no_data_values_anywhere(tmp_path, monkeypatch):
                  ["--sql", "SELECT u.name, SUM(o.amount) AS s FROM users u JOIN "
                   "orders o ON o.user_id = u.id JOIN order_items i ON "
                   "i.order_id = o.id GROUP BY u.name"]):
-        for fmt in ([], ["--json"]):
+        for fmt in ([], ["--json"], ["--json", "--rows"]):
             code, out, err = run_cli(["verify", *argv, *fmt], monkeypatch, shop)
             outputs += [out, err]
     outputs.append((shop / ".truequery" / "session.json").read_text())
@@ -296,3 +297,98 @@ def test_text_output_shape(monkeypatch, shop):
     assert "\nNot checked  result/duplicate-output-grain on shape:" in out
     assert "clean" not in out and "verified" not in out.lower()
     json.dumps(out)
+
+
+# -- fix round 2: the result table (stdout only) ---------------------------------
+USERS_CONTRACT = (
+    "version: 2\ndataset: users\ntable: users\nkeys: [id]\ngrain: one row per user\n"
+    "columns:\n  id: {type: integer}\n  name: {type: string, pii: true}\n"
+    "  country: {type: string}\n  signup_local: {type: string, pii: true}\n"
+    "  active: {type: integer}\n")
+
+
+def _pii_shop(tmp_path, extra=""):
+    shop = make_shop(tmp_path, extra=extra)
+    (shop / "contracts").mkdir()
+    (shop / "contracts" / "users.yaml").write_text(USERS_CONTRACT, encoding="utf-8")
+    return shop
+
+
+def test_result_table_shows_values_on_stdout_only(tmp_path, monkeypatch):
+    shop = make_shop(tmp_path)
+    sql = ("SELECT SUM(amount) AS revenue_marker FROM orders "
+           "WHERE status = 'paid'")
+    code, out, err = run_cli(["verify", "--sql", sql], monkeypatch, shop)
+    total = str(sum(o[2] for o in S.ORDERS if o[3] == "paid"))
+    table = out.split("TrueQuery receipt")[0]
+    assert "Result: 1 row\nrevenue_marker\n" in table and total in table
+    receipt = out.split("TrueQuery receipt")[1]
+    assert total not in receipt and total not in err
+    code, jout, jerr = run_cli(["verify", "--sql", sql, "--json"], monkeypatch, shop)
+    assert total not in jout and total not in jerr and "rows" not in json.loads(jout)
+    for name in ("session.json", "evidence.jsonl"):
+        assert total not in (shop / ".truequery" / name).read_text()
+
+
+def test_json_rows_masked_and_capped(tmp_path, monkeypatch):
+    shop = _pii_shop(tmp_path)
+    code, doc, _ = verify_json(
+        ["--sql", "SELECT UPPER(u.name) AS shout, u.country, a.sku FROM users u "
+         "CROSS JOIN order_items a", "--rows"], monkeypatch, shop)
+    assert doc["columns"] == ["shout", "country", "sku"]
+    assert len(doc["rows"]) == 20 and doc["row_count"] == 54
+    assert all(r[0] == "<pii>" and r[1] in {"DE", "FR", "US"} for r in doc["rows"])
+    # evidence never takes the rows, even with --rows
+    assert "DE" not in (shop / ".truequery" / "evidence.jsonl").read_text()
+
+
+def test_rows_needs_json(monkeypatch, shop):
+    code, _, err = run_cli(["verify", "--sql", "SELECT 1", "--rows"],
+                           monkeypatch, shop)
+    assert code == 2 and "--rows goes with --json" in err
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT name FROM users",
+    "SELECT u.name AS who FROM users u",
+    "SELECT * FROM users",
+    "SELECT signup_local || '' AS x FROM users",
+    "WITH t AS (SELECT name AS n2 FROM users) SELECT n2 AS name FROM t",
+    "WITH t AS (SELECT name AS n2 FROM users) SELECT n2 FROM t",
+    "SELECT y FROM (SELECT x AS y FROM (SELECT lower(name) AS x FROM users) a) b",
+    "SELECT * FROM (SELECT name AS n3, country FROM users) s",
+])
+def test_pii_masked_in_table(tmp_path, monkeypatch, sql):
+    shop = _pii_shop(tmp_path)
+    code, out, err = run_cli(["verify", "--sql", sql], monkeypatch, shop)
+    for value in PII_VALUES:
+        assert value not in out + err, (sql, value)
+    assert "<pii>" in out
+
+
+def test_first_20_and_truncated(tmp_path, monkeypatch):
+    shop = make_shop(tmp_path, extra="verify_query: {max_rows: 30}\n")
+    sql = "SELECT a.sku, b.sku AS s2 FROM order_items a CROSS JOIN order_items b"
+    _, out, _ = run_cli(["verify", "--sql", sql], monkeypatch, shop)
+    assert "Result: first 20 of 30 rows (truncated at max_rows)" in out
+    table = out.split("\n\nTrueQuery receipt")[0].split("Result: ")[1]
+    assert len(table.splitlines()) == 1 + 2 + 20
+    shop2 = make_shop(tmp_path / "b")
+    _, out, _ = run_cli(["verify", "--sql", sql], monkeypatch, shop2)
+    assert "Result: first 20 of 81 rows\n" in out
+
+
+def test_cells_null_and_long_text():
+    from truequery import resultcheck as RC
+    from truequery.adapters.base import QueryResult
+    res = QueryResult(columns=("a", "b"), rows=(("x" * 100, None), ("l1\nl2", 3)),
+                      row_count=2, truncated=False, bytes_scanned=None,
+                      duration_ms=1, query_sha256="x")
+    text = RC.render_result_table(res, set())
+    lines = text.splitlines()
+    assert lines[0] == "Result: 2 rows"
+    assert lines[3] == "x" * 79 + "… | NULL"
+    assert lines[4].startswith("l1\\nl2 ")
+    empty = QueryResult(columns=("a",), rows=(), row_count=0, truncated=False,
+                        bytes_scanned=None, duration_ms=1, query_sha256="x")
+    assert RC.render_result_table(empty, set()).splitlines()[0] == "Result: 0 rows"

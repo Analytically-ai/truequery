@@ -7,8 +7,11 @@ came back: `result/join-fanout`, `result/duplicate-output-grain`,
 fail, pass, not_applicable or not_verified, and every status reaches the
 receipt.
 
-No value from the data is ever kept or printed: only counts, column and
-table names, and the checks' own numbers.
+No value from the data is ever kept: evidence, session.json, the receipt
+and `--json` hold only counts, column and table names, and the checks' own
+numbers. The one exception is the result table (`render_result_table`),
+which `verify --query` prints to stdout only (and into `--json` only with
+`--rows`), at most RESULT_ROWS rows, with `pii` columns shown as <pii>.
 
 The adapters package is imported inside the functions that run queries, so
 the hooks can import this module's constants and stay offline
@@ -35,6 +38,10 @@ DEFAULT_MAX_ROWS = 10_000
 DEFAULT_TIMEOUT_MS = 15_000
 CAP_MESSAGE = ("retry cap reached ({cap}/{cap}): stop fixing and report the "
                "open findings in the receipt")
+RESULT_ROWS = 20          # rows of the result shown to the agent
+CELL_WIDTH = 80           # longer cell text is cut with "…"
+PII_MASK = "<pii>"
+CATALOG_TABLES = 50       # tables listed by `truequery context`
 JINJA_MESSAGE = ("the file has Jinja templates; run `dbt compile` and pass "
                  "the file under `target/compiled/`")
 
@@ -605,3 +612,119 @@ def record_attempt(entry: dict | None, sha: str, open_findings: list[str],
             "open_findings": sorted(set(open_findings)),
             "cap_reached": bool(open_findings) and attempts >= RETRY_CAP,
             "checked_at": now}
+
+
+# -- the result table (stdout only) and the catalog list -------------------------
+def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
+    """Lowercase column names marked pii in the contracts for `tables`
+    (every contract when the tables aren't known)."""
+    from truequery.assertions import _pii_columns
+    wanted = None if tables is None else {t.lower() for t in tables}
+    out: set[str] = set()
+    for table, contract in contracts.items():
+        names = {str(table).lower(), str(contract.get("dataset") or "").lower(),
+                 str(contract.get("table") or "").lower()}
+        if wanted is None or names & wanted:
+            out |= _pii_columns(contract)
+    return out
+
+
+def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]:
+    """Indexes of result columns to show as <pii>: a column whose name
+    equals a pii column of the tables read (or an alias anywhere in the
+    query over one), or (when the SELECT list lines up with the result)
+    whose expression mentions one. Conservative: an
+    unreadable query is checked against every contract's pii columns."""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+        while isinstance(tree, exp.Subquery):
+            tree = tree.this
+        ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+        tables = sorted({t.name for t in tree.find_all(exp.Table)
+                         if t.name and t.name.lower() not in ctes})
+    except Exception:  # noqa: BLE001 - unreadable: mask against every contract
+        tree, tables = None, None
+    pii = contract_pii(contracts, tables)
+    if not pii:
+        return set()
+    if tree is not None:  # an alias over a pii column is pii too (CTEs, subqueries)
+        aliases = list(tree.find_all(exp.Alias))
+        grown = True
+        while grown:
+            grown = False
+            for a in aliases:
+                name = a.alias.lower()
+                if name not in pii and any(c.name.lower() in pii
+                                           for c in a.this.find_all(exp.Column)):
+                    pii.add(name)
+                    grown = True
+    out = {i for i, c in enumerate(columns) if str(c).lower() in pii}
+    if isinstance(tree, exp.Select):
+        projections = tree.expressions
+        if len(projections) == len(columns) and not any(
+                isinstance(p, exp.Star) or p.find(exp.Star) for p in projections):
+            for i, p in enumerate(projections):
+                if any(col.name.lower() in pii for col in p.find_all(exp.Column)):
+                    out.add(i)
+    return out
+
+
+def _cell(value) -> str:
+    if value is None:
+        return "NULL"
+    text = str(value).replace("\r", "\\r").replace("\n", "\\n").replace(
+        "\t", "\\t")
+    return text if len(text) <= CELL_WIDTH else text[:CELL_WIDTH - 1] + "…"
+
+
+def shown_rows(result, masked: set[int]) -> list[list]:
+    """The first RESULT_ROWS rows, pii columns replaced (for `--json --rows`)."""
+    return [[PII_MASK if i in masked else v for i, v in enumerate(row)]
+            for row in result.rows[:RESULT_ROWS]]
+
+
+def render_result_table(result, masked: set[int]) -> str:
+    """A plain-text table of what the query returned: the column names,
+    then at most RESULT_ROWS rows."""
+    n = result.row_count
+    shown = min(len(result.rows), RESULT_ROWS)
+    if n > shown:
+        title = f"Result: first {shown} of {n:,} rows"
+    else:
+        title = f"Result: {n:,} row" + ("" if n == 1 else "s")
+    if result.truncated:
+        title += " (truncated at max_rows)"
+    if masked:
+        title += f"; {PII_MASK} = a column a contract marks pii"
+    header = [str(c) for c in result.columns]
+    body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]
+            for row in result.rows[:RESULT_ROWS]]
+    widths = [max([len(h)] + [len(r[i]) for r in body])
+              for i, h in enumerate(header)]
+
+    def line(cells):
+        return " | ".join(c.ljust(w) for c, w in zip(cells, widths)).rstrip()
+    lines = [title, line(header), "-+-".join("-" * w for w in widths)]
+    lines += [line(r) for r in body]
+    return "\n".join(lines)
+
+
+def catalog_line(adapter, name: str, kind: str,
+                 tables: list[str] | None = None) -> str:
+    """`TABLES on <name> (<kind>): t(col type key, ...), ...` from the
+    catalog only (no scans). Raises the adapter's error when it can't."""
+    metas = adapter.introspect_schema(tables=tables or None)
+    parts = []
+    for meta in metas[:CATALOG_TABLES]:
+        sch, _, tbl = meta.relation.rpartition(".")
+        label = tbl if sch in ("", "main") else meta.relation
+        keys = {c.lower() for c in meta.primary_key}
+        cols = ", ".join(
+            f"{c.name} {c.native_type.lower()}"
+            + (" key" if c.name.lower() in keys else "") for c in meta.columns)
+        parts.append(f"{label}({cols})")
+    text = f"TABLES on {name} ({kind}): " + (", ".join(parts) or "none")
+    if len(metas) > CATALOG_TABLES:
+        text += (f", … and {len(metas) - CATALOG_TABLES} more: pass --target "
+                 "to narrow")
+    return text

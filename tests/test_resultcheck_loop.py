@@ -221,3 +221,57 @@ def test_stop_never_imports_adapters(shop, monkeypatch):
     stop(shop, monkeypatch)
     assert not [m for m in sys.modules if m.startswith("truequery.adapters")]
     write_data_md(shop)
+
+
+# -- fix round 2: context lists the connection's tables ---------------------------
+def _context(monkeypatch, root, *argv):
+    code, out, err = run_cli(["context", *argv], monkeypatch, root)
+    lines = [l for l in out.splitlines() if l.startswith("TABLES on")]
+    return code, lines, err
+
+
+@pytest.mark.parametrize("default,kind", [("duck", "duckdb"), ("lite", "sqlite")])
+def test_context_lists_tables(tmp_path, monkeypatch, default, kind):
+    shop = make_shop(tmp_path, default=default)
+    code, lines, _ = _context(monkeypatch, shop)
+    assert code == 0 and len(lines) == 1
+    assert lines[0].startswith(f"TABLES on {default} ({kind}): order_items(")
+    assert "orders(id integer key, user_id integer, amount integer" in lines[0]
+    assert "order_items(order_id integer key, sku " in lines[0]
+    assert "qty integer" in lines[0]
+    for value in ("Ann", "5000", "/home"):  # catalog only: no data values
+        assert value not in lines[0]
+
+
+def test_context_tables_narrowed_by_target(tmp_path, monkeypatch):
+    shop = make_shop(tmp_path)
+    (shop / "q.sql").write_text("SELECT * FROM orders\n", encoding="utf-8")
+    _, lines, _ = _context(monkeypatch, shop, "--target", "q.sql")
+    assert lines and "orders(" in lines[0] and "users(" not in lines[0]
+
+
+def test_context_catalog_unreadable_never_fails(tmp_path, monkeypatch):
+    shop = make_shop(tmp_path)
+    (shop / "data" / "shop.duckdb").unlink()
+    (shop / "data" / "shop.duckdb").write_text("not a database", encoding="utf-8")
+    code, lines, _ = _context(monkeypatch, shop)
+    assert code == 0 and lines == [
+        "TABLES on duck (duckdb): the catalog couldn't be read; check the "
+        "connection's path in DATA.md"]
+
+
+def test_context_no_tables_line_for_postgres(tmp_path, monkeypatch):
+    shop = make_shop(tmp_path, default="pg")
+    code, lines, _ = _context(monkeypatch, shop)
+    assert code == 0 and lines == []
+
+
+def test_context_caps_at_50_tables(tmp_path, monkeypatch):
+    import duckdb
+    shop = make_shop(tmp_path)
+    con = duckdb.connect(str(shop / "data" / "shop.duckdb"))
+    for i in range(60):
+        con.execute(f"CREATE TABLE t{i:02d} (id INTEGER)")
+    con.close()
+    _, lines, _ = _context(monkeypatch, shop)
+    assert lines[0].endswith(", … and 14 more: pass --target to narrow")
