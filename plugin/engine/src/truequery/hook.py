@@ -262,7 +262,8 @@ SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
                   "version_noted": (str, type(None)),
                   "contracts_fp": (dict, type(None)),
                   "contracts_watch": list,
-                  "contracts_changed": list}
+                  "contracts_changed": list,
+                  "result_checks": dict, "result_said": list}
 
 
 def _fresh_session(session_id=None) -> dict:
@@ -270,7 +271,7 @@ def _fresh_session(session_id=None) -> dict:
             "blocked": [], "clean_acked": [], "chain": 0,
             "config_fp": None, "config_error": None, "version_noted": None,
             "contracts_fp": None, "contracts_watch": [],
-            "contracts_changed": []}
+            "contracts_changed": [], "result_checks": {}, "result_said": []}
 
 
 def load_session(root: str, session_id: str | None = None) -> dict:
@@ -300,6 +301,11 @@ def load_session(root: str, session_id: str | None = None) -> dict:
     session["contracts_changed"] = [
         p for p in session["contracts_changed"] if isinstance(p, str)
     ]
+    session["result_checks"] = {
+        k: v for k, v in session["result_checks"].items()
+        if isinstance(k, str) and isinstance(v, dict)}
+    session["result_said"] = [s for s in session["result_said"]
+                              if isinstance(s, str)]
     if isinstance(session["contracts_fp"], dict):
         session["contracts_fp"] = {
             str(k): str(v) for k, v in session["contracts_fp"].items()
@@ -500,13 +506,15 @@ def stop_block(results, chain: int, fresh: list) -> str:
     return "\n".join(lines)
 
 
-def envelope(harness: str, event: str, text: str) -> dict:
+def envelope(harness: str, event: str, text: str, block: bool = True) -> dict:
     """PostToolUse: hookSpecificOutput.additionalContext on every harness
     (Codex documents it for PostToolUse too). Codex and Muse Stop take
     decision/block + reason; Claude Stop takes additionalContext, which
     its hooks docs define as non-error feedback that continues the turn."""
     name = "Stop" if event == "stop" else "PostToolUse"
-    if harness in ("codex", "muse") and event == "stop":
+    # A nudge (block=False) never blocks: on every harness it goes back
+    # as context only.
+    if harness in ("codex", "muse") and event == "stop" and block:
         return {"decision": "block", "reason": text}
     return {"hookSpecificOutput": {"hookEventName": name,
                                    "additionalContext": text}}
@@ -642,6 +650,76 @@ def _stop_text(root, session, dialect, continued, settings,
     if diags:
         texts.append(unverified_block(diags))
     return "\n".join(texts)
+
+
+def _file_sha(root: str, rel: str) -> str | None:
+    import hashlib
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def result_stop_text(root: str, session: dict, config: dict | None
+                     ) -> tuple[str | None, bool]:
+    """(text, block) for the result-check loop, from session.json only
+    (a disk read: never a database). Each message is said once:
+    - open result findings, cap not reached: block;
+    - the file changed since its last `verify --query`: nudge;
+    - a connection is declared and the file never ran: nudge;
+    - an override hid a finding: a note (an override is never a pass);
+    - cap reached: silent."""
+    from truequery.resultcheck import RETRY_CAP
+    entries = session.get("result_checks") or {}
+    has_connection = bool((config or {}).get("connections"))
+    said = session.setdefault("result_said", [])
+    blocks, nudges = [], []
+
+    def once(key: str) -> bool:
+        if key in said:
+            return False
+        said.append(key)
+        return True
+
+    for rel in session.get("touched", []):
+        if not is_sql_path(rel) or not os.path.isfile(os.path.join(root, rel)):
+            continue
+        entry = entries.get(rel)
+        if not isinstance(entry, dict):
+            if has_connection and once(f"norun\0{rel}"):
+                nudges.append(
+                    f"[TrueQuery] {rel} wasn't run against the data this "
+                    f"session: run `truequery verify --query {rel}` before "
+                    "giving any number from it.")
+            continue
+        sha = _file_sha(root, rel)
+        if sha is not None and sha != entry.get("sql_sha256"):
+            if once(f"stale\0{rel}\0{sha}"):
+                nudges.append(
+                    f"[TrueQuery] {rel} changed since its last `truequery "
+                    f"verify --query`: re-run `truequery verify --query {rel}`.")
+            continue
+        if entry.get("cap_reached"):
+            continue
+        open_ = [s for s in entry.get("open_findings") or []
+                 if isinstance(s, str)]
+        attempt = entry.get("attempts") if isinstance(
+            entry.get("attempts"), int) else 1
+        if open_ and once(f"block\0{rel}\0{sha}"):
+            blocks.append(
+                f"[TrueQuery] open result finding on {rel} (attempt "
+                f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — fix and re-run "
+                f"`truequery verify --query {rel}`, or ask the user if it is "
+                "intended (row duplication, no rows, an empty column).")
+        hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]
+        if hidden and once(f"override\0{rel}\0{sha}"):
+            nudges.append(
+                f"[TrueQuery] {', '.join(hidden)} on {rel} is ignored by an "
+                "override, not fixed: say so in the receipt.")
+    texts = blocks + nudges
+    return ("\n".join(texts) if texts else None), bool(blocks)
 
 
 def _sig(finding) -> list:
@@ -964,6 +1042,7 @@ def main(args) -> int:
     continued = payload.get("stop_hook_active") is True
     session = load_session(root, session_key(harness, payload))
     notice = None
+    block = False  # only result-check nudges alone stay non-blocking
     text = None
     try:
         # A broken DATA.md or user config must not silently disable
@@ -1028,6 +1107,11 @@ def main(args) -> int:
         if event == "stop":
             text = _stop_text(root, session, dialect, continued,
                               hook_settings, cfg or {}, harness)
+            block = text is not None
+            r_text, r_block = result_stop_text(root, session, cfg)
+            if r_text:
+                block = r_block or text is not None
+                text = r_text if text is None else text + "\n" + r_text
         elif paths:
             rels = [P._rel(p if os.path.isabs(p) else os.path.join(root, p),
                            root) for p in paths]
@@ -1057,5 +1141,6 @@ def main(args) -> int:
             pass
     if not text:
         return 0
-    print(json.dumps(envelope(harness, event, text)))
+    block = block or notice is not None
+    print(json.dumps(envelope(harness, event, text, block)))
     return 0

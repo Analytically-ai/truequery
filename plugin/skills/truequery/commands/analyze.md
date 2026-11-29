@@ -14,6 +14,7 @@ active users?"). Stack-neutral.
    NULL rates on join keys and filters, one duplicated-grain probe
    (`GROUP BY <grain> HAVING COUNT(*) > 1`), and a spot check of two
    rows against source.
+   When `context` names a `CONNECTION:`, run `truequery verify --query` on the query before giving any number (flow step 5).
 5. Answer with the number, the grain, the query, and caveats. The
    headline number uses the house definition's reading of each term;
    alternatives go below it. If the term isn't defined, state the

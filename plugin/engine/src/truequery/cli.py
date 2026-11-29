@@ -40,7 +40,10 @@ VERIFY_EXIT_HELP = (
     "--allow-unverified turns 3 into 0. When the data reader isn't "
     "installed, datasets that need it are listed as not checked and the "
     "exit code ignores them, unless --require data, which makes that 3 even "
-    "with --allow-unverified.")
+    "with --allow-unverified. With --query: 0 = no finding at or above "
+    "--fail-on (default warning); 1 = findings; 2 = usage, the read-only "
+    "gate refused the query, or Jinja; 3 = the query couldn't run (time "
+    "cap, an error).")
 
 FAIL_LEVELS = ("error", "warning", "advisory")
 SCAFFOLD_OUT = "pipeline"  # truequery scaffold --out default
@@ -384,6 +387,8 @@ def cmd_verify_schema(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    if args.query is not None or args.sql is not None:
+        return cmd_verify_query(args)
     from truequery import dataverify as DV  # not loaded by hooks
     if args.schema:
         return cmd_verify_schema(args)
@@ -424,6 +429,228 @@ def cmd_verify(args: argparse.Namespace) -> int:
             for name, detail in sorted(doc["not_checked_detail"].items()):
                 print(f"{name}: {detail}", file=sys.stderr)
     return DV.exit_code(doc, args.allow_unverified, require_data)
+
+
+def _query_text(args, root):
+    """(sql, target, rel_path or None), or raises ValueError."""
+    if args.sql is not None:
+        if args.query is not None:
+            raise ValueError("give --query or --sql, not both")
+        return args.sql, None, None
+    if args.query == "-":
+        return sys.stdin.read(), None, None
+    path = args.query if os.path.isabs(args.query) else os.path.join(
+        root, args.query)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        raise ValueError(f"can't read {args.query}") from None
+    rel = P._rel(os.path.abspath(path), root)
+    return text, rel, rel
+
+
+def _static_findings(root, rel, sql, dialect, settings_map, cfg):
+    """The same static checks as `detect`: from the file (ignores apply),
+    or from the text for --sql and stdin."""
+    if rel is not None:
+        results = run([os.path.join(root, rel)], root, dialect=dialect,
+                      settings=settings_map, config=cfg)
+        return [f for r in results for f in r.findings]
+    findings, _, _ = E.check_file("<input>", dialect=dialect,
+                                  settings=settings_map, text=sql, root=root)
+    return findings
+
+
+def _result_ignored(root, rel, sql, dialect) -> set[str]:
+    """Result slugs a narrow `ignore add result/<slug> <path:line>` covers
+    for this file (the statement's hash must still match)."""
+    if rel is None:
+        return set()
+    hashes = {h for _, _, h in E.statement_spans(rel, sql, dialect)}
+    return {i["rule"] for i in E.load_ignores(root)
+            if str(i.get("rule", "")).startswith("result/")
+            and i.get("path") == rel and i.get("stmt") in hashes}
+
+
+def cmd_verify_query(args: argparse.Namespace) -> int:
+    """`truequery verify --query`: static checks, the read-only gate, one
+    capped read-only run, then the result checks. Exit 0 / 1 findings /
+    2 usage, refused or Jinja / 3 the query couldn't run."""
+    import time
+    from datetime import datetime, timezone
+    from truequery import resultcheck as RC
+    root = os.path.abspath(".")
+    bad = [a for a in (args.allow_result or []) if a not in RC.RULES]
+    if bad:
+        print(f"truequery: --allow-result takes a result rule "
+              f"({', '.join(RC.RULES)})", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        cfg = P.load_config(root) or {}
+        max_rows, timeout_ms = RC.caps_from_config(cfg)
+        sql, target, rel = _query_text(args, root)
+    except ValueError as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if target is None:
+        target = args.target or args.dataset or "ad-hoc"
+    if rel is not None and (args.target or args.allow_result):
+        print("truequery: --target and --allow-result are for --sql; for a "
+              "file, use `truequery ignore add result/<slug> <path:line>`",
+              file=sys.stderr)
+        return EXIT_ERROR
+    if not sql.strip():
+        print("truequery: the query is empty", file=sys.stderr)
+        return EXIT_ERROR
+    # 1. Jinja first: never run stripped template placeholders.
+    if RC.has_jinja(sql):
+        print(f"truequery: {RC.JINJA_MESSAGE}", file=sys.stderr)
+        return EXIT_ERROR
+    connections = cfg.get("connections") or {}
+    name = args.connection or cfg.get("default_connection")
+    if not name:
+        print("truequery: no connection: name one with --connection, or "
+              "declare `connections:` and `default_connection:` in the "
+              "DATA.md tq-config (for example `shop_local: {kind: duckdb, "
+              "path: data/shop.duckdb}`)", file=sys.stderr)
+        return EXIT_ERROR
+    spec = connections.get(name)
+    if spec is None:
+        print(f"truequery: no connection named {name} in DATA.md "
+              f"(declared: {', '.join(sorted(connections)) or 'none'})",
+              file=sys.stderr)
+        return EXIT_ERROR
+    if spec.get("kind") not in ("sqlite", "duckdb"):
+        print(f"truequery: {spec.get('kind')} connections are not in this "
+              "version yet (sqlite and duckdb are)", file=sys.stderr)
+        return EXIT_ERROR
+    dialect = spec["kind"]
+    # 2. The offline static checks, the same as `detect`.
+    try:
+        _, settings_map = _effective_for(args, root)
+        static = _static_findings(root, rel, sql, dialect, settings_map, cfg)
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    # 3. The read-only gate.
+    from truequery import adapters
+    from truequery.adapters import errors as AE, sql_gate
+    gate = sql_gate.check_readonly(sql, dialect)
+    if not gate.ok:
+        print(f"truequery: not run: {gate.reason}", file=sys.stderr)
+        return EXIT_ERROR
+    contracts, _ = P.load_contracts_reporting(root)
+    grain = [g.strip() for g in (args.grain or "").split(",") if g.strip()]
+    if args.dataset and not grain:
+        contract = RC.dataset_contract(contracts, args.dataset)
+        if contract is None or P.is_draft_contract(contract):
+            print(f"truequery: no confirmed contract for dataset "
+                  f"{args.dataset}", file=sys.stderr)
+            return EXIT_ERROR
+        keys = RC.contract_keys({args.dataset: contract}).get(
+            args.dataset.lower())
+        grain = list(keys[0]) if keys else []
+    # 4. One capped read-only run.
+    try:
+        adapter = adapters.connect(root, name, connections)
+    except AE.AdapterError as exc:
+        print(f"truequery: can't open {name}: {exc}", file=sys.stderr)
+        return EXIT_UNVERIFIED
+    try:
+        started = time.monotonic()
+        try:
+            result = adapter.execute_readonly(sql, max_rows=max_rows,
+                                              timeout_ms=timeout_ms)
+        except AE.QueryRefused as exc:
+            print(f"truequery: not run: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        except AE.AdapterError as exc:
+            print(f"truequery: the query couldn't run: {exc}", file=sys.stderr)
+            return EXIT_UNVERIFIED
+        # 5. The result checks.
+        checks, extra = RC.run_checks(
+            adapter, sql, result, target=target, connection=name,
+            contract_keys=RC.contract_keys(contracts), grain=grain or None,
+            dataset=args.dataset, expect_rows=args.expect_rows,
+            max_rows=max_rows, timeout_ms=timeout_ms, started=started)
+    finally:
+        adapter.close()
+    overridden = set(args.allow_result or []) | _result_ignored(
+        root, rel, sql, dialect)
+    failing = [c for c in checks if c.status == "fail"]
+    open_slugs = sorted({c.rule for c in failing if c.rule not in overridden})
+    hidden = sorted({c.rule for c in failing if c.rule in overridden})
+    sha = RC.sql_sha256(sql)
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    session = hook.load_session(root, os.environ.get("MUSE_SESSION_ID") or None)
+    entries = session.setdefault("result_checks", {})
+    entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
+    entry["overridden"] = hidden
+    entries[target] = entry
+    recorded = True
+    try:
+        safewrite.check(root, os.path.join(root, ".truequery", hook.SESSION_NAME))
+    except OSError:
+        recorded = False
+    if recorded:
+        hook.save_session(root, session)
+    queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
+                "duration_ms": result.duration_ms}] + extra
+    record = {"kind": "query_check", "target": target, "connection": name,
+              "dialect": dialect, "sql_sha256": sha,
+              "attempt": entry["attempts"], "row_count": result.row_count,
+              "truncated": result.truncated, "queries": queries,
+              "checks": [{"rule": c.rule, "status": c.status,
+                          "metrics": c.metrics} for c in checks],
+              "overridden": hidden}
+    from truequery import verify as V
+    try:
+        ev_path = V.append_evidence(root, [record])
+        evidence = (f"{P._rel(ev_path, root)} (+1 record)" if ev_path else None)
+    except OSError as exc:
+        evidence = f"not written: {exc}"
+    static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
+    report = RC.QueryCheckReport(
+        target=target, connection=name, dialect=dialect, sql_sha256=sha,
+        attempt=entry["attempts"], retry_cap=RC.RETRY_CAP,
+        cap_reached=entry["cap_reached"], static_findings=static_dicts,
+        result_checks=checks, row_count=result.row_count,
+        bytes_scanned=result.bytes_scanned, duration_ms=result.duration_ms,
+        evidence_record=record)
+    cap_line = (RC.CAP_MESSAGE.format(cap=RC.RETRY_CAP)
+                if entry["cap_reached"] else None)
+    levels = FAIL_LEVELS[:FAIL_LEVELS.index(args.fail_on) + 1]
+    code = EXIT_FINDINGS if (
+        any(c.rule in open_slugs and c.severity in levels for c in failing)
+        or any(f.severity in levels for f in static)) else EXIT_CLEAN
+    if args.json:
+        out = report.to_dict()
+        out["exit_code"] = code
+        out["overridden"] = hidden
+        out["session_recorded"] = recorded
+        print(json.dumps(out, indent=2, sort_keys=True, default=str))
+        return code
+    for f in static:
+        print(f"{f.file}:{f.line} [{f.rule}] {f.why} (fix: {f.fix})")
+    for c in failing:
+        tag = " (ignored at the user's request)" if c.rule in overridden else ""
+        print(f"{target} [{c.rule}] {c.why}{tag}" + (f" (fix: {c.fix})"
+                                                    if c.fix else ""))
+    if static or failing:
+        print()
+    counts = {}
+    for f in static:
+        counts[f.severity] = counts.get(f.severity, 0) + 1
+    print(RP.render_query_receipt(
+        report, counts, overrides=[(r, target) for r in hidden],
+        cap_line=cap_line, evidence=evidence))
+    if not recorded:
+        print("truequery: session.json not written (a link in .truequery/); "
+              "the retry count wasn't recorded", file=sys.stderr)
+    if cap_line:
+        print(f"truequery: {cap_line}", file=sys.stderr)
+    return code
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
@@ -646,9 +873,19 @@ def cmd_context(args: argparse.Namespace) -> int:
                                            for _, m in sorted(metrics.items())})
     data = _context_data(root, tables if args.target else None, contracts,
                          config)
-    evidence = ["file", "data"] if data["readable"] else ["file"]
+    conns = (config or {}).get("connections") or {}
+    conn_name = (config or {}).get("default_connection")
+    conn = conns.get(conn_name) if conn_name else None
+    local_conn = bool(conn) and conn.get("kind") in ("sqlite", "duckdb")
+    evidence = (["file", "data"] if data["readable"] or local_conn
+                else ["file"])
     directives = [f"MODE: {mode}", "STANDARD: 0.1",
                   "EVIDENCE_AVAILABLE: " + ", ".join(evidence)]
+    if local_conn:
+        directives.append(
+            f"CONNECTION: {conn_name} ({conn['kind']}); before giving any "
+            "number from a query, check what it returns: truequery verify "
+            "--query <file.sql> (or --sql \"...\")")
     if data["readable"]:
         names = data["readable"]
         if len(names) <= CONTEXT_DATA_LIMIT:
@@ -1150,7 +1387,8 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     """Narrowest-ignore with a reason. Line scope is required: the agent
     may self-serve only one line; broader ignores are the user's call
     (hand-edit .truequery/ignores.json)."""
-    if args.rule not in std_registry.RECORDS:
+    from truequery.resultcheck import RULES as RESULT_RULES
+    if args.rule not in std_registry.RECORDS and args.rule not in RESULT_RULES:
         print(f"truequery: unknown rule: {args.rule}", file=sys.stderr)
         return EXIT_ERROR
     if not args.reason or not args.reason.strip():
@@ -1294,8 +1532,34 @@ def build_parser() -> argparse.ArgumentParser:
                                "types, NOT NULL, keys) with the contracts "
                                "that name a connection; exit 1 on a "
                                "difference. Reads no rows")
+    p_verify.add_argument("--query", default=None, metavar="FILE",
+                          help="run a .sql file (or - for stdin) read-only on "
+                               "a connection and check what it returns")
+    p_verify.add_argument("--sql", default=None,
+                          help="the same, for SQL given on the command line")
     p_verify.add_argument("--connection", default=None, metavar="NAME",
-                          help="with --schema: only this connection")
+                          help="with --query: a connection from DATA.md "
+                               "(default: default_connection); with "
+                               "--schema: only this connection")
+    p_verify.add_argument("--grain", default=None, metavar="COL1,COL2",
+                          help="with --query: the columns that should be "
+                               "unique in the result")
+    p_verify.add_argument("--dataset", default=None,
+                          help="with --query: the dataset the query builds "
+                               "(its confirmed keys are the grain)")
+    p_verify.add_argument("--expect-rows", action="store_true",
+                          help="with --query: zero rows is a finding")
+    p_verify.add_argument("--target", default=None,
+                          help="with --sql: the name the retry count is "
+                               "kept under (default: --dataset, else ad-hoc)")
+    p_verify.add_argument("--allow-result", action="append", default=None,
+                          metavar="RULE",
+                          help="with --sql: a result rule the user asked to "
+                               "ignore (printed as an override)")
+    p_verify.add_argument("--fail-on", default="warning", choices=FAIL_LEVELS,
+                          help="with --query: lowest severity that fails "
+                               "(default warning: the result checks are "
+                               "warnings)")
     p_verify.set_defaults(func=cmd_verify)
 
     p_setup = sub.add_parser(
