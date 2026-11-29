@@ -31,6 +31,7 @@ from truequery import project as P
 from truequery import report as RP
 from truequery import safewrite
 from truequery import settings as S
+from truequery.words import plural
 from truequery.analyzers import pandas_checks
 from truequery.analyzers import sql as analyzer
 from truequery.engine import run
@@ -182,9 +183,9 @@ def _paths_from_command(command) -> list[str]:
     return paths
 
 
-# Shell tools whose command may write a file (Muse's is `bash`). Claude
-# Code's `Bash` isn't here: its hooks don't fire on shell calls.
-SHELL_TOOLS = frozenset({"bash"})
+# Shell tools whose command may write a file: Muse's `bash` and Claude
+# Code's `Bash` (the plugin's PostToolUse matcher fires on both).
+SHELL_TOOLS = frozenset({"bash", "Bash"})
 
 # `> f`, `>> f`, `1> f`, `&> f` (not `2>`, `>&2` or `<`), and `tee [-a] f`.
 _REDIRECT = re.compile(
@@ -368,7 +369,7 @@ def _finding_line(finding) -> str:
 
 
 def triage_block(rel: str, new_findings: list) -> str:
-    lines = [f"[TrueQuery] {len(new_findings)} new finding(s) in {rel}"]
+    lines = [f"[TrueQuery] {plural(len(new_findings), 'new finding')} in {rel}"]
     for finding in new_findings[:MAX_FINDING_LINES]:
         lines.append(_finding_line(finding))
     first = new_findings[0]
@@ -485,7 +486,7 @@ def stop_block(results, chain: int, fresh: list) -> str:
     per finding, never a receipt (the receipt belongs to the skill's
     final message, e.g. `tq review`)."""
     files = len(results)
-    head = (f"[TrueQuery] stop pass · {files} file(s) touched")
+    head = (f"[TrueQuery] stop pass · {plural(files, 'file')} touched")
     if chain:
         head += f" · continuation {chain}/{MAX_CHAIN}"
     lines = [head]

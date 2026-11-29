@@ -195,7 +195,7 @@ def test_hook_skips_session_state_through_a_link(tmp_path, monkeypatch,
         assert code == 0
         if run == 0 or link != "gitignore":
             # Said again on the second run: dedup degrades.
-            assert "[TrueQuery] 1 new finding(s) in q.sql" in out
+            assert "[TrueQuery] 1 new finding in q.sql" in out
         else:  # only .gitignore skipped: session.json still kept
             assert "still open: sql/unguarded-update-delete" in out
         assert "symbolic" not in out
@@ -208,11 +208,11 @@ def test_hook_writes_session_as_before_without_links(tmp_path, monkeypatch,
     root = tmp_path / "proj"
     root.mkdir()
     code, out = _hook(root, monkeypatch)
-    assert code == 0 and "1 new finding(s)" in out
+    assert code == 0 and "1 new finding" in out
     assert json.loads((root / ".truequery" / "session.json").read_text())
     assert "session.json" in (root / ".truequery" / ".gitignore").read_text()
     code, out = _hook(root, monkeypatch)
-    assert code == 0 and "1 new finding(s)" not in out  # said once
+    assert code == 0 and "1 new finding" not in out  # said once
 
 
 # -- commands the user runs -----------------------------------------------------

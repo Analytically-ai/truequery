@@ -411,13 +411,15 @@ def _validate_args_dict(arguments: Any, allowed_keys: frozenset[str],
     unknown = sorted(set(arguments) - allowed_keys)
     if unknown:
         raise ToolInputError(
-            f"unknown argument(s): {', '.join(unknown)} "
+            f"unknown argument{'s' if len(unknown) > 1 else ''}: "
+            f"{', '.join(unknown)} "
             f"(allowed: {', '.join(sorted(allowed_keys)) or 'none'})"
         )
     missing = sorted(required_keys - set(arguments))
     if missing:
         raise ToolInputError(
-            f"missing required argument(s): {', '.join(missing)}"
+            f"missing required argument{'s' if len(missing) > 1 else ''}: "
+            f"{', '.join(missing)}"
         )
     return arguments
 

@@ -10,6 +10,7 @@ from truequery import engine as E
 from truequery import project as P
 from truequery import std_registry
 from truequery.schema import STANDARD_VERSION
+from truequery.words import plural
 
 SEVERITY_RANK = {"error": 3, "warning": 2, "advisory": 1, "info": 0}
 
@@ -231,9 +232,7 @@ def judgment_in_scope(modes=None) -> list[dict]:
     return out
 
 
-def _plural(count: int, word: str) -> str:
-    plural = {"advisory": "advisories"}.get(word, word + "s")
-    return f"{count} {word if count == 1 else plural}"
+_plural = plural
 
 
 def build_receipt(results, modes: list[str], contracts: dict,
@@ -307,13 +306,13 @@ def build_receipt(results, modes: list[str], contracts: dict,
         "python_queries": queries,
         "pandas_files": len(pandas),
         "evidence": {
-            "file": f"{len(sql)} SQL file(s)",
-            "python": (f"SQL in {len(python)} Python file(s), "
-                       f"{queries} quer{'y' if queries == 1 else 'ies'}"
+            "file": f"{plural(len(sql), 'SQL file')}",
+            "python": (f"SQL in {plural(len(python), 'Python file')}, "
+                       f"{plural(queries, 'query')}"
                        if python else "no SQL in Python files checked"),
-            "project": (f"{len(project)} project file(s), preview checks"
+            "project": (f"{plural(len(project), 'project file')}, preview checks"
                         if project else "no project files in scope"),
-            "pandas": (f"pandas in {len(pandas)} Python file(s)"
+            "pandas": (f"pandas in {plural(len(pandas), 'Python file')}"
                        if pandas else "no pandas code checked"),
             "contract": contract_ev,
             "contract_consumers": consumers,

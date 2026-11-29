@@ -24,6 +24,26 @@ export PYTHONPYCACHEPREFIX
 
 # Read the hook event once, so a failed attempt can't swallow it.
 PAYLOAD=$(cat)
+
+# Shell commands (Claude Code's Bash, Muse's bash) fire this hook too, and
+# most write no file. The checker reads only `>`/`>>` redirects and `tee`
+# from them, so a command with neither can't write anything it checks:
+# stop here, before the uv start-up (about 0.7 s). Redirects the checker
+# ignores (`2>…`, `>&2`, `> /dev/null`) are dropped first. Only the part
+# before the tool's output is looked at, when the command comes first.
+case "$PAYLOAD" in
+  *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*|\
+  *'"tool_name":"bash"'*|*'"tool_name": "bash"'*)
+    HEAD=${PAYLOAD%%\"tool_response\"*}
+    case "$HEAD" in *'"tool_input"'*) ;; *) HEAD=$PAYLOAD ;; esac
+    HEAD=$(printf '%s' "$HEAD" | sed -E \
+      -e 's/(^|[^0-9])[2-9]>>?/\1/g' -e 's/>>?&[0-9-]//g' \
+      -e 's#(^|[^0-9])(1|&)?>>?[[:space:]]*/dev/null([[:space:];|&)"\\]|$)#\1\3#g')
+    case "$HEAD" in
+      *'>'*|*'\u003e'*|*'\u003E'*|*tee*) ;;
+      *) exit 0 ;;
+    esac ;;
+esac
 run() { printf '%s' "$PAYLOAD" | "$@" hook --harness auto; }
 own() { uv run --quiet --no-project --python ">=3.11" \
           --with-editable "$ROOT/engine" -- truequery "$@"; }

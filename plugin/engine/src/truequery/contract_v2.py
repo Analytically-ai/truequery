@@ -849,8 +849,9 @@ def validate_metric_where(where_str: str, path: str, field_name: str,
         unknown = sorted(c for c in referenced_cols if c not in allowed_columns)
         if unknown:
             raise ValueError(
-                f"{path}: {field_name}.where references unknown column(s) "
-                f"{unknown}")
+                f"{path}: {field_name}.where references unknown "
+                f"column{'s' if len(unknown) > 1 else ''} "
+                f"{', '.join(unknown)}")
     return sorted(referenced_cols)
 
 

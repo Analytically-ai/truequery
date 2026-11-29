@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **Claude Code: SQL written through the shell is checked.** A `cat > q.sql
+  <<EOF`, `printf … > q.sql` or `… | tee q.sql` in the Bash tool now gets the
+  same per-edit check as in Muse Code. A shell command with no `>` or `tee`
+  stops in the plugin's hook script before the checker starts (about 14 ms).
+- **The skill knows which engine it needs.** `SKILL.md` names the plugin's
+  version (stamped by `tools/generate_skill.py`). If `truequery --version`
+  prints another, an older install is first on `PATH`; the skill then runs
+  the plugin's own launcher, or says which version ran.
+- **`sql/unguarded-update-delete`: no TRUNCATE advice for an UPDATE.** For a
+  DELETE the fix still offers TRUNCATE; for an UPDATE it says to add a WHERE
+  predicate, or to say in a comment that every row should change.
+- **Plain wording.** `truequery rules` says "not checked yet" instead of
+  `implemented=False`, and stops printing `implemented=True`. Hook messages,
+  the receipt, `verify`, `setup data`, contract validation and the MCP
+  server's argument errors say `1 file` / `2 files`, never `file(s)`.
+
 ## 0.3.0b1 (2026-11-29)
 
 - **`truequery mcp` adds a read-only stdio MCP server** (stdlib only, zero new

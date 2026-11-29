@@ -323,8 +323,12 @@ def unguarded_update_delete(stmt, loc, ctx):
             continue  # MERGE ... WHEN MATCHED THEN UPDATE is guarded by ON
         where = node.args.get("where")
         if where is None:
-            out.append((node, "no WHERE: every row is affected",
-                        "add a WHERE predicate, or use TRUNCATE if you mean the whole table"))
+            # TRUNCATE empties a table, so it is advice for a DELETE only.
+            fix = ("add a WHERE predicate, or use TRUNCATE if you mean the whole table"
+                   if isinstance(node, exp.Delete) else
+                   "add a WHERE predicate; if every row really should change, "
+                   "say so in a comment so the intent is clear")
+            out.append((node, "no WHERE: every row is affected", fix))
         elif _is_tautology(where.this):
             out.append((node, "WHERE is a constant-true tautology",
                         "replace with a real predicate"))

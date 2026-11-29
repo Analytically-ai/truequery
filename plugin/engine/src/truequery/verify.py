@@ -51,6 +51,7 @@ from truequery import assertions as A
 from truequery import contract_v2
 from truequery import project as P
 from truequery import safewrite
+from truequery.words import plural
 
 MAX_SAMPLE_KEYS = 5
 DEFAULT_MAX_ROWS = 1_000_000
@@ -944,7 +945,7 @@ def _run_sql_assertion(
             else:
                 nv_msg = (
                     f"cannot verify freshness on {col_name!r}: "
-                    f"{unparseable_count} value(s) could not be parsed as a "
+                    f"{plural(unparseable_count, 'value')} could not be parsed as a "
                     f"timestamp or date{s_suffix}"
                 )
             return {
@@ -1031,13 +1032,13 @@ def _run_sql_assertion(
             msg = (
                 f"{target_label} is non-null {s_phrase}"
                 if passed
-                else f"{failed_count} null/empty value(s) in {target_label} {s_phrase}"
+                else f"{plural(failed_count, 'null/empty value')} in {target_label} {s_phrase}"
             )
         else:
             msg = (
                 f"{target_label} is non-null across {total_rows} rows"
                 if passed
-                else f"{failed_count} null/empty value(s) in {target_label}"
+                else f"{plural(failed_count, 'null/empty value')} in {target_label}"
             )
     elif comp.assertion == "unique":
         if sampled:
@@ -1048,25 +1049,26 @@ def _run_sql_assertion(
                     f"(no duplicates {s_phrase})"
                 )
             else:
-                msg = f"{failed_count} duplicate key value(s) for {target_label} {s_phrase}"
+                msg = f"{plural(failed_count, 'duplicate key value')} for {target_label} {s_phrase}"
         else:
             msg = (
                 f"key {target_label} unique across {total_rows} rows"
                 if passed
-                else f"{failed_count} duplicate key value(s) for {target_label}"
+                else f"{plural(failed_count, 'duplicate key value')} for {target_label}"
             )
     elif comp.assertion == "accepted_values":
         msg = (
             f"all values in {target_label} are declared{s_suffix}"
             if passed
-            else f"{failed_count} undeclared value(s) in {target_label}{s_suffix}"
+            else f"{plural(failed_count, 'undeclared value')} in {target_label}{s_suffix}"
         )
     elif comp.assertion == "tz_marker":
         tz = str(params["time_zone"])
         msg = (
             f"timestamps in {target_label} match {tz}{s_suffix}"
             if passed
-            else f"{failed_count} timestamp(s) in {target_label} violate "
+            else f"{plural(failed_count, 'timestamp')} in {target_label} "
+                 f"violate{'s' if failed_count == 1 else ''} "
                  f"declared time_zone {tz!r}{s_suffix}"
         )
     else:
@@ -1207,8 +1209,10 @@ def _run_filesystem_assertion(
         msg = (
             f"paths in {col_name!r} resolve under {base_label}{s_suffix}"
             if passed
-            else f"{failed_count} path(s) in {col_name!r} escape or do not "
-                 f"resolve under base {base_label!r}{s_suffix}"
+            else f"{plural(failed_count, 'path')} in {col_name!r} "
+                 + ("escapes or does not " if failed_count == 1
+                    else "escape or do not ")
+                 + f"resolve under base {base_label!r}{s_suffix}"
         )
         return {
             "assertion": "path_resolves",
@@ -1321,10 +1325,11 @@ def _run_filesystem_assertion(
         else:
             bits = []
             if present_missing:
-                bits.append(f"{present_missing} 'present' row(s) missing on disk")
+                bits.append(plural(present_missing, "'present' row") + " missing on disk")
             if doubled_count:
                 bits.append(
-                    f"{doubled_count} 'present' path(s) start with the base "
+                    plural(doubled_count, "'present' path") + " "
+                    f"start{'s' if doubled_count == 1 else ''} with the base "
                     "folder's own name; the files are there without it"
                 )
             msg = "; ".join(bits) + absent_note + s_suffix
@@ -1399,7 +1404,7 @@ def _run_filesystem_assertion(
         if passed:
             msg = (
                 f"sizes in {col_name!r} ({unit}) match disk across "
-                f"{files_compared} file(s){s_suffix}"
+                f"{plural(files_compared, 'file')}{s_suffix}"
             )
         elif twin_counts:
             top_twin, twin_n = max(twin_counts.items(), key=lambda kv: kv[1])
@@ -1410,7 +1415,9 @@ def _run_filesystem_assertion(
                 msg += f" ({other_n} other size mismatch(es))"
             msg += s_suffix
         else:
-            msg = f"{failed_count} size(s) in {col_name!r} do not match disk ({unit}){s_suffix}"
+            msg = (f"{plural(failed_count, 'size')} in {col_name!r} "
+                   f"do{'es' if failed_count == 1 else ''} not match disk "
+                   f"({unit}){s_suffix}")
 
         return {
             "assertion": "size_matches_disk",
@@ -1596,8 +1603,9 @@ def verify_contract(
                 "sample_keys": [],
                 "pii_redacted": False,
                 "message": (
-                    f"column(s) {', '.join(missing)} declared in the contract "
-                    "are not in the data"),
+                    f"column{'s' if len(missing) > 1 else ''} "
+                    f"{', '.join(missing)} declared in the contract "
+                    f"{'are' if len(missing) > 1 else 'is'} not in the data"),
                 "details": {"missing": missing,
                             "found": list(discovered_cols)},
                 "provenance_note": prov["provenance_note"],
@@ -1662,7 +1670,8 @@ def verify_contract(
         if r["status"] in ("passed", "not_verified")
     ]
     summary = (
-        f"{dataset} ({len(source_files)} file(s), {total_rows} rows): "
+        f"{dataset} ({plural(len(source_files), 'file')}, "
+        f"{plural(total_rows, 'row')}): "
         + (", ".join(summary_bits) if summary_bits else "checked")
     )
     if prov["provenance_note"]:

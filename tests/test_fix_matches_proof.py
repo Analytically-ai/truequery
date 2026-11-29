@@ -161,3 +161,23 @@ def test_fix_strings_teach_the_audited_rewrite():
         'SELECT AVG(CASE WHEN c THEN x END) FROM t')
         if f['rule'] == 'sql/case-without-else-in-aggregate']
     assert avg_fixes and 'ELSE NULL' in avg_fixes[0]
+
+
+def test_truncate_is_offered_for_delete_only():
+    """TRUNCATE empties a table: right for a whole-table DELETE (same rows
+    left as the proof's bad DELETE), wrong for an UPDATE (it deletes rows
+    the UPDATE would only change)."""
+    from truequery.analyzers.sql import check_text
+
+    def fix(sql):
+        [f] = [f for f in check_text(sql)["findings"]
+               if f["rule"] == "sql/unguarded-update-delete"]
+        return f["fix"]
+    assert "TRUNCATE" in fix("DELETE FROM acct;")
+    update_fix = fix("UPDATE acct SET bal = 0;")
+    assert "TRUNCATE" not in update_fix and "WHERE" in update_fix
+    setup = records()["sql/unguarded-update-delete"].proof.setup
+    assert run(setup, "DELETE FROM acct; SELECT * FROM acct") == run(
+        setup, "TRUNCATE acct; SELECT * FROM acct") == []
+    assert run(setup, "UPDATE acct SET bal = 0; SELECT count(*) FROM acct") \
+        != run(setup, "TRUNCATE acct; SELECT count(*) FROM acct")

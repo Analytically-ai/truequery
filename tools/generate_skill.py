@@ -2,11 +2,15 @@
 
 Floor = the non-negotiables: implemented detector records, grouped by
 domain. References = every record in the domain, taught or checked.
+SKILL.md is hand-written, but its "ships with `truequery <version>`" is
+stamped here from plugin.json, so the skill can tell an older install.
 Never hand-copy records: these files are build output (CI regenerates
 and diffs). Run: .venv/bin/python tools/generate_skill.py [--check]
 """
 
+import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "plugin", "engine", "src"))
@@ -16,6 +20,21 @@ from truequery import schema
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 SKILL = os.path.join(ROOT, "plugin", "skills", "truequery")
 REF = os.path.join(SKILL, "reference")
+PLUGIN_JSON = os.path.join(ROOT, "plugin", ".claude-plugin", "plugin.json")
+_SHIPS_WITH = re.compile(r"(ships with `truequery )[^`]*(`)")
+
+
+def skill_md() -> str:
+    """SKILL.md with the plugin's version in its one version sentence."""
+    with open(PLUGIN_JSON, encoding="utf-8") as handle:
+        version = json.load(handle)["version"]
+    with open(os.path.join(SKILL, "SKILL.md"), encoding="utf-8") as handle:
+        text = handle.read()
+    stamped, count = _SHIPS_WITH.subn(rf"\g<1>{version}\g<2>", text)
+    if count != 1:
+        raise SystemExit("SKILL.md: expected one 'ships with `truequery "
+                         "<version>`' sentence")
+    return stamped
 
 
 def floor_md(records: dict) -> str:
@@ -106,7 +125,8 @@ def reference_md(domain: str, records: dict) -> str:
 
 def build() -> dict[str, str]:
     records = schema.load_all()
-    out = {os.path.join(SKILL, "floor.md"): floor_md(records)}
+    out = {os.path.join(SKILL, "floor.md"): floor_md(records),
+           os.path.join(SKILL, "SKILL.md"): skill_md()}
     for domain in schema.DOMAINS:
         out[os.path.join(REF, f"{domain}.md")] = reference_md(
             domain, records)
