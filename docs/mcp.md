@@ -26,13 +26,15 @@ For the two database tools, the first line says `findings reported`, `nothing ch
 
 The tools use only the connections in the root's own `DATA.md`. A Postgres connection must name its connection string with `dsn_env`, and that variable must be set in the MCP server's own environment: the tools never read a dbt profile, and a client usually doesn't pass your shell's variables on. Install with the driver (`uvx --from "truequery[postgres]==0.3.0b1" truequery mcp`), and set the variable in the client's MCP config, in an `env` block next to `command` (keep that file out of git when it holds a password, or use `~/.pgpass`):
 
-- **Claude Code:** `claude mcp add -e SHOP_PG_DSN=postgresql://… truequery -- …`, or `"env": {"SHOP_PG_DSN": "…"}` in `.mcp.json`.
-- **Cursor:** `"env": {"SHOP_PG_DSN": "…"}` in the server's entry in `mcp.json`.
-- **VS Code (GitHub Copilot):** `"env": {"SHOP_PG_DSN": "…"}` in the server's entry.
-- **Codex:** `env = { SHOP_PG_DSN = "…" }` under `[mcp_servers.truequery]` in `config.toml`.
-- **Antigravity:** `"env": {"SHOP_PG_DSN": "…"}` in the server's entry in `mcp_config.json`.
+- **Claude Code:** `claude mcp add --env SHOP_PG_DSN=postgresql://… --transport stdio truequery -- …` (keep another option between `--env` and the name, as here, or the name is read as another variable), or `"env": {"SHOP_PG_DSN": "${SHOP_PG_DSN}"}` in `.mcp.json`, which passes your shell's value without writing it into the file. ([docs](https://code.claude.com/docs/en/mcp))
+- **Cursor:** `"env": {"SHOP_PG_DSN": "${env:SHOP_PG_DSN}"}` in the server's entry in `mcp.json`, or a literal value. ([docs](https://cursor.com/docs/context/mcp))
+- **VS Code (GitHub Copilot):** `"env": {"SHOP_PG_DSN": "${SHOP_PG_DSN}"}` in the server's entry in `mcp-config.json` or `.mcp.json`. ([docs](https://code.visualstudio.com/docs/agents/reference/mcp-configuration))
+- **Codex:** `env_vars = ["SHOP_PG_DSN"]` under `[mcp_servers.truequery]` in `config.toml` forwards your shell's value; or a `[mcp_servers.truequery.env]` table with `SHOP_PG_DSN = "…"`. ([docs](https://learn.chatgpt.com/docs/extend/mcp?surface=cli))
+- **Antigravity:** `"env": {"SHOP_PG_DSN": "…"}` in the server's entry in `mcp_config.json`. Its docs show no variable references, so this one holds the value itself: keep the file out of git. ([docs](https://antigravity.google/docs/mcp))
 
-Commands that write project files or change machine setup (`init`, `scaffold`, `setup`, `install`, `uninstall`, `ignore add`, `hook`, `contract validate`, `status`, and `rules set`) are not exposed through MCP and stay on the CLI.
+Checked against each client's docs on 2026-11-29.
+
+Commands that write project files or change machine setup (`init`, `scaffold`, `setup`, `install`, `uninstall`, `ignore add`, `hook`, and `rules set`), plus `contract validate` and `status`, are not exposed through MCP and stay on the CLI.
 
 ## Setup by client
 
