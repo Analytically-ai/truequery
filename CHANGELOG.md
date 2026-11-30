@@ -62,6 +62,17 @@
   `<pii>` and long text cut at 80 characters. The values go to the screen
   only: evidence, `session.json` and the receipt keep counts and column
   names, and `--json` adds the rows only with `--rows`.
+- **`truequery verify --reconcile <left> <right>`: compare two queries or
+  tables** (each a `.sql` file in the project or `schema.table`) on one
+  connection, inside the database: the row counts; with `--keys`, the keys
+  on one side only (counted with `EXCEPT`, never by pulling rows); with
+  `--measures`, each column's total. `--expect equal` or `--expect subset`
+  makes `result/row-reconciliation` an error, exit 1, when it doesn't hold;
+  without one it's a summary. It shows at most 5 one-sided keys, none for
+  a key column a contract marks `pii`; the evidence record keeps counts and
+  whether each total matched, never the totals or keys. Same read-only
+  gate, caps and (Postgres) one read-only transaction as `--query`. The
+  receipt gains a `Reconciled` line. MCP: `truequery_verify_reconcile`.
 - **The loop.** Each run is recorded in `.truequery/session.json`; after
   3 attempts on the same file (or `--target`) it says "retry cap reached
   (3/3)". The count never shows past 3/3; it starts again in a new

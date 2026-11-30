@@ -1,6 +1,6 @@
 """Stdio Model Context Protocol (MCP) server for TrueQuery (stdlib only).
 
-Exposes seven read-only TrueQuery engine tools over newline-delimited
+Exposes eight read-only TrueQuery engine tools over newline-delimited
 JSON-RPC 2.0 on stdin/stdout (UTF-8, LF-only):
 
 - ``truequery_context``  -> ``truequery context``
@@ -10,6 +10,7 @@ JSON-RPC 2.0 on stdin/stdout (UTF-8, LF-only):
 - ``truequery_verify``   -> ``truequery verify``
 - ``truequery_verify_query``  -> ``truequery verify --query`` / ``--sql``
 - ``truequery_verify_schema`` -> ``truequery verify --schema``
+- ``truequery_verify_reconcile`` -> ``truequery verify --reconcile``
 
 Protocol versions supported:
 - Stateless (no ``initialize`` handshake required): ``2026-07-28`` via
@@ -323,15 +324,53 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "truequery_verify_reconcile",
+        "description": (
+            "Compare two queries or tables on the project's declared database "
+            "(DATA.md connections), inside the database: row counts, keys on "
+            "one side only, and column totals. Fails only when the declared "
+            "expect (equal or subset) doesn't hold. Shows at most 5 one-sided "
+            "keys, never personal data."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["left", "right"],
+            "properties": {
+                "left": {"type": "string", "description":
+                         "A .sql file inside the project root, or a table "
+                         "name (schema.table)."},
+                "right": {"type": "string", "description":
+                          "The other side: a .sql file or a table name."},
+                "connection": {"type": "string", "description":
+                               "A connection name from DATA.md (defaults to "
+                               "default_connection)."},
+                "keys": {"type": "string", "description":
+                         "Columns that match a row on one side to the other, "
+                         "comma-separated."},
+                "measures": {"type": "string", "description":
+                             "Columns whose totals are compared, "
+                             "comma-separated."},
+                "expect": {"type": "string", "enum": ["equal", "subset", "none"],
+                           "description":
+                           "equal: same rows, keys and totals; subset: every "
+                           "left key is on the right; none (default): a "
+                           "summary only."},
+            },
+        },
+    },
 )
 
-# A database is outside the project: these two say so to the client.
+# A database is outside the project: these say so to the client.
 _DATABASE_ANNOTATIONS: dict[str, bool] = {
     "readOnlyHint": True,
     "openWorldHint": True,
     "idempotentHint": True,
 }
-_DATABASE_TOOLS = frozenset({"truequery_verify_query", "truequery_verify_schema"})
+_DATABASE_TOOLS = frozenset({"truequery_verify_query", "truequery_verify_schema",
+                             "truequery_verify_reconcile"})
+_RELATION_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2}")
 _NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")      # used with fullmatch
 _GRAIN_RE = re.compile(r"[A-Za-z0-9_]+(\s*,\s*[A-Za-z0-9_]+)*")
 MAX_SQL_CHARS = 100_000
@@ -699,9 +738,23 @@ def _database_status(tool_name: str, exit_code: int, out: str,
                 "won't use it (the fix is below)"), True
     if exit_code == 2:
         return "not run: invalid input, configuration or query (see below)", True
-    if exit_code == 3:
+    if exit_code == 3 and tool_name != "truequery_verify_reconcile":
         return ("not run: the query couldn't run or the connection couldn't "
                 "be opened (see below)"), True
+    if tool_name == "truequery_verify_reconcile":
+        if exit_code == 1:
+            return ("expectation failed: the two sides differ as shown below"
+                    + warn), False
+        if exit_code == 3:
+            return ("not reconciled: a comparison couldn't run or wasn't "
+                    "decided (see below)"), True
+        if exit_code == 0:
+            if "no expectation declared" in out:
+                return ("compared: a summary only; pass expect (equal or "
+                        "subset) to make a difference fail" + warn), False
+            return "as expected: no difference by the comparisons that ran" \
+                + warn, False
+        return "reconcile finished with an unexpected status", True
     if tool_name == "truequery_verify_schema":
         if exit_code == 1:
             return ("differences found: tables differ from their contracts"
@@ -894,6 +947,9 @@ def _adapt_mcp_output(
                       "(pass grain, or dataset for")
     out = out.replace("no --grain, or --dataset with confirmed keys, given",
                       "no grain, or dataset with confirmed keys, given")
+    out = out.replace("(--expect equal or subset makes a difference fail)",
+                      "(expect: equal or subset makes a difference fail)")
+    out = out.replace("no --keys given", "no keys given")
     out = out.replace("pass --expect-rows to check it",
                       "pass expect_rows: true to check it")
     return out
@@ -907,6 +963,7 @@ _NARROW_HINT: dict[str, str] = {
     "truequery_rules": "pass a `slug` to see one rule",
     "truequery_verify_query": "select fewer columns",
     "truequery_verify_schema": "pass one `connection`",
+    "truequery_verify_reconcile": "pass fewer `keys`",
 }
 _FINDING_LINE_RE = re.compile(r"^\S.*:\d+(:\d+)? \[(error|warning|advisory)\] ")
 
@@ -1420,6 +1477,48 @@ class MCPServer:
             if "expect_rows" in args and _validate_bool(args["expect_rows"],
                                                         "expect_rows"):
                 argv.append("--expect-rows")
+            return argv
+
+        if tool_name == "truequery_verify_reconcile":
+            args = _validate_args_dict(arguments, frozenset({
+                "left", "right", "connection", "keys", "measures", "expect"}))
+            sides = []
+            for key in ("left", "right"):
+                value = args.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    raise ToolInputError(f"argument '{key}' must be a .sql file "
+                                         "in the project or a table name")
+                value = value.strip()
+                if value.lower().endswith(".sql"):
+                    rel = resolve_in_root(value, self.root)
+                    if not os.path.isfile(os.path.join(self.root, rel)):
+                        raise ToolInputError(f"no such file in the project: {rel}")
+                    sides.append(rel)
+                elif _RELATION_RE.fullmatch(value):
+                    sides.append(value)
+                else:
+                    raise ToolInputError(f"argument '{key}' isn't a .sql file "
+                                         "or a table name (schema.table)")
+            argv = ["verify", "--reconcile", *sides]
+            for key, flag, pattern in (("connection", "--connection", _NAME_RE),
+                                       ("keys", "--keys", _GRAIN_RE),
+                                       ("measures", "--measures", _GRAIN_RE)):
+                value = args.get(key)
+                if value is None:
+                    continue
+                if not isinstance(value, str) or not pattern.fullmatch(
+                        value.strip()):
+                    raise ToolInputError(f"argument '{key}' isn't a valid "
+                                         f"{key} list" if key != "connection"
+                                         else "argument 'connection' isn't a "
+                                         "valid connection name")
+                argv.append(f"{flag}={value.strip()}")
+            expect = args.get("expect")
+            if expect is not None:
+                if expect not in ("equal", "subset", "none"):
+                    raise ToolInputError("argument 'expect' must be equal, "
+                                         "subset or none")
+                argv.append(f"--expect={expect}")
             return argv
 
         if tool_name == "truequery_verify_schema":

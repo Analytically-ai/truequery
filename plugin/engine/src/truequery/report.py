@@ -568,3 +568,34 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     if cap_line:
         lines.append(f"{'Stopped':<13}{cap_line}")
     return "\n".join(lines)
+
+
+# -- `truequery verify --reconcile` ---------------------------------------------
+def reconcile_line(rec) -> str:
+    """`Reconciled   <left> vs <right>: <what was compared>`. A label of its
+    own: a comparison of two sides isn't a check on one query's result."""
+    return f"{'Reconciled':<13}{rec.target}: {rec.summary}"
+
+
+def render_reconcile_receipt(rec, connection: str, dialect: str,
+                             evidence: str | None = None, warnings=()) -> str:
+    """The receipt for one `verify --reconcile` run, from R1's builders:
+    Found (a failed expectation) and Not checked, plus `Reconciled`."""
+    lines = ["TrueQuery receipt"]
+    lines.extend(f"{'Warning':<13}{w}" for w in warnings)
+    expect = ("no expectation declared (--expect equal or subset makes a "
+              "difference fail)" if rec.expect == "none"
+              else f"expect {rec.expect}")
+    lines.append(f"{'Checked':<13}{rec.target}: run read-only on {connection} "
+                 f"({dialect}), {expect}")
+    lines.append(reconcile_line(rec))
+    if rec.expect != "none" and rec.status != "not_verified":
+        found = result_found_line([rec])
+        lines.append(found or f"{'Found':<13}no result findings by the checks "
+                     "that ran")
+    lines.extend(result_not_checked_lines([rec]))
+    lines.extend(f"{'Not checked':<13}{rec.rule} on {rec.target}: {why}"
+                 for why in rec.not_checked)
+    if evidence:
+        lines.append(f"{'Evidence':<13}{evidence}")
+    return "\n".join(lines)
