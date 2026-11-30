@@ -239,9 +239,11 @@ def test_refusals(tmp_path, monkeypatch, shop):
     (shop / "j.sql").write_text("SELECT * FROM {{ ref('orders') }}", encoding="utf-8")
     code, _, err = run_cli(["verify", "--query", "j.sql"], monkeypatch, shop)
     assert code == 2 and "dbt compile" in err and "target/compiled/" in err
+    # Postgres is read now: without its DSN the connection can't open (3)
+    monkeypatch.delenv("TRUEQUERY_TEST_PG", raising=False)
     code, _, err = run_cli(["verify", "--sql", "SELECT 1", "--connection", "pg"],
                            monkeypatch, shop)
-    assert code == 2 and "not in this version yet" in err
+    assert code == 3 and "TRUEQUERY_TEST_PG isn't set" in err
     bare = tmp_path / "bare"
     bare.mkdir()
     code, _, err = run_cli(["verify", "--sql", "SELECT 1"], monkeypatch, bare)

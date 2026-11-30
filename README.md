@@ -99,7 +99,7 @@ found and, just as plainly, what wasn't checked. On the full sample file:
 TrueQuery receipt
 Checked      1 SQL file · contracts for 0 of 3 tables
 Found        5 errors · 2 warnings
-Not checked  your data: no contract points at a local data file, so none was read (remote databases: not yet)
+Not checked  your data: no contract points at a local data file or a database table, so none was read (BigQuery and Snowflake: not yet)
 No contract  customers, orders, staging_orders
 ```
 
@@ -140,9 +140,16 @@ Ask in your own words; TrueQuery picks up the task. A few examples:
   becomes a question. Personal data is marked, and its values are never
   written.
 - **"Is the data what the contract says?"** `truequery verify` reads your
-  local files and SQLite or DuckDB databases, read-only, and says in plain
-  words what holds and what doesn't, such as duplicate keys, an undeclared
-  status or timestamps in the wrong zone.
+  local files, SQLite or DuckDB databases and Postgres tables, read-only,
+  and says in plain words what holds and what doesn't, such as duplicate
+  keys, an undeclared status or timestamps in the wrong zone.
+- **"What was revenue last month?" on Postgres.** Before the agent gives
+  you a number, `truequery verify --query` runs its query read-only on
+  your database (Postgres, SQLite or DuckDB) and checks what comes back: a
+  join that counts orders twice, a duplicate row where there should be
+  one, an empty result, a column that's all NULL. The agent fixes what it
+  finds, up to three tries, and tells you what's still open. A Postgres
+  role that can write is refused.
 - **"I use Cursor (or Copilot, Codex, Antigravity)."** Add TrueQuery as an
   MCP server with one command, and your agent can check its SQL and pandas
   code, and get the receipt, before it says it's done.
@@ -213,9 +220,11 @@ also run it on its own.
   unit. Files and DuckDB need the data reader, installed only when you say
   yes (`truequery setup data`). See [Checking your data](docs/data.md).
 - **Runs as an MCP server too (0.3 beta).** `truequery mcp` offers the
-  same checks to any MCP client as five read-only tools: context, detect,
-  review, rules and verify. It never runs your SQL or edits your project,
-  and it skips anything that links outside the project folder. See [the
+  same checks to any MCP client as seven read-only tools: context, detect,
+  review, rules, verify, and verify_query and verify_schema for a database
+  declared in `DATA.md`. It runs your SQL only in verify_query, read-only,
+  never edits your project, and skips anything that links outside the
+  project folder. See [the
   MCP setup](docs/mcp.md).
 - **Writes only inside your project.** The few files TrueQuery writes
   (`DATA.md`, contracts, its own `.truequery/` state, scaffold output) are
@@ -347,9 +356,10 @@ next.
 
 ### Any MCP agent (early access, 0.3 beta)
 
-`truequery mcp` runs the checker as a read-only MCP server with five tools:
-context, detect, review, rules and verify on local data. It never runs
-your SQL, never connects to a database and never edits your project. Print
+`truequery mcp` runs the checker as a read-only MCP server with seven
+tools: context, detect, review, rules, verify, verify_query and
+verify_schema. Only the last three connect to a database, the one declared
+in `DATA.md`, read-only; it never edits your project. Print
 the block to paste for your agent:
 
 ```bash
@@ -445,13 +455,11 @@ More answers (SQLFluff, dialects, false alarms): [FAQ](docs/faq.md).
 
 ## Roadmap
 
-- **Next:** read-only checks against Postgres, and checks on what a query
-  returns, not only on its code (the agent runs the query, TrueQuery checks
-  the result, and the agent fixes what's wrong); the full skill in
-  Antigravity, Codex, Cursor and GitHub Copilot, whose MCP tools are in
-  early access now.
-- **Later:** read-only checks against warehouses (local data files and
-  database files are checked already: `truequery verify`); the rest
+- **Next:** the full skill in Antigravity, Codex, Cursor and GitHub
+  Copilot, whose MCP tools are in early access now.
+- **Later:** read-only checks against BigQuery and Snowflake (local data
+  files, database files and Postgres are checked already: `truequery
+  verify`); the rest
   of the lifecycle as full commands (data quality, migrations and backfills,
   docs kept in sync, cost); and team-wide definitions shared with every
   developer's agent.

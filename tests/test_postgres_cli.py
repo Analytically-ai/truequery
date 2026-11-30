@@ -185,12 +185,30 @@ def test_pii_value_in_a_cast_error_appears_nowhere(capsys, project, shop):
         shop.run_admin(["DROP VIEW shop.customer_numbers"])
 
 
-def test_mcp_tools_skip_connection_tables(capsys, project):
-    """The MCP tools don't open database connections yet (the join PR)."""
-    from truequery import mcp_server, verify as V
+def test_mcp_verify_reads_connection_tables(capsys, project):
+    """The join PR lifted A1b's switch: `truequery_verify` reads the tables
+    on a connection, with the DSN from the server's environment."""
+    from truequery import mcp_server
     tq(capsys, project, "init", "--from-db", "shop_pg", "--tables", "orders")
     code, out, _ = mcp_server._run_cli_in_root(["verify"], str(project.resolve()))
-    assert "on connection shop_pg, which the MCP tools don't read yet" in out
-    assert V.CONNECTIONS_ALLOWED is True
-    code, out, _ = tq(capsys, project, "verify")
-    assert "Verified" in out
+    assert "which the MCP tools don't read yet" not in out
+    assert "connection shop_pg" in out
+    cli_code, cli_out, _ = tq(capsys, project, "verify")
+    assert code == cli_code and "Verified" in cli_out
+
+
+def test_mcp_refuses_dbt_profile_connections(capsys, tmp_path, monkeypatch):
+    """Under MCP a connection string comes only from the server's env."""
+    from truequery import mcp_server
+    from truequery.adapters import postgres as PG
+    root = tmp_path / "dbtproj"
+    root.mkdir()
+    (root / "DATA.md").write_text(
+        "# DATA.md\n```tq-config\nconnections:\n  wh: {kind: postgres, "
+        "dbt_profile: {profile: shop}}\ndefault_connection: wh\n```\n",
+        encoding="utf-8")
+    code, out, err = mcp_server._run_cli_in_root(
+        ["verify", "--sql", "SELECT 1 AS x"], str(root.resolve()))
+    assert code == 3
+    assert "only from an environment variable in the MCP server's environment" in err
+    assert PG.DSN_ENV_ONLY is False

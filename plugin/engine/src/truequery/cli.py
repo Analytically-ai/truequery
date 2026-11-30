@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -309,6 +310,10 @@ def cmd_review(args: argparse.Namespace) -> int:
     return code
 
 
+# Connection kinds `verify --query` and `context` read.
+QUERY_KINDS = ("sqlite", "duckdb", "postgres")
+
+
 def _database_stop(exc: BaseException) -> bool:
     """A refused role, a missing driver or a connection that can't be
     opened: the adapters' errors are already free of values."""
@@ -525,9 +530,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
               f"(declared: {', '.join(sorted(connections)) or 'none'})",
               file=sys.stderr)
         return EXIT_ERROR
-    if spec.get("kind") not in ("sqlite", "duckdb"):
-        print(f"truequery: {spec.get('kind')} connections are not in this "
-              "version yet (sqlite and duckdb are)", file=sys.stderr)
+    if spec.get("kind") not in QUERY_KINDS:
+        print(f"truequery: {spec.get('kind')} connections are not read yet "
+              "(sqlite, duckdb and postgres are)", file=sys.stderr)
         return EXIT_ERROR
     dialect = spec["kind"]
     # 2. The offline static checks, the same as `detect`.
@@ -556,28 +561,45 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             args.dataset.lower())
         grain = list(keys[0]) if keys else []
     # 4. One capped read-only run.
+    # On Postgres, connecting runs the role check first: a role that can
+    # write is refused (exit 2) unless DATA.md allows it for this connection.
     try:
-        adapter = adapters.connect(root, name, connections)
+        adapter = adapters.connect(root, name, connections,
+                                   timeout_ms=timeout_ms)
     except AE.AdapterError as exc:
+        if type(exc).__name__ in ("RoleRefused", "DriverMissing"):
+            print(f"truequery: {exc}", file=sys.stderr)
+            return EXIT_ERROR
         print(f"truequery: can't open {name}: {exc}", file=sys.stderr)
         return EXIT_UNVERIFIED
+    warnings = []
+    if getattr(adapter, "allow_write_role", False):
+        warnings.append(f"connection {name} uses a role that can write "
+                        "(`allow_write_role: true` in DATA.md); TrueQuery "
+                        "read only, in a read-only transaction")
+        print(f"truequery: {warnings[-1]}", file=sys.stderr)
+    # Postgres: the query and the checks' own queries share one read-only
+    # snapshot, and the same caps.
+    txn = getattr(adapter, "transaction", None)
     try:
-        started = time.monotonic()
-        try:
-            result = adapter.execute_readonly(sql, max_rows=max_rows,
-                                              timeout_ms=timeout_ms)
-        except AE.QueryRefused as exc:
-            print(f"truequery: not run: {exc}", file=sys.stderr)
-            return EXIT_ERROR
-        except AE.AdapterError as exc:
-            print(f"truequery: the query couldn't run: {exc}", file=sys.stderr)
-            return EXIT_UNVERIFIED
-        # 5. The result checks.
-        checks, extra = RC.run_checks(
-            adapter, sql, result, target=target, connection=name,
-            contract_keys=RC.contract_keys(contracts), grain=grain or None,
-            dataset=args.dataset, expect_rows=args.expect_rows,
-            max_rows=max_rows, timeout_ms=timeout_ms, started=started)
+        with (txn() if txn else contextlib.nullcontext()):
+            started = time.monotonic()
+            try:
+                result = adapter.execute_readonly(sql, max_rows=max_rows,
+                                                  timeout_ms=timeout_ms)
+            except AE.QueryRefused as exc:
+                print(f"truequery: not run: {exc}", file=sys.stderr)
+                return EXIT_ERROR
+            except AE.AdapterError as exc:
+                print(f"truequery: the query couldn't run: {exc}",
+                      file=sys.stderr)
+                return EXIT_UNVERIFIED
+            # 5. The result checks.
+            checks, extra = RC.run_checks(
+                adapter, sql, result, target=target, connection=name,
+                contract_keys=RC.contract_keys(contracts), grain=grain or None,
+                dataset=args.dataset, expect_rows=args.expect_rows,
+                max_rows=max_rows, timeout_ms=timeout_ms, started=started)
     finally:
         adapter.close()
     overridden = set(args.allow_result or []) | _result_ignored(
@@ -615,6 +637,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     except OSError as exc:
         evidence = f"not written: {exc}"
     static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
+    record["warnings"] = warnings
     report = RC.QueryCheckReport(
         target=target, connection=name, dialect=dialect, sql_sha256=sha,
         attempt=RC.shown_attempt(entry["attempts"]), retry_cap=RC.RETRY_CAP,
@@ -635,6 +658,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         out["exit_code"] = code
         out["overridden"] = hidden
         out["session_recorded"] = recorded
+        out["warnings"] = warnings
         if args.rows:
             out["columns"] = list(result.columns)
             out["rows"] = RC.shown_rows(result, masked)
@@ -655,7 +679,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         counts[f.severity] = counts.get(f.severity, 0) + 1
     print(RP.render_query_receipt(
         report, counts, overrides=[(r, target) for r in hidden],
-        cap_line=cap_line, evidence=evidence))
+        cap_line=cap_line, evidence=evidence, warnings=warnings))
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "
               "the retry count wasn't recorded", file=sys.stderr)
@@ -860,9 +884,20 @@ def _context_catalog(root, name, connections, tables) -> str:
             return RC.catalog_line(adapter, name, kind, tables)
         finally:
             adapter.close()
-    except Exception:  # noqa: BLE001 - context must never fail on this
-        return (f"TABLES on {name} ({kind}): the catalog couldn't be read; "
-                "check the connection's path in DATA.md")
+    except Exception as exc:  # noqa: BLE001 - context must never fail on this
+        head = f"TABLES on {name} ({kind}): "
+        if kind != "postgres":
+            return (head + "the catalog couldn't be read; check the "
+                    "connection's path in DATA.md")
+        # One line, no values: the adapters' errors are already scrubbed.
+        if type(exc).__name__ == "RoleRefused":
+            return (head + "not read: the role can write, so TrueQuery won't "
+                    "use it; run `truequery verify --schema` for the fix")
+        if type(exc).__name__ == "DriverMissing":
+            return head + "not read: " + str(exc)
+        if _database_stop(exc):
+            return head + "not read: " + str(exc).split("\n")[0]
+        return head + "not read: the connection couldn't be opened"
 
 
 def cmd_context(args: argparse.Namespace) -> int:
@@ -904,7 +939,7 @@ def cmd_context(args: argparse.Namespace) -> int:
     conns = (config or {}).get("connections") or {}
     conn_name = (config or {}).get("default_connection")
     conn = conns.get(conn_name) if conn_name else None
-    local_conn = bool(conn) and conn.get("kind") in ("sqlite", "duckdb")
+    local_conn = bool(conn) and conn.get("kind") in QUERY_KINDS
     evidence = (["file", "data"] if data["readable"] or local_conn
                 else ["file"])
     directives = [f"MODE: {mode}", "STANDARD: 0.1",

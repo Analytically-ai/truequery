@@ -17,6 +17,7 @@ Errors are `errors.scrub`bed (the SQLSTATE stays; values go). The driver,
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import time
 
@@ -126,6 +127,7 @@ class PostgresAdapter:
         self.allow_write_role = False
         self.role: RoleCheckResult | None = None
         self._timeout_ms = int(timeout_ms)
+        self._in_txn = False
         kwargs = dict(params or {})
         kwargs.update(options=session_options(timeout_ms),
                       application_name="truequery",
@@ -151,13 +153,62 @@ class PostgresAdapter:
         con = self._conn()
         try:
             with con.cursor() as cur:
+                self._savepoint(cur)
                 cur.execute(sql, params or None)
-                return cur.fetchall()
+                rows = cur.fetchall()
+                self._release(cur)
+                return rows
         except Exception as exc:  # noqa: BLE001
+            self._undo_savepoint()
             raise errors.QueryFailed(errors.scrub(exc),
                                      code=errors.error_code(exc)) from None
         finally:
+            self._end()
+
+    # Inside `transaction()`, each query runs under a savepoint: a failing
+    # one is undone alone and the transaction (and its snapshot) goes on.
+    # Outside it, every query is its own transaction, rolled back.
+    def _savepoint(self, cur) -> None:
+        if self._in_txn:
+            cur.execute("SAVEPOINT truequery_q")
+
+    def _release(self, cur) -> None:
+        if self._in_txn:
+            cur.execute("RELEASE SAVEPOINT truequery_q")
+
+    def _undo_savepoint(self) -> None:
+        if self._in_txn and self._con is not None:
+            try:
+                self._con.execute("ROLLBACK TO SAVEPOINT truequery_q")
+            except Exception:  # noqa: BLE001 - then _end's rollback ends it
+                self._in_txn = False
+                self._rollback()
+
+    def _end(self) -> None:
+        if not self._in_txn:
             self._rollback()
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """One read-only, repeatable-read transaction for a query and the
+        result checks' own queries (`verify --query`): they all see the same
+        snapshot, so the fan-out count describes the rows the query read.
+        Always rolled back at the end."""
+        con = self._conn()
+        psycopg = _import_psycopg()
+        self._rollback()
+        old = con.isolation_level
+        con.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        self._in_txn = True
+        try:
+            yield self
+        finally:
+            self._in_txn = False
+            self._rollback()
+            try:
+                con.isolation_level = old
+            except Exception:  # noqa: BLE001 - a closed connection
+                pass
 
     def _rollback(self) -> None:
         try:
@@ -256,13 +307,16 @@ class PostgresAdapter:
         start = time.monotonic()
         try:
             with con.cursor() as cur:
+                self._savepoint(cur)
                 cur.execute("SELECT set_config('statement_timeout', %s, true)",
                             (str(int(timeout_ms)),))
                 # No parameters: psycopg sends the text as it is.
                 cur.execute(sql)
                 columns = tuple(d.name for d in (cur.description or ()))
                 fetched = cur.fetchmany(max_rows + 1)
+                self._release(cur)
         except Exception as exc:  # noqa: BLE001 - every driver error is scrubbed
+            self._undo_savepoint()
             code = errors.error_code(exc)
             if code == "57014":
                 raise errors.QueryTimeout(
@@ -270,7 +324,7 @@ class PostgresAdapter:
                     "stopped", code=code) from None
             raise errors.QueryFailed(errors.scrub(exc), code=code) from None
         finally:
-            self._rollback()
+            self._end()
         truncated = len(fetched) > max_rows
         rows = tuple(tuple(r) for r in fetched[:max_rows])
         return QueryResult(
@@ -278,6 +332,17 @@ class PostgresAdapter:
             truncated=truncated, bytes_scanned=None,
             duration_ms=int(round((time.monotonic() - start) * 1000)),
             query_sha256=hashlib.sha256(sql.encode("utf-8")).hexdigest())
+
+    def resolve_relation(self, name: str) -> str | None:
+        """`schema.table` for a table name as a query writes it (`orders`,
+        `shop.orders`, `"Orders"`), resolved the way Postgres resolves it:
+        a bare name through the role's `search_path`. None when the role
+        sees no such table. Catalog only."""
+        rows = self._catalog(
+            "SELECT n.nspname, c.relname FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = to_regclass(%s::text)", (name,))
+        return f"{rows[0][0]}.{rows[0][1]}" if rows else None
 
     def introspect_schema(self, *, schema: str | None = None,
                           tables: list[str] | None = None) -> list[TableMeta]:
@@ -348,12 +413,24 @@ class PostgresAdapter:
                 self._con = None
 
 
+# True while `truequery mcp` runs a tool: a connection string comes only
+# from the server's own environment (`dsn_env`), never from a dbt profile
+# file outside the project.
+DSN_ENV_ONLY = False
+
+
 def dsn_for(spec: dict, environ: dict | None = None) -> tuple[str, dict]:
     """(conninfo, params) for a validated postgres connection: the
     connection string from `dsn_env`, or libpq parameters from a dbt
     profile. Never returns or prints the value in an error."""
     import os
     env = os.environ if environ is None else environ
+    if DSN_ENV_ONLY and not spec.get("dsn_env"):
+        raise errors.AdapterError(
+            "the MCP tools read a connection string only from an environment "
+            "variable in the MCP server's environment (`dsn_env`), not from a "
+            "dbt profile: add `dsn_env` to the connection in DATA.md and set "
+            "the variable in the client's MCP config (`env`)")
     if spec.get("dsn_env"):
         name = spec["dsn_env"]
         value = env.get(name)

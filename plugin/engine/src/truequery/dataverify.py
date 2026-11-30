@@ -47,12 +47,8 @@ def run(root: str, datasets: list[str] | None = None,
     """Verify the project's local data. Returns the run document that
     `--json` prints and the receipt reads."""
     now_dt = V._parse_now(now)
-    # The MCP tools don't open database connections yet (the join PR wires
-    # them): while the MCP server runs a tool, tables on a connection are
-    # skipped (`V.CONNECTIONS_ALLOWED`).
     project = V.verify_project(
-        root, datasets=datasets, now=now_dt, write_evidence=False,
-        use_connections=V.CONNECTIONS_ALLOWED)
+        root, datasets=datasets, now=now_dt, write_evidence=False)
     contracts, _ = P.load_contracts_reporting(root)
     by_name = {str(c.get("dataset") or c.get("table")): c
                for c in contracts.values()}
@@ -638,10 +634,9 @@ def _entry(report: dict, contract: dict, root: str) -> dict:
 
 
 def skipped_lines(doc: dict) -> list[str]:
-    return [(f"{item['dataset']}: on connection {item['connection']}, which "
-             "the MCP tools don't read yet (run `truequery verify` in a "
-             "terminal)") if item.get("reason") == "connection" else
-            (f"{item['dataset']}: the contract doesn't say where the data is "
+    return [(f"{item['dataset']}: on connection {item['connection']}, "
+             "which this run didn't open") if item.get("reason") == "connection"
+            else (f"{item['dataset']}: the contract doesn't say where the data is "
              "(add `location.database` for a local database file, or "
              "`location.connection` for a connection in DATA.md)")
             for item in doc["skipped"]]

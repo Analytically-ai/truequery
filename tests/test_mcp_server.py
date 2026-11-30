@@ -95,12 +95,13 @@ def test_handshake_supported_versions_subprocess(version):
     assert init_res["serverInfo"] == {"name": "truequery", "version": __version__}
     assert frames[1]["result"] == {}
     tools = frames[2]["result"]["tools"]
-    assert len(tools) == 5
+    assert len(tools) == 7
     for tool in tools:
         if version in mcp_server.ANNOTATIONS_VERSIONS:
+            # a database is outside the project: open world
             assert tool["annotations"] == {
                 "readOnlyHint": True,
-                "openWorldHint": False,
+                "openWorldHint": tool["name"] in mcp_server._DATABASE_TOOLS,
                 "idempotentHint": True,
             }
         else:
@@ -162,7 +163,7 @@ def test_stateless_2026_07_28_discover_and_call_without_initialize():
         "name": "truequery",
         "version": __version__,
     }
-    assert len(frames[1]["result"]["tools"]) == 5
+    assert len(frames[1]["result"]["tools"]) == 7
     call_res = frames[2]["result"]
     assert call_res["isError"] is False
     assert "sql/not-in-nullable-subquery" in call_res["content"][0]["text"]
@@ -193,7 +194,11 @@ def test_tools_list_schemas_and_descriptions():
         "truequery_review",
         "truequery_rules",
         "truequery_verify",
+        "truequery_verify_query",
+        "truequery_verify_schema",
     }
+    assert "allow_result" not in tools["truequery_verify_query"]["inputSchema"][
+        "properties"]
     for name, tool in tools.items():
         desc = tool["description"]
         assert len(desc) <= 400, f"{name} description too long ({len(desc)})"

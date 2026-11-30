@@ -2,7 +2,7 @@
 
 This needs `truequery` `0.3.0b1` or later (a pre-release, so pin the version when installing with `pip` or `uvx`).
 
-`truequery mcp` runs a local, read-only Model Context Protocol (MCP) server over stdio. It exposes the same deterministic engine as the TrueQuery CLI to any agent that speaks MCP, with zero extra dependencies beyond the core package (`sqlglot` and `pyyaml`).
+`truequery mcp` runs a local, read-only Model Context Protocol (MCP) server over stdio. It exposes the same deterministic engine as the TrueQuery CLI to any agent that speaks MCP, with no extra dependencies beyond the core package (`sqlglot` and `pyyaml`); the two database tools need DuckDB or the Postgres driver only for those connections (see [Databases](databases.md)).
 
 If you already use the TrueQuery plugin in Claude Code or Muse Code, you do not need MCP as well — the plugin already runs the same CLI and hooks directly.
 
@@ -16,9 +16,25 @@ Every tool runs the same code as its CLI command and returns the same plain-text
 | `truequery_detect` | `truequery detect` | `paths` (list, at least one) | Runs static SQL and pandas checks on the given files or folders. |
 | `truequery_review` | `truequery review` | `paths` (optional list), `data` (bool, default `false`) | Runs a full review and prints the TrueQuery receipt. Set `data: true` to also verify local data files read-only against contracts. |
 | `truequery_rules` | `truequery rules` | `slug` (optional), `all` (bool, default `false`) | Lists checker rules and effective settings, or shows one practice record with its rationale, fix, and executable proof. Never changes rule settings. |
-| `truequery_verify` | `truequery verify` | `datasets` (optional list) | Verifies local CSV, JSONL, JSON, Parquet, SQLite, or DuckDB data read-only against `contracts/*.yaml`. |
+| `truequery_verify` | `truequery verify` | `datasets` (optional list) | Verifies local CSV, JSONL, JSON, Parquet, SQLite, or DuckDB data, and tables on a Postgres connection, read-only against `contracts/*.yaml`. |
+| `truequery_verify_query` | `truequery verify --query` / `--sql` | `path` (a `.sql` file in the root) or `sql`; `connection`, `grain`, `dataset`, `expect_rows`, `target` (all optional) | Runs one SELECT read-only on a connection in `DATA.md` (SQLite, DuckDB or Postgres) and checks what it returns: rows repeated by a join, duplicate grain, an empty result, all-NULL columns. Shows up to 20 result rows, with `pii: true` columns as `<pii>`. |
+| `truequery_verify_schema` | `truequery verify --schema` | `connection` (optional) | Compares contracts with the tables on their connection, from the catalog only: columns, types, time zones, NOT NULL, keys. Reads no rows. |
 
-Commands that write project files or change machine setup (`init`, `scaffold`, `setup`, `install`, `uninstall`, `ignore add`, `hook`, `contract validate`, `status`, and `rules set`) are not exposed through MCP and stay on the CLI.
+For the two database tools, the first line says `findings reported`, `nothing checked` (the query ran but no result check applied), `retry cap reached (3/3)` (stop fixing and tell the user what is still open), or `not run` with the reason (a role that can write, a refused or failing query, a connection that can't be opened); only `not run` is `isError: true`. `allow_result` (overriding a result finding) isn't exposed: that's the user's call, on the CLI. Both tools are annotated `readOnlyHint: true` and `openWorldHint: true` (a database is outside the project).
+
+### Database connections over MCP
+
+The tools use only the connections in the root's own `DATA.md`. A Postgres connection must name its connection string with `dsn_env`, and that variable must be set in the MCP server's own environment: the tools never read a dbt profile, and a client usually doesn't pass your shell's variables on. Install with the driver (`uvx --from "truequery[postgres]==0.3.0b1" truequery mcp`), and set the variable in the client's MCP config, in an `env` block next to `command` (keep that file out of git when it holds a password, or use `~/.pgpass`):
+
+- **Claude Code:** `claude mcp add --env SHOP_PG_DSN=postgresql://… --transport stdio truequery -- …` (keep another option between `--env` and the name, as here, or the name is read as another variable), or `"env": {"SHOP_PG_DSN": "${SHOP_PG_DSN}"}` in `.mcp.json`, which passes your shell's value without writing it into the file. ([docs](https://code.claude.com/docs/en/mcp))
+- **Cursor:** `"env": {"SHOP_PG_DSN": "${env:SHOP_PG_DSN}"}` in the server's entry in `mcp.json`, or a literal value. ([docs](https://cursor.com/docs/context/mcp))
+- **VS Code (GitHub Copilot):** `"env": {"SHOP_PG_DSN": "${SHOP_PG_DSN}"}` in the server's entry in `mcp-config.json` or `.mcp.json`. ([docs](https://code.visualstudio.com/docs/agents/reference/mcp-configuration))
+- **Codex:** `env_vars = ["SHOP_PG_DSN"]` under `[mcp_servers.truequery]` in `config.toml` forwards your shell's value; or a `[mcp_servers.truequery.env]` table with `SHOP_PG_DSN = "…"`. ([docs](https://learn.chatgpt.com/docs/extend/mcp?surface=cli))
+- **Antigravity:** `"env": {"SHOP_PG_DSN": "…"}` in the server's entry in `mcp_config.json`. Its docs show no variable references, so this one holds the value itself: keep the file out of git. ([docs](https://antigravity.google/docs/mcp))
+
+Checked against each client's docs on 2026-11-29.
+
+Commands that write project files or change machine setup (`init`, `scaffold`, `setup`, `install`, `uninstall`, `ignore add`, `hook`, and `rules set`), plus `contract validate` and `status`, are not exposed through MCP and stay on the CLI.
 
 ## Setup by client
 
@@ -179,6 +195,8 @@ Windsurf isn't listed for beta.1: its documentation now redirects to Devin's, an
 Files a tool can write (verified from the code):
 
 - `truequery_context`, `truequery_detect`, `truequery_rules`, and `truequery_review` (with `data: false`): **writes nothing**.
+- `truequery_verify_schema`: **writes nothing**.
+- `truequery_verify_query`: writes **only** under `<root>/.truequery/`: one record (counts and check statuses, no values) in `evidence.jsonl`, and the retry count in `session.json`.
 - `truequery_verify` and `truequery_review` (with `data: true`): writes **only** TrueQuery's own audit log under `<root>/.truequery/`:
   - `<root>/.truequery/.gitignore` (created or updated to ignore `evidence.jsonl` and `evidence.jsonl.1`);
   - `<root>/.truequery/evidence.jsonl` (appended with this run's verification records);
@@ -188,8 +206,8 @@ No MCP tool ever writes to `DATA.md`, `contracts/`, `metrics/`, `.truequery/igno
 
 ## What it never does
 
-- **No network calls.** The server communicates only over stdin/stdout and never imports remote database drivers or opens sockets. (The `uvx` launcher downloads the package once; see Setup.)
-- **No remote database connections.** `truequery_verify` and `truequery_review` (`data: true`) read only local files and local SQLite/DuckDB databases declared in `contracts/*.yaml`.
+- **No network calls, except to your database.** The server talks to the client only over stdin/stdout. The only connection it ever opens is to a Postgres connection declared in the root's `DATA.md`, when `truequery_verify_query`, `truequery_verify_schema`, `truequery_verify` or `truequery_review` (`data: true`) needs it; then the role check runs first, and every query runs in a read-only transaction. The other tools never load a database driver. (The `uvx` launcher downloads the package once; see Setup.)
+- **No writes to a database.** A role that can write is refused (unless `DATA.md` says `allow_write_role: true` for a local development database, and every result says so), and only one SELECT passes the read-only gate.
 - **No model calls.** Every check is deterministic Python (`sqlglot` and `ast`).
 
 ## Protocol versions
@@ -221,7 +239,7 @@ To verify `truequery mcp` live in Claude Code without the TrueQuery plugin:
    claude mcp add --transport stdio truequery -- truequery mcp --root "$(pwd)"
    ```
 3. Run `claude mcp list` and confirm `truequery` connects (no model call needed).
-4. Start one short Claude Code session in that folder and call each of the five tools: `truequery_context`, `truequery_detect`, `truequery_review`, `truequery_rules`, and `truequery_verify`.
+4. Start one short Claude Code session in that folder and call each of the seven tools: `truequery_context`, `truequery_detect`, `truequery_review`, `truequery_rules`, `truequery_verify`, `truequery_verify_query`, and `truequery_verify_schema` (the last two need a connection in `DATA.md`).
 5. Remove the test registration when done (`claude mcp remove truequery`).
 
 ## Troubleshooting

@@ -85,10 +85,6 @@ _NATIVE_NAIVE_TS_TYPES = frozenset({
     "TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS",
     "DATETIME", "TIMESTAMP WITHOUT TIME ZONE",
 })
-# False while the MCP server runs a tool: the MCP tools don't open
-# database connections yet (the join PR wires them).
-CONNECTIONS_ALLOWED = True
-
 _NATIVE_TZ_TS_TYPES = frozenset({
     "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ",
 })

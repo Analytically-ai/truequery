@@ -27,8 +27,24 @@
   - **`truequery verify --schema [--connection c]`** compares the catalog
     with the contracts: missing and extra columns, types, NOT NULL, and
     keys the database does or doesn't enforce. Exit 1 on a difference.
-  - Not yet: `verify --query` on Postgres, the MCP tools on a connection
-    (they skip such tables and say so), BigQuery and Snowflake.
+  - **`truequery verify --query` on Postgres**, as on SQLite and DuckDB.
+    The role check runs first (a refused role is exit 2; an allowed
+    write role gets a `Warning` line in the receipt). The query and the
+    result checks' counting queries run in one read-only, repeatable-read
+    transaction, under the same time and row caps. Keys come from a
+    confirmed contract (`shop.orders`, then `orders`), else the catalog;
+    a bare table name resolves through the role's `search_path`, and a
+    schema-qualified one as written. `truequery context` lists a Postgres
+    connection's tables from the catalog, or says in one line why it
+    couldn't.
+  - **MCP: two more tools.** `truequery_verify_query` (`path` or `sql`,
+    plus `connection`, `grain`, `dataset`, `expect_rows`, `target`) and
+    `truequery_verify_schema` (`connection`); `truequery_verify` now
+    reads tables on a connection. Connections come only from the root's
+    `DATA.md`, and a Postgres connection string only from the MCP
+    server's environment (`dsn_env`, never a dbt profile). `allow_result`
+    isn't exposed. See `docs/mcp.md`.
+  - Not yet: BigQuery and Snowflake.
   See `docs/databases.md`.
 - **`truequery verify --query`: check what a query returns, not only the
   code.** On a local SQLite or DuckDB connection from `DATA.md`, it runs the

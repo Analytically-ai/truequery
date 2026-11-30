@@ -354,10 +354,13 @@ def test_context_catalog_unreadable_never_fails(tmp_path, monkeypatch):
         "connection's path in DATA.md"]
 
 
-def test_context_no_tables_line_for_postgres(tmp_path, monkeypatch):
+def test_context_postgres_without_its_dsn_says_so(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRUEQUERY_TEST_PG", raising=False)
     shop = make_shop(tmp_path, default="pg")
     code, lines, _ = _context(monkeypatch, shop)
-    assert code == 0 and lines == []
+    assert code == 0 and len(lines) == 1
+    assert lines[0].startswith("TABLES on pg (postgres): not read: the "
+                               "environment variable TRUEQUERY_TEST_PG isn't set")
 
 
 def test_context_caps_at_50_tables(tmp_path, monkeypatch):

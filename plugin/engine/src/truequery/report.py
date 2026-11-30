@@ -27,10 +27,11 @@ DIVISION_LIMIT = ("integer division between columns: column types aren't "
 PROJECT_LIMIT = ("dbt, incremental-model and Airflow rules beyond the 4 "
                  "project checks")
 # The data line when this run didn't read the data. TrueQuery reads local
-# data files and database files a contract points to (`review --data`,
-# `truequery verify`); it doesn't connect to remote databases yet.
-DATA_LIMIT = ("your data: no contract points at a local data file, so none "
-              "was read (remote databases: not yet)")
+# data files, database files and Postgres tables a contract points to
+# (`review --data`, `truequery verify`); BigQuery and Snowflake not yet.
+DATA_LIMIT = ("your data: no contract points at a local data file or a "
+              "database table, so none was read (BigQuery and Snowflake: "
+              "not yet)")
 DATA_NOT_READ = ("your data: not read in this run. Run `truequery review "
                  "--data` to check {names} against the contracts")
 PANDAS_LIMIT = ("pandas: only DataFrames a file builds or annotates "
@@ -542,9 +543,11 @@ def result_override_lines(overrides: list[tuple[str, str]]) -> list[str]:
 
 def render_query_receipt(report, static_counts: dict, overrides=(),
                          cap_line: str | None = None,
-                         evidence: str | None = None) -> str:
+                         evidence: str | None = None,
+                         warnings=()) -> str:
     """The receipt for one `verify --query` run."""
     lines = ["TrueQuery receipt"]
+    lines.extend(f"{'Warning':<13}{w}" for w in warnings)
     static = " · ".join(_plural(n, sev) for sev, n in static_counts.items() if n)
     lines.append(f"{'Checked':<13}{report.target}: static checks "
                  f"({static or 'no findings'}), run read-only on "
