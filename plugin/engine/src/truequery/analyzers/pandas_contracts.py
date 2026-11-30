@@ -185,6 +185,48 @@ def _norm(path: str) -> str:
     return path[2:] if path.startswith("./") else path
 
 
+_HERE = "\x00here:"  # marks a path built from __file__ (project-relative)
+
+
+def _project_rel(path: str | None, root: str | None) -> str | None:
+    """The file's path relative to the project root, for `__file__`; None
+    when either is unknown or the file is outside the root."""
+    if not path or not root:
+        return None
+    real_root = os.path.realpath(root)
+    real = os.path.realpath(os.path.abspath(path))
+    try:
+        if os.path.commonpath([real_root, real]) != real_root:
+            return None
+    except ValueError:  # another drive on Windows
+        return None
+    return _HERE + os.path.relpath(real, real_root).replace("\\", "/")
+
+
+def _parent(here: str) -> str | None:
+    rel = here[len(_HERE):]
+    if rel in (".", ""):
+        return None  # above the project root
+    parent = posixpath.dirname(rel)
+    return _HERE + (parent or ".")
+
+
+def _inside(path: str) -> str | None:
+    """A path built from __file__ as a project-relative path, or None when
+    it leaves the project; any other string as it is."""
+    if not path.startswith(_HERE):
+        return path if _HERE not in path else None
+    rel = posixpath.normpath(path[len(_HERE):])
+    if rel == ".." or rel.startswith("../") or rel.startswith("/"):
+        return None
+    return _HERE + rel
+
+
+def _shown_path(path: str) -> str:
+    """A path for a message: one built from __file__ as project-relative."""
+    return path[len(_HERE):] if path.startswith(_HERE) else path
+
+
 def _is_glob(pattern: str) -> bool:
     return any(c in pattern for c in "*?[")
 
@@ -230,6 +272,10 @@ class Contracts:
     def for_path(self, literal: str):
         """(contract, names one file) for a path the code reads or writes;
         None unless exactly one contract's location matches."""
+        if literal.startswith(_HERE):
+            literal = literal[len(_HERE):]  # already project-relative
+        elif _HERE in literal:
+            return None
         candidates = [_norm(literal)]
         if os.path.isabs(literal) and self.root:
             root = os.path.realpath(self.root)
@@ -340,8 +386,10 @@ class ContractPass:
     calls into it as it walks: on each binding, write, call and
     expression."""
 
-    def __init__(self, file, rules, out, contracts: Contracts, tree):
+    def __init__(self, file, rules, out, contracts: Contracts, tree,
+                 path: str | None = None):
         self.file = file
+        self.here = _project_rel(path, contracts.root)
         self.rules = set(rules) & set(RULES)
         self.out = out
         self.contracts = contracts
@@ -370,6 +418,42 @@ class ContractPass:
             self.out.append((rule, line, col, why, fix))
 
     # -- literal paths and names -------------------------------------------
+    def file_path(self, node, scope, depth=0):
+        """The project-relative path an expression built from `__file__`
+        always is (`__file__`, `os.path.dirname(…)`, `os.path.abspath(…)`,
+        `os.path.realpath(…)`, `Path(…)`, `.parent`, `.resolve()`,
+        `.absolute()`), or None. "." is the project's root."""
+        if self.here is None or depth > 8 or node is None:
+            return None
+        if isinstance(node, ast.Name):
+            if node.id == "__file__":
+                return self.here
+            target = self.const_value(node.id, scope)
+            return None if target is None else self.file_path(target, scope,
+                                                              depth + 1)
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            inner = self.file_path(node.value, scope, depth + 1)
+            return None if inner is None else _parent(inner)
+        if not isinstance(node, ast.Call) or node.keywords:
+            return None
+        func = node.func
+        fname = (func.attr if isinstance(func, ast.Attribute)
+                 else func.id if isinstance(func, ast.Name) else None)
+        if fname in ("resolve", "absolute") and isinstance(func, ast.Attribute) \
+                and not node.args:
+            return self.file_path(func.value, scope, depth + 1)
+        if len(node.args) != 1:
+            return None
+        inner = self.file_path(node.args[0], scope, depth + 1)
+        if inner is None:
+            return None
+        if fname in ("Path", "PurePath", "PurePosixPath", "abspath", "realpath",
+                     "normpath"):
+            return inner
+        if fname == "dirname":
+            return _parent(inner)
+        return None
+
     def literal(self, node, scope, depth=0):
         """The string a path or name expression always is, or None."""
         if depth > 8 or node is None:
@@ -377,6 +461,9 @@ class ContractPass:
         value = _const(node)
         if isinstance(value, str):
             return value
+        here = self.file_path(node, scope, depth)
+        if here is not None:
+            return here
         if isinstance(node, ast.Name):
             return self.literal(self.const_value(node.id, scope), scope,
                                 depth + 1)
@@ -386,9 +473,11 @@ class ContractPass:
             if left is None or right is None:
                 return None
             if isinstance(node.op, ast.Add):
-                return left + right
-            if isinstance(node.op, ast.Div) and self._is_path(node.left, scope):
-                return posixpath.join(left, right)
+                return _inside(left + right)
+            if isinstance(node.op, ast.Div) and (
+                    self._is_path(node.left, scope)
+                    or self.file_path(node.left, scope) is not None):
+                return _inside(posixpath.join(left, right))
             return None
         if isinstance(node, ast.Call) and not node.keywords:
             func = node.func
@@ -402,7 +491,7 @@ class ContractPass:
                     and func.value.attr == "path" and node.args:
                 parts = [self.literal(a, scope, depth + 1) for a in node.args]
                 if all(p is not None for p in parts):
-                    return posixpath.join(*parts)
+                    return _inside(posixpath.join(*parts))
         return None
 
     def resolved(self, node, scope):
@@ -417,6 +506,8 @@ class ContractPass:
     def _is_path(self, node, scope):
         while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             node = node.left
+        if self.file_path(node, scope) is not None:
+            return True
         if isinstance(node, ast.Name):
             node = self.const_value(node.id, scope)
         return isinstance(node, ast.Call) and (
@@ -793,7 +884,7 @@ class ContractPass:
         dtypes = ", ".join(f'"{k}": "string"' for k in string_keys)
         self.report(
             READ_DTYPE, call,
-            f"{path} is read with no dtype for {names}, the string {which} "
+            f"{_shown_path(path)} is read with no dtype for {names}, the string {which} "
             f"of the {_ds(contract)} contract: an ID that looks like a number "
             f"is read as one and loses its leading zeros ('007' becomes 7)"
             f"{_draft(contract)}",
@@ -876,11 +967,11 @@ class ContractPass:
             contract, single = hit
             if method == "to_parquet":
                 how = "parquet"
-                target = f'to_parquet("{path}")'
+                target = f'to_parquet("{_shown_path(path)}")'
             else:
                 how = _kw(call, "mode")
                 how = "w" if how is None else _const(how)
-                target = f'{method}("{path}", mode="{how}")'
+                target = f'{method}("{_shown_path(path)}", mode="{how}")'
         if contract is None or contract.get("version") != 2:
             return
         mode = contract.get("write_mode")

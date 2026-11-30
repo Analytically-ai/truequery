@@ -81,6 +81,15 @@
   its WHERE is an AND of `=`, `IN`, `<`, `<=`, `>`, `>=` and `BETWEEN` on
   the metric contract's columns against literals; otherwise the receipt
   says why not. A grouped result says how many groups differ, never which.
+- **pandas contract checks follow paths built from `__file__`**
+  (`os.path.dirname(__file__)` + a literal, `os.path.join` of the two,
+  `Path(__file__).parent / "x"`, `.resolve()`, `abspath`/`realpath`),
+  resolved from the file's own folder and only inside the project. The
+  checks stay off by default.
+- **`sql/distinct-dedup-bandaid` (off by default) sees a DISTINCT CTE over a
+  join:** `WITH d AS (SELECT DISTINCT … FROM a JOIN b …) SELECT SUM(x) FROM
+  d` fires, like the same DISTINCT in a derived table. A DISTINCT CTE that
+  nothing aggregates, or one over a single table, stays quiet.
 - **The loop.** Each run is recorded in `.truequery/session.json`; after
   3 attempts on the same file (or `--target`) it says "retry cap reached
   (3/3)". The count never shows past 3/3; it starts again in a new

@@ -470,7 +470,7 @@ def check_pandas_source(text: str, path: str, mode: str = "build",
     contracts = None
     if any(std_registry.RECORDS[r]["evidence"] == "contract" for r in rules):
         contracts = keylookup.declared_context_for(path, root=root)
-    ran, raw = pandas_checks.check(text, rules, contracts)
+    ran, raw = pandas_checks.check(text, rules, contracts, path=path)
     lines = text.splitlines()
     findings = []
     for rule, line, col, why, fix in raw:
