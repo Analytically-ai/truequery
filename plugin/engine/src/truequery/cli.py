@@ -622,10 +622,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         print("truequery: --rows goes with --json (the text output already "
               "shows the result table)", file=sys.stderr)
         return EXIT_ERROR
-    bad = [a for a in (args.allow_result or []) if a not in RC.RULES]
+    bad = [a for a in (args.allow_result or []) if a not in RC.OVERRIDABLE]
     if bad:
         print(f"truequery: --allow-result takes a result rule "
-              f"({', '.join(RC.RULES)})", file=sys.stderr)
+              f"({', '.join(RC.OVERRIDABLE)})", file=sys.stderr)
         return EXIT_ERROR
     try:
         cfg = P.load_config(root) or {}
@@ -678,6 +678,17 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         keys = RC.contract_keys({args.dataset: contract}).get(
             args.dataset.lower())
         grain = list(keys[0]) if keys else []
+    metric = None
+    if args.metric:
+        metrics = P.load_metrics(root)
+        spec_m = metrics.get(args.metric.lower())
+        if spec_m is None:
+            print(f"truequery: no metric named {args.metric} in metrics/ "
+                  f"(metrics here: {', '.join(sorted(metrics)) or 'none'})",
+                  file=sys.stderr)
+            return EXIT_ERROR
+        metric = (str(spec_m.get("metric") or args.metric), spec_m,
+                  RC.dataset_contract(contracts, str(spec_m.get("dataset") or "")))
     # 4. One capped read-only run.
     # On Postgres, connecting runs the role check first: a role that can
     # write is refused (exit 2) unless DATA.md allows it for this connection.
@@ -706,7 +717,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 adapter, sql, result, target=target, connection=name,
                 contract_keys=RC.contract_keys(contracts), grain=grain or None,
                 dataset=args.dataset, expect_rows=args.expect_rows,
-                max_rows=max_rows, timeout_ms=timeout_ms, started=started)
+                max_rows=max_rows, timeout_ms=timeout_ms, started=started,
+                metric=metric)
     finally:
         adapter.close()
     overridden = set(args.allow_result or []) | _result_ignored(
@@ -1559,7 +1571,7 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     """Narrowest-ignore with a reason. Line scope is required: the agent
     may self-serve only one line; broader ignores are the user's call
     (hand-edit .truequery/ignores.json)."""
-    from truequery.resultcheck import RULES as RESULT_RULES
+    from truequery.resultcheck import OVERRIDABLE as RESULT_RULES
     if args.rule not in std_registry.RECORDS and args.rule not in RESULT_RULES:
         print(f"truequery: unknown rule: {args.rule}", file=sys.stderr)
         return EXIT_ERROR
@@ -1722,6 +1734,10 @@ def build_parser() -> argparse.ArgumentParser:
                                "(its confirmed keys are the grain)")
     p_verify.add_argument("--expect-rows", action="store_true",
                           help="with --query: zero rows is a finding")
+    p_verify.add_argument("--metric", default=None, metavar="NAME",
+                          help="with --query: compare the result with this "
+                               "metric from metrics/, compiled for the same "
+                               "slice (result/metric-reconciles)")
     p_verify.add_argument("--target", default=None,
                           help="with --sql: the name the retry count is "
                                "kept under (default: --dataset, else ad-hoc; "

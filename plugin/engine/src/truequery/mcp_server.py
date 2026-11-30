@@ -303,6 +303,9 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "target": {"type": "string", "description":
                            "A name for an ad-hoc sql query, so its retry "
                            "count is kept apart (sql only)."},
+                "metric": {"type": "string", "description":
+                           "A metric from metrics/ to compare the result "
+                           "with, for the same slice."},
             },
         },
     },
@@ -770,7 +773,8 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     not_checked = sum(1 for ln in out.splitlines()
                       if ln.startswith("Not checked  result/"))
     capped = "\nStopped      retry cap reached" in out
-    nothing = not_checked >= len(RC.RULES)
+    ran = len(RC.RULES) + (RC.METRIC in out)  # the metric check, with metric
+    nothing = not_checked >= ran
     if exit_code == 1:
         if capped:
             return ("retry cap reached (3/3): stop fixing and tell the user "
@@ -1439,7 +1443,7 @@ class MCPServer:
         if tool_name == "truequery_verify_query":
             args = _validate_args_dict(arguments, frozenset({
                 "path", "sql", "connection", "grain", "dataset",
-                "expect_rows", "target"}))
+                "expect_rows", "target", "metric"}))
             has_path = args.get("path") is not None
             has_sql = args.get("sql") is not None
             if has_path == has_sql:
@@ -1465,6 +1469,7 @@ class MCPServer:
             for key, flag, pattern in (("connection", "--connection", _NAME_RE),
                                        ("dataset", "--dataset", _DATASET_RE),
                                        ("target", "--target", _NAME_RE),
+                                       ("metric", "--metric", _NAME_RE),
                                        ("grain", "--grain", _GRAIN_RE)):
                 value = args.get(key)
                 if value is None:

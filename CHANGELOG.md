@@ -73,6 +73,14 @@
   whether each total matched, never the totals or keys. Same read-only
   gate, caps and (Postgres) one read-only transaction as `--query`. The
   receipt gains a `Reconciled` line. MCP: `truequery_verify_reconcile`.
+- **`verify --query … --metric <name>`: `result/metric-reconciles`.** The
+  query's number is compared with the governed metric from `metrics/`,
+  compiled for the same slice and run read-only
+  (`math.isclose(rel_tol=1e-6)`), a warning when they differ. It runs only
+  when the query's GROUP BY is the metric's grain (or both are totals) and
+  its WHERE is an AND of `=`, `IN`, `<`, `<=`, `>`, `>=` and `BETWEEN` on
+  the metric contract's columns against literals; otherwise the receipt
+  says why not. A grouped result says how many groups differ, never which.
 - **The loop.** Each run is recorded in `.truequery/session.json`; after
   3 attempts on the same file (or `--target`) it says "retry cap reached
   (3/3)". The count never shows past 3/3; it starts again in a new
