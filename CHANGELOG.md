@@ -108,6 +108,11 @@
   <<EOF`, `printf … > q.sql` or `… | tee q.sql` in the Bash tool now gets the
   same per-edit check as in Muse Code. A shell command with no `>` or `tee`
   stops in the plugin's hook script before the checker starts (about 14 ms).
+- **`truequery install --harness claude` checks shell writes too:** its
+  PostToolUse matcher now includes `Bash`. The hook starts Python on every
+  shell command: a median of 114 ms for an `ls` on the test machine.
+- **The skill calls the plugin's launcher by its full path,** never through
+  a shell variable, which a permission rule can't match.
 - **The skill knows which engine it needs.** `SKILL.md` names the plugin's
   version (stamped by `tools/generate_skill.py`). If `truequery --version`
   prints another, an older install is first on `PATH`; the skill then runs

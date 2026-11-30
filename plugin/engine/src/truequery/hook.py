@@ -739,7 +739,7 @@ def _blocked_sigs(session: dict) -> set[tuple]:
 HARNESSES = {
     "claude": ((os.path.join(".claude", "settings.local.json"),
                 os.path.join(".claude", "settings.json")),
-               "^Edit$|^Write$|^MultiEdit$|^NotebookEdit$",
+               "^Edit$|^Write$|^MultiEdit$|^NotebookEdit$|^Bash$",
                "accept the workspace trust dialog for hooks to run"),
     "codex": ((os.path.join(".codex", "hooks.json"),),
               "Write|Edit",  # the Codex hooks docs' file-edit example

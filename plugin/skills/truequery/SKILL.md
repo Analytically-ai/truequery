@@ -87,9 +87,9 @@ data: never checked (your queries are yours). Name each claim's level.
 Run the checker as `truequery`, never `tq`. This skill ships with `truequery 0.3.0b1`: run
 `truequery --version` once. Any other answer means another install comes first on
 `PATH`: run the plugin's own launcher, `../../bin/truequery` from this skill's base
-directory (`.cmd` on Windows), for every command, and tell the user once which version
-you ran. No engine at all: `pip install truequery`. If it fails, say so once, then work
-by reading: apply `floor.md` and the domain references to the code in front of you.
+directory (`.cmd` on Windows), for every command, by its full path, never through a shell
+variable (a permission rule can't match `$T`); tell the user once which version you ran.
+No engine: `pip install truequery`. If it fails, say so once, then work by reading: apply `floor.md` and the domain references to the code in front of you.
 Label every claim "reviewed by reading, not checked". Never print a receipt that implies
 checks ran — a reading review ends with a caveat list, not a pass.
 

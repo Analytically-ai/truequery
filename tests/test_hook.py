@@ -394,6 +394,8 @@ def test_install_pins_absolute_tq(tmp_path, monkeypatch):
     command = group["hooks"][0]["command"]
     assert command.lower().startswith(str(exe).lower())
     assert command.endswith(" hook --harness claude")
+    # shell writes are checked too (`cat > q.sql <<EOF` in the Bash tool)
+    assert "^Bash$" in group["matcher"].split("|")
 
 
 def test_codex_install_has_stop_entry(tmp_path, monkeypatch):
