@@ -182,3 +182,46 @@ def test_postgres_schema_over_mcp(tmp_path, monkeypatch, pg):
     monkeypatch.delenv(ENV)
     text, is_error = call(root, "truequery_verify_query", {"sql": "SELECT 1 AS x"})
     assert is_error and "TQ_SHOP_DSN isn't set" in text
+
+
+# -- truequery_verify_reconcile ---------------------------------------------------
+def test_reconcile_over_mcp(duck):
+    (duck / "paid.sql").write_text(
+        "SELECT id, amount FROM orders WHERE status = 'paid'\n", encoding="utf-8")
+    text, is_error = call(duck, "truequery_verify_reconcile",
+                          {"left": "orders", "right": "paid.sql", "keys": "id",
+                           "measures": "amount", "expect": "equal"})
+    assert not is_error
+    assert text.splitlines()[0] == ("expectation failed: the two sides differ "
+                                    "as shown below")
+    assert "Only on the left (id; 2 keys): 104; 106" in text
+    text, is_error = call(duck, "truequery_verify_reconcile",
+                          {"left": "paid.sql", "right": "orders", "keys": "id",
+                           "expect": "subset"})
+    assert not is_error and text.startswith("as expected:")
+    text, is_error = call(duck, "truequery_verify_reconcile",
+                          {"left": "orders", "right": "paid.sql"})
+    assert not is_error and text.startswith("compared: a summary only")
+    assert "--" not in text  # CLI flags reworded as MCP arguments
+
+
+@pytest.mark.parametrize("args", [
+    {"left": "../outside.sql", "right": "orders"},
+    {"left": "orders; DROP TABLE x", "right": "orders"},
+    {"left": "-x", "right": "orders"},
+    {"left": "orders"},
+    {"left": "orders", "right": "orders", "keys": "id) OR (1"},
+    {"left": "orders", "right": "orders", "expect": "maybe"},
+    {"left": "orders", "right": "orders", "grain": "id"},
+])
+def test_reconcile_over_mcp_refuses_bad_arguments(duck, args):
+    (duck.parent / "outside.sql").write_text("SELECT 1 AS id", encoding="utf-8")
+    text, is_error = call(duck, "truequery_verify_reconcile", args)
+    assert is_error
+
+
+def test_reconcile_annotations():
+    spec = next(t for t in mcp_server.TOOL_SPECS
+                if t["name"] == "truequery_verify_reconcile")
+    assert spec["inputSchema"]["required"] == ["left", "right"]
+    assert "truequery_verify_reconcile" in mcp_server._DATABASE_TOOLS

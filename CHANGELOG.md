@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0b2 (2026-11-29)
 
 - **Postgres, read-only.** `pip install "truequery[postgres]"` adds the
   driver (psycopg 3). A `kind: postgres` connection in `DATA.md` names its
@@ -62,6 +62,34 @@
   `<pii>` and long text cut at 80 characters. The values go to the screen
   only: evidence, `session.json` and the receipt keep counts and column
   names, and `--json` adds the rows only with `--rows`.
+- **`truequery verify --reconcile <left> <right>`: compare two queries or
+  tables** (each a `.sql` file in the project or `schema.table`) on one
+  connection, inside the database: the row counts; with `--keys`, the keys
+  on one side only (counted with `EXCEPT`, never by pulling rows); with
+  `--measures`, each column's total. `--expect equal` or `--expect subset`
+  makes `result/row-reconciliation` an error, exit 1, when it doesn't hold;
+  without one it's a summary. It shows at most 5 one-sided keys, none for
+  a key column a contract marks `pii`; the evidence record keeps counts and
+  whether each total matched, never the totals or keys. Same read-only
+  gate, caps and (Postgres) one read-only transaction as `--query`. The
+  receipt gains a `Reconciled` line. MCP: `truequery_verify_reconcile`.
+- **`verify --query … --metric <name>`: `result/metric-reconciles`.** The
+  query's number is compared with the governed metric from `metrics/`,
+  compiled for the same slice and run read-only
+  (`math.isclose(rel_tol=1e-6)`), a warning when they differ. It runs only
+  when the query's GROUP BY is the metric's grain (or both are totals) and
+  its WHERE is an AND of `=`, `IN`, `<`, `<=`, `>`, `>=` and `BETWEEN` on
+  the metric contract's columns against literals; otherwise the receipt
+  says why not. A grouped result says how many groups differ, never which.
+- **pandas contract checks follow paths built from `__file__`**
+  (`os.path.dirname(__file__)` + a literal, `os.path.join` of the two,
+  `Path(__file__).parent / "x"`, `.resolve()`, `abspath`/`realpath`),
+  resolved from the file's own folder and only inside the project. The
+  checks stay off by default.
+- **`sql/distinct-dedup-bandaid` (off by default) sees a DISTINCT CTE over a
+  join:** `WITH d AS (SELECT DISTINCT … FROM a JOIN b …) SELECT SUM(x) FROM
+  d` fires, like the same DISTINCT in a derived table. A DISTINCT CTE that
+  nothing aggregates, or one over a single table, stays quiet.
 - **The loop.** Each run is recorded in `.truequery/session.json`; after
   3 attempts on the same file (or `--target`) it says "retry cap reached
   (3/3)". The count never shows past 3/3; it starts again in a new
@@ -80,6 +108,11 @@
   <<EOF`, `printf … > q.sql` or `… | tee q.sql` in the Bash tool now gets the
   same per-edit check as in Muse Code. A shell command with no `>` or `tee`
   stops in the plugin's hook script before the checker starts (about 14 ms).
+- **`truequery install --harness claude` checks shell writes too:** its
+  PostToolUse matcher now includes `Bash`. The hook starts Python on every
+  shell command: a median of 114 ms for an `ls` on the test machine.
+- **The skill calls the plugin's launcher by its full path,** never through
+  a shell variable, which a permission rule can't match.
 - **The skill knows which engine it needs.** `SKILL.md` names the plugin's
   version (stamped by `tools/generate_skill.py`). If `truequery --version`
   prints another, an older install is first on `PATH`; the skill then runs

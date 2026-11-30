@@ -33,6 +33,9 @@ GRAIN = "result/duplicate-output-grain"
 EMPTY = "result/empty-result"
 ALL_NULL = "result/all-null-column"
 RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL)
+METRIC = "result/metric-reconciles"     # only with --metric (resultmetric.py)
+RECONCILE = "result/row-reconciliation"  # verify --reconcile (reconcile.py)
+OVERRIDABLE = RULES + (METRIC,)
 RETRY_CAP = 3
 IDLE_RESET_MINUTES = 30   # a target's retry count starts again after this idle
 DEFAULT_MAX_ROWS = 10_000
@@ -600,9 +603,12 @@ def empty_reason(shape: Shape, grain, dataset, expect_rows) -> str | None:
 def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                contract_keys: dict, grain: list[str] | None,
                dataset: str | None, expect_rows: bool, max_rows: int,
-               timeout_ms: int, started: float) -> tuple[list, list]:
+               timeout_ms: int, started: float,
+               metric: tuple | None = None) -> tuple[list, list]:
     """(findings, extra query records). `started` is when the original
-    query began, so the extra queries use what's left of the time cap."""
+    query began, so the extra queries use what's left of the time cap.
+    `metric` is (name, metric or None, its dataset's contract or None)
+    from `--metric`: then `result/metric-reconciles` runs too."""
     dialect = adapter.dialect
     shape = parse_shape(sql, dialect)
     runner = Runner(adapter, dialect, max_rows, timeout_ms, started)
@@ -612,6 +618,12 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                                 empty_reason(shape, grain, dataset, expect_rows),
                                 target, connection))
     findings.append(check_all_null(result, target, connection))
+    if metric is not None:
+        from truequery import resultmetric
+        name, spec, contract = metric
+        findings.append(resultmetric.check_metric(
+            runner, sql, result, name=name, metric=spec, contract=contract,
+            target=target, connection=connection))
     return findings, runner.queries
 
 
