@@ -262,6 +262,10 @@ def load_config(root: str) -> dict | None:
             data["bases"] = contract_v2.validate_bases(data.get("bases"))
         if "setup" in data:
             data["setup"] = validate_setup(data.get("setup"))
+        if "connections" in data or "default_connection" in data:
+            data["connections"], data["default_connection"] = (
+                validate_connections(data.get("connections"),
+                                     data.get("default_connection")))
     except ValueError as exc:
         raise ConfigError(f"DATA.md tq-config: {exc}") from None
     return data
@@ -285,6 +289,138 @@ def validate_setup(block) -> dict:
         if not isinstance(value, bool):
             raise ValueError(f"setup.{key} must be true or false")
     return dict(block)
+
+
+CONNECTION_KINDS = ("sqlite", "duckdb", "postgres")
+_CONNECTION_KEYS = {
+    "sqlite": ("kind", "path", "allow_write_role"),
+    "duckdb": ("kind", "path", "allow_write_role"),
+    "postgres": ("kind", "dsn_env", "dbt_profile", "allow_write_role"),
+}
+# DATA.md is committed: a key with one of these in its name holds a secret.
+_SECRET_KEY_PARTS = ("password", "passwd", "token", "secret", "private_key",
+                     "privatekey", "passphrase")
+# `scheme://user:pass@host`: a connection string with a password in it.
+_URI_WITH_PASSWORD = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#@\s]*:[^/?#@\s]*@")
+_SECRET_FIX = ("DATA.md is committed, so secrets don't belong in it: put the "
+               "connection string in an environment variable and name it "
+               "with `dsn_env`")
+
+
+def _key_label(key) -> str:
+    """A key as it may appear in an error: only a plain name is echoed."""
+    if contract_v2.is_valid_ident(key) and not _URI_WITH_PASSWORD.search(key):
+        return str(key)
+    return "(a key that isn't a plain name)"
+
+
+def _find_secret(node, where: str) -> str | None:
+    """The first inline secret under `node`, described by key and place,
+    never by value."""
+    if isinstance(node, dict):
+        for key, val in node.items():
+            label = _key_label(key)
+            if isinstance(key, str):
+                if _URI_WITH_PASSWORD.search(key):
+                    return (f"{where} has a key that looks like a connection "
+                            f"string with a password in it. {_SECRET_FIX}")
+                low = key.lower()
+                if any(part in low for part in _SECRET_KEY_PARTS):
+                    return (f"{where}.{label} holds a secret. {_SECRET_FIX}")
+            found = _find_secret(val, f"{where}.{label}")
+            if found:
+                return found
+    elif isinstance(node, list):
+        for idx, val in enumerate(node):
+            found = _find_secret(val, f"{where}[{idx}]")
+            if found:
+                return found
+    elif isinstance(node, str) and _URI_WITH_PASSWORD.search(node):
+        return (f"{where} looks like a connection string with a password in "
+                f"it. {_SECRET_FIX}")
+    return None
+
+
+def validate_connections(block, default=None) -> tuple[dict, str | None]:
+    """`connections:` and `default_connection:` in tq-config.
+
+        connections:
+          shop_local: {kind: duckdb, path: data/shop.duckdb}
+          prod_ro:    {kind: postgres, dsn_env: TRUEQUERY_PG_DSN}
+        default_connection: shop_local
+
+    A local path stays inside the project; a Postgres connection is named
+    only through an environment variable. Inline secrets are refused, and
+    the error names the key and the connection, never the value. Returns
+    ({name: {kind, path | dsn_env, allow_write_role}}, default)."""
+    secret = _find_secret({"connections": block, "default_connection": default}, "")
+    if secret:
+        raise ValueError(secret.lstrip("."))
+    if block is None:
+        block = {}
+    if not isinstance(block, dict):
+        raise ValueError("connections must be a mapping of name: {kind: …}")
+    out: dict[str, dict] = {}
+    for name, spec in block.items():
+        if not contract_v2.is_valid_ident(name):
+            raise ValueError(f"connection name {_key_label(name)} must be a "
+                             "plain name (letters, digits, _ or -)")
+        where = f"connections.{name}"
+        if not isinstance(spec, dict):
+            raise ValueError(f"{where} must be a mapping, such as "
+                             "`{kind: duckdb, path: data/shop.duckdb}`")
+        kind = spec.get("kind")
+        if kind not in CONNECTION_KINDS:
+            raise ValueError(f"{where}.kind must be one of "
+                             f"{', '.join(CONNECTION_KINDS)}")
+        unknown = sorted(_key_label(k) for k in spec
+                         if k not in _CONNECTION_KEYS[kind])
+        if unknown:
+            raise ValueError(f"{where} has keys a {kind} connection doesn't "
+                             f"take: {', '.join(unknown)} (it takes "
+                             f"{', '.join(_CONNECTION_KEYS[kind])})")
+        allow = spec.get("allow_write_role", False)
+        if not isinstance(allow, bool):
+            raise ValueError(f"{where}.allow_write_role must be true or false")
+        entry: dict = {"kind": kind, "allow_write_role": allow}
+        if kind == "postgres":
+            env = spec.get("dsn_env")
+            prof = spec.get("dbt_profile")
+            if env is not None and prof is not None:
+                raise ValueError(f"{where} sets both dsn_env and dbt_profile; "
+                                 "keep one")
+            if prof is not None:
+                if not isinstance(prof, dict) or set(prof) - {"profile", "target"} \
+                        or not contract_v2.is_valid_ident(prof.get("profile")) \
+                        or not (prof.get("target") is None
+                                or contract_v2.is_valid_ident(prof["target"])):
+                    raise ValueError(
+                        f"{where}.dbt_profile must be {{profile: <name>, "
+                        "target: <name>}} (target is optional)")
+                entry["dbt_profile"] = {k: str(v) for k, v in prof.items()
+                                        if v is not None}
+            elif not isinstance(env, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*", env):
+                raise ValueError(
+                    f"{where}.dsn_env must name the environment variable that "
+                    "holds the connection string, such as TRUEQUERY_PG_DSN "
+                    "(or use dbt_profile: {profile: …, target: …})")
+            else:
+                entry["dsn_env"] = env
+        else:
+            path = spec.get("path")
+            if not isinstance(path, str) or not contract_v2.is_safe_rel_path(path) \
+                    or any(ch in path for ch in "*?["):
+                raise ValueError(
+                    f"{where}.path must be a file path relative to the "
+                    "project, without '..', '~' or wildcards")
+            entry["path"] = path
+        out[str(name)] = entry
+    if default is not None:
+        if not isinstance(default, str) or default not in out:
+            raise ValueError("default_connection must be the name of a "
+                             "connection under `connections:`")
+    return out, default
 
 
 def resolve_mode(relpath: str, config: dict | None,
@@ -509,6 +645,7 @@ def validate_contracts_and_metrics(
             eff_root = _find_project_root(first_abs, root)
     config = load_config(eff_root)  # raises ConfigError on malformed DATA.md
     bases = (config or {}).get("bases") or {}
+    connections = (config or {}).get("connections") or {}
 
     if not paths:
         target_files: list[tuple[str, str]] = []
@@ -654,6 +791,12 @@ def validate_contracts_and_metrics(
                     problems.append({"file": rel_p, "kind": "contract",
                                      "message": msg})
                 continue
+            for c_prob in contract_v2.check_contract_connection(
+                    contract, connections, rel_p):
+                msg = (c_prob[len(rel_p) + 2:]
+                       if c_prob.startswith(rel_p + ": ") else c_prob)
+                problems.append({"file": rel_p, "kind": "contract",
+                                 "message": msg})
             ds_key = contract["table"].lower()
             if os.path.dirname(full_p) == cdir_eff:
                 first_full = first_in_cdir.get(ds_key)
@@ -726,6 +869,7 @@ def validate_contracts_and_metrics(
         "contracts_checked": contracts_checked,
         "metrics_checked": metrics_checked,
         "bases": sorted(bases.keys()),
+        "connections": sorted(connections.keys()),
         "problems": problems,
     }
 

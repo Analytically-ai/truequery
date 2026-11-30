@@ -21,6 +21,7 @@ follows `flow.md`.
 4. Run the `analyze` procedure: fix the grain, write the query, run
    the sanity checks (row counts, NULL rates, duplicate-grain probe,
    spot check).
+   When `context` names a `CONNECTION:`, run `truequery verify --query` on the query before giving any number (flow step 5).
 5. Answer in this order, no jargon:
    - **The number** (or the plain answer), with its unit and period.
    - **What it means**: one or two sentences a colleague would use.

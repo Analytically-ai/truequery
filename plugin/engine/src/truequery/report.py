@@ -10,6 +10,7 @@ from truequery import engine as E
 from truequery import project as P
 from truequery import std_registry
 from truequery.schema import STANDARD_VERSION
+from truequery.words import plural
 
 SEVERITY_RANK = {"error": 3, "warning": 2, "advisory": 1, "info": 0}
 
@@ -26,10 +27,11 @@ DIVISION_LIMIT = ("integer division between columns: column types aren't "
 PROJECT_LIMIT = ("dbt, incremental-model and Airflow rules beyond the 4 "
                  "project checks")
 # The data line when this run didn't read the data. TrueQuery reads local
-# data files and database files a contract points to (`review --data`,
-# `truequery verify`); it doesn't connect to remote databases yet.
-DATA_LIMIT = ("your data: no contract points at a local data file, so none "
-              "was read (remote databases: not yet)")
+# data files, database files and Postgres tables a contract points to
+# (`review --data`, `truequery verify`); BigQuery and Snowflake not yet.
+DATA_LIMIT = ("your data: no contract points at a local data file or a "
+              "database table, so none was read (BigQuery and Snowflake: "
+              "not yet)")
 DATA_NOT_READ = ("your data: not read in this run. Run `truequery review "
                  "--data` to check {names} against the contracts")
 PANDAS_LIMIT = ("pandas: only DataFrames a file builds or annotates "
@@ -231,9 +233,7 @@ def judgment_in_scope(modes=None) -> list[dict]:
     return out
 
 
-def _plural(count: int, word: str) -> str:
-    plural = {"advisory": "advisories"}.get(word, word + "s")
-    return f"{count} {word if count == 1 else plural}"
+_plural = plural
 
 
 def build_receipt(results, modes: list[str], contracts: dict,
@@ -307,13 +307,13 @@ def build_receipt(results, modes: list[str], contracts: dict,
         "python_queries": queries,
         "pandas_files": len(pandas),
         "evidence": {
-            "file": f"{len(sql)} SQL file(s)",
-            "python": (f"SQL in {len(python)} Python file(s), "
-                       f"{queries} quer{'y' if queries == 1 else 'ies'}"
+            "file": f"{plural(len(sql), 'SQL file')}",
+            "python": (f"SQL in {plural(len(python), 'Python file')}, "
+                       f"{plural(queries, 'query')}"
                        if python else "no SQL in Python files checked"),
-            "project": (f"{len(project)} project file(s), preview checks"
+            "project": (f"{plural(len(project), 'project file')}, preview checks"
                         if project else "no project files in scope"),
-            "pandas": (f"pandas in {len(pandas)} Python file(s)"
+            "pandas": (f"pandas in {plural(len(pandas), 'Python file')}"
                        if pandas else "no pandas code checked"),
             "contract": contract_ev,
             "contract_consumers": consumers,
@@ -492,4 +492,110 @@ def render_receipt(receipt: dict) -> str:
         lines.append("Judgment calls (no check can decide these):")
         for entry in scoped:
             lines.append(f"  {entry['rule']}: {entry['title']}")
+    return "\n".join(lines)
+
+
+# -- result checks (`truequery verify --query`) ---------------------------------
+# Line builders A1b and the join PR call too. Each takes ResultFinding-like
+# objects (rule, status, target, why, metrics) and returns finished lines:
+# a check that ran shows under Result (pass) or Found (fail); one that
+# didn't shows under Not checked with its reason; an override shows as one.
+def _subject(finding) -> str:
+    table = (getattr(finding, "metrics", None) or {}).get("table")
+    return table if finding.rule == "result/join-fanout" and table \
+        else finding.target
+
+
+def result_line(target: str, connection: str, dialect: str, findings,
+                row_count: int | None) -> str | None:
+    """`Result       <target> on <conn> (<dialect>): <passes> (<n> rows)`,
+    or None when no check passed."""
+    passed = [f.why for f in findings if f.status == "pass"]
+    if not passed:
+        return None
+    rows = "" if row_count is None else f" ({_plural(row_count, 'row')})"
+    return (f"{'Result':<13}{target} on {connection} ({dialect}): "
+            + ", ".join(passed) + rows)
+
+
+def result_found_line(findings) -> str | None:
+    failed = [f for f in findings if f.status == "fail"]
+    if not failed:
+        return None
+    by_sev: dict[str, int] = {}
+    for f in failed:
+        by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
+    counts = " · ".join(_plural(n, sev) for sev, n in sorted(by_sev.items()))
+    detail = "; ".join(f"{f.rule} on {f.target}: {f.why}" for f in failed)
+    return f"{'Found':<13}{counts} ({detail})"
+
+
+def result_not_checked_lines(findings) -> list[str]:
+    return [f"{'Not checked':<13}{f.rule} on {_subject(f)}: {f.why}"
+            for f in findings if f.status in ("not_applicable", "not_verified")]
+
+
+def result_override_lines(overrides: list[tuple[str, str]]) -> list[str]:
+    """(rule, target) pairs a --allow-result flag or a narrow ignore hid."""
+    return [f"{'Ignored':<13}{rule} on {target} ignored at the user's request "
+            "(an override, not a pass)" for rule, target in overrides]
+
+
+def render_query_receipt(report, static_counts: dict, overrides=(),
+                         cap_line: str | None = None,
+                         evidence: str | None = None,
+                         warnings=()) -> str:
+    """The receipt for one `verify --query` run."""
+    lines = ["TrueQuery receipt"]
+    lines.extend(f"{'Warning':<13}{w}" for w in warnings)
+    static = " · ".join(_plural(n, sev) for sev, n in static_counts.items() if n)
+    lines.append(f"{'Checked':<13}{report.target}: static checks "
+                 f"({static or 'no findings'}), run read-only on "
+                 f"{report.connection} ({report.dialect}), attempt "
+                 f"{min(report.attempt, report.retry_cap)}/{report.retry_cap}")
+    checks = report.result_checks
+    line = result_line(report.target, report.connection, report.dialect,
+                       checks, report.row_count)
+    if line:
+        lines.append(line)
+    found = result_found_line(checks)
+    lines.append(found or f"{'Found':<13}no result findings by the checks "
+                 "that ran")
+    lines.extend(result_not_checked_lines(checks))
+    lines.extend(result_override_lines(list(overrides)))
+    if evidence:
+        lines.append(f"{'Evidence':<13}{evidence}")
+    if cap_line:
+        lines.append(f"{'Stopped':<13}{cap_line}")
+    return "\n".join(lines)
+
+
+# -- `truequery verify --reconcile` ---------------------------------------------
+def reconcile_line(rec) -> str:
+    """`Reconciled   <left> vs <right>: <what was compared>`. A label of its
+    own: a comparison of two sides isn't a check on one query's result."""
+    return f"{'Reconciled':<13}{rec.target}: {rec.summary}"
+
+
+def render_reconcile_receipt(rec, connection: str, dialect: str,
+                             evidence: str | None = None, warnings=()) -> str:
+    """The receipt for one `verify --reconcile` run, from R1's builders:
+    Found (a failed expectation) and Not checked, plus `Reconciled`."""
+    lines = ["TrueQuery receipt"]
+    lines.extend(f"{'Warning':<13}{w}" for w in warnings)
+    expect = ("no expectation declared (--expect equal or subset makes a "
+              "difference fail)" if rec.expect == "none"
+              else f"expect {rec.expect}")
+    lines.append(f"{'Checked':<13}{rec.target}: run read-only on {connection} "
+                 f"({dialect}), {expect}")
+    lines.append(reconcile_line(rec))
+    if rec.expect != "none" and rec.status != "not_verified":
+        found = result_found_line([rec])
+        lines.append(found or f"{'Found':<13}no result findings by the checks "
+                     "that ran")
+    lines.extend(result_not_checked_lines([rec]))
+    lines.extend(f"{'Not checked':<13}{rec.rule} on {rec.target}: {why}"
+                 for why in rec.not_checked)
+    if evidence:
+        lines.append(f"{'Evidence':<13}{evidence}")
     return "\n".join(lines)

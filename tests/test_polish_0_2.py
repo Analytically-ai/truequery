@@ -473,3 +473,37 @@ def test_no_failure_value_no_suggestion(tmp_path):
 ])
 def test_names_failure(value, named):
     assert IF.names_failure(value) is named
+
+
+# -- 0.3 beta 2: a DISTINCT CTE over a join, aggregated below ---------------------
+@pytest.mark.parametrize("sql", [
+    "WITH d AS (SELECT DISTINCT o.id, o.amount FROM orders o JOIN items i "
+    "ON i.order_id = o.id) SELECT SUM(amount) FROM d",
+    "WITH d AS (SELECT DISTINCT o.id, o.amount FROM orders o JOIN items i "
+    "ON i.order_id = o.id) SELECT c.region, SUM(d.amount) FROM d JOIN c "
+    "ON c.id = d.id GROUP BY c.region",
+    "WITH d AS (SELECT DISTINCT o.id, o.amount FROM orders o JOIN items i "
+    "ON i.order_id = o.id), e AS (SELECT 1 AS x) SELECT COUNT(*) FROM d",
+])
+def test_distinct_cte_over_a_join_feeding_an_aggregate_fires(sql):
+    assert DEDUP in _all(sql)
+
+
+@pytest.mark.parametrize("sql", [
+    # nothing aggregates the DISTINCT CTE
+    "WITH d AS (SELECT DISTINCT o.id, o.amount FROM orders o JOIN items i "
+    "ON i.order_id = o.id) SELECT id, amount FROM d",
+    # the aggregate is only in a subquery over another table
+    "WITH d AS (SELECT DISTINCT o.id FROM orders o JOIN items i "
+    "ON i.order_id = o.id) SELECT id FROM d WHERE id > (SELECT AVG(id) FROM t)",
+    # the CTE is used only in IN (...)
+    "WITH d AS (SELECT DISTINCT o.id FROM orders o JOIN items i "
+    "ON i.order_id = o.id) SELECT COUNT(*) FROM t WHERE t.id IN (SELECT id FROM d)",
+    # a DISTINCT CTE over one table (the polish case's shape)
+    "WITH ids AS (SELECT DISTINCT id FROM orders) SELECT SUM(id) FROM ids",
+    # a real table that happens to share the CTE's name in another schema
+    "WITH d AS (SELECT DISTINCT o.id FROM orders o JOIN items i "
+    "ON i.order_id = o.id) SELECT COUNT(*) FROM s.d",
+])
+def test_distinct_cte_not_aggregated_stays_quiet(sql):
+    assert DEDUP not in _all(sql)

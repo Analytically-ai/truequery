@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -40,7 +41,10 @@ VERIFY_EXIT_HELP = (
     "--allow-unverified turns 3 into 0. When the data reader isn't "
     "installed, datasets that need it are listed as not checked and the "
     "exit code ignores them, unless --require data, which makes that 3 even "
-    "with --allow-unverified.")
+    "with --allow-unverified. With --query: 0 = no finding at or above "
+    "--fail-on (default warning); 1 = findings; 2 = usage, the read-only "
+    "gate refused the query, or Jinja; 3 = the query couldn't run (time "
+    "cap, an error).")
 
 FAIL_LEVELS = ("error", "warning", "advisory")
 SCAFFOLD_OUT = "pipeline"  # truequery scaffold --out default
@@ -306,14 +310,110 @@ def cmd_review(args: argparse.Namespace) -> int:
     return code
 
 
+# Connection kinds `verify --query` and `context` read.
+QUERY_KINDS = ("sqlite", "duckdb", "postgres")
+
+
+def _database_stop(exc: BaseException) -> bool:
+    """A refused role, a missing driver or a connection that can't be
+    opened: the adapters' errors are already free of values."""
+    mod = sys.modules.get("truequery.adapters.errors")
+    return mod is not None and isinstance(exc, mod.AdapterError)
+
+
+def _open_connection(root: str, name: str):
+    """(adapter, None) or (None, exit code) after printing why."""
+    from truequery import adapters  # not loaded by hooks
+    try:
+        config = P.load_config(root) or {}
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return None, EXIT_ERROR
+    try:
+        adapter = adapters.connect(root, name, config.get("connections") or {})
+    except Exception as exc:  # noqa: BLE001 - adapter errors are scrubbed
+        if not _database_stop(exc):
+            raise
+        print(f"truequery: connection {name}: {exc}" if not str(exc).startswith(
+            "connection ") else f"truequery: {exc}", file=sys.stderr)
+        return None, EXIT_ERROR
+    if getattr(adapter, "allow_write_role", False):
+        print(f"truequery: connection {name}: connected as a role that can "
+              "write; reads only, in a read-only transaction "
+              "(`allow_write_role: true` in DATA.md)", file=sys.stderr)
+    return adapter, None
+
+
+def cmd_verify_schema(args: argparse.Namespace) -> int:
+    from truequery import fromdb  # not loaded by hooks
+    root = os.path.abspath(".")
+    try:
+        contracts, _invalid = P.load_contracts_reporting(root)
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    wanted = {d.lower() for d in args.datasets} if args.datasets else None
+    chosen = []
+    for key, c in sorted(contracts.items()):
+        loc = c.get("location") if isinstance(c.get("location"), dict) else {}
+        if not loc.get("connection") or (c.get("kind") or "table") == "files":
+            continue
+        if args.connection and loc["connection"] != args.connection:
+            continue
+        if wanted is not None and not ({key, str(c.get("dataset")).lower()} & wanted):
+            continue
+        chosen.append(c)
+    tables_by_conn: dict = {}
+    write_role: list[str] = []
+    for name in sorted({c["location"]["connection"] for c in chosen}):
+        adapter, code = _open_connection(root, name)
+        if adapter is None:
+            return code
+        try:
+            tables_by_conn[name] = adapter.introspect_schema()
+        except Exception as exc:  # noqa: BLE001
+            if not _database_stop(exc):
+                raise
+            print(f"truequery: connection {name}: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        finally:
+            adapter.close()
+        if getattr(adapter, "allow_write_role", False):
+            write_role.append(name)
+    report = fromdb.schema_report(chosen, tables_by_conn)
+    differs = any(r["differences"] for r in report)
+    if args.json:
+        print(json.dumps({"tables": report, "write_role": write_role,
+                          "exit_code": EXIT_FINDINGS if differs else EXIT_CLEAN},
+                         indent=2, sort_keys=True))
+    else:
+        print(fromdb.render_schema(report, write_role))
+    return EXIT_FINDINGS if differs else EXIT_CLEAN
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
+    if args.reconcile is not None:
+        return cmd_verify_reconcile(args)
+    if args.query is not None or args.sql is not None:
+        return cmd_verify_query(args)
     from truequery import dataverify as DV  # not loaded by hooks
+    if args.schema:
+        return cmd_verify_schema(args)
+    if args.connection:
+        print("truequery: verify: --connection goes with --schema",
+              file=sys.stderr)
+        return EXIT_ERROR
     root = os.path.abspath(".")
     require_data = args.require == "data"
     try:
         now = DV.parse_now(args.now)
         doc = DV.run(root, datasets=args.datasets or None, now=now)
     except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as exc:  # noqa: BLE001 - a refused role, no driver
+        if not _database_stop(exc):
+            raise
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
     if doc["unknown"]:
@@ -326,6 +426,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     if args.json:
         out = DV.public_doc(doc)
+        out["warnings"] = DV.write_role_lines(doc)
         out["exit_code"] = DV.exit_code(doc, args.allow_unverified,
                                         require_data)
         print(json.dumps(out, indent=2, sort_keys=True))
@@ -337,6 +438,375 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return DV.exit_code(doc, args.allow_unverified, require_data)
 
 
+def _query_text(args, root):
+    """(sql, target, rel_path or None), or raises ValueError."""
+    if args.sql is not None:
+        if args.query is not None:
+            raise ValueError("give --query or --sql, not both")
+        return args.sql, None, None
+    if args.query == "-":
+        return sys.stdin.read(), None, None
+    path = args.query if os.path.isabs(args.query) else os.path.join(
+        root, args.query)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        raise ValueError(f"can't read {args.query}") from None
+    rel = P._rel(os.path.abspath(path), root)
+    return text, rel, rel
+
+
+def _static_findings(root, rel, sql, dialect, settings_map, cfg):
+    """The same static checks as `detect`: from the file (ignores apply),
+    or from the text for --sql and stdin."""
+    if rel is not None:
+        results = run([os.path.join(root, rel)], root, dialect=dialect,
+                      settings=settings_map, config=cfg)
+        return [f for r in results for f in r.findings]
+    findings, _, _ = E.check_file("<input>", dialect=dialect,
+                                  settings=settings_map, text=sql, root=root)
+    return findings
+
+
+def _result_ignored(root, rel, sql, dialect) -> set[str]:
+    """Result slugs a narrow `ignore add result/<slug> <path:line>` covers
+    for this file (the statement's hash must still match)."""
+    if rel is None:
+        return set()
+    hashes = {h for _, _, h in E.statement_spans(rel, sql, dialect)}
+    return {i["rule"] for i in E.load_ignores(root)
+            if str(i.get("rule", "")).startswith("result/")
+            and i.get("path") == rel and i.get("stmt") in hashes}
+
+
+def _query_connection(args, cfg) -> tuple[str, str]:
+    """(name, dialect) of the connection `--query`/`--reconcile` reads, or
+    raises ValueError with the reason."""
+    connections = cfg.get("connections") or {}
+    name = args.connection or cfg.get("default_connection")
+    if not name:
+        raise ValueError("no connection: name one with --connection, or "
+                         "declare `connections:` and `default_connection:` in "
+                         "the DATA.md tq-config (for example `shop_local: "
+                         "{kind: duckdb, path: data/shop.duckdb}`)")
+    spec = connections.get(name)
+    if spec is None:
+        raise ValueError(f"no connection named {name} in DATA.md (declared: "
+                         f"{', '.join(sorted(connections)) or 'none'})")
+    if spec.get("kind") not in QUERY_KINDS:
+        raise ValueError(f"{spec.get('kind')} connections are not read yet "
+                         "(sqlite, duckdb and postgres are)")
+    return name, spec["kind"]
+
+
+def _connect_for_query(root, name, connections, timeout_ms):
+    """(adapter, warnings, None) or (None, [], exit code). On Postgres,
+    connecting runs the role check first: a role that can write is refused
+    (exit 2) unless DATA.md allows it for this connection."""
+    from truequery import adapters
+    from truequery.adapters import errors as AE
+    try:
+        adapter = adapters.connect(root, name, connections,
+                                   timeout_ms=timeout_ms)
+    except AE.AdapterError as exc:
+        if type(exc).__name__ in ("RoleRefused", "DriverMissing"):
+            print(f"truequery: {exc}", file=sys.stderr)
+            return None, [], EXIT_ERROR
+        print(f"truequery: can't open {name}: {exc}", file=sys.stderr)
+        return None, [], EXIT_UNVERIFIED
+    warnings = []
+    if getattr(adapter, "allow_write_role", False):
+        warnings.append(f"connection {name} uses a role that can write "
+                        "(`allow_write_role: true` in DATA.md); TrueQuery "
+                        "read only, in a read-only transaction")
+        print(f"truequery: {warnings[-1]}", file=sys.stderr)
+    return adapter, warnings, None
+
+
+def cmd_verify_reconcile(args: argparse.Namespace) -> int:
+    """`truequery verify --reconcile <left> <right>`: compare two queries or
+    tables inside the database. Exit 0 / 1 a declared expectation failed /
+    2 usage or refused / 3 couldn't run or not decided."""
+    import time
+    from truequery import reconcile as RN, resultcheck as RC
+    from truequery.adapters import sql_gate
+    root = os.path.abspath(".")
+    for flag in ("query", "sql", "grain", "dataset", "target", "allow_result",
+                 "metric"):
+        if getattr(args, flag, None):
+            print(f"truequery: --{flag.replace('_', '-')} doesn't go with "
+                  "--reconcile", file=sys.stderr)
+            return EXIT_ERROR
+    if args.expect_rows or args.rows or args.schema:
+        print("truequery: --expect-rows, --rows and --schema don't go with "
+              "--reconcile", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        cfg = P.load_config(root) or {}
+        max_rows, timeout_ms = RC.caps_from_config(cfg)
+        name, dialect = _query_connection(args, cfg)
+        keys = RN.parse_columns(args.keys, "keys")
+        measures = RN.parse_columns(args.measures, "measures")
+        left, right = (RN.read_side(s, root, dialect) for s in args.reconcile)
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    for side in (left, right):
+        gate = sql_gate.check_readonly(side.sql, dialect)
+        if not gate.ok:
+            print(f"truequery: not run: {side.label}: {gate.reason}",
+                  file=sys.stderr)
+            return EXIT_ERROR
+    contracts, _ = P.load_contracts_reporting(root)
+    pii_keys = bool(keys) and any(
+        RC.masked_columns(side.sql, dialect, keys, contracts)
+        for side in (left, right))
+    adapter, warnings, code = _connect_for_query(
+        root, name, cfg.get("connections") or {}, timeout_ms)
+    if adapter is None:
+        return code
+    txn = getattr(adapter, "transaction", None)
+    try:
+        with (txn() if txn else contextlib.nullcontext()):
+            runner = RC.Runner(adapter, dialect, max_rows, timeout_ms,
+                               time.monotonic())
+            try:
+                rec = RN.run(runner, left, right, keys=keys, measures=measures,
+                             expect=args.expect, pii_keys=pii_keys)
+            except ValueError as exc:
+                print(f"truequery: {exc}", file=sys.stderr)
+                return EXIT_ERROR
+            except RuntimeError as exc:
+                print(f"truequery: not reconciled: {exc}", file=sys.stderr)
+                return EXIT_UNVERIFIED
+    finally:
+        adapter.close()
+    record = RN.evidence_record(rec, name, dialect, runner.queries)
+    record["warnings"] = warnings
+    from truequery import verify as V
+    try:
+        ev_path = V.append_evidence(root, [record])
+        evidence = (f"{P._rel(ev_path, root)} (+1 record)" if ev_path else None)
+    except OSError as exc:
+        evidence = f"not written: {exc}"
+    code = {"fail": EXIT_FINDINGS, "not_verified": EXIT_UNVERIFIED}.get(
+        rec.status, EXIT_CLEAN)
+    if args.json:
+        out = RN.to_dict(rec)
+        out.update({"connection": name, "dialect": dialect, "exit_code": code,
+                    "warnings": warnings, "queries": runner.queries})
+        print(json.dumps(out, indent=2, sort_keys=True, default=str))
+        return code
+    if rec.status == "fail":
+        print(f"{rec.target} [{rec.rule}] {rec.why}")
+    extra = RN.example_lines(rec)
+    for line in extra:
+        print(line)
+    if rec.status == "fail" or extra:
+        print()
+    print(RP.render_reconcile_receipt(rec, name, dialect, evidence=evidence,
+                                      warnings=warnings))
+    return code
+
+
+def cmd_verify_query(args: argparse.Namespace) -> int:
+    """`truequery verify --query`: static checks, the read-only gate, one
+    capped read-only run, then the result checks. Exit 0 / 1 findings /
+    2 usage, refused or Jinja / 3 the query couldn't run."""
+    import time
+    from datetime import datetime, timezone
+    from truequery import resultcheck as RC
+    root = os.path.abspath(".")
+    if args.rows and not args.json:
+        print("truequery: --rows goes with --json (the text output already "
+              "shows the result table)", file=sys.stderr)
+        return EXIT_ERROR
+    bad = [a for a in (args.allow_result or []) if a not in RC.OVERRIDABLE]
+    if bad:
+        print(f"truequery: --allow-result takes a result rule "
+              f"({', '.join(RC.OVERRIDABLE)})", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        cfg = P.load_config(root) or {}
+        max_rows, timeout_ms = RC.caps_from_config(cfg)
+        sql, target, rel = _query_text(args, root)
+    except ValueError as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if target is None:
+        target = args.target or args.dataset or "ad-hoc"
+    if rel is not None and (args.target or args.allow_result):
+        print("truequery: --target and --allow-result are for --sql; for a "
+              "file, use `truequery ignore add result/<slug> <path:line>`",
+              file=sys.stderr)
+        return EXIT_ERROR
+    if not sql.strip():
+        print("truequery: the query is empty", file=sys.stderr)
+        return EXIT_ERROR
+    # 1. Jinja first: never run stripped template placeholders.
+    if RC.has_jinja(sql):
+        print(f"truequery: {RC.JINJA_MESSAGE}", file=sys.stderr)
+        return EXIT_ERROR
+    connections = cfg.get("connections") or {}
+    try:
+        name, dialect = _query_connection(args, cfg)
+    except ValueError as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    # 2. The offline static checks, the same as `detect`.
+    try:
+        _, settings_map = _effective_for(args, root)
+        static = _static_findings(root, rel, sql, dialect, settings_map, cfg)
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    # 3. The read-only gate.
+    from truequery.adapters import errors as AE, sql_gate
+    gate = sql_gate.check_readonly(sql, dialect)
+    if not gate.ok:
+        print(f"truequery: not run: {gate.reason}", file=sys.stderr)
+        return EXIT_ERROR
+    contracts, _ = P.load_contracts_reporting(root)
+    grain = [g.strip() for g in (args.grain or "").split(",") if g.strip()]
+    if args.dataset and not grain:
+        contract = RC.dataset_contract(contracts, args.dataset)
+        if contract is None or P.is_draft_contract(contract):
+            print(f"truequery: no confirmed contract for dataset "
+                  f"{args.dataset}", file=sys.stderr)
+            return EXIT_ERROR
+        keys = RC.contract_keys({args.dataset: contract}).get(
+            args.dataset.lower())
+        grain = list(keys[0]) if keys else []
+    metric = None
+    if args.metric:
+        metrics = P.load_metrics(root)
+        spec_m = metrics.get(args.metric.lower())
+        if spec_m is None:
+            print(f"truequery: no metric named {args.metric} in metrics/ "
+                  f"(metrics here: {', '.join(sorted(metrics)) or 'none'})",
+                  file=sys.stderr)
+            return EXIT_ERROR
+        metric = (str(spec_m.get("metric") or args.metric), spec_m,
+                  RC.dataset_contract(contracts, str(spec_m.get("dataset") or "")))
+    # 4. One capped read-only run.
+    # On Postgres, connecting runs the role check first: a role that can
+    # write is refused (exit 2) unless DATA.md allows it for this connection.
+    adapter, warnings, code = _connect_for_query(root, name, connections,
+                                                 timeout_ms)
+    if adapter is None:
+        return code
+    # Postgres: the query and the checks' own queries share one read-only
+    # snapshot, and the same caps.
+    txn = getattr(adapter, "transaction", None)
+    try:
+        with (txn() if txn else contextlib.nullcontext()):
+            started = time.monotonic()
+            try:
+                result = adapter.execute_readonly(sql, max_rows=max_rows,
+                                                  timeout_ms=timeout_ms)
+            except AE.QueryRefused as exc:
+                print(f"truequery: not run: {exc}", file=sys.stderr)
+                return EXIT_ERROR
+            except AE.AdapterError as exc:
+                print(f"truequery: the query couldn't run: {exc}",
+                      file=sys.stderr)
+                return EXIT_UNVERIFIED
+            # 5. The result checks.
+            checks, extra = RC.run_checks(
+                adapter, sql, result, target=target, connection=name,
+                contract_keys=RC.contract_keys(contracts), grain=grain or None,
+                dataset=args.dataset, expect_rows=args.expect_rows,
+                max_rows=max_rows, timeout_ms=timeout_ms, started=started,
+                metric=metric)
+    finally:
+        adapter.close()
+    overridden = set(args.allow_result or []) | _result_ignored(
+        root, rel, sql, dialect)
+    failing = [c for c in checks if c.status == "fail"]
+    open_slugs = sorted({c.rule for c in failing if c.rule not in overridden})
+    hidden = sorted({c.rule for c in failing if c.rule in overridden})
+    sha = RC.sql_sha256(sql)
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    session = hook.load_session(root, os.environ.get("MUSE_SESSION_ID") or None)
+    entries = session.setdefault("result_checks", {})
+    entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
+    entry["overridden"] = hidden
+    entries[target] = entry
+    recorded = True
+    try:
+        safewrite.check(root, os.path.join(root, ".truequery", hook.SESSION_NAME))
+    except OSError:
+        recorded = False
+    if recorded:
+        hook.save_session(root, session)
+    queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
+                "duration_ms": result.duration_ms}] + extra
+    record = {"kind": "query_check", "target": target, "connection": name,
+              "dialect": dialect, "sql_sha256": sha,
+              "attempt": entry["attempts"], "row_count": result.row_count,
+              "truncated": result.truncated, "queries": queries,
+              "checks": [{"rule": c.rule, "status": c.status,
+                          "metrics": c.metrics} for c in checks],
+              "overridden": hidden}
+    from truequery import verify as V
+    try:
+        ev_path = V.append_evidence(root, [record])
+        evidence = (f"{P._rel(ev_path, root)} (+1 record)" if ev_path else None)
+    except OSError as exc:
+        evidence = f"not written: {exc}"
+    static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
+    record["warnings"] = warnings
+    report = RC.QueryCheckReport(
+        target=target, connection=name, dialect=dialect, sql_sha256=sha,
+        attempt=RC.shown_attempt(entry["attempts"]), retry_cap=RC.RETRY_CAP,
+        cap_reached=entry["cap_reached"], static_findings=static_dicts,
+        result_checks=checks, row_count=result.row_count,
+        bytes_scanned=result.bytes_scanned, duration_ms=result.duration_ms,
+        evidence_record=record)
+    cap_line = (RC.CAP_MESSAGE.format(cap=RC.RETRY_CAP)
+                if entry["cap_reached"] else None)
+    levels = FAIL_LEVELS[:FAIL_LEVELS.index(args.fail_on) + 1]
+    code = EXIT_FINDINGS if (
+        any(c.rule in open_slugs and c.severity in levels for c in failing)
+        or any(f.severity in levels for f in static)) else EXIT_CLEAN
+    # The result's values: stdout only, never evidence, session or receipt.
+    masked = RC.masked_columns(sql, dialect, result.columns, contracts)
+    if args.json:
+        out = report.to_dict()
+        out["exit_code"] = code
+        out["overridden"] = hidden
+        out["session_recorded"] = recorded
+        out["warnings"] = warnings
+        if args.rows:
+            out["columns"] = list(result.columns)
+            out["rows"] = RC.shown_rows(result, masked)
+        print(json.dumps(out, indent=2, sort_keys=True, default=str))
+        return code
+    for f in static:
+        print(f"{f.file}:{f.line} [{f.rule}] {f.why} (fix: {f.fix})")
+    for c in failing:
+        tag = " (ignored at the user's request)" if c.rule in overridden else ""
+        print(f"{target} [{c.rule}] {c.why}{tag}" + (f" (fix: {c.fix})"
+                                                    if c.fix else ""))
+    if static or failing:
+        print()
+    print(RC.render_result_table(result, masked))
+    print()
+    counts = {}
+    for f in static:
+        counts[f.severity] = counts.get(f.severity, 0) + 1
+    print(RP.render_query_receipt(
+        report, counts, overrides=[(r, target) for r in hidden],
+        cap_line=cap_line, evidence=evidence, warnings=warnings))
+    if not recorded:
+        print("truequery: session.json not written (a link in .truequery/); "
+              "the retry count wasn't recorded", file=sys.stderr)
+    if cap_line:
+        print(f"truequery: {cap_line}", file=sys.stderr)
+    return code
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     from truequery import datasetup
     if args.yes and args.no:
@@ -345,7 +815,70 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return datasetup.run_setup(args, os.path.abspath("."))
 
 
+def cmd_init_from_db(args: argparse.Namespace) -> int:
+    from truequery import fromdb  # not loaded by hooks
+    root = os.path.abspath(args.path or ".")
+    if args.from_paths or args.force:
+        print("truequery: init --from-db can't be used with --from or "
+              "--force (it only adds draft contracts)", file=sys.stderr)
+        return EXIT_ERROR
+    if not os.path.isfile(os.path.join(root, "DATA.md")):
+        print("truequery: init --from-db: no DATA.md here. Run `truequery "
+              "init` first, then declare the connection under `connections:`",
+              file=sys.stderr)
+        return EXIT_ERROR
+    adapter, code = _open_connection(root, args.from_db)
+    if adapter is None:
+        return code
+    tables = None
+    if args.tables:
+        tables = [t.strip() for t in args.tables.split(",") if t.strip()]
+    try:
+        metas = adapter.introspect_schema(schema=args.db_schema, tables=tables)
+    except Exception as exc:  # noqa: BLE001
+        if not _database_stop(exc):
+            raise
+        print(f"truequery: connection {args.from_db}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        adapter.close()
+    if tables:
+        found = {m.relation.lower() for m in metas} | {
+            m.relation.split(".")[-1].lower() for m in metas}
+        missing = [t for t in tables if t.lower() not in found]
+        if missing:
+            print(f"truequery: init --from-db: not in the database (or this "
+                  f"role can't read it): {', '.join(missing)}", file=sys.stderr)
+            return EXIT_ERROR
+    try:
+        result = fromdb.plan(root, args.from_db, metas)
+        written = fromdb.write(root, result)
+    except safewrite.UnsafePathError as exc:
+        print(f"truequery: init: nothing written: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: init --from-db: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.json:
+        out = fromdb.public(result, written)
+        out["write_role"] = bool(getattr(adapter, "allow_write_role", False))
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        if getattr(adapter, "allow_write_role", False):
+            print(f"Warning: connection {args.from_db}: connected as a role "
+                  "that can write; reads only, in a read-only transaction")
+        for line in fromdb.render_text(result, written):
+            print(line)
+    return EXIT_CLEAN
+
+
 def cmd_init(args: argparse.Namespace) -> int:
+    if args.from_db:
+        return cmd_init_from_db(args)
+    if args.db_schema or args.tables:
+        print("truequery: init: --schema and --tables go with --from-db",
+              file=sys.stderr)
+        return EXIT_ERROR
     root = os.path.abspath(args.path or ".")
     drafts = None
     if args.from_paths and args.force:
@@ -458,6 +991,34 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     return EXIT_CLEAN
 
 
+def _context_catalog(root, name, connections, tables) -> str:
+    """One TABLES line from the connection's catalog (no scans); one line
+    saying so when it can't be read. Never fails `context`."""
+    from truequery import resultcheck as RC
+    kind = connections[name]["kind"]
+    try:
+        from truequery import adapters
+        adapter = adapters.connect(root, name, connections)
+        try:
+            return RC.catalog_line(adapter, name, kind, tables)
+        finally:
+            adapter.close()
+    except Exception as exc:  # noqa: BLE001 - context must never fail on this
+        head = f"TABLES on {name} ({kind}): "
+        if kind != "postgres":
+            return (head + "the catalog couldn't be read; check the "
+                    "connection's path in DATA.md")
+        # One line, no values: the adapters' errors are already scrubbed.
+        if type(exc).__name__ == "RoleRefused":
+            return (head + "not read: the role can write, so TrueQuery won't "
+                    "use it; run `truequery verify --schema` for the fix")
+        if type(exc).__name__ == "DriverMissing":
+            return head + "not read: " + str(exc)
+        if _database_stop(exc):
+            return head + "not read: " + str(exc).split("\n")[0]
+        return head + "not read: the connection couldn't be opened"
+
+
 def cmd_context(args: argparse.Namespace) -> int:
     root = os.path.abspath(".")
     config = P.load_config(root)
@@ -494,9 +1055,21 @@ def cmd_context(args: argparse.Namespace) -> int:
                                            for _, m in sorted(metrics.items())})
     data = _context_data(root, tables if args.target else None, contracts,
                          config)
-    evidence = ["file", "data"] if data["readable"] else ["file"]
+    conns = (config or {}).get("connections") or {}
+    conn_name = (config or {}).get("default_connection")
+    conn = conns.get(conn_name) if conn_name else None
+    local_conn = bool(conn) and conn.get("kind") in QUERY_KINDS
+    evidence = (["file", "data"] if data["readable"] or local_conn
+                else ["file"])
     directives = [f"MODE: {mode}", "STANDARD: 0.1",
                   "EVIDENCE_AVAILABLE: " + ", ".join(evidence)]
+    if local_conn:
+        directives.append(
+            f"CONNECTION: {conn_name} ({conn['kind']}); before giving any "
+            "number from a query, check what it returns: truequery verify "
+            "--query <file.sql> (or --sql \"...\")")
+        directives.append(_context_catalog(root, conn_name, conns,
+                                           tables if args.target else None))
     if data["readable"]:
         names = data["readable"]
         if len(names) <= CONTEXT_DATA_LIMIT:
@@ -886,9 +1459,9 @@ def cmd_rules(args: argparse.Namespace) -> int:
                     "note": full.proof.note} if full.proof else None),
             }, indent=2, sort_keys=True))
         else:
+            checked = "checked" if full.implemented else "not checked yet"
             print(f"{full.id} [{full.tier}] "
-                  f"(implemented={full.implemented} "
-                  f"enabled={full.enabled})")
+                  f"({checked}, {'on' if full.enabled else 'off'})")
             print(f"title: {full.title}")
             print(f"statement: {full.raw.get('statement')}")
             print(f"rationale: {full.raw.get('rationale')}")
@@ -928,12 +1501,13 @@ def cmd_rules(args: argparse.Namespace) -> int:
             state = eff.rules[slug]
             head = f"{slug} [{'on' if state['enabled'] else 'off'} " \
                    f"{state['tier']}]"
-            detail = (f"(implemented={rec['implemented']}, "
-                      f"source: {state['source']})")
+            # The default list holds checked rules only; --all names the
+            # rest in words.
+            bits = [] if rec["implemented"] else ["not checked yet"]
             if state["severity"]:
-                detail = (f"(implemented={rec['implemented']}, "
-                          f"severity: {state['severity']}, "
-                          f"source: {state['source']})")
+                bits.append(f"severity: {state['severity']}")
+            bits.append(f"source: {state['source']}")
+            detail = f"({', '.join(bits)})"
             print(f"{head} {detail} {rec['title']}")
         if not args.all:
             hidden = sum(1 for rec in records.values()
@@ -997,7 +1571,8 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     """Narrowest-ignore with a reason. Line scope is required: the agent
     may self-serve only one line; broader ignores are the user's call
     (hand-edit .truequery/ignores.json)."""
-    if args.rule not in std_registry.RECORDS:
+    from truequery.resultcheck import OVERRIDABLE as RESULT_RULES
+    if args.rule not in std_registry.RECORDS and args.rule not in RESULT_RULES:
         print(f"truequery: unknown rule: {args.rule}", file=sys.stderr)
         return EXIT_ERROR
     if not args.reason or not args.reason.strip():
@@ -1136,6 +1711,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--verbose", action="store_true",
                           help="print the reader's full error text on stderr "
                                "(it can quote a line of your data)")
+    p_verify.add_argument("--schema", action="store_true",
+                          help="compare the database's catalog (columns, "
+                               "types, NOT NULL, keys) with the contracts "
+                               "that name a connection; exit 1 on a "
+                               "difference. Reads no rows")
+    p_verify.add_argument("--query", default=None, metavar="FILE",
+                          help="run a .sql file (or - for stdin) read-only on "
+                               "a connection and check what it returns")
+    p_verify.add_argument("--sql", default=None,
+                          help="the same, for SQL given on the command line")
+    p_verify.add_argument("--connection", default=None, metavar="NAME",
+                          help="with --query or --reconcile: a connection "
+                               "from DATA.md "
+                               "(default: default_connection); with "
+                               "--schema: only this connection")
+    p_verify.add_argument("--grain", default=None, metavar="COL1,COL2",
+                          help="with --query: the columns that should be "
+                               "unique in the result")
+    p_verify.add_argument("--dataset", default=None,
+                          help="with --query: the dataset the query builds "
+                               "(its confirmed keys are the grain)")
+    p_verify.add_argument("--expect-rows", action="store_true",
+                          help="with --query: zero rows is a finding")
+    p_verify.add_argument("--metric", default=None, metavar="NAME",
+                          help="with --query: compare the result with this "
+                               "metric from metrics/, compiled for the same "
+                               "slice (result/metric-reconciles)")
+    p_verify.add_argument("--target", default=None,
+                          help="with --sql: the name the retry count is "
+                               "kept under (default: --dataset, else ad-hoc; "
+                               "naming ad-hoc queries keeps their retry "
+                               "counts apart)")
+    p_verify.add_argument("--allow-result", action="append", default=None,
+                          metavar="RULE",
+                          help="with --sql: a result rule the user asked to "
+                               "ignore (printed as an override)")
+    p_verify.add_argument("--fail-on", default="warning", choices=FAIL_LEVELS,
+                          help="with --query: lowest severity that fails "
+                               "(default warning: the result checks are "
+                               "warnings)")
+    p_verify.add_argument("--reconcile", nargs=2, default=None,
+                          metavar=("LEFT", "RIGHT"),
+                          help="compare two .sql files or tables "
+                               "(schema.table) on a connection: row counts, "
+                               "keys on one side only (--keys), totals "
+                               "(--measures); exit 1 only when --expect "
+                               "doesn't hold")
+    p_verify.add_argument("--keys", default=None, metavar="K1,K2",
+                          help="with --reconcile: the columns that match a "
+                               "row on one side to the other")
+    p_verify.add_argument("--measures", default=None, metavar="M1,M2",
+                          help="with --reconcile: columns whose totals are "
+                               "compared")
+    p_verify.add_argument("--expect", default="none",
+                          choices=["equal", "subset", "none"],
+                          help="with --reconcile: equal (same rows, keys and "
+                               "totals), subset (every left key is on the "
+                               "right), none (default: a summary only)")
+    p_verify.add_argument("--rows", action="store_true",
+                          help="with --query and --json: add the first 20 "
+                               "result rows (pii columns as <pii>)")
     p_verify.set_defaults(func=cmd_verify)
 
     p_setup = sub.add_parser(
@@ -1168,6 +1804,16 @@ def build_parser() -> argparse.ArgumentParser:
                              "the project or a base declared in DATA.md. A "
                              "relative path is looked up in the project "
                              "folder first, then in the current folder")
+    p_init.add_argument("--from-db", dest="from_db", default=None,
+                        metavar="CONNECTION",
+                        help="also write draft contracts from a database's "
+                             "catalog (a connection in DATA.md); reads no "
+                             "rows, never overwrites a contract")
+    p_init.add_argument("--schema", dest="db_schema", default=None,
+                        metavar="SCHEMA",
+                        help="with --from-db: only this schema")
+    p_init.add_argument("--tables", default=None, metavar="T1,T2",
+                        help="with --from-db: only these tables")
     p_init.add_argument("--json", action="store_true")
     p_init.add_argument("--sarif", action="store_true")
     p_init.set_defaults(func=cmd_init)

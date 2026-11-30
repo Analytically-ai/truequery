@@ -47,8 +47,8 @@ def run(root: str, datasets: list[str] | None = None,
     """Verify the project's local data. Returns the run document that
     `--json` prints and the receipt reads."""
     now_dt = V._parse_now(now)
-    project = V.verify_project(root, datasets=datasets, now=now_dt,
-                               write_evidence=False)
+    project = V.verify_project(
+        root, datasets=datasets, now=now_dt, write_evidence=False)
     contracts, _ = P.load_contracts_reporting(root)
     by_name = {str(c.get("dataset") or c.get("table")): c
                for c in contracts.values()}
@@ -89,6 +89,7 @@ def run(root: str, datasets: list[str] | None = None,
 
     return {
         "checked_at": now_dt.isoformat(),
+        "write_role": project.get("write_role") or [],
         "reader": project["reader"],
         "reader_declined": declined,
         "datasets": entries,
@@ -212,6 +213,9 @@ def _where(report: dict, contract: dict) -> str:
     if loc.get("database"):
         rel = loc.get("relation") or report["dataset"]
         return f"{loc['database']}, table {rel}"
+    if loc.get("connection"):
+        rel = loc.get("relation") or report["dataset"]
+        return f"connection {loc['connection']}, table {rel}"
     files = report["source"]["files"]
     return files[0] if files else report["dataset"]
 
@@ -223,7 +227,10 @@ def _source_words(report: dict, contract: dict) -> str:
         what = _plural(len(src["files"]), "file")
     else:
         loc = contract.get("location") or {}
-        what = f"{loc.get('database')}, table {loc.get('relation') or report['dataset']}"
+        rel = loc.get("relation") or report["dataset"]
+        what = (f"connection {loc['connection']}, table {rel}"
+                if loc.get("connection") and not loc.get("database")
+                else f"{loc.get('database')}, table {rel}")
     words = f"{what}, {rows}"
     if src.get("sampled"):
         checked = min(src["rows"], V.DEFAULT_MAX_ROWS)
@@ -627,9 +634,22 @@ def _entry(report: dict, contract: dict, root: str) -> dict:
 
 
 def skipped_lines(doc: dict) -> list[str]:
-    return [f"{item['dataset']}: the contract doesn't say where the data is "
-            "(add `location.database` for a local database file; remote "
-            "databases aren't read yet)" for item in doc["skipped"]]
+    return [(f"{item['dataset']}: on connection {item['connection']}, "
+             "which this run didn't open") if item.get("reason") == "connection"
+            else (f"{item['dataset']}: the contract doesn't say where the data is "
+             "(add `location.database` for a local database file, or "
+             "`location.connection` for a connection in DATA.md)")
+            for item in doc["skipped"]]
+
+
+def write_role_lines(doc: dict) -> list[str]:
+    """One line per connection whose role can write but was allowed
+    (`allow_write_role: true`): every run and every receipt says so."""
+    # Same words as adapters.postgres.WRITE_ROLE_NOTE (not imported here:
+    # the MCP server loads this module and must not load the adapters).
+    return [f"connection {name}: connected as a role that can write; reads "
+            "only, in a read-only transaction (`allow_write_role: "
+            "true` in DATA.md)" for name in doc.get("write_role") or []]
 
 
 def not_checked_lines(doc: dict, include_invalid: bool = True,
@@ -673,6 +693,8 @@ def not_verified_lines(doc: dict) -> list[str]:
 def render_text(doc: dict, verbose: bool = False) -> str:
     """What `truequery verify` prints."""
     lines = ["TrueQuery data check"]
+    for text in write_role_lines(doc):
+        lines.append(f"{'Warning':<{LABEL}}{text}")
     for entry in doc["datasets"]:
         if entry["line"]:
             lines.append(f"{'Verified':<{LABEL}}{entry['line']}")
@@ -692,8 +714,9 @@ def render_text(doc: dict, verbose: bool = False) -> str:
     if not (doc["datasets"] or doc["not_checked"] or doc["skipped"]
             or doc["invalid_contracts"]):
         lines.append(f"{'Not checked':<{LABEL}}no contract points at local "
-                     "data (`kind: files`, or a table with "
-                     "`location.database`), so no data was read")
+                     "data or a connection (`kind: files`, or a table with "
+                     "`location.database` or `location.connection`), so no "
+                     "data was read")
     note = evidence_note(doc)
     if note:
         lines.append(f"{'Evidence':<{LABEL}}{note}")
@@ -755,7 +778,10 @@ def receipt_lines(doc: dict) -> dict[str, list[str]]:
         "verified": verified,
         "found": [f"{f['dataset']}: {f['what']}. Fix: {f['fix']}"
                   for f in failures(doc)],
-        "not_verified": not_verified_lines(doc),
+        # report.py has no warning label (R1 owns it): a role that can
+        # write goes first under "Not verified", since the read-only role
+        # is exactly what wasn't verified.
+        "not_verified": write_role_lines(doc) + not_verified_lines(doc),
         "not_checked": not_checked_lines(doc, include_invalid=False),
         "evidence": evidence_note(doc),
     }

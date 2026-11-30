@@ -39,6 +39,7 @@ import yaml
 from truequery import project as P
 from truequery import safewrite
 from truequery import verify as V
+from truequery.words import plural
 
 SPEC = V.DUCKDB_SPEC
 DOWNLOAD = ("DuckDB from PyPI (pypi.org / files.pythonhosted.org): about "
@@ -380,11 +381,13 @@ def status_lines(root: str, env: dict | None = None) -> list[str]:
     else:
         out.append("not installed")
     if needs["contracts"]:
-        out.append(f"needed here: {len(needs['contracts'])} contract(s) read "
+        n = len(needs["contracts"])
+        out.append(f"needed here: {plural(n, 'contract')} "
+                   f"read{'s' if n == 1 else ''} "
                    f"data files ({', '.join(needs['contracts'][:5])}"
                    f"{' …' if len(needs['contracts']) > 5 else ''})")
     elif needs["data_files"]:
-        out.append(f"useful here: {len(needs['data_files'])} data file(s) "
+        out.append(f"useful here: {plural(len(needs['data_files']), 'data file')} "
                    f"(e.g. {needs['data_files'][0]}), but no contract points "
                    "at them yet")
     else:

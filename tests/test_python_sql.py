@@ -502,7 +502,7 @@ def test_hook_python_edit_reports_a_planted_bug_once(tmp_path, monkeypatch):
                       '    return con.execute("SELECT * FROM orders '
                       'WHERE customer_id = NULL")\n', encoding="utf-8")
     text = _hook(_edit(target), monkeypatch)
-    assert text.startswith("[TrueQuery] 1 new finding(s) in app.py\n"
+    assert text.startswith("[TrueQuery] 1 new finding in app.py\n"
                            "- app.py:4 [sql/null-equality-comparison]")
     assert ("`truequery ignore add sql/null-equality-comparison app.py:4"
             in text)
@@ -531,7 +531,7 @@ def test_hook_stop_includes_touched_python_files(tmp_path, monkeypatch):
                       encoding="utf-8")
     assert _hook(_edit(target), monkeypatch) == ""
     text = _hook(_edit(target, event="Stop"), monkeypatch)
-    assert text.startswith("[TrueQuery] stop pass · 1 file(s) touched")
+    assert text.startswith("[TrueQuery] stop pass · 1 file touched")
     assert "- report.py:1 [sql/accidental-cross-join]" in text
 
 

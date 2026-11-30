@@ -756,13 +756,16 @@ def _is_called(attr, body):
     return False
 
 
-def check(text: str, rules, contracts=None) -> tuple[bool, list]:
+def check(text: str, rules, contracts=None,
+          path: str | None = None) -> tuple[bool, list]:
     """(ran, [(rule, line, col, why, fix)]) for one .py file.
 
     `rules` is the set of rules to run. `contracts` is the project's
     contract context (keylookup.declared_context_for), read only when a
     contract check is on. `ran` is True only when the file imports
-    pandas, parses, and at least one rule ran on it.
+    pandas, parses, and at least one rule ran on it. `path` (the file's
+    own path) lets a read or write built from `__file__` link to a
+    contract, relative to the file's folder, inside the project only.
     """
     rules = set(rules) & set(ALL_RULES)
     if not rules or not _IMPORTS_PANDAS.search(text):
@@ -779,7 +782,7 @@ def check(text: str, rules, contracts=None) -> tuple[bool, list]:
     cx = None
     known = PC.Contracts(contracts or {})
     if rules & set(PC.RULES) and known:
-        cx = PC.ContractPass(file, rules, out, known, tree)
+        cx = PC.ContractPass(file, rules, out, known, tree, path=path)
     _Scope(file, rules, out, (), cx, tree.body).run(tree.body)
     out = sorted(set(out), key=lambda f: (f[1], f[2], f[0]))
     return True, out

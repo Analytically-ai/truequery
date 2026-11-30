@@ -687,3 +687,57 @@ def test_the_constant_still_links_where_no_parameter_shadows_it(tmp_path):
 def test_a_url_in_front_of_a_path_is_another_place(tmp_path, prefix):
     code = BOTH + f"p = '{prefix}' + log['local_path']\n"
     assert fired(tmp_path, code) == []
+
+
+# -- 0.3 beta 2: paths built from __file__ --------------------------------------
+@pytest.mark.parametrize("read", [
+    "pd.read_csv(os.path.join(os.path.dirname(__file__), 'data', 'orders.csv'))",
+    "pd.read_csv(os.path.dirname(__file__) + '/data/orders.csv')",
+    "pd.read_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+    "'data/orders.csv'))",
+    "pd.read_csv(os.path.join(HERE, 'data', 'orders.csv'))",
+    "pd.read_csv(Path(__file__).parent / 'data' / 'orders.csv')",
+    "pd.read_csv(Path(__file__).resolve().parent / 'data/orders.csv')",
+    "pd.read_csv(ROOT / 'data' / 'orders.csv')",
+    "pd.read_csv(os.path.join(os.path.dirname(__file__), '..', 'jobs', 'data', "
+    "'orders.csv'))",
+])
+def test_file_relative_paths_link(tmp_path, read):
+    files = {**FILES, "contracts/orders.yaml": FILES["contracts/orders.yaml"]
+             .replace("data/orders.csv", "jobs/data/orders.csv")}
+    code = ("HERE = os.path.dirname(os.path.realpath(__file__))\n"
+            "ROOT = Path(__file__).parent\n"
+            f"o = {read}\nx = o[o.status == 'payed']\n")
+    assert fired(tmp_path, code, files=files, path="jobs/job.py") == sorted(
+        [PC.READ_DTYPE, PC.UNDECLARED])
+
+
+@pytest.mark.parametrize("read", [
+    # the root's data/, not the file's folder: no contract there
+    "pd.read_csv(Path(__file__).parent.parent / 'data' / 'orders.csv')",
+    # above the project root
+    "pd.read_csv(os.path.join(os.path.dirname(__file__), '..', '..', 'proj', "
+    "'jobs', 'data', 'orders.csv'))",
+    # __file__ in the middle of a string
+    "pd.read_csv('x' + os.path.dirname(__file__) + '/data/orders.csv')",
+    # a call we don't follow
+    "pd.read_csv(os.path.join(os.getcwd(), 'data', 'orders.csv'))",
+    # __file__ shadowed by a parameter
+    "pd.read_csv(os.path.join(os.path.dirname(HERE), 'data', 'orders.csv'))",
+])
+def test_file_relative_paths_that_dont_link(tmp_path, read):
+    files = {**FILES, "contracts/orders.yaml": FILES["contracts/orders.yaml"]
+             .replace("data/orders.csv", "jobs/data/orders.csv")}
+    code = ("def f(HERE):\n"
+            f"    o = {read}\n    return o[o.status == 'payed']\n")
+    assert fired(tmp_path, code, files=files, path="jobs/job.py") == []
+
+
+def test_file_relative_message_names_the_project_path(tmp_path):
+    files = {**FILES, "contracts/orders.yaml": FILES["contracts/orders.yaml"]
+             .replace("data/orders.csv", "jobs/data/orders.csv")}
+    code = "o = pd.read_csv(Path(__file__).parent / 'data' / 'orders.csv')\n"
+    ((rule, _, why),) = run(tmp_path, code, files=files, path="jobs/job.py",
+                            rules=(PC.READ_DTYPE,))
+    assert why.startswith("jobs/data/orders.csv is read with no dtype")
+    assert "\x00" not in why

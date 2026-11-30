@@ -1,6 +1,6 @@
 """Stdio Model Context Protocol (MCP) server for TrueQuery (stdlib only).
 
-Exposes five read-only TrueQuery engine tools over newline-delimited
+Exposes eight read-only TrueQuery engine tools over newline-delimited
 JSON-RPC 2.0 on stdin/stdout (UTF-8, LF-only):
 
 - ``truequery_context``  -> ``truequery context``
@@ -8,6 +8,9 @@ JSON-RPC 2.0 on stdin/stdout (UTF-8, LF-only):
 - ``truequery_review``   -> ``truequery review``
 - ``truequery_rules``    -> ``truequery rules``
 - ``truequery_verify``   -> ``truequery verify``
+- ``truequery_verify_query``  -> ``truequery verify --query`` / ``--sql``
+- ``truequery_verify_schema`` -> ``truequery verify --schema``
+- ``truequery_verify_reconcile`` -> ``truequery verify --reconcile``
 
 Protocol versions supported:
 - Stateless (no ``initialize`` handshake required): ``2026-07-28`` via
@@ -26,6 +29,9 @@ Root jail (under ``truequery mcp`` only; the CLI is unchanged):
   ``contracts/*`` and ``metrics/*`` whose real path is outside the root are
   never read, and the upward lookups for contracts, metrics and ``DATA.md``
   stop at the root.
+- the database tools use only connections in the root's own ``DATA.md``,
+  and a Postgres connection string only from the server's environment
+  (``dsn_env``), never a dbt profile.
 """
 
 from __future__ import annotations
@@ -187,8 +193,9 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "Run a full TrueQuery review and print the TrueQuery receipt (what "
             "was checked, what was found, and what was not checked) after "
             "changing SQL or pandas code and before saying the task is done. "
-            "Never executes your SQL or connects to remote databases; set "
-            "data=true to also verify local data files read-only against contracts."
+            "Never executes your SQL; set data=true to also verify data "
+            "read-only against contracts (local files, and tables on a "
+            "DATA.md connection)."
         ),
         "inputSchema": {
             "type": "object",
@@ -243,10 +250,11 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     {
         "name": "truequery_verify",
         "description": (
-            "Verify local data files (CSV, JSONL, JSON, Parquet) and local "
-            "SQLite or DuckDB databases read-only against contracts/*.yaml. "
-            "Checks keys, nullability, statuses, time zones, paths, sizes, and "
-            "freshness. Never modifies your data or connects to remote databases."
+            "Verify local data files (CSV, JSONL, JSON, Parquet), local "
+            "SQLite or DuckDB databases, and tables on a DATA.md Postgres "
+            "connection read-only against contracts/*.yaml. Checks keys, "
+            "nullability, statuses, time zones, paths, sizes, and freshness. "
+            "Never modifies your data."
         ),
         "inputSchema": {
             "type": "object",
@@ -263,7 +271,112 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "truequery_verify_query",
+        "description": (
+            "Run a query read-only on the project's declared database "
+            "(DATA.md connections: SQLite, DuckDB, Postgres) and check what "
+            "it returns: rows repeated by a join, duplicate grain, an empty "
+            "result, all-NULL columns. Shows up to 20 rows, personal data "
+            "masked. Call it before giving the user any number from a query."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "path": {"type": "string", "description":
+                         "A .sql file inside the project root (or give sql)."},
+                "sql": {"type": "string", "description":
+                        "The query text (or give path). One SELECT."},
+                "connection": {"type": "string", "description":
+                               "A connection name from DATA.md (defaults to "
+                               "default_connection)."},
+                "grain": {"type": "string", "description":
+                          "Columns that should be unique in the result, "
+                          "comma-separated (for example \"user_id, day\")."},
+                "dataset": {"type": "string", "description":
+                            "A dataset whose confirmed contract keys are the "
+                            "grain."},
+                "expect_rows": {"type": "boolean", "description":
+                                "Treat zero rows as a finding for a plain "
+                                "SELECT."},
+                "target": {"type": "string", "description":
+                           "A name for an ad-hoc sql query, so its retry "
+                           "count is kept apart (sql only)."},
+                "metric": {"type": "string", "description":
+                           "A metric from metrics/ to compare the result "
+                           "with, for the same slice."},
+            },
+        },
+    },
+    {
+        "name": "truequery_verify_schema",
+        "description": (
+            "Compare the project's contracts with the tables on their "
+            "database connection (DATA.md), from the catalog only: missing "
+            "or extra columns, types, time zones, NOT NULL and keys. Reads no "
+            "rows."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "connection": {"type": "string", "description":
+                               "Only this DATA.md connection (defaults to "
+                               "every connection a contract names)."},
+            },
+        },
+    },
+    {
+        "name": "truequery_verify_reconcile",
+        "description": (
+            "Compare two queries or tables on the project's declared database "
+            "(DATA.md connections), inside the database: row counts, keys on "
+            "one side only, and column totals. Fails only when the declared "
+            "expect (equal or subset) doesn't hold. Shows at most 5 one-sided "
+            "keys, never personal data."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["left", "right"],
+            "properties": {
+                "left": {"type": "string", "description":
+                         "A .sql file inside the project root, or a table "
+                         "name (schema.table)."},
+                "right": {"type": "string", "description":
+                          "The other side: a .sql file or a table name."},
+                "connection": {"type": "string", "description":
+                               "A connection name from DATA.md (defaults to "
+                               "default_connection)."},
+                "keys": {"type": "string", "description":
+                         "Columns that match a row on one side to the other, "
+                         "comma-separated."},
+                "measures": {"type": "string", "description":
+                             "Columns whose totals are compared, "
+                             "comma-separated."},
+                "expect": {"type": "string", "enum": ["equal", "subset", "none"],
+                           "description":
+                           "equal: same rows, keys and totals; subset: every "
+                           "left key is on the right; none (default): a "
+                           "summary only."},
+            },
+        },
+    },
 )
+
+# A database is outside the project: these say so to the client.
+_DATABASE_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "openWorldHint": True,
+    "idempotentHint": True,
+}
+_DATABASE_TOOLS = frozenset({"truequery_verify_query", "truequery_verify_schema",
+                             "truequery_verify_reconcile"})
+_RELATION_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2}")
+_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")      # used with fullmatch
+_GRAIN_RE = re.compile(r"[A-Za-z0-9_]+(\s*,\s*[A-Za-z0-9_]+)*")
+MAX_SQL_CHARS = 100_000
 
 TOOL_NAMES: frozenset[str] = frozenset(spec["name"] for spec in TOOL_SPECS)
 
@@ -411,13 +524,15 @@ def _validate_args_dict(arguments: Any, allowed_keys: frozenset[str],
     unknown = sorted(set(arguments) - allowed_keys)
     if unknown:
         raise ToolInputError(
-            f"unknown argument(s): {', '.join(unknown)} "
+            f"unknown argument{'s' if len(unknown) > 1 else ''}: "
+            f"{', '.join(unknown)} "
             f"(allowed: {', '.join(sorted(allowed_keys)) or 'none'})"
         )
     missing = sorted(required_keys - set(arguments))
     if missing:
         raise ToolInputError(
-            f"missing required argument(s): {', '.join(missing)}"
+            f"missing required argument{'s' if len(missing) > 1 else ''}: "
+            f"{', '.join(missing)}"
         )
     return arguments
 
@@ -556,6 +671,7 @@ def _status_line(
     data_requested: bool = False,
     stats: dict[str, Any] | None = None,
     scope: str = "under the project root",
+    err: str = "",
 ) -> tuple[str, bool]:
     """Translate a CLI exit code and actual output into a plain-English
     header line and ``isError``. Never claims data was verified unless at
@@ -564,6 +680,8 @@ def _status_line(
     ``--fail-on advisory``, so exit 1 means any finding) or when no file was
     checked."""
     stats = stats or {}
+    if tool_name in _DATABASE_TOOLS:
+        return _database_status(tool_name, exit_code, out, err)
     if exit_code == 2:
         return "tool could not run: invalid input or configuration error", True
     if tool_name == "truequery_context":
@@ -609,6 +727,68 @@ def _status_line(
                     "see Not checked below"), False
         return "not everything could be checked: see Not checked below", False
     return "check finished with an unexpected status", True
+
+
+def _database_status(tool_name: str, exit_code: int, out: str,
+                     err: str) -> tuple[str, bool]:
+    """The first line for `truequery_verify_query` and
+    `truequery_verify_schema`, from the CLI's own text. ``isError`` only
+    when nothing could run: refused, no connection, or the query failed."""
+    warn = ("; warning: the connection's role can write (see Warning below)"
+            if "role that can write" in out + err else "")
+    if "the role can write, so TrueQuery won't use it" in err:
+        return ("not run: the connection's role can write, so TrueQuery "
+                "won't use it (the fix is below)"), True
+    if exit_code == 2:
+        return "not run: invalid input, configuration or query (see below)", True
+    if exit_code == 3 and tool_name != "truequery_verify_reconcile":
+        return ("not run: the query couldn't run or the connection couldn't "
+                "be opened (see below)"), True
+    if tool_name == "truequery_verify_reconcile":
+        if exit_code == 1:
+            return ("expectation failed: the two sides differ as shown below"
+                    + warn), False
+        if exit_code == 3:
+            return ("not reconciled: a comparison couldn't run or wasn't "
+                    "decided (see below)"), True
+        if exit_code == 0:
+            if "no expectation declared" in out:
+                return ("compared: a summary only; pass expect (equal or "
+                        "subset) to make a difference fail" + warn), False
+            return "as expected: no difference by the comparisons that ran" \
+                + warn, False
+        return "reconcile finished with an unexpected status", True
+    if tool_name == "truequery_verify_schema":
+        if exit_code == 1:
+            return ("differences found: tables differ from their contracts"
+                    + warn), False
+        if "nothing was compared" in out:
+            return ("nothing checked: no contract names a database connection"
+                    " (location.connection)"), False
+        if exit_code == 0:
+            return "no differences: every table compared matches its contract" \
+                + warn, False
+        return "schema check finished with an unexpected status", True
+    from truequery import resultcheck as RC
+    not_checked = sum(1 for ln in out.splitlines()
+                      if ln.startswith("Not checked  result/"))
+    capped = "\nStopped      retry cap reached" in out
+    ran = len(RC.RULES) + (RC.METRIC in out)  # the metric check, with metric
+    nothing = not_checked >= ran
+    if exit_code == 1:
+        if capped:
+            return ("retry cap reached (3/3): stop fixing and tell the user "
+                    "the open findings below" + warn), False
+        return ("findings reported: the query ran; see the findings and the "
+                "receipt below" + warn), False
+    if exit_code == 0:
+        if nothing:
+            return ("nothing checked: the query ran, but no result check "
+                    "applied to it (see Not checked below)" + warn), False
+        tail = ("; not everything checked: see Not checked below"
+                if not_checked else "")
+        return "no result findings by the checks that ran" + tail + warn, False
+    return "query check finished with an unexpected status", True
 
 
 def _adapt_mcp_output(
@@ -762,6 +942,20 @@ def _adapt_mcp_output(
     )
     out = out.replace("(--json lists all)", "(pass narrower paths to see the rest)")
     out = out.replace("`truequery verify`", "`truequery_verify`")
+    # The database tools' CLI hints, as MCP arguments.
+    out = out.replace('truequery verify --query <file.sql> (or --sql "...")',
+                      "truequery_verify_query (path or sql)")
+    out = out.replace("`truequery verify --schema`", "`truequery_verify_schema`")
+    out = out.replace("job: pass --grain)", "job: pass grain)")
+    out = out.replace("(pass --grain, or --dataset for",
+                      "(pass grain, or dataset for")
+    out = out.replace("no --grain, or --dataset with confirmed keys, given",
+                      "no grain, or dataset with confirmed keys, given")
+    out = out.replace("(--expect equal or subset makes a difference fail)",
+                      "(expect: equal or subset makes a difference fail)")
+    out = out.replace("no --keys given", "no keys given")
+    out = out.replace("pass --expect-rows to check it",
+                      "pass expect_rows: true to check it")
     return out
 
 
@@ -771,6 +965,9 @@ _NARROW_HINT: dict[str, str] = {
     "truequery_verify": "pass fewer `datasets`",
     "truequery_context": "pass a narrower `target`",
     "truequery_rules": "pass a `slug` to see one rule",
+    "truequery_verify_query": "select fewer columns",
+    "truequery_verify_schema": "pass one `connection`",
+    "truequery_verify_reconcile": "pass fewer `keys`",
 }
 _FINDING_LINE_RE = re.compile(r"^\S.*:\d+(:\d+)? \[(error|warning|advisory)\] ")
 
@@ -1087,6 +1284,8 @@ def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
     buf_out = io.StringIO()
     buf_err = io.StringIO()
     old_cwd = os.getcwd()
+    from truequery.adapters import postgres as PG
+    PG.DSN_ENV_ONLY = True  # connection strings from the server's env only
     try:
         with _jail(real_root) as (skipped_outside, stats):
             os.chdir(real_root)
@@ -1100,6 +1299,7 @@ def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
             LAST_RUN_STATS.update(stats)
     finally:
         os.chdir(old_cwd)
+        PG.DSN_ENV_ONLY = False
     out = _insert_outside_root_notice(buf_out.getvalue(), sorted(skipped_outside))
     return int(code), out, buf_err.getvalue()
 
@@ -1180,7 +1380,9 @@ class MCPServer:
                 "inputSchema": spec["inputSchema"],
             }
             if include_annotations:
-                entry["annotations"] = dict(_READONLY_ANNOTATIONS)
+                entry["annotations"] = dict(
+                    _DATABASE_ANNOTATIONS if spec["name"] in _DATABASE_TOOLS
+                    else _READONLY_ANNOTATIONS)
             tools.append(entry)
         return tools
 
@@ -1238,6 +1440,103 @@ class MCPServer:
                     argv += ["--", *datasets]
             return argv
 
+        if tool_name == "truequery_verify_query":
+            args = _validate_args_dict(arguments, frozenset({
+                "path", "sql", "connection", "grain", "dataset",
+                "expect_rows", "target", "metric"}))
+            has_path = args.get("path") is not None
+            has_sql = args.get("sql") is not None
+            if has_path == has_sql:
+                raise ToolInputError("give 'path' (a .sql file in the project) "
+                                     "or 'sql', not both")
+            argv = ["verify"]
+            if has_path:
+                if not isinstance(args["path"], str):
+                    raise ToolInputError("argument 'path' must be a path string")
+                rel = resolve_in_root(args["path"], self.root)
+                if not os.path.isfile(os.path.join(self.root, rel)):
+                    raise ToolInputError(f"no such file in the project: {rel}")
+                argv += ["--query", rel]
+            else:
+                sql = args["sql"]
+                if not isinstance(sql, str) or not sql.strip():
+                    raise ToolInputError("argument 'sql' must be the query text")
+                if len(sql) > MAX_SQL_CHARS:
+                    raise ToolInputError(
+                        f"argument 'sql' is longer than {MAX_SQL_CHARS:,} "
+                        "characters: put it in a .sql file and pass 'path'")
+                argv.append("--sql=" + sql)  # `=`: a leading "-" stays text
+            for key, flag, pattern in (("connection", "--connection", _NAME_RE),
+                                       ("dataset", "--dataset", _DATASET_RE),
+                                       ("target", "--target", _NAME_RE),
+                                       ("metric", "--metric", _NAME_RE),
+                                       ("grain", "--grain", _GRAIN_RE)):
+                value = args.get(key)
+                if value is None:
+                    continue
+                if not isinstance(value, str) or not pattern.fullmatch(
+                        value.strip()):
+                    raise ToolInputError(f"argument '{key}' isn't a valid "
+                                         f"{key.replace('_', ' ')} name")
+                argv.append(f"{flag}={value.strip()}")
+            if "expect_rows" in args and _validate_bool(args["expect_rows"],
+                                                        "expect_rows"):
+                argv.append("--expect-rows")
+            return argv
+
+        if tool_name == "truequery_verify_reconcile":
+            args = _validate_args_dict(arguments, frozenset({
+                "left", "right", "connection", "keys", "measures", "expect"}))
+            sides = []
+            for key in ("left", "right"):
+                value = args.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    raise ToolInputError(f"argument '{key}' must be a .sql file "
+                                         "in the project or a table name")
+                value = value.strip()
+                if value.lower().endswith(".sql"):
+                    rel = resolve_in_root(value, self.root)
+                    if not os.path.isfile(os.path.join(self.root, rel)):
+                        raise ToolInputError(f"no such file in the project: {rel}")
+                    sides.append(rel)
+                elif _RELATION_RE.fullmatch(value):
+                    sides.append(value)
+                else:
+                    raise ToolInputError(f"argument '{key}' isn't a .sql file "
+                                         "or a table name (schema.table)")
+            argv = ["verify", "--reconcile", *sides]
+            for key, flag, pattern in (("connection", "--connection", _NAME_RE),
+                                       ("keys", "--keys", _GRAIN_RE),
+                                       ("measures", "--measures", _GRAIN_RE)):
+                value = args.get(key)
+                if value is None:
+                    continue
+                if not isinstance(value, str) or not pattern.fullmatch(
+                        value.strip()):
+                    raise ToolInputError(f"argument '{key}' isn't a valid "
+                                         f"{key} list" if key != "connection"
+                                         else "argument 'connection' isn't a "
+                                         "valid connection name")
+                argv.append(f"{flag}={value.strip()}")
+            expect = args.get("expect")
+            if expect is not None:
+                if expect not in ("equal", "subset", "none"):
+                    raise ToolInputError("argument 'expect' must be equal, "
+                                         "subset or none")
+                argv.append(f"--expect={expect}")
+            return argv
+
+        if tool_name == "truequery_verify_schema":
+            args = _validate_args_dict(arguments, frozenset({"connection"}))
+            argv = ["verify", "--schema"]
+            value = args.get("connection")
+            if value is not None:
+                if not isinstance(value, str) or not _NAME_RE.fullmatch(value):
+                    raise ToolInputError("argument 'connection' isn't a valid "
+                                         "connection name")
+                argv.append(f"--connection={value}")
+            return argv
+
         raise ToolInputError(
             f"unknown tool {tool_name!r} "
             f"(available: {', '.join(sorted(TOOL_NAMES))})"
@@ -1279,6 +1578,7 @@ class MCPServer:
                 stats=stats,
                 scope=("in those paths" if "--" in argv
                        else "under the project root"),
+                err=err,
             )
             out = _adapt_mcp_output(tool_name, out, argv, self.root)
         except Exception as exc:

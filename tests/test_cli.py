@@ -207,8 +207,9 @@ def test_review_receipt_golden(tmp_path):
         "Checked      3 SQL files · 2 project files · "
         "contracts for 0 of 3 tables\n"
         "Found        2 errors\n"
-        "Not checked  your data: no contract points at a local data file, "
-        "so none was read (remote databases: not yet)\n"
+        "Not checked  your data: no contract points at a local data file "
+        "or a database table, so none was read (BigQuery and Snowflake: not "
+        "yet)\n"
         "Not checked  dbt, incremental-model and Airflow rules beyond the 4 "
         "project checks\n"
         "No contract  a, b, t\n")
@@ -850,3 +851,13 @@ def test_context_target_can_be_a_folder(tmp_path):
     assert sorted(doc["tables_referenced"]) == ["customers", "orders"]
     code, _, err = run("context", "--target", "nope", cwd=root)
     assert code == 2 and "no such file or folder" in err
+
+
+def test_rules_list_says_its_state_in_words(tmp_path):
+    root = fresh("plain", tmp_path)
+    for argv in (("rules",), ("rules", "--all"),
+                 ("rules", "sql/unguarded-update-delete")):
+        code, out, _ = run(*argv, cwd=root)
+        assert code == 0 and "implemented=" not in out and "=True" not in out
+    _, out, _ = run("rules", "--all", cwd=root)
+    assert "not checked yet" in out and "(source: default)" in out

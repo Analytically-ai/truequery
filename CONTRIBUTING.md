@@ -11,6 +11,18 @@ uv venv && uv pip install -e "plugin/engine[test]"
 .venv/bin/python -m pytest
 ```
 
+## Branches and pull requests
+
+- **Open your pull request against `next`.** That's where work lands.
+  Branch from `next` too: `git checkout -b my-fix origin/next`.
+- **`main` holds released code only.** The plugin marketplace and this
+  README read `main`, so users never get unreleased work. `main` moves only
+  at a release, when `next` is merged into it.
+- Opened your PR against `main` by mistake? No need to redo anything: we'll
+  change its base to `next`.
+- CI runs on every pull request (Linux, macOS and Windows, Python 3.11 to
+  3.14), and work PRs are squash-merged into `next`.
+
 ## Repository layout
 
 ```
@@ -23,7 +35,8 @@ tests/               the test suite
 tools/               generators for the registry and the skill references
 samples/, examples/  demo SQL and the demo shop
 docs/                guides
-.github/             CI: tests on Linux, macOS and Windows on every push
+.github/             CI: tests on Linux, macOS and Windows on every pull request
+                     and every push to main or next
 ```
 
 ## Rules of the codebase

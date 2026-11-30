@@ -323,8 +323,12 @@ def unguarded_update_delete(stmt, loc, ctx):
             continue  # MERGE ... WHEN MATCHED THEN UPDATE is guarded by ON
         where = node.args.get("where")
         if where is None:
-            out.append((node, "no WHERE: every row is affected",
-                        "add a WHERE predicate, or use TRUNCATE if you mean the whole table"))
+            # TRUNCATE empties a table, so it is advice for a DELETE only.
+            fix = ("add a WHERE predicate, or use TRUNCATE if you mean the whole table"
+                   if isinstance(node, exp.Delete) else
+                   "add a WHERE predicate; if every row really should change, "
+                   "say so in a comment so the intent is clear")
+            out.append((node, "no WHERE: every row is affected", fix))
         elif _is_tautology(where.this):
             out.append((node, "WHERE is a constant-true tautology",
                         "replace with a real predicate"))
@@ -1030,6 +1034,34 @@ def _feeds_aggregate(sel) -> bool:
     return isinstance(outer, exp.Select) and _projects_aggregate(outer)
 
 
+def _feeds_aggregate_via_cte(sel) -> bool:
+    """A CTE `WITH d AS (SELECT DISTINCT … FROM a JOIN b …)` read by name
+    in the FROM or a JOIN of a SELECT that aggregates in its projection:
+    the same band-aid as the derived table, one step removed. Only when the
+    DISTINCT's own SELECT joins: a DISTINCT CTE over one table (a list of
+    ids, counted) dedupes data, not a fan-out."""
+    if not sel.args.get("joins"):
+        return False
+    node = sel.parent
+    while isinstance(node, exp.SetOperation):
+        node = node.parent
+    if not isinstance(node, exp.CTE):
+        return False
+    name = node.alias_or_name.lower()
+    with_ = node.parent
+    stmt = with_.parent if with_ is not None else None
+    if stmt is None:
+        return False
+    for table in stmt.find_all(exp.Table):
+        if table.name.lower() != name or table.args.get("db") is not None:
+            continue
+        holder = table.parent
+        if isinstance(holder, (exp.From, exp.Join)) and isinstance(
+                holder.parent, exp.Select) and _projects_aggregate(holder.parent):
+            return True
+    return False
+
+
 def distinct_dedup_bandaid(stmt, loc, ctx):
     out = []
     for sel in stmt.find_all(exp.Select):
@@ -1039,7 +1071,8 @@ def distinct_dedup_bandaid(stmt, loc, ctx):
                 isinstance(sel.parent, exp.Subquery)
                 and isinstance(sel.parent.parent, exp.In)):
             continue  # a set to test membership in: DISTINCT is harmless
-        if _projects_aggregate(sel) or _feeds_aggregate(sel):
+        if _projects_aggregate(sel) or _feeds_aggregate(sel) \
+                or _feeds_aggregate_via_cte(sel):
             out.append((sel,
                         "SELECT DISTINCT over aggregates usually papers over a join fanout",
                         "fix the fanout (pre-aggregate before joining) instead of deduplicating"))

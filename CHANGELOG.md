@@ -1,5 +1,146 @@
 # Changelog
 
+## 0.3.0b2 (2026-11-29)
+
+- **Postgres, read-only.** `pip install "truequery[postgres]"` adds the
+  driver (psycopg 3). A `kind: postgres` connection in `DATA.md` names its
+  connection string through `dsn_env`, or reads it from dbt's
+  `profiles.yml` with `dbt_profile: {profile, target}` (only
+  `{{ env_var('NAME') }}` and `{{ env_var('NAME', 'default') }}` are
+  resolved; any other template is refused, and no Jinja runs).
+  - **The role check, on every connect.** TrueQuery asks Postgres what the
+    role can do (`has_table_privilege`, so writes through role membership
+    and `pg_write_all_data` count; schema and database CREATE; superuser;
+    BYPASSRLS). A role that can write is refused (exit 2), with the SQL
+    for a read-only role. `allow_write_role: true` on the connection lets
+    a local development database through, and every run and receipt says so.
+  - **Every session** is a read-only transaction with a statement and lock
+    timeout, rolled back after each query; every query passes the
+    read-only gate first; errors keep the SQLSTATE and drop the values.
+  - **`truequery init --from-db <connection> [--schema s] [--tables a,b]`**
+    drafts contracts from the catalog (keys from the primary and unique
+    keys, NOT NULL, `timestamptz` as UTC, a question for a plain
+    `timestamp`, `pii: true` by column name). No table is scanned, and no
+    contract is overwritten.
+  - **`truequery verify`** checks tables on a connection against their
+    contracts, with the same lines and evidence as local data.
+  - **`truequery verify --schema [--connection c]`** compares the catalog
+    with the contracts: missing and extra columns, types, NOT NULL, and
+    keys the database does or doesn't enforce. Exit 1 on a difference.
+  - **`truequery verify --query` on Postgres**, as on SQLite and DuckDB.
+    The role check runs first (a refused role is exit 2; an allowed
+    write role gets a `Warning` line in the receipt). The query and the
+    result checks' counting queries run in one read-only, repeatable-read
+    transaction, under the same time and row caps. Keys come from a
+    confirmed contract (`shop.orders`, then `orders`), else the catalog;
+    a bare table name resolves through the role's `search_path`, and a
+    schema-qualified one as written. `truequery context` lists a Postgres
+    connection's tables from the catalog, or says in one line why it
+    couldn't.
+  - **MCP: two more tools.** `truequery_verify_query` (`path` or `sql`,
+    plus `connection`, `grain`, `dataset`, `expect_rows`, `target`) and
+    `truequery_verify_schema` (`connection`); `truequery_verify` now
+    reads tables on a connection. Connections come only from the root's
+    `DATA.md`, and a Postgres connection string only from the MCP
+    server's environment (`dsn_env`, never a dbt profile). `allow_result`
+    isn't exposed. See `docs/mcp.md`.
+  - Not yet: BigQuery and Snowflake.
+  See `docs/databases.md`.
+- **`truequery verify --query`: check what a query returns, not only the
+  code.** On a local SQLite or DuckDB connection from `DATA.md`, it runs the
+  static checks, the read-only gate, then the query (capped at 10,000 rows
+  and 15 s; `verify_query: {max_rows, timeout_ms}` in the tq-config), and
+  four result checks, all warnings: `result/join-fanout` (a joined table's
+  rows counted more than once under SUM, AVG or COUNT; quiet on outer
+  joins), `result/duplicate-output-grain` (`--grain` or `--dataset`),
+  `result/empty-result` (aggregates, `--grain`/`--dataset` or
+  `--expect-rows`; a total without GROUP BY always returns one row, so
+  `COUNT = 0` isn't covered) and `result/all-null-column`. The receipt
+  lists every check under `Result`, `Found` or `Not checked`, with the
+  reason. Then it prints the result itself for the agent: the first 20
+  rows as a small table, with columns that a contract marks `pii` shown as
+  `<pii>` and long text cut at 80 characters. The values go to the screen
+  only: evidence, `session.json` and the receipt keep counts and column
+  names, and `--json` adds the rows only with `--rows`.
+- **`truequery verify --reconcile <left> <right>`: compare two queries or
+  tables** (each a `.sql` file in the project or `schema.table`) on one
+  connection, inside the database: the row counts; with `--keys`, the keys
+  on one side only (counted with `EXCEPT`, never by pulling rows); with
+  `--measures`, each column's total. `--expect equal` or `--expect subset`
+  makes `result/row-reconciliation` an error, exit 1, when it doesn't hold;
+  without one it's a summary. It shows at most 5 one-sided keys, none for
+  a key column a contract marks `pii`; the evidence record keeps counts and
+  whether each total matched, never the totals or keys. Same read-only
+  gate, caps and (Postgres) one read-only transaction as `--query`. The
+  receipt gains a `Reconciled` line. MCP: `truequery_verify_reconcile`.
+- **`verify --query … --metric <name>`: `result/metric-reconciles`.** The
+  query's number is compared with the governed metric from `metrics/`,
+  compiled for the same slice and run read-only
+  (`math.isclose(rel_tol=1e-6)`), a warning when they differ. It runs only
+  when the query's GROUP BY is the metric's grain (or both are totals) and
+  its WHERE is an AND of `=`, `IN`, `<`, `<=`, `>`, `>=` and `BETWEEN` on
+  the metric contract's columns against literals; otherwise the receipt
+  says why not. A grouped result says how many groups differ, never which.
+- **pandas contract checks follow paths built from `__file__`**
+  (`os.path.dirname(__file__)` + a literal, `os.path.join` of the two,
+  `Path(__file__).parent / "x"`, `.resolve()`, `abspath`/`realpath`),
+  resolved from the file's own folder and only inside the project. The
+  checks stay off by default.
+- **`sql/distinct-dedup-bandaid` (off by default) sees a DISTINCT CTE over a
+  join:** `WITH d AS (SELECT DISTINCT … FROM a JOIN b …) SELECT SUM(x) FROM
+  d` fires, like the same DISTINCT in a derived table. A DISTINCT CTE that
+  nothing aggregates, or one over a single table, stays quiet.
+- **The loop.** Each run is recorded in `.truequery/session.json`; after
+  3 attempts on the same file (or `--target`) it says "retry cap reached
+  (3/3)". The count never shows past 3/3; it starts again in a new
+  agent session or when the target's last check is more than 30 minutes
+  old, so runs without hooks (a terminal, MCP) never stay capped. At the end of a
+  turn, the hook says once when a touched SQL file has open result
+  findings, changed since its last check, or was never checked while a
+  connection is declared. Overrides (`--allow-result` for `--sql`,
+  `truequery ignore add result/<slug> <path:line>` for files) are printed
+  as overrides. `truequery context` names the connection and lists its
+  tables and columns, keys marked, from the catalog only (SQLite and
+  DuckDB; at most 50 tables), and the skill's
+  step 5 runs the check before giving any number.
+
+- **Claude Code: SQL written through the shell is checked.** A `cat > q.sql
+  <<EOF`, `printf … > q.sql` or `… | tee q.sql` in the Bash tool now gets the
+  same per-edit check as in Muse Code. A shell command with no `>` or `tee`
+  stops in the plugin's hook script before the checker starts (about 14 ms).
+- **`truequery install --harness claude` checks shell writes too:** its
+  PostToolUse matcher now includes `Bash`. The hook starts Python on every
+  shell command: a median of 114 ms for an `ls` on the test machine.
+- **The skill calls the plugin's launcher by its full path,** never through
+  a shell variable, which a permission rule can't match.
+- **The skill knows which engine it needs.** `SKILL.md` names the plugin's
+  version (stamped by `tools/generate_skill.py`). If `truequery --version`
+  prints another, an older install is first on `PATH`; the skill then runs
+  the plugin's own launcher, or says which version ran.
+- **`sql/unguarded-update-delete`: no TRUNCATE advice for an UPDATE.** For a
+  DELETE the fix still offers TRUNCATE; for an UPDATE it says to add a WHERE
+  predicate, or to say in a comment that every row should change.
+- **Plain wording.** `truequery rules` says "not checked yet" instead of
+  `implemented=False`, and stops printing `implemented=True`. Hook messages,
+  the receipt, `verify`, `setup data`, contract validation and the MCP
+  server's argument errors say `1 file` / `2 files`, never `file(s)`.
+- **Connections in `DATA.md`.** The tq-config block takes `connections:`
+  (`kind: sqlite` or `duckdb` with a `path` inside the project, or
+  `kind: postgres` named only through an environment variable, `dsn_env`)
+  and `default_connection:`. Inline secrets are refused: keys such as
+  `password`, `token`, `secret`, `private_key` and `passphrase`, and values
+  like `scheme://user:pass@host`. The error names the key and the
+  connection, never the value. Nothing reads a connection yet.
+- **`location.connection`** is accepted on a `kind: table` contract, and
+  `truequery contract validate` reports a name that isn't declared under
+  `connections:`.
+- **Groundwork for reading databases (no new command, no network):** a
+  read-only gate that lets through only one `SELECT` (or a set operation,
+  with or without `WITH`) and refuses anything that changes data, the
+  session or the engine, or reads files; error messages with every quoted
+  value removed; and read-only SQLite and DuckDB adapters with row caps and
+  time limits. The checker, the hooks and the MCP server don't load them.
+
 ## 0.3.0b1 (2026-11-29)
 
 - **`truequery mcp` adds a read-only stdio MCP server** (stdlib only, zero new

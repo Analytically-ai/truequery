@@ -73,3 +73,20 @@ def test_commands_full_and_drafts():
             assert "alias" in text, name
         else:
             assert "DRAFT" not in text, name
+
+
+def test_skill_names_its_version_and_the_plugins_launcher():
+    # An older `truequery` earlier on PATH wins over the plugin's bin/, so
+    # the skill states its version and where the plugin's launcher is.
+    import json
+    root = os.path.join(SKILL, "..", "..")
+    with open(os.path.join(root, ".claude-plugin", "plugin.json"),
+              encoding="utf-8") as handle:
+        version = json.load(handle)["version"]
+    with open(os.path.join(SKILL, "SKILL.md"), encoding="utf-8") as handle:
+        text = handle.read()
+    assert f"ships with `truequery {version}`" in text
+    assert "`truequery --version`" in text and "`../../bin/truequery`" in text
+    assert os.path.isfile(os.path.join(SKILL, "..", "..", "bin", "truequery"))
+    assert os.path.isfile(os.path.join(SKILL, "..", "..", "bin",
+                                       "truequery.cmd"))

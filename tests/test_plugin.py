@@ -2,6 +2,8 @@
 import json
 import os
 
+import pytest
+
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 PLUGIN = os.path.join(ROOT, "plugin")
 
@@ -76,7 +78,7 @@ def test_license_ships_with_the_plugin_and_the_engine():
                 assert handle.read() == original, (where, name)
 
 
-def _shim(tmp_path, tools):
+def _shim(tmp_path, tools, event='{"hook_event_name": "Stop"}'):
     """Run the shim with only the given fake tools on PATH. Each fake
     records how it was called and what version the shim expected."""
     import subprocess
@@ -91,7 +93,7 @@ def _shim(tmp_path, tools):
         exe.chmod(0o755)
     proc = subprocess.run(
         ["sh", os.path.join(PLUGIN, "scripts", "tq-hook.sh")],
-        input='{"hook_event_name": "Stop"}', capture_output=True, text=True,
+        input=event, capture_output=True, text=True,
         timeout=30, env={"PATH": f"{bindir}:/usr/bin:/bin",
                          "CLAUDE_PLUGIN_ROOT": PLUGIN})
     assert proc.returncode == 0
@@ -124,6 +126,33 @@ def test_shim_prefers_the_plugins_own_engine_over_path(tmp_path):
     if out is not None:
         assert out.startswith(f"UV {OWN} hook --harness auto")
         assert "Stop" in out  # the event reached it
+
+
+@pytest.mark.parametrize("tool,command,runs", [
+    ("Bash", "ls -la", False),
+    ("bash", "ls -la", False),
+    ("Bash", "git status 2>&1", False),
+    ("Bash", "make >/dev/null 2>&1", False),
+    ("Bash", "echo hi >&2; pytest 2> err.log", False),
+    ("Bash", "cat > q.sql <<'EOF'\nSELECT 1;\nEOF", True),
+    ("Bash", "printf 'x' > q.sql 2>&1", True),
+    ("bash", "psql -f a.sql | tee out.sql", True),
+    ("Bash", "echo x > /dev/null.sql", True),
+    ("Bash", "echo x 2>/dev/null>q.sql", True),
+])
+def test_shim_skips_shell_commands_that_write_no_file(tmp_path, tool,
+                                                       command, runs):
+    # A shell command with no `>` or `tee` can't write a file the checker
+    # reads, so the shim stops before the uv start-up. The tool's output
+    # (here an `ls -la` symlink arrow) is not mistaken for a redirect.
+    event = json.dumps({"hook_event_name": "PostToolUse", "tool_name": tool,
+                        "tool_input": {"command": command},
+                        "tool_response": {"stdout": "a -> b"}})
+    out = _shim(tmp_path, {"uv": FAKE_UV}, event)
+    if out is not None:
+        assert out.startswith("UV ") is runs, out
+        if not runs:
+            assert out == ""
 
 
 def test_shim_falls_back_to_a_stale_engine_and_names_the_version(tmp_path):
