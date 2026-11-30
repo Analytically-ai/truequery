@@ -30,6 +30,36 @@
   - Not yet: `verify --query` on Postgres, the MCP tools on a connection
     (they skip such tables and say so), BigQuery and Snowflake.
   See `docs/databases.md`.
+- **`truequery verify --query`: check what a query returns, not only the
+  code.** On a local SQLite or DuckDB connection from `DATA.md`, it runs the
+  static checks, the read-only gate, then the query (capped at 10,000 rows
+  and 15 s; `verify_query: {max_rows, timeout_ms}` in the tq-config), and
+  four result checks, all warnings: `result/join-fanout` (a joined table's
+  rows counted more than once under SUM, AVG or COUNT; quiet on outer
+  joins), `result/duplicate-output-grain` (`--grain` or `--dataset`),
+  `result/empty-result` (aggregates, `--grain`/`--dataset` or
+  `--expect-rows`; a total without GROUP BY always returns one row, so
+  `COUNT = 0` isn't covered) and `result/all-null-column`. The receipt
+  lists every check under `Result`, `Found` or `Not checked`, with the
+  reason. Then it prints the result itself for the agent: the first 20
+  rows as a small table, with columns that a contract marks `pii` shown as
+  `<pii>` and long text cut at 80 characters. The values go to the screen
+  only: evidence, `session.json` and the receipt keep counts and column
+  names, and `--json` adds the rows only with `--rows`.
+- **The loop.** Each run is recorded in `.truequery/session.json`; after
+  3 attempts on the same file (or `--target`) it says "retry cap reached
+  (3/3)". The count never shows past 3/3; it starts again in a new
+  agent session or when the target's last check is more than 30 minutes
+  old, so runs without hooks (a terminal, MCP) never stay capped. At the end of a
+  turn, the hook says once when a touched SQL file has open result
+  findings, changed since its last check, or was never checked while a
+  connection is declared. Overrides (`--allow-result` for `--sql`,
+  `truequery ignore add result/<slug> <path:line>` for files) are printed
+  as overrides. `truequery context` names the connection and lists its
+  tables and columns, keys marked, from the catalog only (SQLite and
+  DuckDB; at most 50 tables), and the skill's
+  step 5 runs the check before giving any number.
+
 - **Claude Code: SQL written through the shell is checked.** A `cat > q.sql
   <<EOF`, `printf … > q.sql` or `… | tee q.sql` in the Bash tool now gets the
   same per-edit check as in Muse Code. A shell command with no `>` or `tee`

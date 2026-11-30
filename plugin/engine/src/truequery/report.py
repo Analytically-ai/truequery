@@ -492,3 +492,76 @@ def render_receipt(receipt: dict) -> str:
         for entry in scoped:
             lines.append(f"  {entry['rule']}: {entry['title']}")
     return "\n".join(lines)
+
+
+# -- result checks (`truequery verify --query`) ---------------------------------
+# Line builders A1b and the join PR call too. Each takes ResultFinding-like
+# objects (rule, status, target, why, metrics) and returns finished lines:
+# a check that ran shows under Result (pass) or Found (fail); one that
+# didn't shows under Not checked with its reason; an override shows as one.
+def _subject(finding) -> str:
+    table = (getattr(finding, "metrics", None) or {}).get("table")
+    return table if finding.rule == "result/join-fanout" and table \
+        else finding.target
+
+
+def result_line(target: str, connection: str, dialect: str, findings,
+                row_count: int | None) -> str | None:
+    """`Result       <target> on <conn> (<dialect>): <passes> (<n> rows)`,
+    or None when no check passed."""
+    passed = [f.why for f in findings if f.status == "pass"]
+    if not passed:
+        return None
+    rows = "" if row_count is None else f" ({_plural(row_count, 'row')})"
+    return (f"{'Result':<13}{target} on {connection} ({dialect}): "
+            + ", ".join(passed) + rows)
+
+
+def result_found_line(findings) -> str | None:
+    failed = [f for f in findings if f.status == "fail"]
+    if not failed:
+        return None
+    by_sev: dict[str, int] = {}
+    for f in failed:
+        by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
+    counts = " · ".join(_plural(n, sev) for sev, n in sorted(by_sev.items()))
+    detail = "; ".join(f"{f.rule} on {f.target}: {f.why}" for f in failed)
+    return f"{'Found':<13}{counts} ({detail})"
+
+
+def result_not_checked_lines(findings) -> list[str]:
+    return [f"{'Not checked':<13}{f.rule} on {_subject(f)}: {f.why}"
+            for f in findings if f.status in ("not_applicable", "not_verified")]
+
+
+def result_override_lines(overrides: list[tuple[str, str]]) -> list[str]:
+    """(rule, target) pairs a --allow-result flag or a narrow ignore hid."""
+    return [f"{'Ignored':<13}{rule} on {target} ignored at the user's request "
+            "(an override, not a pass)" for rule, target in overrides]
+
+
+def render_query_receipt(report, static_counts: dict, overrides=(),
+                         cap_line: str | None = None,
+                         evidence: str | None = None) -> str:
+    """The receipt for one `verify --query` run."""
+    lines = ["TrueQuery receipt"]
+    static = " · ".join(_plural(n, sev) for sev, n in static_counts.items() if n)
+    lines.append(f"{'Checked':<13}{report.target}: static checks "
+                 f"({static or 'no findings'}), run read-only on "
+                 f"{report.connection} ({report.dialect}), attempt "
+                 f"{min(report.attempt, report.retry_cap)}/{report.retry_cap}")
+    checks = report.result_checks
+    line = result_line(report.target, report.connection, report.dialect,
+                       checks, report.row_count)
+    if line:
+        lines.append(line)
+    found = result_found_line(checks)
+    lines.append(found or f"{'Found':<13}no result findings by the checks "
+                 "that ran")
+    lines.extend(result_not_checked_lines(checks))
+    lines.extend(result_override_lines(list(overrides)))
+    if evidence:
+        lines.append(f"{'Evidence':<13}{evidence}")
+    if cap_line:
+        lines.append(f"{'Stopped':<13}{cap_line}")
+    return "\n".join(lines)

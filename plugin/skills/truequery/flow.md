@@ -75,6 +75,20 @@ Run `truequery review` on what was written. Fix real findings; report the
 rest. Never claim a finding the checker did not emit, and never hide
 one it did.
 
+When `context` prints `EVIDENCE_AVAILABLE: file, data` and a `CONNECTION:`
+line, run `truequery verify --query <file.sql>` (or `--sql "..."`, with
+`--grain` or `--dataset` when the grain is known) on each query **before
+giving any number to the user**. It runs the query read-only and checks
+what came back. Fix mechanical failures (a fan-out under an aggregate, a
+duplicate grain) and run it again. Ask about intent-dependent ones (an
+empty result, an all-NULL column, a fan-out where row-level counts may be
+wanted) under the conflict rule. At "retry cap reached (3/3)", stop fixing
+and quote its receipt. The count starts again in a new agent session, or
+when the target's last check is more than 30 minutes old. Never pass `--allow-result` unless the user said so.
+Take the numbers you report from its `Result:` table (the checked result),
+not from a separate run; a column shown as `<pii>` stays hidden. Write
+queries against the column names in the `TABLES on` line; don't guess.
+
 ## 6. Receipt
 
 When a contract points at local data (`kind: files`, or a table with

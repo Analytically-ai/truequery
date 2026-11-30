@@ -44,7 +44,9 @@ are the build-specific parts.
    data unasked. When the input or output contract points at local data
    (`kind: files`, or `location.database`), run `truequery review --data`
    at the receipt step (flow step 6), so the receipt says whether the
-   data matches the contract, not only the code.
+   data matches the contract, not only the code. When `context` names a
+   `CONNECTION:`, run `truequery verify --query` on each query before
+   giving any number (flow step 5).
 4. Apply the conflict rule: if the request contradicts a contract or
    definition ("just append the feed, keys don't matter" against a
    contracted key), say so before writing and follow the contract

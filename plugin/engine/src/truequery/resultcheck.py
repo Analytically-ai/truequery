@@ -1,0 +1,752 @@
+"""Result checks for `truequery verify --query` (0.3).
+
+The query runs read-only through an adapter; then four checks look at what
+came back: `result/join-fanout`, `result/duplicate-output-grain`,
+`result/empty-result` and `result/all-null-column`. Each yields one
+`ResultFinding` per run (fan-out: one per measured table) with a status of
+fail, pass, not_applicable or not_verified, and every status reaches the
+receipt.
+
+No value from the data is ever kept: evidence, session.json, the receipt
+and `--json` hold only counts, column and table names, and the checks' own
+numbers. The one exception is the result table (`render_result_table`),
+which `verify --query` prints to stdout only (and into `--json` only with
+`--rows`), at most RESULT_ROWS rows, with `pii` columns shown as <pii>.
+
+The adapters package is imported inside the functions that run queries, so
+the hooks can import this module's constants and stay offline
+(`tests/test_offline_guards.py`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import sqlglot
+from sqlglot import exp
+
+FANOUT = "result/join-fanout"
+GRAIN = "result/duplicate-output-grain"
+EMPTY = "result/empty-result"
+ALL_NULL = "result/all-null-column"
+RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL)
+RETRY_CAP = 3
+IDLE_RESET_MINUTES = 30   # a target's retry count starts again after this idle
+DEFAULT_MAX_ROWS = 10_000
+DEFAULT_TIMEOUT_MS = 15_000
+CAP_MESSAGE = ("retry cap reached ({cap}/{cap}): stop fixing and report the "
+               "open findings in the receipt")
+RESULT_ROWS = 20          # rows of the result shown to the agent
+CELL_WIDTH = 80           # longer cell text is cut with "…"
+PII_MASK = "<pii>"
+CATALOG_TABLES = 50       # tables listed by `truequery context`
+JINJA_MESSAGE = ("the file has Jinja templates; run `dbt compile` and pass "
+                 "the file under `target/compiled/`")
+
+
+@dataclass(frozen=True)
+class ResultFinding:
+    rule: str
+    severity: str                       # "warning" (every check, for now)
+    status: str                         # fail | pass | not_applicable | not_verified
+    target: str
+    connection: str
+    why: str                            # plain English, no data values
+    fix: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class QueryCheckReport:
+    target: str
+    connection: str
+    dialect: str
+    sql_sha256: str
+    attempt: int
+    retry_cap: int
+    cap_reached: bool
+    static_findings: list[dict]
+    result_checks: list[ResultFinding]
+    row_count: int | None
+    bytes_scanned: int | None
+    duration_ms: int | None
+    evidence_record: dict[str, Any]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def sql_sha256(sql: str) -> str:
+    return hashlib.sha256(sql.encode("utf-8")).hexdigest()
+
+
+def has_jinja(text: str) -> bool:
+    return "{{" in text or "{%" in text
+
+
+def caps_from_config(cfg: dict | None) -> tuple[int, int]:
+    """`verify_query: {max_rows: …, timeout_ms: …}` in DATA.md's tq-config;
+    defaults 10,000 rows and 15,000 ms. Raises ValueError on a bad value."""
+    block = (cfg or {}).get("verify_query") or {}
+    if not isinstance(block, dict):
+        raise ValueError("verify_query in DATA.md must be a mapping "
+                         "(max_rows, timeout_ms)")
+    unknown = sorted(str(k) for k in block if k not in ("max_rows", "timeout_ms"))
+    if unknown:
+        raise ValueError(f"verify_query in DATA.md has unknown keys: "
+                         f"{', '.join(unknown)} (it takes max_rows, timeout_ms)")
+    out = []
+    for key, default in (("max_rows", DEFAULT_MAX_ROWS),
+                         ("timeout_ms", DEFAULT_TIMEOUT_MS)):
+        value = block.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"verify_query.{key} in DATA.md must be a "
+                             "positive whole number")
+        out.append(value)
+    return out[0], out[1]
+
+
+# -- the query's shape ---------------------------------------------------------
+@dataclass
+class Shape:
+    select: exp.Select | None = None
+    unsupported: str | None = None      # why the fan-out rewrite can't run
+    aggregate: bool = False             # an aggregate in the SELECT list
+    grouped: bool = False
+    tables: list[str] = field(default_factory=list)   # base tables read
+    sources: dict = field(default_factory=dict)       # alias -> (name|None, node)
+    has_join: bool = False
+
+
+def _arg(node, name):
+    """sqlglot 30 names some args with a trailing underscore (`from_`)."""
+    value = node.args.get(name)
+    return value if value is not None else node.args.get(name + "_")
+
+
+_AGGS = (exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max)
+_MEASURES = (exp.Sum, exp.Avg, exp.Count)
+
+
+def parse_shape(sql: str, dialect: str) -> Shape:
+    shape = Shape()
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except Exception:  # noqa: BLE001 - an unreadable query: no shape
+        shape.unsupported = "the query couldn't be parsed for the counting query"
+        return shape
+    while isinstance(tree, exp.Subquery):
+        tree = tree.this
+    cte_names = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    shape.tables = sorted({t.name for t in tree.find_all(exp.Table)
+                           if t.name and t.name.lower() not in cte_names})
+    if isinstance(tree, exp.SetOperation):
+        shape.unsupported = "it uses set operations (UNION, INTERSECT, EXCEPT)"
+        return shape
+    if not isinstance(tree, exp.Select):
+        shape.unsupported = "it isn't a plain SELECT"
+        return shape
+    shape.select = tree
+    projections = tree.expressions
+    shape.aggregate = any(p.find(*_AGGS) for p in projections)
+    shape.grouped = tree.args.get("group") is not None
+    shape.has_join = bool(tree.args.get("joins"))
+    from_ = _arg(tree, "from")
+    nodes = ([from_.this] if from_ is not None else []) + [
+        j.this for j in tree.args.get("joins") or []]
+    for node in nodes:
+        alias = node.alias_or_name
+        if isinstance(node, exp.Table) and node.name.lower() not in cte_names:
+            shape.sources[alias.lower()] = (node.name, node)
+        else:
+            shape.sources[alias.lower()] = (None, node)
+    with_ = _arg(tree, "with")
+    if with_ is not None and with_.args.get("recursive"):
+        shape.unsupported = "it has a recursive CTE"
+    elif any(p.find(exp.Window) for p in projections):
+        shape.unsupported = "it uses window functions"
+    elif any(p.find(exp.Subquery, exp.Select) for p in projections):
+        shape.unsupported = "it has a subquery in the SELECT list"
+    return shape
+
+
+def _measures(shape: Shape):
+    """(alias or None, aggregate) for SUM/AVG/COUNT(x) in the SELECT list,
+    DISTINCT aggregates and COUNT(*) left out; plus a reason when one
+    can't be tied to a single table."""
+    out, problem, distinct_only = [], None, False
+    for proj in shape.select.expressions:
+        for agg in proj.find_all(*_MEASURES):
+            arg = agg.this
+            if isinstance(arg, exp.Distinct):
+                distinct_only = True
+                continue
+            if isinstance(arg, exp.Star) or arg is None:
+                continue
+            aliases = set()
+            for col in arg.find_all(exp.Column):
+                if col.table:
+                    aliases.add(col.table.lower())
+                elif len(shape.sources) == 1:
+                    aliases.add(next(iter(shape.sources)))
+                else:
+                    spelled = " or ".join(f"{al}.{col.name}"
+                                          for al in shape.sources)
+                    problem = (f"{col.name} in an aggregate isn't qualified "
+                               f"with its table (write {spelled})")
+            if len(aliases) > 1:
+                problem = "an aggregate's expression spans tables"
+            elif aliases:
+                out.append((aliases.pop(), agg))
+    if not out and distinct_only and problem is None:
+        problem = ("its only aggregates are DISTINCT ones, which repeated rows "
+                   "don't change")
+    return out, problem
+
+
+def _group_exprs(select: exp.Select):
+    group = select.args.get("group")
+    if group is None:
+        return [], None
+    projections = select.expressions
+    by_alias = {p.alias.lower(): p.this for p in projections
+                if isinstance(p, exp.Alias)}
+    out = []
+    for g in group.expressions:
+        if isinstance(g, exp.Literal) and g.is_int:
+            idx = int(g.this) - 1
+            if not 0 <= idx < len(projections):
+                return None, "a GROUP BY position is outside the SELECT list"
+            g = projections[idx]
+            g = g.this if isinstance(g, exp.Alias) else g
+        elif isinstance(g, exp.Column) and not g.table and \
+                g.name.lower() in by_alias:
+            g = by_alias[g.name.lower()]
+        if g.find(*_AGGS):
+            return None, "GROUP BY has an aggregate in it"
+        out.append(g.copy())
+    return out, None
+
+
+def fanout_sql(shape: Shape, alias: str, key: tuple[str, ...],
+               dialect: str) -> str:
+    """The counting query: the original's CTEs, FROM, JOINs and WHERE,
+    projecting the GROUP BY values and T's key. `joined_rows` counts rows
+    whose key is non-NULL (an outer join's NULL-extended rows aren't T's
+    rows); `distinct_keys` counts distinct (group, key) pairs among them.
+    joined_rows > distinct_keys means a row of T is counted twice in the
+    same group."""
+    select = shape.select
+    groups, _ = _group_exprs(select)
+    base = select.copy()
+    with_ = _arg(base, "with")
+    for arg in ("with", "with_", "group", "having", "order", "limit", "offset",
+                "distinct", "qualify", "windows"):
+        base.set(arg, None)
+    cols = [exp.alias_(g, f"_tq_g{i}") for i, g in enumerate(groups)]
+    keys = [f"_tq_k{i}" for i in range(len(key))]
+    cols += [exp.alias_(exp.Column(this=exp.to_identifier(k),
+                                   table=exp.to_identifier(alias)), name)
+             for k, name in zip(key, keys)]
+    base.set("expressions", cols)
+    ctes = [c.sql(dialect=dialect) for c in (with_.expressions if with_ else [])]
+    ctes.append(f"_tq_base AS ({base.sql(dialect=dialect)})")
+    not_null = " AND ".join(f"{k} IS NOT NULL" for k in keys)
+    every = ", ".join([f"_tq_g{i}" for i in range(len(groups))] + keys)
+    return (f"WITH {', '.join(ctes)} SELECT "
+            f"(SELECT COUNT(*) FROM _tq_base WHERE {not_null}) AS joined_rows, "
+            f"(SELECT COUNT(*) FROM (SELECT DISTINCT {every} FROM _tq_base "
+            f"WHERE {not_null}) AS _tq_d) AS distinct_keys")
+
+
+# -- running the extra queries --------------------------------------------------
+class Runner:
+    """Extra queries share the original's caps: the time left from
+    timeout_ms, and the row cap."""
+
+    def __init__(self, adapter, dialect: str, max_rows: int, timeout_ms: int,
+                 started: float):
+        self.adapter, self.dialect = adapter, dialect
+        self.max_rows, self.timeout_ms, self.started = max_rows, timeout_ms, started
+        self.queries: list[dict] = []
+
+    def left_ms(self) -> int:
+        return self.timeout_ms - int((time.monotonic() - self.started) * 1000)
+
+    def run(self, sql: str, purpose: str):
+        """(result, None) or (None, reason): never raises, never a value."""
+        from truequery.adapters import errors, sql_gate
+        gate = sql_gate.check_readonly(sql, self.dialect)
+        if not gate.ok:
+            return None, f"the check's own query was refused ({gate.reason})"
+        left = self.left_ms()
+        if left < 1:
+            return None, (f"the {self.timeout_ms} ms time cap was used up "
+                          "before this check could run")
+        try:
+            res = self.adapter.execute_readonly(sql, max_rows=self.max_rows,
+                                                timeout_ms=left)
+        except errors.QueryTimeout:
+            return None, (f"the check's query ran past the {self.timeout_ms} "
+                          "ms time cap")
+        except errors.AdapterError as exc:
+            return None, f"the check's query failed: {exc}"
+        self.queries.append({"purpose": purpose,
+                             "bytes_scanned": res.bytes_scanned,
+                             "duration_ms": res.duration_ms})
+        return res, None
+
+
+def _n(value: int) -> str:
+    return f"{value:,}"
+
+
+def _rows(value: int) -> str:
+    return f"{_n(value)} row{'' if value == 1 else 's'}"
+
+
+# -- the checks -----------------------------------------------------------------
+def _key_for(name: str, contract_keys: dict, adapter) -> tuple[str, ...] | None:
+    keys = contract_keys.get(name.lower())
+    if keys:
+        return tuple(keys[0])
+    try:
+        metas = adapter.introspect_schema(tables=[name])
+    except Exception:  # noqa: BLE001 - no key is "not applicable", never a crash
+        return None
+    for meta in metas:
+        if meta.relation.split(".")[-1].lower() != name.lower():
+            continue
+        if meta.primary_key:
+            return tuple(meta.primary_key)
+        if meta.unique_keys:
+            return tuple(meta.unique_keys[0])
+    return None
+
+
+def check_fanout(shape, runner, contract_keys, target, connection) -> list:
+    def na(why, table=None):
+        metrics = {"table": table} if table else {}
+        return ResultFinding(FANOUT, "warning", "not_applicable", target,
+                             connection, why, "", metrics)
+    if shape.unsupported:
+        return [na(shape.unsupported)]
+    if not shape.has_join:
+        return [na("the query has no join")]
+    if not shape.aggregate:
+        return [na("no aggregate in the SELECT list (row-level duplicates "
+                   "are the grain check's job: pass --grain)")]
+    measures, problem = _measures(shape)
+    _, gproblem = _group_exprs(shape.select)
+    problem = problem or gproblem
+    if problem:
+        return [na(problem)]
+    if not measures:
+        return [na("no SUM, AVG or COUNT over a table's column")]
+    out = []
+    seen = []
+    for alias, agg in measures:
+        if alias in seen:
+            continue
+        seen.append(alias)
+        name, node = shape.sources.get(alias, (None, None))
+        if name is None:
+            out.append(na(f"{alias} is a CTE or subquery, so it has no "
+                          "confirmed key", alias))
+            continue
+        key = _key_for(name, contract_keys, runner.adapter)
+        if not key:
+            out.append(na(f"no confirmed key for {name}", name))
+            continue
+        sql = fanout_sql(shape, alias, key, runner.dialect)
+        res, reason = runner.run(sql, f"{FANOUT} on {name}")
+        if res is None:
+            out.append(ResultFinding(FANOUT, "warning", "not_verified", target,
+                                     connection, reason, "", {"table": name}))
+            continue
+        joined, distinct = (int(v or 0) for v in res.rows[0])
+        metrics = {"table": name, "key": list(key), "joined_rows": joined,
+                   "distinct_keys": distinct}
+        if distinct > 0 and joined > distinct:
+            per = " per group" if shape.grouped else ""
+            ratio = joined / distinct
+            metrics["rows_per_key"] = round(ratio, 2)
+            keyname = ", ".join(key)
+            # Only the row ratio is measured: never a size or direction for
+            # the value (larger rows may repeat more; AVG can go either way).
+            why = (f"{name} rows repeat after the join: {_n(joined)} joined "
+                   f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
+                   f"so they are counted {ratio:.2f} times each on average; "
+                   + _agg_effect(measures, alias, name))
+            out.append(ResultFinding(FANOUT, "warning", "fail", target,
+                                     connection, why,
+                                     _fanout_fix(shape, alias, name, key,
+                                                 measures), metrics))
+        else:
+            out.append(ResultFinding(FANOUT, "warning", "pass", target,
+                                     connection, f"no fan-out on {name}", "",
+                                     metrics))
+    return out
+
+
+def _agg_effect(measures, alias, name) -> str:
+    """What repeated rows do to each aggregate kind, as a fact, not a size."""
+    kinds = {type(a).__name__.upper() for al, a in measures if al == alias}
+    bits = []
+    counting = [k for k in ("SUM", "COUNT") if k in kinds]
+    if counting:
+        verb = "count" if len(counting) > 1 else "counts"
+        bits.append(f"{' and '.join(counting)} over {name} {verb} some {name} "
+                    "more than once")
+    if "AVG" in kinds:
+        bits.append(f"AVG over {name} is weighted toward the repeated rows")
+    return "; ".join(bits)
+
+
+def _fanout_fix(shape, alias, name, key, measures) -> str:
+    others = [a for a in shape.sources if a != alias]
+    used = set()
+    select = shape.select
+    for node in list(select.expressions) + ([select.args["group"]]
+                                            if select.args.get("group") else []):
+        for col in node.find_all(exp.Column):
+            if col.table:
+                used.add(col.table.lower())
+    filtering = [a for a in others if a not in used]
+    names = [shape.sources[a][0] or a for a in filtering]
+    kinds = {type(a).__name__ for al, a in measures if al == alias}
+    keytext = ", ".join(f"{alias}.{k}" for k in key)
+    if kinds == {"Count"}:
+        return f"count each {name} row once: COUNT(DISTINCT {keytext})"
+    if filtering and len(filtering) == len(others):
+        return (f"the join only filters {name}: use WHERE EXISTS (SELECT 1 "
+                f"FROM {', '.join(names)} …) instead of the join")
+    return (f"pre-aggregate the joined table to one row per {name} key "
+            f"({keytext}) in a CTE or subquery before the join")
+
+
+def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding:
+    def finding(status, why, fix="", metrics=None):
+        return ResultFinding(GRAIN, "warning", status, target, connection, why,
+                             fix, metrics or {})
+    if not grain:
+        return finding("not_applicable", "no grain was given (pass --grain, "
+                       "or --dataset for a contract with confirmed keys)")
+    lower = [c.lower() for c in result.columns]
+    missing = [g for g in grain if g.lower() not in lower]
+    label = f"grain ({', '.join(grain)})"
+    if missing:
+        return finding("not_verified", f"the result has no column "
+                       f"{', '.join(missing)}, so the {label} can't be checked")
+    idx = [lower.index(g.lower()) for g in grain]
+    if not result.truncated:
+        counts: dict = {}
+        nulls = 0
+        for row in result.rows:
+            tup = tuple(row[i] for i in idx)
+            if any(v is None for v in tup):
+                nulls += 1
+            counts[tup] = counts.get(tup, 0) + 1
+        dups = sum(1 for c in counts.values() if c > 1)
+        scope = f"across {_rows(result.row_count)}"
+    else:
+        cols = ", ".join(exp.to_identifier(g, quoted=True).sql(runner.dialect)
+                         for g in grain)
+        inner = sql.strip().rstrip(";")
+        dup_sql = (f"SELECT COUNT(*) FROM (SELECT {cols} FROM ({inner}) AS _tq_q"
+                   f" GROUP BY {cols} HAVING COUNT(*) > 1) AS _tq_dup")
+        null_sql = (f"SELECT COUNT(*) FROM ({inner}) AS _tq_q WHERE " + " OR ".join(
+            f"{c} IS NULL" for c in cols.split(", ")))
+        res, reason = runner.run(dup_sql, GRAIN)
+        if res is None:
+            return finding("not_verified", reason)
+        dups = int(res.rows[0][0] or 0)
+        res, reason = runner.run(null_sql, GRAIN)
+        if res is None:
+            return finding("not_verified", reason)
+        nulls = int(res.rows[0][0] or 0)
+        scope = "across the whole result"
+    metrics = {"grain": list(grain), "duplicate_tuples": dups,
+               "null_rows": nulls, "rows": result.row_count,
+               "truncated": result.truncated}
+    if dups or nulls:
+        bits = []
+        if dups:
+            bits.append(f"{_n(dups)} {label} value"
+                        f"{'' if dups == 1 else 's'} appear more than once")
+        if nulls:
+            bits.append(f"{_rows(nulls)} have a NULL in the grain")
+        return finding("fail", f"{label} isn't unique {scope}: "
+                       + "; ".join(bits),
+                       "make one row per grain: GROUP BY the grain columns, or "
+                       "pre-aggregate the table that repeats them before the "
+                       "join", metrics)
+    return finding("pass", f"{label} unique", metrics=metrics)
+
+
+def check_empty(result, runner, shape, wanted: str | None, target,
+                connection) -> ResultFinding:
+    def finding(status, why, fix="", metrics=None):
+        return ResultFinding(EMPTY, "warning", status, target, connection, why,
+                             fix, metrics or {})
+    if wanted is None:
+        return finding("not_applicable", "a plain SELECT … WHERE can be a "
+                       "zero-row assertion query; pass --expect-rows to check "
+                       "it")
+    if shape.aggregate and not shape.grouped and wanted == "aggregate":
+        return finding("not_applicable", "a total without GROUP BY always "
+                       "returns one row; COUNT = 0 isn't covered (a NULL total "
+                       "shows under result/all-null-column)")
+    if result.row_count > 0:
+        return finding("pass", "rows returned",
+                       metrics={"rows": result.row_count})
+    with_rows = []
+    for table in shape.tables:
+        ident = exp.to_identifier(table).sql(runner.dialect)
+        res, reason = runner.run(f"SELECT 1 FROM {ident} LIMIT 1",
+                                 f"{EMPTY} on {table}")
+        if res is None:
+            return finding("not_verified", reason)
+        if res.row_count:
+            with_rows.append(table)
+    metrics = {"rows": 0, "tables_with_rows": with_rows}
+    if not with_rows:
+        return finding("pass", "no rows, and the tables it reads are empty "
+                       "too", metrics=metrics)
+    return finding("fail", f"the query returned 0 rows, though "
+                   f"{', '.join(with_rows)} {'has' if len(with_rows) == 1 else 'have'}"
+                   " rows: a filter or join removes everything",
+                   "check each WHERE value and join condition against the "
+                   "data (a misspelled status, a wrong join key, a time zone); "
+                   "if no rows is the right answer, say so to the user",
+                   metrics)
+
+
+def check_all_null(result, target, connection) -> ResultFinding:
+    def finding(status, why, fix="", metrics=None):
+        return ResultFinding(ALL_NULL, "warning", status, target, connection,
+                             why, fix, metrics or {})
+    if result.row_count == 0:
+        return finding("not_applicable", "no rows to look at")
+    nulls = [col for i, col in enumerate(result.columns)
+             if all(row[i] is None for row in result.rows)]
+    scope = (f"in the first {_rows(result.row_count)}" if result.truncated
+             else f"across {_rows(result.row_count)}")
+    metrics = {"columns": nulls, "rows": result.row_count,
+               "truncated": result.truncated}
+    if nulls:
+        return finding("fail", f"{', '.join(nulls)} "
+                       f"{'is' if len(nulls) == 1 else 'are'} 100% NULL {scope}",
+                       "check the column's source and join (a NULL-side "
+                       "column of an outer join, a column that's never filled, "
+                       "a SUM over no rows); ask the user if it's expected",
+                       metrics)
+    return finding("pass", "no column all NULL", metrics=metrics)
+
+
+def empty_reason(shape: Shape, grain, dataset, expect_rows) -> str | None:
+    """Why the empty-result check applies, or None (silent)."""
+    if expect_rows:
+        return "expect_rows"
+    if grain or dataset:
+        return "grain"
+    if shape.aggregate or shape.grouped:
+        return "aggregate"
+    return None
+
+
+def run_checks(adapter, sql: str, result, *, target: str, connection: str,
+               contract_keys: dict, grain: list[str] | None,
+               dataset: str | None, expect_rows: bool, max_rows: int,
+               timeout_ms: int, started: float) -> tuple[list, list]:
+    """(findings, extra query records). `started` is when the original
+    query began, so the extra queries use what's left of the time cap."""
+    dialect = adapter.dialect
+    shape = parse_shape(sql, dialect)
+    runner = Runner(adapter, dialect, max_rows, timeout_ms, started)
+    findings = check_fanout(shape, runner, contract_keys, target, connection)
+    findings.append(check_grain(result, runner, sql, grain, target, connection))
+    findings.append(check_empty(result, runner, shape,
+                                empty_reason(shape, grain, dataset, expect_rows),
+                                target, connection))
+    findings.append(check_all_null(result, target, connection))
+    return findings, runner.queries
+
+
+def contract_keys(contracts: dict) -> dict[str, list[list[str]]]:
+    """{table (lowercase): [key, ...]} from confirmed contracts only."""
+    from truequery.project import is_draft_contract
+    out: dict[str, list[list[str]]] = {}
+    for table, contract in contracts.items():
+        if is_draft_contract(contract):
+            continue
+        keys = [k if isinstance(k, list) else [k]
+                for k in contract.get("keys") or []]
+        keys = [[str(c) for c in k] for k in keys if k]
+        if keys:
+            out[str(table).lower()] = keys
+    return out
+
+
+def dataset_contract(contracts: dict, name: str) -> dict | None:
+    for table, contract in contracts.items():
+        if name.lower() in {str(table).lower(),
+                            str(contract.get("dataset") or "").lower(),
+                            str(contract.get("table") or "").lower()}:
+            return contract
+    return None
+
+
+# -- session.json: the loop -----------------------------------------------------
+def record_attempt(entry: dict | None, sha: str, open_findings: list[str],
+                   now: str) -> dict:
+    """The next result_checks entry for a target. A new SQL text is a new
+    attempt; re-running the same text doesn't use one up. The cap is
+    reached on the RETRY_CAP-th attempt that still fails. An entry whose
+    last check is more than IDLE_RESET_MINUTES old starts again from 1, so
+    runs without hooks (a terminal, MCP) never stay capped for good."""
+    if isinstance(entry, dict) and is_idle(entry.get("checked_at"), now):
+        entry = None
+    attempts = 1
+    if isinstance(entry, dict) and isinstance(entry.get("attempts"), int):
+        attempts = entry["attempts"] + (entry.get("sql_sha256") != sha)
+    return {"sql_sha256": sha, "attempts": attempts,
+            "open_findings": sorted(set(open_findings)),
+            "cap_reached": bool(open_findings) and attempts >= RETRY_CAP,
+            "checked_at": now}
+
+
+def is_idle(checked_at, now: str) -> bool:
+    """True when `checked_at` is more than IDLE_RESET_MINUTES before `now`.
+    An unreadable time counts as idle (start again rather than stay capped)."""
+    from datetime import datetime, timedelta
+    try:
+        then = datetime.fromisoformat(str(checked_at))
+        return datetime.fromisoformat(now) - then > timedelta(
+            minutes=IDLE_RESET_MINUTES)
+    except (TypeError, ValueError):
+        return True
+
+
+def shown_attempt(attempts) -> int:
+    """The attempt number to show: never past the cap."""
+    return min(attempts, RETRY_CAP) if isinstance(attempts, int) else 1
+
+
+# -- the result table (stdout only) and the catalog list -------------------------
+def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
+    """Lowercase column names marked pii in the contracts for `tables`
+    (every contract when the tables aren't known)."""
+    from truequery.assertions import _pii_columns
+    wanted = None if tables is None else {t.lower() for t in tables}
+    out: set[str] = set()
+    for table, contract in contracts.items():
+        names = {str(table).lower(), str(contract.get("dataset") or "").lower(),
+                 str(contract.get("table") or "").lower()}
+        if wanted is None or names & wanted:
+            out |= _pii_columns(contract)
+    return out
+
+
+def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]:
+    """Indexes of result columns to show as <pii>: a column whose name
+    equals a pii column of the tables read (or an alias anywhere in the
+    query over one), or (when the SELECT list lines up with the result)
+    whose expression mentions one. Conservative: an
+    unreadable query is checked against every contract's pii columns."""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+        while isinstance(tree, exp.Subquery):
+            tree = tree.this
+        ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+        tables = sorted({t.name for t in tree.find_all(exp.Table)
+                         if t.name and t.name.lower() not in ctes})
+    except Exception:  # noqa: BLE001 - unreadable: mask against every contract
+        tree, tables = None, None
+    pii = contract_pii(contracts, tables)
+    if not pii:
+        return set()
+    if tree is not None:  # an alias over a pii column is pii too (CTEs, subqueries)
+        aliases = list(tree.find_all(exp.Alias))
+        grown = True
+        while grown:
+            grown = False
+            for a in aliases:
+                name = a.alias.lower()
+                if name not in pii and any(c.name.lower() in pii
+                                           for c in a.this.find_all(exp.Column)):
+                    pii.add(name)
+                    grown = True
+    out = {i for i, c in enumerate(columns) if str(c).lower() in pii}
+    if isinstance(tree, exp.Select):
+        projections = tree.expressions
+        if len(projections) == len(columns) and not any(
+                isinstance(p, exp.Star) or p.find(exp.Star) for p in projections):
+            for i, p in enumerate(projections):
+                if any(col.name.lower() in pii for col in p.find_all(exp.Column)):
+                    out.add(i)
+    return out
+
+
+def _cell(value) -> str:
+    if value is None:
+        return "NULL"
+    text = str(value).replace("\r", "\\r").replace("\n", "\\n").replace(
+        "\t", "\\t")
+    return text if len(text) <= CELL_WIDTH else text[:CELL_WIDTH - 1] + "…"
+
+
+def shown_rows(result, masked: set[int]) -> list[list]:
+    """The first RESULT_ROWS rows, pii columns replaced (for `--json --rows`)."""
+    return [[PII_MASK if i in masked else v for i, v in enumerate(row)]
+            for row in result.rows[:RESULT_ROWS]]
+
+
+def render_result_table(result, masked: set[int]) -> str:
+    """A plain-text table of what the query returned: the column names,
+    then at most RESULT_ROWS rows."""
+    n = result.row_count
+    shown = min(len(result.rows), RESULT_ROWS)
+    if n > shown:
+        title = f"Result: first {shown} of {n:,} rows"
+    else:
+        title = f"Result: {n:,} row" + ("" if n == 1 else "s")
+    if result.truncated:
+        title += " (truncated at max_rows)"
+    if masked:
+        title += f"; {PII_MASK} = a column a contract marks pii"
+    header = [str(c) for c in result.columns]
+    body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]
+            for row in result.rows[:RESULT_ROWS]]
+    widths = [max([len(h)] + [len(r[i]) for r in body])
+              for i, h in enumerate(header)]
+
+    def line(cells):
+        return " | ".join(c.ljust(w) for c, w in zip(cells, widths)).rstrip()
+    lines = [title, line(header), "-+-".join("-" * w for w in widths)]
+    lines += [line(r) for r in body]
+    return "\n".join(lines)
+
+
+def catalog_line(adapter, name: str, kind: str,
+                 tables: list[str] | None = None) -> str:
+    """`TABLES on <name> (<kind>): t(col type key, ...), ...` from the
+    catalog only (no scans). Raises the adapter's error when it can't."""
+    metas = adapter.introspect_schema(tables=tables or None)
+    parts = []
+    for meta in metas[:CATALOG_TABLES]:
+        sch, _, tbl = meta.relation.rpartition(".")
+        label = tbl if sch in ("", "main") else meta.relation
+        keys = {c.lower() for c in meta.primary_key}
+        cols = ", ".join(
+            f"{c.name} {c.native_type.lower()}"
+            + (" key" if c.name.lower() in keys else "") for c in meta.columns)
+        parts.append(f"{label}({cols})")
+    text = f"TABLES on {name} ({kind}): " + (", ".join(parts) or "none")
+    if len(metas) > CATALOG_TABLES:
+        text += (f", … and {len(metas) - CATALOG_TABLES} more: pass --target "
+                 "to narrow")
+    return text
