@@ -117,6 +117,7 @@ class Shape:
     aggregate: bool = False             # an aggregate in the SELECT list
     grouped: bool = False
     tables: list[str] = field(default_factory=list)   # base tables read
+    table_sql: dict = field(default_factory=dict)     # label -> its SQL name
     sources: dict = field(default_factory=dict)       # alias -> (name|None, node)
     has_join: bool = False
 
@@ -131,6 +132,20 @@ _AGGS = (exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max)
 _MEASURES = (exp.Sum, exp.Avg, exp.Count)
 
 
+def table_label(node) -> str:
+    """A table as the query names it: `orders`, or `shop.orders`."""
+    db = node.args.get("db")
+    return f"{db.name}.{node.name}" if db is not None and db.name else node.name
+
+
+def relation_sql(node, dialect: str) -> str:
+    """The table's name only (catalog, schema, table; no alias), quoted as
+    the query quoted it, for our own queries and `to_regclass`."""
+    parts = {k: node.args[k].copy() for k in ("db", "catalog")
+             if node.args.get(k) is not None}
+    return exp.Table(this=node.this.copy(), **parts).sql(dialect=dialect)
+
+
 def parse_shape(sql: str, dialect: str) -> Shape:
     shape = Shape()
     try:
@@ -141,8 +156,10 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     while isinstance(tree, exp.Subquery):
         tree = tree.this
     cte_names = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
-    shape.tables = sorted({t.name for t in tree.find_all(exp.Table)
-                           if t.name and t.name.lower() not in cte_names})
+    for t in tree.find_all(exp.Table):
+        if t.name and t.name.lower() not in cte_names:
+            shape.table_sql[table_label(t)] = relation_sql(t, dialect)
+    shape.tables = sorted(shape.table_sql)
     if isinstance(tree, exp.SetOperation):
         shape.unsupported = "it uses set operations (UNION, INTERSECT, EXCEPT)"
         return shape
@@ -160,7 +177,7 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     for node in nodes:
         alias = node.alias_or_name
         if isinstance(node, exp.Table) and node.name.lower() not in cte_names:
-            shape.sources[alias.lower()] = (node.name, node)
+            shape.sources[alias.lower()] = (table_label(node), node)
         else:
             shape.sources[alias.lower()] = (None, node)
     with_ = _arg(tree, "with")
@@ -309,16 +326,37 @@ def _rows(value: int) -> str:
 
 
 # -- the checks -----------------------------------------------------------------
-def _key_for(name: str, contract_keys: dict, adapter) -> tuple[str, ...] | None:
-    keys = contract_keys.get(name.lower())
+def _key_for(name: str, node, contract_keys: dict, adapter,
+             dialect: str) -> tuple[str, ...] | None:
+    """T's key: a confirmed contract's `keys:` (`shop.orders`, then the bare
+    `orders`), else the catalog's primary key, else its first unique key.
+    On Postgres the name resolves as Postgres would (`to_regclass`: a bare
+    name through the role's `search_path`), so a same-named table in
+    another schema never lends its key."""
+    bare = name.rpartition(".")[2]
+    keys = contract_keys.get(name.lower()) or contract_keys.get(bare.lower())
     if keys:
         return tuple(keys[0])
+    relation = None
     try:
-        metas = adapter.introspect_schema(tables=[name])
+        resolve = getattr(adapter, "resolve_relation", None)
+        if resolve is not None:
+            relation = resolve(relation_sql(node, dialect))
+            if relation is None:
+                return None
+            schema, _, table = relation.rpartition(".")
+            metas = adapter.introspect_schema(schema=schema, tables=[table])
+        else:
+            metas = adapter.introspect_schema(tables=[bare])
     except Exception:  # noqa: BLE001 - no key is "not applicable", never a crash
         return None
     for meta in metas:
-        if meta.relation.split(".")[-1].lower() != name.lower():
+        if relation is not None:
+            if meta.relation != relation:
+                continue
+        elif meta.relation.split(".")[-1].lower() != bare.lower():
+            continue
+        elif "." in name and meta.relation.lower() != name.lower():
             continue
         if meta.primary_key:
             return tuple(meta.primary_key)
@@ -357,7 +395,8 @@ def check_fanout(shape, runner, contract_keys, target, connection) -> list:
             out.append(na(f"{alias} is a CTE or subquery, so it has no "
                           "confirmed key", alias))
             continue
-        key = _key_for(name, contract_keys, runner.adapter)
+        key = _key_for(name, node, contract_keys, runner.adapter,
+                       runner.dialect)
         if not key:
             out.append(na(f"no confirmed key for {name}", name))
             continue
@@ -505,7 +544,7 @@ def check_empty(result, runner, shape, wanted: str | None, target,
                        metrics={"rows": result.row_count})
     with_rows = []
     for table in shape.tables:
-        ident = exp.to_identifier(table).sql(runner.dialect)
+        ident = shape.table_sql[table]
         res, reason = runner.run(f"SELECT 1 FROM {ident} LIMIT 1",
                                  f"{EMPTY} on {table}")
         if res is None:

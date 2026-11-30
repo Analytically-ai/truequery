@@ -36,9 +36,11 @@ def resolve_local_path(project_root: str, rel_path: str) -> str:
     return real
 
 
-def connect(project_root: str, name: str, connections: dict) -> DatabaseAdapter:
+def connect(project_root: str, name: str, connections: dict, *,
+            timeout_ms: int | None = None) -> DatabaseAdapter:
     """Open the connection `name` from `DATA.md`'s validated `connections:`
-    (`project.load_config`): SQLite, DuckDB or Postgres."""
+    (`project.load_config`): SQLite, DuckDB or Postgres. `timeout_ms` is
+    the session's statement timeout on Postgres (local files ignore it)."""
     spec = (connections or {}).get(name)
     if not isinstance(spec, dict):
         raise AdapterError(
@@ -48,7 +50,10 @@ def connect(project_root: str, name: str, connections: dict) -> DatabaseAdapter:
         # Connects, then refuses a role that can write (unless the
         # connection says `allow_write_role: true`).
         from truequery.adapters.postgres import open_connection
-        return open_connection(name, spec)
+        # `timeout_ms` also caps the session's own statements (the role
+        # check); each query still sets its own.
+        return open_connection(name, spec, **(
+            {"timeout_ms": timeout_ms} if timeout_ms else {}))
     if kind not in LOCAL_KINDS:
         raise AdapterError(
             f"this version of TrueQuery can't open {kind} connections yet")

@@ -11,8 +11,8 @@ SELECT through.
 pip install "truequery[postgres]"
 ```
 
-This adds `psycopg` 3. Only the database commands load it; the checker,
-the hooks and the MCP server never do. Without it, a command that needs
+This adds `psycopg` 3. Only the database commands (and the MCP tools that
+run them) load it; the checker and the hooks never do. Without it, a command that needs
 Postgres prints the line above and exits 2.
 
 ## 2. Make a read-only role
@@ -89,7 +89,11 @@ It runs:
 - catalog queries (`pg_catalog`), to check the role and read the schema;
 - the contract checks that `truequery verify` compiles: counts, NULL
   checks, duplicate keys, accepted values, time zones, freshness. Each is
-  a single SELECT.
+  a single SELECT;
+- with `truequery verify --query`, your query, then the result checks'
+  own counting queries, all in one read-only, repeatable-read transaction,
+  so they see the same snapshot; together they share the time cap
+  (`verify_query: {timeout_ms}`) and the row cap.
 
 Every session sets `default_transaction_read_only=on`, a statement timeout
 (15 s per query), a 2 s lock timeout and an idle-in-transaction timeout,
@@ -143,9 +147,25 @@ NOT NULL differences, a key the contract declares that the database
 doesn't enforce, and the other way round. Exit 1 on a difference. It reads
 no rows.
 
+**Check what a query returns:**
+
+```
+truequery verify --query models/revenue.sql [--connection shop_pg] [--grain user_id]
+truequery verify --sql "SELECT …"
+```
+
+The role check runs first, then the read-only gate, then the query and the
+result checks (a join that repeats rows, a duplicate grain, an empty
+result, an all-NULL column), as on SQLite and DuckDB. Table names resolve
+as Postgres resolves them: `shop.orders` as written, a bare `orders`
+through the role's `search_path`. Keys come from a confirmed contract,
+else the table's primary or first unique key. It prints up to 20 result
+rows, `pii: true` columns as `<pii>`.
+
+**Over MCP,** `truequery_verify_query`, `truequery_verify_schema` and
+`truequery_verify` do the same, with the connection string only from the
+MCP server's environment (`dsn_env`): see [MCP](mcp.md).
+
 ## 6. Not supported yet
 
-- `verify --query` on Postgres (checking a query's result);
-- the MCP tools on a connection (they skip such tables and say so: run
-  `truequery verify` in a terminal);
 - BigQuery and Snowflake.
