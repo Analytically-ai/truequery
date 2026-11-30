@@ -27,9 +27,16 @@ agent.
 [Read the docs →](https://analytically.ai/truequery/docs)
 
 **New:**
+- **0.3 beta 2: check what a query returns.** `truequery verify --query`
+  runs the agent's query read-only and checks the result: a join that
+  counts rows twice, duplicate or empty results, all-NULL columns, and
+  (with `--metric`) the number your `metrics/` defines. The agent fixes
+  what it finds, up to three tries. Read-only Postgres, with a role check
+  on every connect, and `verify --reconcile` to compare two queries or
+  tables. [Databases →](docs/databases.md)
 - **0.3 beta: TrueQuery in any agent that speaks MCP.** `truequery mcp`
-  gives Cursor, VS Code with GitHub Copilot, Codex and Antigravity five
-  read-only tools: the checker, the receipt and your data checks.
+  gives Cursor, VS Code with GitHub Copilot, Codex and Antigravity eight
+  read-only tools: the checker, the receipt, your data and database checks.
   [Set it up →](#any-mcp-agent-early-access-03-beta)
 - **0.2: contracts for your data.** Draft contracts from the CSV, JSONL and
   Parquet files you already have, check the data against them, and
@@ -150,6 +157,11 @@ Ask in your own words; TrueQuery picks up the task. A few examples:
   one, an empty result, a column that's all NULL. The agent fixes what it
   finds, up to three tries, and tells you what's still open. A Postgres
   role that can write is refused.
+- **"Does the new model match the old one?"** `truequery verify
+  --reconcile old.sql new.sql --keys order_id --measures amount --expect
+  equal` compares the two inside the database: row counts, keys on one
+  side only, and the totals. It fails only when what you declared doesn't
+  hold.
 - **"I use Cursor (or Copilot, Codex, Antigravity)."** Add TrueQuery as an
   MCP server with one command, and your agent can check its SQL and pandas
   code, and get the receipt, before it says it's done.
@@ -220,9 +232,10 @@ also run it on its own.
   unit. Files and DuckDB need the data reader, installed only when you say
   yes (`truequery setup data`). See [Checking your data](docs/data.md).
 - **Runs as an MCP server too (0.3 beta).** `truequery mcp` offers the
-  same checks to any MCP client as seven read-only tools: context, detect,
-  review, rules, verify, and verify_query and verify_schema for a database
-  declared in `DATA.md`. It runs your SQL only in verify_query, read-only,
+  same checks to any MCP client as eight read-only tools: context, detect,
+  review, rules, verify, and verify_query, verify_schema and
+  verify_reconcile for a database declared in `DATA.md`. It runs your SQL
+  only in verify_query and verify_reconcile, read-only,
   never edits your project, and skips anything that links outside the
   project folder. See [the
   MCP setup](docs/mcp.md).
@@ -300,7 +313,7 @@ agent:
 | Agent | What you get | Status |
 |---|---|---|
 | **Claude Code**, **Muse Code** | The full skill, all commands, checks on every edit and at the end of each turn | Ready |
-| **Cursor**, **VS Code with GitHub Copilot**, **Codex**, **Antigravity**, any MCP client | The checker as five read-only tools over MCP (`truequery mcp`, in the 0.3 beta) | Early access |
+| **Cursor**, **VS Code with GitHub Copilot**, **Codex**, **Antigravity**, any MCP client | The checker as eight read-only tools over MCP (`truequery mcp`, in the 0.3 beta) | Early access |
 | **Codex** | Also: checks as the agent works, through its hooks | Early access |
 | **Antigravity** (which replaced Gemini CLI), **Codex**, **Cursor**, **GitHub Copilot** | The full skill and all commands | Next |
 | **Any agent, terminal or CI** | The checker on its own: text, JSON or SARIF | Ready |
@@ -356,19 +369,19 @@ next.
 
 ### Any MCP agent (early access, 0.3 beta)
 
-`truequery mcp` runs the checker as a read-only MCP server with seven
-tools: context, detect, review, rules, verify, verify_query and
-verify_schema. Only the last three connect to a database, the one declared
+`truequery mcp` runs the checker as a read-only MCP server with eight
+tools: context, detect, review, rules, verify, verify_query,
+verify_schema and verify_reconcile. Only the last four connect to a database, the one declared
 in `DATA.md`, read-only; it never edits your project. Print
 the block to paste for your agent:
 
 ```bash
-uvx --from truequery==0.3.0b1 truequery mcp --print-config cursor
+uvx --from truequery==0.3.0b2 truequery mcp --print-config cursor
 # or: vscode, codex, antigravity, claude
 ```
 
 `pip` and `uvx` skip pre-releases, so keep the version pinned
-(`truequery==0.3.0b1`). Without the pin you get 0.2.1, which has no `mcp`
+(`truequery==0.3.0b2`). Without the pin you get 0.2.1, which has no `mcp`
 command. Claude Code and Muse Code users don't need MCP: the plugin above
 already has the checker. Setup per agent, what the tools can read and
 write, and troubleshooting: [`docs/mcp.md`](docs/mcp.md).

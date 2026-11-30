@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0b2 (2026-11-29)
 
 - **Postgres, read-only.** `pip install "truequery[postgres]"` adds the
   driver (psycopg 3). A `kind: postgres` connection in `DATA.md` names its

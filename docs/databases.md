@@ -162,8 +162,30 @@ through the role's `search_path`. Keys come from a confirmed contract,
 else the table's primary or first unique key. It prints up to 20 result
 rows, `pii: true` columns as `<pii>`.
 
-**Over MCP,** `truequery_verify_query`, `truequery_verify_schema` and
-`truequery_verify` do the same, with the connection string only from the
+With `--metric revenue`, it also compiles `revenue` from `metrics/` for the
+same slice, runs it read-only, and compares the two
+(`result/metric-reconciles`, a warning when they differ). It runs only
+when the query's GROUP BY is the metric's grain (or both are totals) and
+its WHERE is an AND of `=`, `IN`, `<`, `<=`, `>`, `>=` and `BETWEEN` on the
+contract's columns against literals; otherwise the receipt says why not.
+
+**Compare two queries or tables:**
+
+```
+truequery verify --reconcile old.sql shop.orders [--keys id] [--measures amount] [--expect equal|subset|none]
+```
+
+Each side is a `.sql` file in the project or a table name. It compares the
+row counts; with `--keys`, how many keys are on one side only (counted in
+the database with `EXCEPT`, never by pulling rows); with `--measures`, each
+column's total. `result/row-reconciliation` fails (exit 1) only when
+`--expect equal` or `--expect subset` doesn't hold; without one it's a
+summary. It shows at most 5 one-sided keys, none for a key column a
+contract marks `pii`, and the evidence keeps counts only. The same gate,
+caps and one read-only transaction as `--query`.
+
+**Over MCP,** `truequery_verify_query`, `truequery_verify_schema`,
+`truequery_verify_reconcile` and `truequery_verify` do the same, with the connection string only from the
 MCP server's environment (`dsn_env`): see [MCP](mcp.md).
 
 ## 6. Not supported yet
