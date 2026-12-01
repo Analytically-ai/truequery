@@ -200,6 +200,109 @@ def test_config_change_notice(tmp_path, monkeypatch):
     assert "rule settings changed this session" not in out2
 
 
+def _session_file(root):
+    return root / ".truequery" / "session.json"
+
+
+def _pretend_older_engine(root, version="0.3.0b1", drop_version=False):
+    """Rewrite session.json as an older engine left it: another version
+    and another fingerprint (a different set of rules)."""
+    import json
+    path = _session_file(root)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["config_fp"] = "0" * 64
+    if drop_version:
+        data.pop("config_version", None)
+    else:
+        data["config_version"] = version
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _rules_md(root, enabled):
+    (root / "DATA.md").write_text(
+        "# DATA.md\n\n```tq-config\ndialect: null\nmodes: []\nstack: plain\n"
+        "version: 1\nrules:\n"
+        f"  {NOTIN}:\n    enabled: {'true' if enabled else 'false'}\n```\n",
+        encoding="utf-8")
+
+
+def _settings_case(tmp_path, monkeypatch):
+    from test_hook import Args, _event, _run
+    root = project(tmp_path, extra=f"rules:\n  {NOTIN}:\n    enabled: false\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "nope"))
+    monkeypatch.chdir(root)
+    target = root / "q.sql"
+
+    def fire(event="PostToolUse", harness="auto"):
+        return _run(_event(str(target), event=event), Args(harness=harness),
+                    monkeypatch)[1]
+    fire()  # seeds config_fp and config_version
+    return root, fire
+
+
+def test_engine_update_is_not_a_settings_change(tmp_path, monkeypatch):
+    from truequery import __version__
+    root, fire = _settings_case(tmp_path, monkeypatch)
+    _pretend_older_engine(root)
+    import json
+    out = fire()
+    assert "rule settings changed" not in out
+    assert "confirm" not in out
+    said = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert said == (f"[TrueQuery] TrueQuery was updated this session "
+                    f"(0.3.0b1 → {__version__}).")
+    # said once; the new fingerprint is the baseline
+    out2 = fire()
+    assert "updated this session" not in out2
+    assert "rule settings changed" not in out2
+    # a real change after the update is still noticed
+    _rules_md(root, enabled=True)
+    assert "rule settings changed this session" in fire()
+
+
+def test_update_note_never_blocks_a_stop(tmp_path, monkeypatch):
+    import json
+    root, fire = _settings_case(tmp_path, monkeypatch)
+    _pretend_older_engine(root)
+    out = fire("Stop", harness="muse")  # Muse blocks with decision=block
+    assert "updated this session" in out
+    assert "rule settings changed" not in out
+    assert json.loads(out).get("decision") != "block"
+
+
+def test_old_session_without_version_gets_a_silent_baseline(tmp_path,
+                                                            monkeypatch):
+    root, fire = _settings_case(tmp_path, monkeypatch)
+    _pretend_older_engine(root, drop_version=True)
+    out = fire()
+    assert "rule settings changed" not in out
+    assert "updated this session" not in out
+    assert "rule settings changed" not in fire()
+
+
+def test_same_version_rule_change_still_noticed(tmp_path, monkeypatch):
+    root, fire = _settings_case(tmp_path, monkeypatch)
+    _rules_md(root, enabled=True)
+    out = fire()
+    assert "rule settings changed this session" in out
+    assert "updated this session" not in out
+
+
+def test_update_and_rule_change_together_say_the_update_only(tmp_path,
+                                                             monkeypatch):
+    """Chosen: when the engine version changed, the fingerprints of two
+    versions can't be compared, so the update line is said and the new
+    settings become the baseline; no confirm request. A rule change after
+    that is noticed again (see test_engine_update_is_not_a_settings_change)."""
+    root, fire = _settings_case(tmp_path, monkeypatch)
+    _rules_md(root, enabled=True)
+    _pretend_older_engine(root)
+    out = fire()
+    assert "updated this session" in out
+    assert "rule settings changed" not in out
+    assert "rule settings changed" not in fire()
+
+
 def test_rules_set_user_says_when_the_project_overrides_it(tmp_path):
     root = project(tmp_path)
     env = env_with_config(tmp_path)

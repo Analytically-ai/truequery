@@ -24,7 +24,7 @@ error) and 3 (some files couldn't be checked). See the
 [repository README](https://github.com/Analytically-ai/truequery) for the
 full guide: the skill, the receipt, hooks, and the standard behind the checks.
 
-`truequery mcp` (in the 0.3 beta: `pip install truequery==0.3.0b2`) runs
+`truequery mcp` runs
 the checker as a read-only MCP server for agents that speak MCP. Setup per
 agent: [docs/mcp.md](https://github.com/Analytically-ai/truequery/blob/main/docs/mcp.md).
 

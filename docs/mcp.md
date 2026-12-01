@@ -1,6 +1,6 @@
 # TrueQuery MCP server
 
-This needs `truequery` `0.3.0b2` or later (a pre-release, so pin the version when installing with `pip` or `uvx`).
+This needs `truequery` 0.3.0 or later (`pip install truequery`, or run it with `uvx truequery mcp`).
 
 `truequery mcp` runs a local, read-only Model Context Protocol (MCP) server over stdio. It exposes the same deterministic engine as the TrueQuery CLI to any agent that speaks MCP, with no extra dependencies beyond the core package (`sqlglot` and `pyyaml`); the two database tools need DuckDB or the Postgres driver only for those connections (see [Databases](databases.md)).
 
@@ -25,7 +25,7 @@ For the two database tools, the first line says `findings reported`, `nothing ch
 
 ### Database connections over MCP
 
-The tools use only the connections in the root's own `DATA.md`. A Postgres connection must name its connection string with `dsn_env`, and that variable must be set in the MCP server's own environment: the tools never read a dbt profile, and a client usually doesn't pass your shell's variables on. Install with the driver (`uvx --from "truequery[postgres]==0.3.0b2" truequery mcp`), and set the variable in the client's MCP config, in an `env` block next to `command` (keep that file out of git when it holds a password, or use `~/.pgpass`):
+The tools use only the connections in the root's own `DATA.md`. A Postgres connection must name its connection string with `dsn_env`, and that variable must be set in the MCP server's own environment: the tools never read a dbt profile, and a client usually doesn't pass your shell's variables on. Install with the driver (`uvx --from "truequery[postgres]" truequery mcp`), and set the variable in the client's MCP config, in an `env` block next to `command` (keep that file out of git when it holds a password, or use `~/.pgpass`):
 
 - **Claude Code:** `claude mcp add --env SHOP_PG_DSN=postgresql://… --transport stdio truequery -- …` (keep another option between `--env` and the name, as here, or the name is read as another variable), or `"env": {"SHOP_PG_DSN": "${SHOP_PG_DSN}"}` in `.mcp.json`, which passes your shell's value without writing it into the file. ([docs](https://code.claude.com/docs/en/mcp))
 - **Cursor:** `"env": {"SHOP_PG_DSN": "${env:SHOP_PG_DSN}"}` in the server's entry in `mcp.json`, or a literal value. ([docs](https://cursor.com/docs/context/mcp))
@@ -39,18 +39,20 @@ Commands that write project files or change machine setup (`init`, `scaffold`, `
 
 ## Setup by client
 
-Run `truequery mcp --print-config <client>` to print the exact block pinned to your installed version without modifying any file. Every client below is **Early access** until verified in a live session.
+Run `truequery mcp --print-config <client>` to print the exact block pinned to your installed version without modifying any file. Claude Code is **Ready**: it was verified in live sessions (below). Every other client is **Early access** until verified in a live session.
 
 The `uvx --from truequery==…` form downloads TrueQuery from PyPI the first time the client starts it (then `uv` uses its cache). The server itself makes no network calls. The `pip` form uses the copy you installed.
 
-### Claude Code — Early access
+### Claude Code — Ready
 
 Docs: <https://code.claude.com/docs/en/mcp> (checked 2026-11-28)
+
+Verified live on 2026-11-28 and 2026-12-01. In the 2026-12-01 session, Claude Code, with only the published 0.3.0b2 server connected, used `truequery_context` and `truequery_verify_query` on a DuckDB project and answered correctly.
 
 For Claude Code users without the TrueQuery plugin, add the server from the CLI. This adds it to local scope (you only, in this project, stored in `~/.claude.json`); add `--scope project` to write the project's `.mcp.json` instead, or `--scope user` for all your projects:
 
 ```sh
-claude mcp add --transport stdio truequery -- uvx --from truequery==0.3.0b2 truequery mcp
+claude mcp add --transport stdio truequery -- uvx --from truequery==0.3.0 truequery mcp
 ```
 
 Or with a `pip`-installed `truequery`:
@@ -68,7 +70,7 @@ Or paste into the project's `.mcp.json` (shared with your team):
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.0b2",
+        "truequery==0.3.0",
         "truequery",
         "mcp"
       ]
@@ -93,7 +95,7 @@ Paste into the project file `.cursor/mcp.json` (`${workspaceFolder}` is the proj
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.0b2",
+        "truequery==0.3.0",
         "truequery",
         "mcp",
         "--root",
@@ -122,7 +124,7 @@ Paste into your personal file `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mc
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.0b2",
+        "truequery==0.3.0",
         "truequery",
         "mcp"
       ]
@@ -139,12 +141,12 @@ Older VS Code setups use `.vscode/mcp.json` or the profile's `mcp.json` (`MCP: O
 
 Docs: <https://learn.chatgpt.com/docs/extend/mcp> (checked 2026-11-28)
 
-Paste into project `.codex/config.toml` (trusted projects) or user `~/.codex/config.toml` (or run `codex mcp add truequery -- uvx --from truequery==0.3.0b2 truequery mcp`). Uses the folder Codex starts the server in; pass `--root <dir>` if needed:
+Paste into project `.codex/config.toml` (trusted projects) or user `~/.codex/config.toml` (or run `codex mcp add truequery -- uvx --from truequery==0.3.0 truequery mcp`). Uses the folder Codex starts the server in; pass `--root <dir>` if needed:
 
 ```toml
 [mcp_servers.truequery]
 command = "uvx"
-args = ["--from", "truequery==0.3.0b2", "truequery", "mcp"]
+args = ["--from", "truequery==0.3.0", "truequery", "mcp"]
 ```
 
 With `pip`-installed `truequery`, set `command = "truequery"` and `args = ["mcp"]`.
@@ -162,7 +164,7 @@ Antigravity (CLI: `agy`) replaced Gemini CLI; `truequery mcp --print-config gemi
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.0b2",
+        "truequery==0.3.0",
         "truequery",
         "mcp"
       ]
@@ -175,7 +177,7 @@ With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mc
 
 ### Other clients
 
-Windsurf isn't listed for beta.1: its documentation now redirects to Devin's, and no current official page confirms its config file (checked 2026-11-28). Any client that starts a stdio server with a command and arguments can run `uvx --from truequery==0.3.0b2 truequery mcp --root <project>`.
+Windsurf isn't listed: its documentation now redirects to Devin's, and no current official page confirms its config file (checked 2026-11-28). Any client that starts a stdio server with a command and arguments can run `uvx --from truequery==0.3.0 truequery mcp --root <project>`.
 
 ## The project root and what can be written
 
@@ -246,7 +248,7 @@ To verify `truequery mcp` live in Claude Code without the TrueQuery plugin:
 
 ## Troubleshooting
 
-- **`uvx` not found:** install `uv` (<https://docs.astral.sh/uv/>), or install TrueQuery with `pip install --pre "truequery==0.3.0b2"` and use the `"command": "truequery"` form shown above.
+- **`uvx` not found:** install `uv` (<https://docs.astral.sh/uv/>), or install TrueQuery with `pip install truequery` and use the `"command": "truequery"` form shown above.
 - **Wrong project root:** if a tool reports no project files under the root, pass `--root <path-to-your-project>` in `args` (or use `${workspaceFolder}` in Cursor's project file; Claude Code passes `CLAUDE_PROJECT_DIR`).
-- **`invalid choice: 'mcp'`:** an unpinned `uvx truequery` or `pip install truequery` skips pre-releases and installs `0.2.1`, which predates `mcp`. Pin the pre-release version (`truequery==0.3.0b2` or later).
-- **Local Parquet/CSV verification says the data reader isn't installed:** install DuckDB (`pip install "truequery[data]==0.3.0b2"`, or with `uvx`, add `--with "duckdb>=1.2.0"`). SQLite needs no extra.
+- **`invalid choice: 'mcp'`:** the `truequery` that ran is older than 0.3.0 (`truequery --version`). Upgrade it (`pip install -U truequery`), or pin the version in `uvx` (`uvx --from truequery==0.3.0 truequery mcp`): `uvx` may reuse an older cached copy.
+- **Local Parquet/CSV verification says the data reader isn't installed:** install DuckDB (`pip install "truequery[data]"`, or with `uvx`, add `--with "duckdb>=1.2.0"`). SQLite needs no extra.
