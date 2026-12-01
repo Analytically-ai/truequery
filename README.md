@@ -20,24 +20,26 @@ what it didn't.
 
 One tool for every coding agent: **Claude Code** and **Muse Code** today,
 with the full skill; **Cursor**, **VS Code with GitHub Copilot**, **Codex**
-and **Antigravity** through MCP, in early access in the 0.3 beta; the full
-skill there next. The checker runs anywhere: any terminal, any CI, any
+and **Antigravity** through MCP, in early access; the full skill there
+next. The checker runs anywhere: any terminal, any CI, any
 agent.
 [Install for your agent →](#install) ·
 [Read the docs →](https://analytically.ai/truequery/docs)
 
 **New:**
-- **0.3 beta 2: check what a query returns.** `truequery verify --query`
+- **0.3: check what a query returns.** `truequery verify --query`
   runs the agent's query read-only and checks the result: a join that
   counts rows twice, duplicate or empty results, all-NULL columns, and
   (with `--metric`) the number your `metrics/` defines. The agent fixes
-  what it finds, up to three tries. Read-only Postgres, with a role check
-  on every connect, and `verify --reconcile` to compare two queries or
-  tables. [Databases →](docs/databases.md)
-- **0.3 beta: TrueQuery in any agent that speaks MCP.** `truequery mcp`
-  gives Cursor, VS Code with GitHub Copilot, Codex and Antigravity eight
-  read-only tools: the checker, the receipt, your data and database checks.
-  [Set it up →](#any-mcp-agent-early-access-03-beta)
+  what it finds, up to three tries. `verify --reconcile` compares two
+  queries or tables.
+- **0.3: read-only Postgres.** `pip install "truequery[postgres]"`. A role
+  check on every connect refuses a role that can write; `init --from-db` drafts contracts from the catalog.
+  [Databases →](docs/databases.md)
+- **0.3: TrueQuery in any agent that speaks MCP.** `truequery mcp` gives
+  Claude Code, Cursor, VS Code with GitHub Copilot, Codex and Antigravity
+  eight read-only tools: the checker, the receipt, your data and database
+  checks. [Set it up →](#any-mcp-agent)
 - **0.2: contracts for your data.** Draft contracts from the CSV, JSONL and
   Parquet files you already have, check the data against them, and
   scaffold a pipeline from them.
@@ -231,7 +233,7 @@ also run it on its own.
   declared zone, paths under the declared folder, sizes in the declared
   unit. Files and DuckDB need the data reader, installed only when you say
   yes (`truequery setup data`). See [Checking your data](docs/data.md).
-- **Runs as an MCP server too (0.3 beta).** `truequery mcp` offers the
+- **Runs as an MCP server too.** `truequery mcp` offers the
   same checks to any MCP client as eight read-only tools: context, detect,
   review, rules, verify, and verify_query, verify_schema and
   verify_reconcile for a database declared in `DATA.md`. It runs your SQL
@@ -312,8 +314,9 @@ agent:
 
 | Agent | What you get | Status |
 |---|---|---|
-| **Claude Code**, **Muse Code** | The full skill, all commands, checks on every edit and at the end of each turn | Ready |
-| **Cursor**, **VS Code with GitHub Copilot**, **Codex**, **Antigravity**, any MCP client | The checker as eight read-only tools over MCP (`truequery mcp`, in the 0.3 beta) | Early access |
+| **Claude Code**, **Muse Code** | The plugin: the full skill, all commands, checks on every edit and at the end of each turn | Ready |
+| **Claude Code** | Also: the checker as eight read-only tools over MCP (`truequery mcp`) | Ready |
+| **Cursor**, **VS Code with GitHub Copilot**, **Codex**, **Antigravity**, any MCP client | The checker as eight read-only tools over MCP (`truequery mcp`) | Early access |
 | **Codex** | Also: checks as the agent works, through its hooks | Early access |
 | **Antigravity** (which replaced Gemini CLI), **Codex**, **Cursor**, **GitHub Copilot** | The full skill and all commands | Next |
 | **Any agent, terminal or CI** | The checker on its own: text, JSON or SARIF | Ready |
@@ -367,7 +370,7 @@ them once in Codex with `/hooks`. Codex can also use the MCP tools (next
 section). The full skill (the procedure, the commands and `init`) is coming
 next.
 
-### Any MCP agent (early access, 0.3 beta)
+### Any MCP agent
 
 `truequery mcp` runs the checker as a read-only MCP server with eight
 tools: context, detect, review, rules, verify, verify_query,
@@ -376,14 +379,13 @@ in `DATA.md`, read-only; it never edits your project. Print
 the block to paste for your agent:
 
 ```bash
-uvx --from truequery==0.3.0b2 truequery mcp --print-config cursor
+uvx truequery mcp --print-config cursor
 # or: vscode, codex, antigravity, claude
 ```
 
-`pip` and `uvx` skip pre-releases, so keep the version pinned
-(`truequery==0.3.0b2`). Without the pin you get 0.2.1, which has no `mcp`
-command. Claude Code and Muse Code users don't need MCP: the plugin above
-already has the checker. Setup per agent, what the tools can read and
+The printed block pins the version you ran it with. Ready in Claude Code;
+early access in the other agents. Claude Code and Muse Code users don't
+need MCP: the plugin above already has the checker. Setup per agent, what the tools can read and
 write, and troubleshooting: [`docs/mcp.md`](docs/mcp.md).
 
 ### Any agent, terminal or CI
@@ -402,12 +404,12 @@ That installs `truequery` and the short alias `tq`.
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.2.1
+    rev: v0.3.0
     hooks:
       - id: truequery
 ```
 
-**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.2.1` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
+**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.3.0` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
 
 ### Try it on the demo shop
 
@@ -468,11 +470,11 @@ More answers (SQLFluff, dialects, false alarms): [FAQ](docs/faq.md).
 
 ## Roadmap
 
-- **Next:** the full skill in Antigravity, Codex, Cursor and GitHub
-  Copilot, whose MCP tools are in early access now.
-- **Later:** read-only checks against BigQuery and Snowflake (local data
+- **Next:** read-only checks against BigQuery and Snowflake (local data
   files, database files and Postgres are checked already: `truequery
-  verify`); the rest
+  verify`); the full skill in Antigravity, Codex, Cursor and GitHub
+  Copilot, whose MCP tools are in early access now.
+- **Later:** the rest
   of the lifecycle as full commands (data quality, migrations and backfills,
   docs kept in sync, cost); and team-wide definitions shared with every
   developer's agent.
