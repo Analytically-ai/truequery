@@ -258,6 +258,7 @@ def _session_path(root: str) -> str:
 SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
                   "reported": list, "blocked": list, "clean_acked": list,
                   "chain": int, "config_fp": (str, type(None)),
+                  "config_version": (str, type(None)),
                   "config_error": (str, type(None)),
                   "version_noted": (str, type(None)),
                   "contracts_fp": (dict, type(None)),
@@ -269,7 +270,8 @@ SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
 def _fresh_session(session_id=None) -> dict:
     return {"session_id": session_id, "touched": [], "reported": [],
             "blocked": [], "clean_acked": [], "chain": 0,
-            "config_fp": None, "config_error": None, "version_noted": None,
+            "config_fp": None, "config_version": None, "config_error": None,
+            "version_noted": None,
             "contracts_fp": None, "contracts_watch": [],
             "contracts_changed": [], "result_checks": {}, "result_said": []}
 
@@ -598,6 +600,29 @@ def stop_pass(root: str, session: dict, dialect, continued: bool,
     # A touched file that did not parse is never a silent pass.
     block = block or any(not r.verified for r in results)
     return results, block
+
+
+def _settings_baseline(session, fp: str) -> str | None:
+    """Compare this event's rule-settings fingerprint with the session's.
+
+    Returns "changed" when a human changed a rule setting under the same
+    engine version; a one-line update note when the engine version changed
+    (a new version brings a different set of rules, so its fingerprint
+    differs although nobody changed a setting: no confirm request then,
+    even if a setting changed in the same moment); None otherwise. An old
+    session.json with no stored version gets a fresh baseline, silently.
+    The new fingerprint and version always become the baseline."""
+    from truequery import __version__
+    prev_fp = session.get("config_fp")
+    prev_version = session.get("config_version")
+    session["config_fp"] = fp
+    session["config_version"] = __version__
+    if prev_fp is None or prev_version is None:
+        return None
+    if prev_version != __version__:
+        return (f"[TrueQuery] TrueQuery was updated this session "
+                f"({prev_version} → {__version__}).")
+    return "changed" if prev_fp != fp else None
 
 
 def _version_notice(session) -> str | None:
@@ -1041,6 +1066,7 @@ def main(args) -> int:
     continued = payload.get("stop_hook_active") is True
     session = load_session(root, session_key(harness, payload))
     notice = None
+    updated = None  # rule-settings baseline result, see _settings_baseline
     block = False  # only result-check nudges alone stay non-blocking
     text = None
     try:
@@ -1064,9 +1090,9 @@ def main(args) -> int:
                       "defaults until it is fixed.")
         dialect = (cfg or {}).get("dialect")
         fp = eff.fingerprint()
-        if session.get("config_fp") is not None and session["config_fp"] != fp:
+        updated = _settings_baseline(session, fp)
+        if updated == "changed":
             notice = S.NOTICE
-        session["config_fp"] = fp
         # Watch the folders the checks read for the files this session
         # touches. Say a change once, when the content changes; the first
         # event of a session has nothing to compare, so an edit then counts.
@@ -1125,6 +1151,9 @@ def main(args) -> int:
             notice = mismatch if notice is None else mismatch + "\n" + notice
         if notice is not None:
             text = notice if text is None else notice + "\n" + text
+        if updated not in (None, "changed"):
+            # Said once, never blocking: an update is not a settings change.
+            text = updated if text is None else updated + "\n" + text
     except Exception:
         return 0  # never break the session
     finally:

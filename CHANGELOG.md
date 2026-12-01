@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.3.0 (2026-12-01)
+
+TrueQuery now checks what a query returns, not only the code, and works
+in any agent that speaks MCP. What 0.3 adds over 0.2.1:
+
+- **Check what a query returns.** `truequery verify --query` runs the
+  agent's query read-only on a connection from `DATA.md` (SQLite, DuckDB
+  or Postgres), under a row and time cap, and checks the result: a joined
+  table's rows counted more than once (`result/join-fanout`), duplicate
+  rows at the declared grain, an empty result, and an all-NULL column.
+  It prints up to 20 result rows for the agent (personal-data columns
+  masked; never written to the evidence log or the receipt).
+- **The self-correction loop.** Each run is recorded for the session; the
+  agent fixes what a check found and runs it again, up to three tries per
+  file or target. At the end of a turn, the hook says once when a touched
+  SQL file still has open result findings, changed since its last check,
+  or was never checked while a connection is declared.
+- **Reconcile and metrics.** `truequery verify --reconcile <left> <right>`
+  compares two queries or tables on their keys
+  (`result/row-reconciliation`); `verify --query … --metric <name>`
+  compares the result with the number your `metrics/` defines
+  (`result/metric-reconciles`).
+- **Read-only Postgres.** `pip install "truequery[postgres]"`. A role
+  check on every connect refuses a role that can write; every session is
+  a read-only transaction with timeouts; errors drop the values.
+  `truequery init --from-db` drafts contracts from the catalog;
+  `truequery verify` and `verify --schema` check tables against their
+  contracts. BigQuery and Snowflake: not yet.
+- **Any MCP agent.** `truequery mcp` is a read-only stdio MCP server with
+  eight tools (context, detect, review, rules, verify, verify_query,
+  verify_schema, verify_reconcile). `truequery mcp --print-config
+  <client>` prints the block to paste for Claude Code, Cursor, VS Code
+  with GitHub Copilot, Codex or Antigravity. Ready in Claude Code; early
+  access in the others.
+- **Claude Code: SQL written through the shell is checked** (`cat > q.sql`,
+  `printf … > q.sql`), as in Muse Code, and `truequery install --harness
+  claude` sets this up too.
+- **No false "rule settings changed" after an update.** Updating
+  TrueQuery in the middle of a session used to make the next end-of-turn
+  check ask the agent to confirm rule settings nobody had changed. The
+  session now records the engine version: an update says once
+  "[TrueQuery] TrueQuery was updated this session (old → new)" and takes
+  the new settings as the baseline. A rule change under the same version
+  is still noticed.
+- Also: `truequery context` lists a connection's tables and columns; the
+  skill names the engine version it needs and calls the plugin's own
+  launcher; pandas contract checks follow paths built from `__file__`;
+  `sql/distinct-dedup-bandaid` (off by default) sees a DISTINCT CTE.
+
+The counts are unchanged from 0.2: 234 practices, 41 checks, 20 on by
+default; the six `result/*` checks are separate. Details are in the two
+beta sections below.
+
 ## 0.3.0b2 (2026-11-29)
 
 - **Postgres, read-only.** `pip install "truequery[postgres]"` adds the
