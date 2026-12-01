@@ -1,7 +1,6 @@
 # Evidence and limits
 
-TrueQuery is a preview (0.1). This page says what we've measured, how we
-measured it, and what we haven't checked yet. It follows the same rule as
+This page says what we've measured, how we measured it, and what we haven't checked yet. It follows the same rule as
 the receipt: a pass never claims more than was verified.
 
 ## On vague requests, no silent mistakes
@@ -101,7 +100,7 @@ right.
   an `iterrows()` loop never appeared in this corpus, so that check is not
   yet measured on real code. Re-running the SQL-in-Python projects moved
   none of their SQL findings and added 10 pandas findings, all hazards.
-- **Tests.** Over 1,400 automated tests run on Linux, macOS and Windows
+- **Tests.** Over 2,100 automated tests run on Linux, macOS and Windows
   with Python 3.11 to 3.14, including the plugin's own scripts end to end. 29
   practices in the standard carry an executable proof that runs on every
   change (22 on DuckDB, 7 in pandas). Snowflake and Redshift syntax (QUALIFY, FLATTEN, IFF,
@@ -123,11 +122,15 @@ right.
 
 - **Codex.** Its hook config is included but not yet verified in a live
   Codex session ([#9](https://github.com/Analytically-ai/truequery/issues/9)).
-  Claude Code and Muse Code are verified live.
+  Claude Code and Muse Code are verified live with the plugin.
+- **MCP clients other than Claude Code.** Claude Code is verified live
+  with the MCP server alone ([MCP](mcp.md)). Cursor, VS Code with GitHub
+  Copilot, Codex and Antigravity are in early access: their setup follows
+  each client's documentation, but no live session has run in them yet.
 - **Windows in a live session.** CI runs the plugin's scripts on Windows, but
   nobody has run TrueQuery in Claude Code on a real Windows machine yet
   ([#12](https://github.com/Analytically-ai/truequery/issues/12)).
-- **Outside testers.** Preview testers are the next step.
+- **Outside testers.** Testers outside the team are the next step.
 - **Dialects.** Tested on real code in BigQuery, PostgreSQL and DuckDB, and on
   synthetic Snowflake, Redshift and SQLite workloads. Databricks and Spark,
   T-SQL, MySQL, Trino and the other dialects sqlglot supports are parsed,
@@ -144,15 +147,18 @@ right.
   are checked; SQL the program assembles while it runs (in a loop, returned
   by a function, imported from another module) isn't in the file to read.
   The receipt names those files, and they're never counted as clean.
-- **Your warehouse.** The checker reads files. It doesn't connect to a
-  warehouse, so it can't see column types, data or row counts there, and
-  the receipt says so. `truequery verify` reads local data files and SQLite
-  or DuckDB database files that a contract points to
-  ([Checking your data](data.md)), and Postgres tables read-only
-  ([Databases](databases.md)).
+- **Your warehouse.** The checker (`detect`, `review`) reads files only.
+  `truequery verify` reads local data files and SQLite or DuckDB database
+  files that a contract points to ([Checking your data](data.md)), and
+  Postgres read-only ([Databases](databases.md)). BigQuery and Snowflake
+  aren't supported yet, so on those the receipt says the data wasn't read.
+- **The result checks on real projects.** `verify --query`, `--reconcile`
+  and `--metric` (the `result/*` checks) are covered by automated tests and
+  fixture databases with known traps. They haven't been measured on real
+  projects yet, so this page gives no precision numbers for them.
 
 ## Help us fill the gaps
 
 Found a false alarm or a miss? [Report it here](https://github.com/Analytically-ai/truequery/issues/new?template=false_alarm.yml).
-It's the most useful feedback we can get. Preview testers: tell us what it
+It's the most useful feedback we can get. Testers: tell us what it
 got wrong in [#8](https://github.com/Analytically-ai/truequery/issues/8).
