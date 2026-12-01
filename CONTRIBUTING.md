@@ -20,8 +20,9 @@ uv venv && uv pip install -e "plugin/engine[test]"
   at a release, when `next` is merged into it.
 - Opened your PR against `main` by mistake? No need to redo anything: we'll
   change its base to `next`.
-- CI runs on every pull request (Linux, macOS and Windows, Python 3.11 to
-  3.14), and work PRs are squash-merged into `next`.
+- CI runs on every pull request (Linux and Windows with Python 3.11 to
+  3.14, macOS with 3.11 and 3.14), and work PRs are squash-merged into
+  `next`.
 
 ## Repository layout
 

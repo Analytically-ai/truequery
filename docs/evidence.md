@@ -100,8 +100,8 @@ right.
   an `iterrows()` loop never appeared in this corpus, so that check is not
   yet measured on real code. Re-running the SQL-in-Python projects moved
   none of their SQL findings and added 10 pandas findings, all hazards.
-- **Tests.** Over 2,100 automated tests run on Linux, macOS and Windows
-  with Python 3.11 to 3.14, including the plugin's own scripts end to end. 29
+- **Tests.** Over 2,100 automated tests run on Linux and Windows with
+  Python 3.11 to 3.14, and on macOS with 3.11 and 3.14, including the plugin's own scripts end to end. 29
   practices in the standard carry an executable proof that runs on every
   change (22 on DuckDB, 7 in pandas). Snowflake and Redshift syntax (QUALIFY, FLATTEN, IFF,
   DISTKEY and SORTKEY, DELETE USING) has its own tests, contributed from

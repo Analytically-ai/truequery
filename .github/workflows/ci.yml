@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# One run per commit at a time. Merging into `next` and opening the
+# `next` -> `main` PR start two runs on the same commit; without this they
+# compete for the free plan's 5 macOS machines. The second run waits.
+concurrency:
+  group: ci-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
 jobs:
   test:
     strategy:
@@ -15,6 +22,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
+        # macOS runs the oldest and newest Python only: what breaks there is
+        # paths, the shell and the launcher, not the Python minor version,
+        # and macOS machines are the scarce ones.
+        exclude:
+          - os: macos-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.13"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
