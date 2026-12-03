@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-03)
+
+`truequery verify --query` now catches a query that answers from
+nothing: an empty result, a filter value no row holds, a column that is
+never filled. Measured on agent-written answers: 0 false alarms in 30
+live runs and 46 replayed answers (Sonnet, BIRD dev questions, SQLite).
+
+**Behaviour change:** a query that returns no rows is now a finding, so
+`verify --query` exits 1 on it, unless the file is under a `tests` or
+`test` folder or you pass `--allow-empty`.
 
 - **Empty results are checked by default.** `verify --query` now treats
   zero rows as a finding for every query, plain `SELECT … WHERE` included:
