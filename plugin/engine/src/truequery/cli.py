@@ -583,6 +583,7 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
     finally:
         adapter.close()
     record = RN.evidence_record(rec, name, dialect, runner.queries)
+    record["probes"] = runner.summary()
     record["warnings"] = warnings
     from truequery import verify as V
     try:

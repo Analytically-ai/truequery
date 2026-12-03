@@ -331,10 +331,9 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
             (exp.select(_col(ref)).from_(_table(ref))
              .where(_compare(ref, op, lit, True)).limit(1)
              .sql(dialect=runner.dialect)), f"{VALUE} on {ref.label}")
-        if ci is None:
-            metrics["case_checked"] = False
-            display.append(f"a match that differs only in case was not "
-                           f"checked: {why_ci}")
+        if ci is None:   # the reason holds no value from the data
+            metrics["case_only"] = None
+            why += f"; a match that differs only in case was not checked ({why_ci})"
         elif ci.row_count:
             metrics["case_only"] = True
             why += ("; a value that differs only in case exists, and the "
@@ -499,6 +498,7 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
     conds = _conjuncts(select.args["where"])
     checked = not_checked = 0
     capped = None   # why a condition's own query didn't run
+    not_simple = 0
     for cond in conds[:MAX_CONDITIONS]:
         inner = cond.this if isinstance(cond, exp.Not) else cond
         cols = list(cond.find_all(exp.Column))
@@ -510,6 +510,7 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
                   and not (isinstance(inner, exp.In) and inner.args.get("query")))
         if not simple:
             not_checked += 1
+            not_simple += 1
             continue
         ref = refs[0]
         hit = exp.Sum(this=exp.Case(ifs=[exp.If(this=cond.copy(),
@@ -542,8 +543,15 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
     text = (f"each of the {_n(checked)} WHERE condition"
             f"{'' if checked == 1 else 's'} checked matches rows on its own "
             "table, so their combination or a join removes everything")
-    if not_checked:
-        text += (f" ({_n(not_checked)} not checked: {capped})" if capped else
-                 f" ({_n(not_checked)} not checked: not a simple one-table "
-                 "condition)")
+    not_simple += max(0, len(conds) - MAX_CONDITIONS)
+    parts = []
+    if not_checked - not_simple > 0:
+        parts.append(f"{_n(not_checked - not_simple)} not checked: {capped}")
+    if not_simple:
+        parts.append(f"{_n(not_simple)} not checked: not a simple one-table "
+                     "condition" if len(conds) <= MAX_CONDITIONS else
+                     f"{_n(not_simple)} not checked: not a simple one-table "
+                     f"condition, or past the first {MAX_CONDITIONS}")
+    if parts:
+        text += f" ({'; '.join(parts)})"
     return text, metrics

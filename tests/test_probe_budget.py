@@ -131,3 +131,98 @@ def test_filter_diagnosis_names_the_cap(proj, monkeypatch, conn):
     assert ("which WHERE condition removed everything was not checked: the "
             "result checks' budget" in empty["why"]), empty["why"]
     assert "not a simple one-table condition" not in empty["why"]
+
+
+def _budget(monkeypatch, n):
+    monkeypatch.setattr(RC.Runner.__init__, "__defaults__", (n,))
+
+
+def test_each_refused_check_says_so(proj, monkeypatch, conn):
+    """Budget 0: every check that needs a probe is not verified, and each
+    one names the budget (not only some check)."""
+    _budget(monkeypatch, 0)
+    _, doc, _ = q(proj, monkeypatch, conn,
+                  "SELECT name FROM tracks WHERE country = 'Atlantis' "
+                  "ORDER BY elevation")
+    for rule in ("result/value-not-in-column", "result/null-input-column"):
+        (f,) = by_rule(doc, rule)
+        assert f["status"] == "not_verified", f
+        assert "budget of 0 extra queries per verify" in f["why"], f
+    (empty,) = by_rule(doc, RC.EMPTY)
+    assert empty["status"] == "not_verified" and "budget of 0" in empty["why"]
+    assert doc["evidence_record"]["probes"]["probes"] == 0
+    assert doc["evidence_record"]["probes"]["refused_budget"] >= 3
+
+
+def test_budget_of_one_reads_right(proj, monkeypatch, conn):
+    _budget(monkeypatch, 1)
+    _, doc, _ = q(proj, monkeypatch, conn, FEMALE)
+    texts = " ".join(c["why"] for c in doc["result_checks"])
+    assert "budget of 1 extra query per verify" in texts
+    assert "1 extra queries" not in texts
+
+
+def test_time_cap_refusals_counted(proj, monkeypatch, conn):
+    monkeypatch.setattr(RC.Runner, "left_ms", lambda self: 0)
+    _, doc, _ = q(proj, monkeypatch, conn, NULL_SHAPE)
+    probes = doc["evidence_record"]["probes"]
+    assert probes["probes"] == 0 and probes["refused_time"] >= 2
+    assert probes["refused_budget"] == 0
+    for rule in ("result/null-input-column", RC.EMPTY):
+        (f,) = by_rule(doc, rule)
+        assert f["status"] == "not_verified", f
+        assert "time cap was used up" in f["why"], f
+
+
+def test_case_only_probe_capped_keeps_the_reason(proj, monkeypatch, conn):
+    """The literal is missing, but the case-insensitive probe is over budget:
+    `why` (and so --json and the receipt) says it wasn't checked, and the
+    metrics don't claim it isn't a case-only match. No value in `why`."""
+    from truequery import answercheck as AC
+    real = RC.Runner.run
+
+    def run(self, sql, purpose):
+        if purpose.startswith(AC.VALUE) and "LOWER(" in sql.upper():
+            self.attempts = self.max_probes
+        return real(self, sql, purpose)
+    monkeypatch.setattr(RC.Runner, "run", run)
+    _, doc, _ = q(proj, monkeypatch, conn,
+                  "SELECT member_id FROM members WHERE status = 'ACTIVE'")
+    (f,) = [c for c in by_rule(doc, "result/value-not-in-column")
+            if c["status"] == "fail"]
+    assert ("a match that differs only in case was not checked (the result "
+            "checks' budget" in f["why"]), f["why"]
+    assert f["metrics"]["case_only"] is None
+    assert "Active" not in f["why"] and "Active" not in json.dumps(f["metrics"])
+
+
+def test_metric_runs_before_the_automatic_checks(tmp_path, monkeypatch):
+    """Budget 1: the --metric check the user asked for gets it; the
+    automatic checks are the ones left not verified. It is still listed
+    last."""
+    from resultcheck_shop import make_shop
+    from test_result_metric import add_metrics
+    shop = add_metrics(make_shop(tmp_path))
+    _budget(monkeypatch, 1)
+    code, out, err = run_cli(
+        ["verify", "--sql", "SELECT SUM(amount) AS revenue FROM orders "
+         "WHERE status = 'paid'", "--metric", "revenue", "--json"],
+        monkeypatch, shop)
+    doc = json.loads(out)
+    (m,) = by_rule(doc, "result/metric-reconciles")
+    assert m["status"] == "pass", m
+    assert doc["result_checks"][-1]["rule"] == "result/metric-reconciles"
+    assert any("budget of 1" in c["why"] for c in doc["result_checks"]
+               if c["status"] == "not_verified")
+
+
+def test_reconcile_record_has_probes(tmp_path, monkeypatch):
+    from resultcheck_shop import make_shop
+    shop = make_shop(tmp_path)
+    code, out, _ = run_cli(["verify", "--reconcile", "orders", "orders",
+                            "--keys", "id", "--expect", "equal", "--json"],
+                           monkeypatch, shop)
+    assert code == 0
+    (rec,) = [r for r in evidence(shop) if r.get("kind") == "reconcile"]
+    assert rec["probes"]["probes"] >= 1
+    assert rec["probes"]["probe_budget"] == RC.MAX_PROBES

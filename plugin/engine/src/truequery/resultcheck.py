@@ -364,9 +364,11 @@ class Runner:
         if not gate.ok:
             return None, f"the check's own query was refused ({gate.reason})"
         if self.attempts >= self.max_probes:
+            n = self.max_probes
             return self._refuse("budget", (
-                f"the result checks' budget of {self.max_probes} extra "
-                "queries per verify was used up before this check could run"))
+                f"the result checks' budget of {n} extra "
+                f"quer{'y' if n == 1 else 'ies'} per verify was used up "
+                "before this check could run"))
         left = self.left_ms()
         if left < 1:
             return self._refuse("time", (
@@ -391,7 +393,10 @@ class Runner:
         return res, None
 
     def summary(self) -> dict:
-        """Counts and milliseconds only."""
+        """Counts and milliseconds only. `probes` counts every extra query
+        sent to the database, including ones that failed or timed out;
+        the `queries` list holds only those that returned. Catalog lookups
+        (columns, keys) aren't counted: they read metadata, not rows."""
         return {"probes": self.attempts,
                 "probe_ms": round(self.probe_s * 1000, 1),
                 "probe_budget": self.max_probes,
@@ -787,6 +792,15 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
         return pii_cache[bare.lower()]
     catalog = AC.catalog_for(adapter, shape.tables)
     plan = AC.plan_query(sql, dialect, catalog)
+    # The metric the user asked for runs first, so the automatic checks
+    # can't use up the budget before it; it is still listed last.
+    metric_finding = None
+    if metric is not None:
+        from truequery import resultmetric
+        name, spec, contract = metric
+        metric_finding = resultmetric.check_metric(
+            runner, sql, result, name=name, metric=spec, contract=contract,
+            target=target, connection=connection)
     findings = check_fanout(shape, runner, contract_keys, target, connection)
     findings.append(check_grain(result, runner, sql, grain, target, connection))
     findings.append(check_empty(result, runner, shape,
@@ -796,12 +810,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     findings.append(check_all_null(result, target, connection))
     findings += AC.check_values(plan, runner, pii, target, connection, catalog)
     findings += AC.check_null_inputs(plan, runner, target, connection)
-    if metric is not None:
-        from truequery import resultmetric
-        name, spec, contract = metric
-        findings.append(resultmetric.check_metric(
-            runner, sql, result, name=name, metric=spec, contract=contract,
-            target=target, connection=connection))
+    if metric_finding is not None:
+        findings.append(metric_finding)
     return findings, runner.log()
 
 
