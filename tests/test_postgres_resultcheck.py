@@ -69,7 +69,7 @@ def test_fanout_fires_and_outer_join_quiet(tmp_path, monkeypatch, shop):
     assert f["metrics"]["key"] == ["id"]
     # the counting query ran in the same transaction and counts in the record
     purposes = [x["purpose"] for x in doc["evidence_record"]["queries"]]
-    assert purposes == ["query", "result/join-fanout on orders"]
+    assert purposes[:2] == ["query", "result/join-fanout on orders"]
     outer = ("SELECT u.id, COUNT(o.id) AS orders FROM users u LEFT JOIN orders o "
              "ON o.user_id = u.id GROUP BY u.id")
     code, doc, _ = q(root, monkeypatch, outer, "--grain", "id")

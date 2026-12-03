@@ -80,9 +80,11 @@ line, run `truequery verify --query <file.sql>` (or `--sql "..."`, with
 `--grain` or `--dataset` when the grain is known) on each query **before
 giving any number to the user**. It runs the query read-only and checks
 what came back. Fix mechanical failures (a fan-out under an aggregate, a
-duplicate grain) and run it again. Ask about intent-dependent ones (an
-empty result, an all-NULL column, a fan-out where row-level counts may be
-wanted) under the conflict rule. At "retry cap reached (3/3)", stop fixing
+duplicate grain, a literal no row holds: use the values it prints) and run
+it again. Ask about intent-dependent ones (an empty result, an all-NULL
+column, a column NULL in every row, a fan-out where row-level counts may
+be wanted) under the conflict rule; if zero is the right answer, say so.
+Pass `--allow-empty` only for a query whose right answer is no rows. At "retry cap reached (3/3)", stop fixing
 and quote its receipt. The count starts again in a new agent session, or
 when the target's last check is more than 30 minutes old. Never pass `--allow-result` unless the user said so.
 If it says the connection's role can write, stop: give the user its fix

@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+- **Empty results are checked by default.** `verify --query` now treats
+  zero rows as a finding for every query, plain `SELECT … WHERE` included:
+  an agent running a query is answering a question. `--allow-empty` (MCP
+  `allow_empty`) accepts zero rows for an assertion query; files under a
+  `tests` or `test` folder are skipped; `--expect-rows` still forces the
+  check. A total without GROUP BY that covers no rows (`COUNT` is 0, or
+  every aggregate NULL) is flagged as "the total covers no rows".
+- **Which filter removed everything.** When a result is empty, each
+  top-level `AND` condition of the `WHERE` runs on its own table and the
+  first that matches no row is named ("WHERE `elevation IS NOT NULL` matches
+  0 of 12 rows in tracks").
+- **Two new result checks** (eight in all): `result/value-not-in-column`
+  (a column compared with a string literal no row holds, such as
+  `gender = 'Female'` when the column holds `'F'`; the column's common
+  values are printed on screen only, never for `pii: true` columns) and
+  `result/null-input-column` (a column the query filters, joins, groups,
+  sorts or aggregates on that is NULL in every row). At most 8 literals
+  and 10 columns per query, inside the time cap.
+- **`result/join-fanout` no longer flags a lookup table that only
+  decides.** In `COUNT(CASE WHEN p.category = 'toys' THEN 1 END)` over
+  `order_items JOIN products p`, each product row repeats once per item
+  by design, and the count adds up item rows, not products. Only columns an
+  aggregate adds up or counts tie it to a table now; a condition doesn't.
+  `SUM(CASE WHEN o.status = 'paid' THEN o.amount END)` over a join that
+  repeats orders is still flagged.
+- The skill's description now names answering a question from the
+  project's database.
+
 ## 0.3.0 (2026-12-01)
 
 TrueQuery now checks what a query returns, not only the code, and works
