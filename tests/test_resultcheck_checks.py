@@ -173,15 +173,21 @@ def test_empty_result(monkeypatch, shop, conn):
     (f,) = by_rule(doc, "result/empty-result")
     assert code == 1 and f["status"] == "fail"
     assert f["metrics"]["tables_with_rows"] == ["orders"]
+    # 0.3.1: a plain SELECT … WHERE is checked by default.
     plain = "SELECT id FROM orders WHERE status = 'refunded'"
     code, doc, _ = q(plain, monkeypatch, shop, conn)
     (f,) = by_rule(doc, "result/empty-result")
-    assert code == 0 and f["status"] == "not_applicable"
+    assert code == 1 and f["status"] == "fail"
+    assert "WHERE `status = 'refunded'` matches 0 of" in f["why"]
     code, doc, _ = q(plain, monkeypatch, shop, conn, "--expect-rows")
     assert code == 1 and by_rule(doc, "result/empty-result")[0]["status"] == "fail"
+    code, doc, _ = q(plain, monkeypatch, shop, conn, "--allow-empty")
+    f = by_rule(doc, "result/empty-result")[0]
+    assert f["status"] == "not_applicable" and "--allow-empty" in f["why"]
     scalar = "SELECT COUNT(*) AS n FROM orders WHERE status = 'refunded'"
     _, doc, _ = q(scalar, monkeypatch, shop, conn)
-    assert "COUNT = 0 isn't covered" in by_rule(doc, "result/empty-result")[0]["why"]
+    f = by_rule(doc, "result/empty-result")[0]
+    assert f["status"] == "fail" and f["why"].startswith("the total covers no rows")
 
 
 def test_all_null(monkeypatch, shop, conn):

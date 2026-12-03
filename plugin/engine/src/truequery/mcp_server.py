@@ -277,8 +277,10 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "Run a query read-only on the project's declared database "
             "(DATA.md connections: SQLite, DuckDB, Postgres) and check what "
             "it returns: rows repeated by a join, duplicate grain, an empty "
-            "result, all-NULL columns. Shows up to 20 rows, personal data "
-            "masked. Call it before giving the user any number from a query."
+            "result, all-NULL columns, a string literal no row holds, an "
+            "input column NULL in every row. Shows up to 20 rows, personal "
+            "data masked. Call it before giving the user any number from a "
+            "query."
         ),
         "inputSchema": {
             "type": "object",
@@ -298,8 +300,12 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                             "A dataset whose confirmed contract keys are the "
                             "grain."},
                 "expect_rows": {"type": "boolean", "description":
-                                "Treat zero rows as a finding for a plain "
-                                "SELECT."},
+                                "Treat zero rows as a finding (the default; "
+                                "also for a file under a tests folder)."},
+                "allow_empty": {"type": "boolean", "description":
+                                "Zero rows is an accepted answer (a zero-row "
+                                "assertion query): skip the empty-result "
+                                "check."},
                 "target": {"type": "string", "description":
                            "A name for an ad-hoc sql query, so its retry "
                            "count is kept apart (sql only)."},
@@ -956,6 +962,7 @@ def _adapt_mcp_output(
     out = out.replace("no --keys given", "no keys given")
     out = out.replace("pass --expect-rows to check it",
                       "pass expect_rows: true to check it")
+    out = out.replace("--allow-empty was passed", "allow_empty was passed")
     return out
 
 
@@ -1443,7 +1450,7 @@ class MCPServer:
         if tool_name == "truequery_verify_query":
             args = _validate_args_dict(arguments, frozenset({
                 "path", "sql", "connection", "grain", "dataset",
-                "expect_rows", "target", "metric"}))
+                "expect_rows", "allow_empty", "target", "metric"}))
             has_path = args.get("path") is not None
             has_sql = args.get("sql") is not None
             if has_path == has_sql:
@@ -1482,6 +1489,9 @@ class MCPServer:
             if "expect_rows" in args and _validate_bool(args["expect_rows"],
                                                         "expect_rows"):
                 argv.append("--expect-rows")
+            if "allow_empty" in args and _validate_bool(args["allow_empty"],
+                                                        "allow_empty"):
+                argv.append("--allow-empty")
             return argv
 
         if tool_name == "truequery_verify_reconcile":
