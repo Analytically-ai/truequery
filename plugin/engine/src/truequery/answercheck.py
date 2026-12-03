@@ -327,11 +327,14 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
         fix = (f"use a value {col} actually holds (look at its values), or, "
                "if none is right, say the answer is zero or empty to the user")
         display: list[str] = []
-        ci, _ = runner.run(
+        ci, why_ci = runner.run(
             (exp.select(_col(ref)).from_(_table(ref))
              .where(_compare(ref, op, lit, True)).limit(1)
              .sql(dialect=runner.dialect)), f"{VALUE} on {ref.label}")
-        if ci is not None and ci.row_count:
+        if ci is None:   # the reason holds no value from the data
+            metrics["case_only"] = None
+            why += f"; a match that differs only in case was not checked ({why_ci})"
+        elif ci.row_count:
             metrics["case_only"] = True
             why += ("; a value that differs only in case exists, and the "
                     "comparison is case-sensitive")
@@ -354,8 +357,11 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
                    .order_by(exp.Ordered(this=exp.Literal.number(2), desc=True),
                              exp.Literal.number(1))
                    .limit(TOP_VALUES).sql(dialect=runner.dialect))
-            vals, _ = runner.run(top, f"{VALUE} values on {ref.label}")
-            if vals is not None:
+            vals, why_vals = runner.run(top, f"{VALUE} values on {ref.label}")
+            if vals is None:
+                display.append(f"values in {ref.label}.{col}: not shown: "
+                               f"{why_vals}")
+            else:
                 text = " · ".join(f"{_show(v)} {_n(int(n))}"
                                   for v, n in vals.rows)
                 more = " (most common first)" if len(vals.rows) == TOP_VALUES else ""
@@ -413,16 +419,21 @@ def check_null_inputs(plan: Plan, runner, target, connection) -> list:
         if ref.label.lower() not in counts:
             cnt, why_not = runner.run(_count_sql(ref, runner.dialect),
                                       f"{NULL_INPUT} on {ref.label}")
-            counts[ref.label.lower()] = (None if cnt is None
-                                         else int(cnt.rows[0][0] or 0))
-        n = counts[ref.label.lower()]
+            counts[ref.label.lower()] = ((None, why_not) if cnt is None
+                                         else (int(cnt.rows[0][0] or 0), None))
+        n, why_count = counts[ref.label.lower()]
         if n == 0:
             continue   # an empty table: the empty-result check's business
+        if n is None:
+            # no non-NULL value, but the table may be empty: not a finding
+            reason, skipped = reason or why_count, skipped + 1
+            checked -= 1
+            continue
         col = ref.ident.name
         order = ["filter_not_null", "sort", "filter_null", "filter", "join",
                  "group", "aggregate"]
         effects = [_EFFECTS[r].format(c=col) for r in order if r in roles]
-        rows = f"all {_rows(n)}" if n is not None else "every row"
+        rows = f"all {_rows(n)}"
         out.append(finding(
             "fail", f"{ref.label}.{col} is NULL in {rows}: " + "; ".join(effects),
             f"{col} is never filled: use another column that holds this fact "
@@ -486,6 +497,8 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
         return "", {}
     conds = _conjuncts(select.args["where"])
     checked = not_checked = 0
+    capped = None   # why a condition's own query didn't run
+    not_simple = 0
     for cond in conds[:MAX_CONDITIONS]:
         inner = cond.this if isinstance(cond, exp.Not) else cond
         cols = list(cond.find_all(exp.Column))
@@ -497,6 +510,7 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
                   and not (isinstance(inner, exp.In) and inner.args.get("query")))
         if not simple:
             not_checked += 1
+            not_simple += 1
             continue
         ref = refs[0]
         hit = exp.Sum(this=exp.Case(ifs=[exp.If(this=cond.copy(),
@@ -504,9 +518,10 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
                                     default=exp.Literal.number(0)))
         sql = (exp.select(exp.Count(this=exp.Star()), hit).from_(_table(ref))
                .sql(dialect=runner.dialect))
-        res, _ = runner.run(sql, f"empty-result filter on {ref.label}")
+        res, why_not = runner.run(sql, f"empty-result filter on {ref.label}")
         if res is None:
             not_checked += 1
+            capped = capped or why_not
             continue
         checked += 1
         total, matched = (int(v or 0) for v in res.rows[0])
@@ -520,11 +535,23 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
     not_checked += max(0, len(conds) - MAX_CONDITIONS)
     metrics = {"conditions": len(conds), "conditions_checked": checked}
     if not checked:
+        if capped:
+            return (f"which WHERE condition removed everything was not "
+                    f"checked: {capped}", metrics)
         return ("no WHERE condition could be checked on its own table (only "
                 "simple one-table conditions are)", metrics)
     text = (f"each of the {_n(checked)} WHERE condition"
             f"{'' if checked == 1 else 's'} checked matches rows on its own "
             "table, so their combination or a join removes everything")
-    if not_checked:
-        text += f" ({_n(not_checked)} not checked: not a simple one-table condition)"
+    not_simple += max(0, len(conds) - MAX_CONDITIONS)
+    parts = []
+    if not_checked - not_simple > 0:
+        parts.append(f"{_n(not_checked - not_simple)} not checked: {capped}")
+    if not_simple:
+        parts.append(f"{_n(not_simple)} not checked: not a simple one-table "
+                     "condition" if len(conds) <= MAX_CONDITIONS else
+                     f"{_n(not_simple)} not checked: not a simple one-table "
+                     f"condition, or past the first {MAX_CONDITIONS}")
+    if parts:
+        text += f" ({'; '.join(parts)})"
     return text, metrics
