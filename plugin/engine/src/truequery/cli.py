@@ -751,6 +751,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
               "dialect": dialect, "sql_sha256": sha,
               "attempt": entry["attempts"], "row_count": result.row_count,
               "truncated": result.truncated, "queries": queries,
+              "probes": getattr(extra, "summary", None),
               "checks": [{"rule": c.rule, "status": c.status,
                           "metrics": c.metrics} for c in checks],
               "overridden": hidden}

@@ -29,6 +29,13 @@
   repeats orders is still flagged.
 - The skill's description now names answering a question from the
   project's database.
+- **A budget for the result checks' own queries.** At most 40 extra
+  queries per `verify --query`, inside the same time cap. A check that a
+  cap stops is reported under "Not checked" with the reason, including
+  the WHERE diagnosis and the screen-only value list; `null-input-column`
+  is no longer a finding when the table's row count couldn't run. The
+  evidence record (and `--json`) gains `probes`: how many ran, their
+  total milliseconds, the budget, and how many a cap refused.
 
 ## 0.3.0 (2026-12-01)
 

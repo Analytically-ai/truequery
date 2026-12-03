@@ -202,8 +202,10 @@ women [result/value-not-in-column] no row in members has gender = 'Female' (fix:
 `result/null-input-column` flags a column the query filters, joins,
 groups, sorts or aggregates on when the table has rows but none has a
 value in that column. Both checks look at most at 8 literals and 10
-columns per query, within the time cap; whatever a cap cut is listed under
-"Not checked".
+columns per query, within the time cap and a budget of 40 extra queries
+per verify for all the result checks together; whatever a cap cut is
+listed under "Not checked", with the reason. The evidence record says
+how many extra queries ran and how long they took (`probes`).
 
 ## Install it on its own
 

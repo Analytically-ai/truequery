@@ -320,18 +320,42 @@ def fanout_sql(shape: Shape, alias: str, key: tuple[str, ...],
 
 
 # -- running the extra queries --------------------------------------------------
+MAX_PROBES = 40   # extra queries the result checks may run per verify
+
+
+class ProbeLog(list):
+    """The extra queries' records (purpose, bytes, duration: never a value),
+    plus a summary for the run's metrics: how many ran, their total time,
+    the budget, and how many were refused by a cap."""
+
+    def __init__(self, records, summary: dict):
+        super().__init__(records)
+        self.summary = summary
+
+
 class Runner:
     """Extra queries share the original's caps: the time left from
-    timeout_ms, and the row cap."""
+    timeout_ms, and the row cap. They also share one budget: at most
+    `max_probes` extra queries per verify. A query a cap stops is never
+    skipped silently: run() returns the reason, and the check reports it
+    as not verified."""
 
     def __init__(self, adapter, dialect: str, max_rows: int, timeout_ms: int,
-                 started: float):
+                 started: float, max_probes: int = MAX_PROBES):
         self.adapter, self.dialect = adapter, dialect
         self.max_rows, self.timeout_ms, self.started = max_rows, timeout_ms, started
+        self.max_probes = max_probes
         self.queries: list[dict] = []
+        self.attempts = 0
+        self.probe_s = 0.0
+        self.refused: dict[str, int] = {}
 
     def left_ms(self) -> int:
         return self.timeout_ms - int((time.monotonic() - self.started) * 1000)
+
+    def _refuse(self, kind: str, reason: str):
+        self.refused[kind] = self.refused.get(kind, 0) + 1
+        return None, reason
 
     def run(self, sql: str, purpose: str):
         """(result, None) or (None, reason): never raises, never a value."""
@@ -339,22 +363,43 @@ class Runner:
         gate = sql_gate.check_readonly(sql, self.dialect)
         if not gate.ok:
             return None, f"the check's own query was refused ({gate.reason})"
+        if self.attempts >= self.max_probes:
+            return self._refuse("budget", (
+                f"the result checks' budget of {self.max_probes} extra "
+                "queries per verify was used up before this check could run"))
         left = self.left_ms()
         if left < 1:
-            return None, (f"the {self.timeout_ms} ms time cap was used up "
-                          "before this check could run")
+            return self._refuse("time", (
+                f"the {self.timeout_ms} ms time cap was used up before this "
+                "check could run"))
+        self.attempts += 1
+        t0 = time.monotonic()
         try:
             res = self.adapter.execute_readonly(sql, max_rows=self.max_rows,
                                                 timeout_ms=left)
         except errors.QueryTimeout:
-            return None, (f"the check's query ran past the {self.timeout_ms} "
-                          "ms time cap")
+            self.probe_s += time.monotonic() - t0
+            return self._refuse("time", (
+                f"the check's query ran past the {self.timeout_ms} ms time cap"))
         except errors.AdapterError as exc:
+            self.probe_s += time.monotonic() - t0
             return None, f"the check's query failed: {exc}"
+        self.probe_s += time.monotonic() - t0
         self.queries.append({"purpose": purpose,
                              "bytes_scanned": res.bytes_scanned,
                              "duration_ms": res.duration_ms})
         return res, None
+
+    def summary(self) -> dict:
+        """Counts and milliseconds only."""
+        return {"probes": self.attempts,
+                "probe_ms": round(self.probe_s * 1000, 1),
+                "probe_budget": self.max_probes,
+                "refused_budget": self.refused.get("budget", 0),
+                "refused_time": self.refused.get("time", 0)}
+
+    def log(self) -> ProbeLog:
+        return ProbeLog(self.queries, self.summary())
 
 
 def _n(value: int) -> str:
@@ -722,7 +767,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                metric: tuple | None = None, allow_empty: bool = False,
                assertion_file: bool = False,
                contracts: dict | None = None) -> tuple[list, list]:
-    """(findings, extra query records). `started` is when the original
+    """(findings, extra query records as a ProbeLog, whose `summary` has the
+    probe count and time). `started` is when the original
     query began, so the extra queries use what's left of the time cap.
     `metric` is (name, metric or None, its dataset's contract or None)
     from `--metric`: then `result/metric-reconciles` runs too. `contracts`
@@ -756,7 +802,7 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
         findings.append(resultmetric.check_metric(
             runner, sql, result, name=name, metric=spec, contract=contract,
             target=target, connection=connection))
-    return findings, runner.queries
+    return findings, runner.log()
 
 
 def contract_keys(contracts: dict) -> dict[str, list[list[str]]]:

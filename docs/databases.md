@@ -93,7 +93,8 @@ It runs:
 - with `truequery verify --query`, your query, then the result checks'
   own counting queries, all in one read-only, repeatable-read transaction,
   so they see the same snapshot; together they share the time cap
-  (`verify_query: {timeout_ms}`) and the row cap.
+  (`verify_query: {timeout_ms}`) and the row cap, and the checks run at
+  most 40 queries of their own per verify.
 
 Every session sets `default_transaction_read_only=on`, a statement timeout
 (15 s per query), a 2 s lock timeout and an idle-in-transaction timeout,
