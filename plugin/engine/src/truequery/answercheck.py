@@ -155,7 +155,12 @@ def plan_query(sql: str, dialect: str, catalog: dict) -> Plan:
         node = scope.expression
         for n in walk_in_scope(node):
             pairs = []
-            if isinstance(n, exp.EQ):
+            parent = n.parent
+            while isinstance(parent, exp.Paren):
+                parent = parent.parent
+            if isinstance(parent, exp.Not) or n.args.get("negate"):
+                pass   # NOT IN ('x'), NOT LIKE: a value no row holds is harmless
+            elif isinstance(n, exp.EQ):
                 if isinstance(n.this, exp.Column) and _string(n.expression):
                     pairs.append((n.this, "=", n.expression))
                 elif isinstance(n.expression, exp.Column) and _string(n.this):

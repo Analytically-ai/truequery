@@ -206,6 +206,9 @@ def test_quiet_cases(proj, monkeypatch, conn):
         "SELECT member_id FROM members WHERE city LIKE 'Os%'",
         # a string literal that names a column is still a value
         "SELECT member_id FROM members WHERE 'status' = 'status'",
+        # a missing value under NOT is harmless
+        "SELECT member_id FROM members WHERE gender NOT IN ('X', 'F') "
+        "AND city NOT LIKE 'Ber%' AND NOT (status = 'Gone')",
         # a CTE's column isn't a base-table column
         "WITH w AS (SELECT member_id, 'x' AS tag FROM members) "
         "SELECT member_id FROM w WHERE tag = 'x'",
