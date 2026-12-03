@@ -160,6 +160,51 @@ They're all off by default until they're measured on real projects. Switch
 them on with `truequery rules set <rule> --enabled on`. A finding that relies
 on a draft contract says so.
 
+## Checks on a query's result
+
+`truequery verify --query` runs a query read-only on a connection in
+`DATA.md` (see [Databases](databases.md)) and checks what it returns, with eight
+checks of its own (all warnings, apart from the 41 static checks):
+`result/join-fanout`, `result/duplicate-output-grain`,
+`result/empty-result`, `result/all-null-column`,
+`result/value-not-in-column`, `result/null-input-column`,
+`result/metric-reconciles` (with `--metric`) and
+`result/row-reconciliation` (`verify --reconcile`).
+
+An agent that runs a query is almost always answering a question, so zero
+rows is a finding by default. A total without GROUP BY (`SELECT COUNT(*)
+…`) always returns one row: there, the check fires when the total covers
+no rows. Pass `--allow-empty` for a query whose right answer is zero rows
+(an assertion query); files under a folder named `tests` or `test` are
+skipped, and say so under "Not checked". `--expect-rows` checks them
+anyway. When the check fires, each top-level `AND` condition of the
+`WHERE` runs on its own table, and the first one that matches no row is
+named:
+
+```
+top [result/empty-result] the query returned 0 rows, though tracks has rows: a filter or join removes everything; WHERE `elevation IS NOT NULL` matches 0 of 12 rows in tracks (fix: check each WHERE value and join condition against the data (a misspelled status, a wrong join key, a column that is never filled, a time zone); if no rows is the right answer, say so to the user)
+top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row; ORDER BY elevation picks an arbitrary row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
+```
+
+`result/value-not-in-column` looks at every comparison of a table's column
+with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a
+FILTER clause), even when the query returned rows. If no row holds the
+value, it says so, and prints (on screen only) up to 10 of the column's
+most common values, so the agent can fix the literal. A `pii: true`
+column's values are never shown, and none goes into the evidence log, the
+session, the receipt or `--json` (unless `--rows`):
+
+```
+women [result/value-not-in-column] no row in members has gender = 'Female' (fix: use a value gender actually holds (look at its values), or, if none is right, say the answer is zero or empty to the user)
+  values in members.gender: 'F' 20 · 'M' 20
+```
+
+`result/null-input-column` flags a column the query filters, joins,
+groups, sorts or aggregates on when the table has rows but none has a
+value in that column. Both checks look at most at 8 literals and 10
+columns per query, within the time cap; whatever a cap cut is listed under
+"Not checked".
+
 ## Install it on its own
 
 ```bash

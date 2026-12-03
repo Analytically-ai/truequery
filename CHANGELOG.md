@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- **Empty results are checked by default.** `verify --query` now treats
+  zero rows as a finding for every query, plain `SELECT … WHERE` included:
+  an agent running a query is answering a question. `--allow-empty` (MCP
+  `allow_empty`) accepts zero rows for an assertion query; files under a
+  `tests` or `test` folder are skipped; `--expect-rows` still forces the
+  check. A total without GROUP BY that covers no rows (`COUNT` is 0, or
+  every aggregate NULL) is flagged as "the total covers no rows".
+- **Which filter removed everything.** When a result is empty, each
+  top-level `AND` condition of the `WHERE` runs on its own table and the
+  first that matches no row is named ("WHERE `elevation IS NOT NULL` matches
+  0 of 12 rows in tracks").
+- **Two new result checks** (eight in all): `result/value-not-in-column`
+  (a column compared with a string literal no row holds, such as
+  `gender = 'Female'` when the column holds `'F'`; the column's common
+  values are printed on screen only, never for `pii: true` columns) and
+  `result/null-input-column` (a column the query filters, joins, groups,
+  sorts or aggregates on that is NULL in every row). At most 8 literals
+  and 10 columns per query, inside the time cap.
+- The skill's description names answering a question from the project's
+  database, so agents load it for that task.
+
 ## 0.3.0 (2026-12-01)
 
 TrueQuery now checks what a query returns, not only the code, and works

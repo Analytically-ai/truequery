@@ -156,7 +156,11 @@ truequery verify --sql "SELECT …"
 
 The role check runs first, then the read-only gate, then the query and the
 result checks (a join that repeats rows, a duplicate grain, an empty
-result, an all-NULL column), as on SQLite and DuckDB. Table names resolve
+result, an all-NULL column, a string literal no row holds, an input column
+NULL in every row), as on SQLite and DuckDB. Zero rows is a finding by
+default; `--allow-empty` accepts it for an assertion query, and files
+under a `tests` or `test` folder are skipped (see
+[The checker](checker.md#checks-on-a-querys-result)). Table names resolve
 as Postgres resolves them: `shop.orders` as written, a bare `orders`
 through the role's `search_path`. Keys come from a confirmed contract,
 else the table's primary or first unique key. It prints up to 20 result

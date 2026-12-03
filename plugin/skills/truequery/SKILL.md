@@ -1,6 +1,6 @@
 ---
 name: truequery
-description: TrueQuery data-work partner. Use for building pipelines/models, defining metrics, analyzing data, or reviewing SQL — one standard, checked offline as you work.
+description: TrueQuery data-work partner. Use for building pipelines/models, defining metrics, analyzing data, answering a question with a query on the project's database (DATA.md), or reviewing SQL — one standard, checked offline as you work.
 ---
 
 # TrueQuery
