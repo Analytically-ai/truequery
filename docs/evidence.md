@@ -57,6 +57,47 @@ little there beyond the receipt. Its value is in vague, everyday requests,
 where your definitions and the data's traps decide whether the number is
 right.
 
+## Checking query results: false alarms and the cost of the self-correction loop
+
+`truequery verify --query` runs the agent's query, then small read-only
+queries of its own, and the agent fixes what they find. We measured two
+things: how often the checks are wrong, and what the loop costs.
+
+**False alarms: 0 in 30 live runs and 46 replayed answers.** Claude Code
+(Sonnet) answered 30 BIRD dev questions on SQLite with the plugin's 0.3.1
+answer checks. In one run the checks found something, and they were
+right: the query filtered and sorted on a column that is NULL in every
+row, so it returned nothing. Separately, the 46 correct answers from an earlier
+run of the same 30 questions were replayed through `verify --query` with
+no finding.
+
+**The checks themselves add almost no time.** We replayed 59 saved
+answers through `verify --query` on SQLite, 0.3.0 and 0.3.1 back to back,
+twice. A 60th stops at the 15 s time cap on both versions.
+
+| | 0.3.0 | 0.3.1 |
+|---|---|---|
+| Time per verify, median | 412 / 406 ms | 413 / 414 ms |
+| Extra queries per verify, median (max) | 0 (1) | 5 (13) |
+| Time in the extra queries, median (max) | | 1.0 ms (352–364 ms) |
+
+The checks run at most 40 extra queries per verify, inside the query's
+time cap; no answer came near that budget.
+
+**The loop costs the agent turns.** After an edit, the end-of-turn hook
+asks the agent to run `verify --query`, and the agent runs it itself. In
+the 29 live runs where nothing was found, that cost about 22% more per
+run than plain Claude Code on the same questions ($0.079 against
+$0.065), 1.6 more turns, and about 1.8 times the tokens (mostly cached
+input).
+
+**Caveats:**
+- One run per question, one model (Sonnet), one database engine (SQLite).
+- BIRD's questions come with hints that give the definitions, and its data
+  is mostly clean, so the checks rarely have anything to find there.
+- We built the harness and labelled the findings ourselves; the
+  transcripts aren't published.
+
 ## Earlier results
 
 - **Builds.** In an internal comparison on 8 build tasks, runs with TrueQuery
@@ -154,8 +195,9 @@ right.
   aren't supported yet, so on those the receipt says the data wasn't read.
 - **The result checks on real projects.** `verify --query`, `--reconcile`
   and `--metric` (the `result/*` checks) are covered by automated tests and
-  fixture databases with known traps. They haven't been measured on real
-  projects yet, so this page gives no precision numbers for them.
+  fixture databases with known traps, and their false alarms were measured
+  on agent answers to BIRD questions on SQLite (above). They haven't been
+  measured on real projects' databases or on Postgres yet.
 
 ## Help us fill the gaps
 
