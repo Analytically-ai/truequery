@@ -202,10 +202,38 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     return shape
 
 
+def _value_columns(node) -> list:
+    """The columns whose values an aggregate adds up or counts. A column
+    used only to decide (a CASE WHEN or IIF condition, or a comparison
+    summed as 0/1, like SUM(p.category = 'toys')) isn't one: in
+    COUNT(CASE WHEN p.category = 'toys' THEN 1 END) each row counts once,
+    however often a lookup row of p repeats across the join."""
+    if node is None or isinstance(node, (exp.Predicate, exp.Connector,
+                                         exp.Not)):
+        return []
+    if isinstance(node, exp.Case):
+        out = []
+        for branch in node.args.get("ifs") or []:
+            out += _value_columns(branch.args.get("true"))
+        return out + _value_columns(node.args.get("default"))
+    if isinstance(node, exp.If):
+        return (_value_columns(node.args.get("true"))
+                + _value_columns(node.args.get("false")))
+    if isinstance(node, exp.Column):
+        return [node]
+    out = []
+    for child in node.iter_expressions():
+        out += _value_columns(child)
+    return out
+
+
 def _measures(shape: Shape):
     """(alias or None, aggregate) for SUM/AVG/COUNT(x) in the SELECT list,
     DISTINCT aggregates and COUNT(*) left out; plus a reason when one
-    can't be tied to a single table."""
+    can't be tied to a single table. Only the columns an aggregate adds up
+    or counts tie it to a table (see _value_columns); one whose value is a
+    constant, like COUNT(CASE WHEN … THEN 1 END), counts rows, as COUNT(*)
+    does, and is left out too."""
     out, problem, distinct_only = [], None, False
     for proj in shape.select.expressions:
         for agg in proj.find_all(*_MEASURES):
@@ -216,7 +244,7 @@ def _measures(shape: Shape):
             if isinstance(arg, exp.Star) or arg is None:
                 continue
             aliases = set()
-            for col in arg.find_all(exp.Column):
+            for col in _value_columns(arg):
                 if col.table:
                     aliases.add(col.table.lower())
                 elif len(shape.sources) == 1:
