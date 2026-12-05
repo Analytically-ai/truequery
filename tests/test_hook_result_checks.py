@@ -234,7 +234,9 @@ SHAPES = [
 @pytest.mark.parametrize("command,workdir", SHAPES)
 def test_file_shapes(proj, monkeypatch, command, workdir):
     (proj / "q.sql").write_text(NULL_SHAPE + "\n")
-    out = bash(proj, monkeypatch, command.format(root=proj),
+    # A shell command spells a Windows path with forward slashes
+    # (C:/…): a backslash is an escape to the shell, and to the hook.
+    out = bash(proj, monkeypatch, command.format(root=proj.as_posix()),
                proj / workdir if workdir else None)
     assert out is not None, command
     assert out.startswith("[TrueQuery] q.sql [result/empty-result]")
