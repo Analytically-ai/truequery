@@ -32,6 +32,11 @@ PROJECT_LIMIT = ("dbt, incremental-model and Airflow rules beyond the 4 "
 DATA_LIMIT = ("your data: no contract points at a local data file or a "
               "database table, so none was read (BigQuery and Snowflake: "
               "not yet)")
+# The same, when result checks read the declared database this session:
+# only the contracts weren't checked against it.
+DATA_LIMIT_RESULTS = ("contracts against your data: no contract points at a "
+                      "local data file or a database table (BigQuery and "
+                      "Snowflake: not yet)")
 DATA_NOT_READ = ("your data: not read in this run. Run `truequery review "
                  "--data` to check {names} against the contracts")
 PANDAS_LIMIT = ("pandas: only DataFrames a file builds or annotates "
@@ -244,9 +249,11 @@ def build_receipt(results, modes: list[str], contracts: dict,
                   invalid_metrics: list[str] | None = None,
                   contracts_changed: list[str] | None = None,
                   data: dict | None = None,
-                  local_data: list[str] | None = None) -> dict:
+                  local_data: list[str] | None = None,
+                  result_checks: dict | None = None) -> dict:
     """`data` is this run's `review --data` result (None: data not read);
-    `local_data` names the contracts whose data could be read here."""
+    `local_data` names the contracts whose data could be read here;
+    `result_checks` is hook.result_check_summary (None: no database)."""
     findings = all_findings(results)
     counts = {"error": 0, "warning": 0, "advisory": 0, "info": 0}
     attributed: dict[str, dict[str, int]] = {}
@@ -351,6 +358,7 @@ def build_receipt(results, modes: list[str], contracts: dict,
         "attribution": attributed,
         "tier_overrides": tier_overrides or {},
         "rule_settings": rule_settings,
+        "result_checks": result_checks,
     }
 
 
@@ -359,6 +367,24 @@ def _listed(names: list[str]) -> str:
     if len(names) > MAX_LISTED:
         shown += f" and {len(names) - MAX_LISTED} more (--json lists all)"
     return shown
+
+
+def _listed_items(items: list[str]) -> str:
+    shown = "; ".join(items[:MAX_LISTED])
+    if len(items) > MAX_LISTED:
+        shown += f"; and {len(items) - MAX_LISTED} more (--json lists all)"
+    return shown
+
+
+def _result_item(check: dict) -> str:
+    by = "by the hook" if check.get("by") == "hook" else "by verify --query"
+    open_ = check.get("open_findings") or []
+    if not open_:
+        state = "no findings"
+    else:
+        state = (f"open: {', '.join(open_)}"
+                 + (", retry cap reached" if check.get("cap_reached") else ""))
+    return f"{check['file']} ({by}, {state})"
 
 
 def render_receipt(receipt: dict) -> str:
@@ -396,6 +422,16 @@ def render_receipt(receipt: dict) -> str:
     for i, text in enumerate((data_lines or {}).get("verified", [])):
         lines.append(f"{'Verified':<13}against the data: {text}" if i == 0
                      else f"{'':<13}{text}")
+    result = receipt.get("result_checks") or {}
+    if result.get("checked"):
+        lines.append(f"{'Result':<13}checked against the data: "
+                     + _listed_items([_result_item(c)
+                                      for c in result["checked"]]))
+    if result.get("inline_by_hook"):
+        n = result["inline_by_hook"]
+        lines.append(f"{'Result':<13}the hook also checked "
+                     f"{_plural(n, 'query')} run inline with "
+                     "sqlite3 or duckdb")
     counts = receipt["findings"]
     attributed = receipt.get("attribution", {})
     parts = []
@@ -419,6 +455,12 @@ def render_receipt(receipt: dict) -> str:
         )
     for text in (data_lines or {}).get("not_verified", []):
         lines.append(f"{'Not verified':<13}{text}")
+    if result.get("not_checked"):
+        lines.append(f"{'Not checked':<13}against the data: "
+                     + _listed_items([f"{c['file']} ({c['reason']})"
+                                      for c in result["not_checked"]])
+                     + "; run `truequery verify --query <file>` on each "
+                     "before giving a number from it")
     unverified = nc.get("unparsed_files", nc["unverified_files"])
     if unverified:
         lines.append(f"{'Not checked':<13}{_plural(len(unverified), 'file')} "
@@ -472,7 +514,9 @@ def render_receipt(receipt: dict) -> str:
         lines.append(f"{'Not checked':<13}"
                      + DATA_NOT_READ.format(names=shown))
     else:
-        lines.append(f"{'Not checked':<13}{DATA_LIMIT}")
+        ran = result.get("checked") or result.get("inline_by_hook")
+        lines.append(f"{'Not checked':<13}"
+                     f"{DATA_LIMIT_RESULTS if ran else DATA_LIMIT}")
     for limit in nc["recall_limits"]:
         lines.append(f"{'Not checked':<13}{limit}")
     ignores = receipt.get("ignores", {})

@@ -277,7 +277,11 @@ def cmd_review(args: argparse.Namespace) -> int:
                                contracts_changed=hook.session_contracts_changed(
                                    root),
                                data=data_doc,
-                               local_data=local_data_contracts(contracts))
+                               local_data=local_data_contracts(contracts),
+                               result_checks=hook.result_check_summary(
+                                   root, [r.rel for r in results
+                                          if r.kind == "sql"],
+                                   P.load_config(root)))
     if args.sarif:
         print(RP.render_sarif(results, ENGINE_VERSION))
     elif args.json:

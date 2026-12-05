@@ -249,7 +249,7 @@ cap message, without blocking.
 Silence from the hook means no finding was reported. It does not mean
 the query was checked: a cap, the read-only gate, a missing DuckDB, a
 command it can't read, an undeclared database or a text it already
-checked all leave it silent too.
+checked all leave it silent too. The receipt says which: see below.
 
 Each hook event has one time cap of 5 seconds for the query and all the
 checks' own queries, plus the row cap and the budget of 40 extra
@@ -260,6 +260,24 @@ off. Postgres is never read by a hook. The hook's Python has DuckDB only
 when you installed the `data` extra into it, so with the plugin's own
 hook a DuckDB connection usually gets no hook check: the end of the turn
 then asks for `verify --query`, which can fetch the reader.
+
+### In the receipt
+
+When `DATA.md` declares a database, `truequery review`'s receipt lists,
+for each `.sql` file it reviews that the agent touched this session or
+that was checked against the data, whether its current text was
+checked, and by what (the hook or `verify --query`), with its open
+result findings. It also lists the files that weren't checked, each with why:
+
+```
+Result       checked against the data: answer.sql (by the hook, no findings); totals.sql (by verify --query, open: result/join-fanout)
+Result       the hook also checked 2 queries run inline with sqlite3 or duckdb
+Not checked  against the data: draft.sql (changed since its last check); q3.sql (the hook couldn't check it: the query couldn't run); run `truequery verify --query <file>` on each before giving a number from it
+```
+
+These lines come from `.truequery/session.json` (the last agent
+session). They hold file and rule names only, never a value from the
+data, and `--json` has them under `receipt.result_checks`.
 
 ## Install it on its own
 

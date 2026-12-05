@@ -14,6 +14,13 @@
   command, and a command over 64 KB isn't read. Silence means no finding
   was reported, not that the query was checked. With the setting off,
   nothing changes. See `docs/checker.md`.
+- The receipt (`truequery review`) says which `.sql` files were checked
+  against the data this session, by the hook or by `truequery verify
+  --query`, with their open result findings, and which weren't, with
+  why: never run, changed since the last check, or the reason the hook
+  couldn't check it. Also how many inline queries the hook checked. File
+  and rule names only, never a value from the data; in `--json` under
+  `receipt.result_checks`. Shown when `DATA.md` declares a database.
 
 ## 0.3.1 (2026-12-03)
 
