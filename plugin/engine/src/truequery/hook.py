@@ -376,7 +376,7 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
     entries = session.get("result_checks") or {}
     skipped = session.get("result_skipped") or {}
     touched = set(session.get("touched") or [])
-    kind = _default_kind(config)
+    kinds = _query_kinds(config)
     checked, not_checked = [], []
     for rel in rels:
         if not is_sql_path(rel) or (rel not in touched and rel not in entries):
@@ -408,8 +408,8 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
         if text is not None and has_jinja(text):
             reason, action = ("a Jinja template: check the compiled SQL "
                               "(dbt compile)"), False
-        elif text is not None and kind and not _read_only(text, kind):
-            reason, action = "not a read-only query", False
+        elif text is not None and kinds and _not_runnable(text, kinds):
+            reason, action = _not_runnable(text, kinds), False
         elif isinstance(skip, dict) and sha is not None \
                 and skip.get("sql_sha256") == sha \
                 and isinstance(skip.get("reason"), str):
@@ -428,22 +428,43 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
             "database_read": bool(entries) or inline > 0}
 
 
-def _default_kind(config: dict) -> str | None:
+def _query_kinds(config: dict) -> list[str]:
+    """The kind of the default connection, else every declared kind."""
     connections = config.get("connections") or {}
+    if not isinstance(connections, dict):
+        return []
     name = config.get("default_connection")
-    if not name and isinstance(connections, dict) and len(connections) == 1:
-        name = next(iter(connections))
-    spec = connections.get(name) if isinstance(connections, dict) else None
-    kind = spec.get("kind") if isinstance(spec, dict) else None
-    return kind if isinstance(kind, str) else None
+    names = [name] if name in connections else list(connections)
+    kinds = []
+    for n in names:
+        spec = connections.get(n)
+        kind = spec.get("kind") if isinstance(spec, dict) else None
+        if isinstance(kind, str) and kind not in kinds:
+            kinds.append(kind)
+    return kinds
 
 
-def _read_only(sql: str, kind: str) -> bool:
+def _not_runnable(sql: str, kinds: list[str]) -> str | None:
+    """Why `verify --query` can't run this text on any of `kinds`, in the
+    receipt's words, or None when it can (or when that can't be told)."""
     try:
         from truequery.adapters import sql_gate  # only for the receipt
-        return bool(sql_gate.check_readonly(sql, kind).ok)
+        reasons = []
+        for kind in kinds:
+            gate = sql_gate.check_readonly(sql, kind)
+            if gate.ok:
+                return None
+            reasons.append(str(gate.reason or ""))
     except Exception:  # noqa: BLE001 - unknown: don't claim it can't run
-        return True
+        return None
+    first = reasons[0] if reasons else ""
+    if "no query to run" in first:
+        return "no query in it"
+    if "statements found" in first:
+        return "more than one statement: check each on its own"
+    if "couldn't be parsed" in first:
+        return "the query doesn't parse"
+    return "not a read-only query"
 
 
 def _file_text(root: str, rel: str) -> str | None:

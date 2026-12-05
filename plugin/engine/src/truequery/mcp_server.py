@@ -823,6 +823,14 @@ def _adapt_mcp_output(
             out = f"{legend}\n{out}"
         return out
 
+    if tool_name == "truequery_review":
+        # The receipt's result-check advice names the CLI; over MCP the
+        # agent may have no shell.
+        out = out.replace(
+            "run `truequery verify --query <file>` on each read-only query",
+            "call truequery_verify_query on each read-only query",
+        )
+
     if tool_name == "truequery_context":
         from truequery import project as P
 

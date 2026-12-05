@@ -331,3 +331,37 @@ def test_mcp_first_line_never_says_no_findings_on_open_results(
     line, is_error = M._status_line("truequery_review", 0, str(proj), out)
     assert line == ("no static findings; open result findings: see Result "
                     "below") and not is_error
+
+
+def test_files_verify_cant_run_get_exact_reasons(proj, monkeypatch, capsys):
+    setting(proj, False)
+    write(proj, monkeypatch, "e.sql", "")
+    write(proj, monkeypatch, "m.sql", "SELECT 1; SELECT 2;")
+    write(proj, monkeypatch, "c.sql", "-- only a comment")
+    out = review(monkeypatch, capsys, "e.sql", "m.sql", "c.sql")
+    assert "e.sql (no query in it)" in out
+    assert "c.sql (no query in it)" in out
+    assert "m.sql (more than one statement: check each on its own)" in out
+    assert "verify --query <file>" not in out
+
+
+def test_two_connections_no_default(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "noconfig"))
+    (tmp_path / "DATA.md").write_text(
+        "# x\n\n```tq-config\nconnections:\n  a: {kind: sqlite, path: a.db}\n"
+        "  b: {kind: duckdb, path: b.duckdb}\n```\n", "utf-8")
+    monkeypatch.chdir(tmp_path)
+    write(tmp_path, monkeypatch, "w.sql", "DELETE FROM t")
+    out = review(monkeypatch, capsys, "w.sql")
+    assert "w.sql (not a read-only query)" in out
+
+
+def test_mcp_review_names_the_mcp_tool(proj, monkeypatch, capsys):
+    from truequery import mcp_server as M
+    setting(proj, False)
+    write(proj, monkeypatch, "a.sql", CLEAN)
+    out = review(monkeypatch, capsys, "a.sql")
+    adapted = M._adapt_mcp_output("truequery_review", out, ["review"],
+                                  str(proj))
+    assert "call truequery_verify_query on each read-only query" in adapted
+    assert "truequery verify --query" not in adapted
