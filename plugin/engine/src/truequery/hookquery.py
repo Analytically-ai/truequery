@@ -1,4 +1,5 @@
-"""Result checks run by the hook (`hook_result_checks: true`, off by default).
+"""Result checks run by the hook (`hook_result_checks`, on by default;
+`hook_result_checks: false` in DATA.md or the user config turns it off).
 
 With the setting on, the hook runs the same result checks `truequery
 verify --query` runs, through the same read-only gate, row cap and probe
@@ -11,8 +12,8 @@ budget, under a shorter time cap, and speaks only when there is a finding:
   last check, when the default connection is sqlite or duckdb: checked here
   instead of nudging. Not run (refused, an error, a cap): the nudge stays.
 
-Loaded only when the setting is on (the hook imports it inside the
-function that needs it), and it imports `truequery.adapters` only when a
+Loaded only when the setting is on and there is something to check (the
+hook imports it inside the function that needs it), and it imports `truequery.adapters` only when a
 check actually runs. Values from the data go to the agent's message only
 (like `verify --query`'s stdout), never into session.json, evidence or a
 receipt.

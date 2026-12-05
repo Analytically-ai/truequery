@@ -41,9 +41,8 @@ def setting(root: Path, on: bool) -> None:
     text = (root / "DATA.md").read_text("utf-8")
     text = "\n".join(line for line in text.split("\n")
                      if not line.startswith("hook_result_checks:"))
-    if on:
-        text = text.replace("stack: plain\n",
-                            "stack: plain\nhook_result_checks: true\n")
+    text = text.replace("stack: plain\n", "stack: plain\nhook_result_checks: "
+                        f"{'true' if on else 'false'}\n")
     (root / "DATA.md").write_text(text, "utf-8")
 
 

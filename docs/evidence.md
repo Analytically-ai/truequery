@@ -89,12 +89,75 @@ asks the agent to run `verify --query`, and the agent runs it itself. In
 the 29 live runs where nothing was found, that cost about 22% more per
 run than plain Claude Code on the same questions ($0.079 against
 $0.065), 1.6 more turns, and about 1.8 times the tokens (mostly cached
-input).
+input). On SQLite and DuckDB the hook now runs the checks itself instead
+(see "Result checks run by the hook" above).
 
 **Caveats:**
 - One run per question, one model (Sonnet), one database engine (SQLite).
 - BIRD's questions come with hints that give the definitions, and its data
   is mostly clean, so the checks rarely have anything to find there.
+- We built the harness and labelled the findings ourselves; the
+  transcripts aren't published.
+
+## Result checks run by the hook (on by default for SQLite and DuckDB)
+
+With `hook_result_checks` on, the hook runs the result checks itself:
+after the agent runs a query with `sqlite3` or `duckdb`, and at the end
+of the turn on a `.sql` file that wasn't checked. It speaks only when a
+check finds something. We measured three things before making it the
+default: false alarms, cost, and whether anything the old end-of-turn
+nudge covered could slip through.
+
+**False alarms: 0 in 90 live runs.** Claude Code (Sonnet) answered 30
+BIRD dev questions on SQLite, 3 runs each, with the setting on. The hook
+checked a query in 87 of the 90 runs. It reported 8 findings in 4 runs,
+and two labellers, one of them blind, checked each against the data:
+all 8 are true. Seven are on one question whose column is NULL in all
+72 rows. One is a cross-check total that covered no rows; the zero was
+the right answer, and the agent checked why and said so. Separately, it
+reported 2 advisories (`sql/case-without-else-in-aggregate`), which ask
+for a practice rather than claim the query is wrong.
+
+**Replayed: 0 false alarms in 390 more runs.** We also replayed every
+query and file from 390 earlier sessions through the hook with the
+setting on: the same 30 questions with and without TrueQuery, and 120
+runs on tasks of our own with planted mistakes. Replay means no new
+model calls. The hook reported 27 findings, and both labellers found
+all 27 true.
+
+**It costs less than asking the agent to run the checks.** On one day,
+the same 30 questions, 3 runs each, in random order: plain Claude Code
+$0.0649 a run; TrueQuery with the end-of-turn nudge $0.0775 (+19%); with
+the hook running the checks $0.0695 (+7%). The hook's saving over the
+nudge per question, by a paired bootstrap: $0.0079, 95% interval
+$0.0059 to $0.0100. The agent ran `verify --query` itself in 3 of 90
+runs instead of 90 of 90. (This was measured on an earlier build of the
+same feature; the confirmation runs above cost $0.0739 a run on
+average, on another day, so they aren't a paired comparison.)
+
+**Nothing the nudge covered goes unchecked.** A test
+(`tests/test_hook_stop_guarantee.py`) runs 25 situations with the
+setting off and on: clean files, findings, write queries, several
+statements, parse errors, empty and Jinja files, the time cap, the
+query budget, a failed check query, a missing DuckDB, a Postgres default
+connection, and files changed after a check. In each, every `.sql` file
+the old nudge named is either fully checked by the hook or still named
+at the end of the turn.
+
+**Caveats:**
+- One model (Sonnet), one engine (SQLite), BIRD dev questions. Their
+  hints give the definitions and the data is mostly clean, so the checks
+  rarely have anything to find. These runs show the setting is quiet
+  when it should be; they don't measure how often it catches a wrong
+  answer.
+- In two tests where we planted mistakes in drafts and in the data, the
+  agent found each one itself before any check ran, so they measured
+  nothing about catches either. That number will come from other
+  benchmarks.
+- The hook doesn't check a shell string that holds several statements
+  (`sqlite3 db "SELECT …; SELECT …"`), which is how agents often look
+  at data. It checks a `.sql` file, a single statement, and every
+  touched `.sql` file at the end of the turn.
 - We built the harness and labelled the findings ourselves; the
   transcripts aren't published.
 

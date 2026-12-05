@@ -217,10 +217,13 @@ how many extra queries ran and how long they took (`probes`).
 
 ### Run by the hook (`hook_result_checks`)
 
-Off by default. With `hook_result_checks: true` in the `DATA.md`
-tq-config (or in `~/.config/truequery/config.yaml`), the hook runs the
-same result checks itself, so the agent doesn't have to run
-`truequery verify --query`:
+On by default, for SQLite and DuckDB databases that `DATA.md` declares.
+The hook runs the same result checks itself, so the agent doesn't have
+to run `truequery verify --query`. `hook_result_checks: false` in the
+`DATA.md` tq-config (or in `~/.config/truequery/config.yaml`) turns it
+off; then the end of the turn asks the agent to run `verify --query`
+instead, as before. It never runs against Postgres, and nothing changes
+for a project whose `DATA.md` declares no SQLite or DuckDB database.
 
 - **After a shell command** that runs a query with `sqlite3` or `duckdb`
   against a database `DATA.md` declares under `connections:`: a `.sql`
@@ -326,8 +329,8 @@ truequery rules set sql/between-date-on-timestamp --enabled off
 ```
 
 Two more settings sit next to `rules:`: `interrupt_edits: false` keeps
-per-edit findings for the end of the turn, and `hook_result_checks: true`
-lets the hook check query results (see above). Agents never change rule settings: the skill forbids it, and if settings
+per-edit findings for the end of the turn, and `hook_result_checks: false`
+stops the hook from checking query results itself (see above). Agents never change rule settings: the skill forbids it, and if settings
 change during a session, the agent is told to check with you. An agent may
 only ignore a single line, and must give a reason
 (`truequery ignore add <rule> <path:line> --reason "..."`). Every rule

@@ -85,8 +85,9 @@ it again. Ask about intent-dependent ones (an empty result, an all-NULL
 column, a column NULL in every row, a fan-out where row-level counts may
 be wanted) under the conflict rule; if zero is the right answer, say so.
 Pass `--allow-empty` only for a query whose right answer is no rows.
-With `hook_result_checks` on, TrueQuery also checks a query you run with
-`sqlite3` or `duckdb` and speaks only on a finding: silence there means
+On SQLite and DuckDB, TrueQuery also checks a query you run with
+`sqlite3` or `duckdb` itself, and a `.sql` file at the end of the turn,
+and speaks only on a finding: silence there means
 no finding was reported, not that the query was checked; the receipt
 (`truequery review`) names the files checked against the data and those not. At "retry cap reached (3/3)", stop fixing
 and quote its receipt. The count starts again in a new agent session, or
