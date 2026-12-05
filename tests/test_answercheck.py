@@ -359,5 +359,20 @@ def test_in_list_pass_line_says_so(proj, monkeypatch, conn):
     passed = [f for f in by_rule(doc, "result/value-not-in-column")
               if f["status"] == "pass"]
     assert passed[0]["why"] == (
-        "every string literal found in its column (2 checked; 1 IN-list value "
-        "not found, but another value in its list was)")
+        "every string literal found in its column, or listed in an IN list "
+        "beside one that was (2 checked)")
+    code, out, _ = text(proj, monkeypatch, conn,
+                        "SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Female')")
+    assert ("note: members.gender: 'Female' isn't in any row; another value "
+            "in its IN list is") in out
+
+
+def test_in_list_value_kept_when_the_answer_is_empty(proj, monkeypatch, conn):
+    """No rows (or a total over none): the missing listed value may be the
+    cause, so it is still flagged."""
+    _, doc, _ = q(proj, monkeypatch, conn,
+                  "SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Female') "
+                  "AND member_id < 0")
+    fails = [f["why"] for f in by_rule(doc, "result/value-not-in-column")
+             if f["status"] == "fail"]
+    assert fails == ["no row in members has gender = 'Female'"]

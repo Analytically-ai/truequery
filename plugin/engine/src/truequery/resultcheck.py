@@ -803,12 +803,16 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
             target=target, connection=connection)
     findings = check_fanout(shape, runner, contract_keys, target, connection)
     findings.append(check_grain(result, runner, sql, grain, target, connection))
-    findings.append(check_empty(result, runner, shape,
-                                empty_mode(expect_rows, allow_empty,
-                                           assertion_file),
-                                target, connection, plan=plan, pii=pii))
+    empty = check_empty(result, runner, shape,
+                        empty_mode(expect_rows, allow_empty, assertion_file),
+                        target, connection, plan=plan, pii=pii)
+    findings.append(empty)
     findings.append(check_all_null(result, target, connection))
-    findings += AC.check_values(plan, runner, pii, target, connection, catalog)
+    # An answer with no rows (or a total over none): every listed value that
+    # no row holds may be the cause, so none is quieted as an alternative.
+    nothing = result.row_count == 0 or empty.status == "fail"
+    findings += AC.check_values(plan, runner, pii, target, connection, catalog,
+                                quiet_alternatives=not nothing)
     findings += AC.check_null_inputs(plan, runner, target, connection)
     if metric_finding is not None:
         findings.append(metric_finding)

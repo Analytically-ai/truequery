@@ -194,7 +194,11 @@ most common values, so the agent can fix the literal. A value in an `IN`
 list with more than one value isn't flagged when another value in the
 same list occurs (`gender IN ('F', 'Female')` is a defensive list), unless
 the column holds that value in a different case the list doesn't name
-(`status IN ('Refunded', 'cancelled')` over `refunded` is still flagged). A `pii: true`
+(`status IN ('Refunded', 'cancelled')` over `refunded` is still flagged),
+or the query returned no rows. The trade-off: a typo or wrong code next
+to a value that does occur (`country IN ('US', 'UK')` over `GB`) is no
+longer a finding; `verify --query` names it on screen as a note. Only
+`IN` lists count: `status = 'a' OR status = 'b'` is two comparisons. A `pii: true`
 column's values are never shown, and none goes into the evidence log, the
 session, the receipt or `--json` (unless `--rows`):
 

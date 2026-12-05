@@ -291,9 +291,12 @@ def _lit_text(lit: exp.Literal) -> str:
 
 
 # -- the checks ---------------------------------------------------------------------
-def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
+def check_values(plan: Plan, runner, pii, target, connection, catalog,
+                 quiet_alternatives: bool = True) -> list:
     """`result/value-not-in-column`. `pii(label)` gives the lowercase pii
-    column names for a table."""
+    column names for a table. With `quiet_alternatives` (the query returned
+    rows), a value no row holds that is one of several in an IN list where
+    another value occurs isn't a finding; it is named on screen only."""
     from truequery.resultcheck import ResultFinding, _n
 
     def finding(status, why, fix="", metrics=None, display=()):
@@ -333,13 +336,21 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
         found[(ref.key, op, lit.this)] = bool(res.row_count)
         if not res.row_count:
             missing.append((ref, op, lit))
-    listed = 0
+    listed: list[str] = []   # on screen only (never a pii column's value)
     for ref, op, lit in missing:
         key = (ref.key, op, lit.this)
-        if _another_listed_value_matches(plan, key, found) \
+        if quiet_alternatives \
+                and _another_listed_value_matches(plan, key, found) \
                 and not _case_variant_outside_lists(plan, ref, op, lit, key,
                                                     runner):
-            listed += 1   # one of several alternatives: not a wrong filter
+            # One of several alternatives in an IN list: not a wrong filter.
+            col = ref.ident.name
+            listed.append(
+                f"{ref.label}.{col}: {_lit_text(lit)} isn't in any row; "
+                "another value in its IN list is"
+                if col.lower() not in pii(ref.label) else
+                f"{ref.label}.{col}: one IN-list value isn't in any row; "
+                "another value in its list is (a contract marks it pii)")
             continue
         col = ref.ident.name
         is_pii = col.lower() in pii(ref.label)
@@ -400,13 +411,12 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
     if not any(f.status == "fail" for f in out) and checked:
         why = f"every string literal found in its column ({_n(checked)} checked)"
         if listed:
-            from truequery.words import plural
-            why = (f"every string literal found in its column ({_n(checked)} "
-                   f"checked; {plural(listed, 'IN-list value')} not found, but "
-                   "another value in its list was)")
+            why = (f"every string literal found in its column, or listed in "
+                   f"an IN list beside one that was ({_n(checked)} checked)")
         out.append(finding("pass", why,
                            metrics={"checked": checked,
-                                    "in_list_alternatives": listed}))
+                                    "in_list_alternatives": len(listed)},
+                           display=listed))
     return out
 
 
