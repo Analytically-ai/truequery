@@ -823,6 +823,19 @@ def test_shim_exits_early_without_sql(tmp_path):
         ("```tq-config\nconnections:\n  pg: {kind: postgres, dsn_env: X}\n"
          "```\n", False),
         ("We used sqlite once.\n```tq-config\nstack: plain\n```\n", False),
+        # Only the first tq-config block counts, as in the checker, and the
+        # key is case-sensitive.
+        ("To turn it off:\n```yaml\nhook_result_checks: false\n```\n"
+         f"```tq-config\n{conn}```\n", True),
+        (f"```tq-config\n{conn}```\n```tq-config\nhook_result_checks: false\n"
+         "```\n", True),
+        (f"```tq-config\n{conn}HOOK_RESULT_CHECKS: false\n```\n", True),
+        ("```tq-config\nconnections:\n  l: {kind : sqlite, path: a.sqlite}\n"
+         "```\n", True),
+        (f"```tq-config\n{conn}hook_result_checks: off\n```\n", False),
+        ("```tq-config\nstack: plain\n```\nconnections:\n  l: {kind: sqlite}\n",
+         False),
+        ("no config block at all, kind: sqlite\n", False),
     ]
     for i, (text, want, *crlf) in enumerate(cases):
         got = run("sqlite3 a.sqlite < q.sql", project(f"c{i}", text, bool(crlf)))

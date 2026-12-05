@@ -122,7 +122,8 @@ than claim the query is wrong.
 **Replayed: 0 false alarms in 390 earlier runs, after fixing two.** We
 also replayed every query and file from 390 earlier sessions through
 the hook with the setting on: the same 30 questions with and without
-TrueQuery, and 120 runs on tasks of our own with planted mistakes.
+TrueQuery, and 120 runs on tasks of our own (72 with a planted mistake,
+48 without).
 Replay means no new model calls. These sessions aren't independent of
 the build: an earlier build raised two false alarms in them (a value
 in an `IN` list, and a never-filled column the query only passed
@@ -168,7 +169,7 @@ at the end of the turn.
   --query` on any it couldn't check.
 - SQLite only. DuckDB is checked the same way where DuckDB is installed
   with the checker, but we didn't measure it; the plugin's own hook
-  runs without DuckDB.
+  doesn't install DuckDB.
 - We built the harness and labelled the findings ourselves; the
   transcripts aren't published.
 

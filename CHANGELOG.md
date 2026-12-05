@@ -57,8 +57,9 @@
   itself, by default, on SQLite databases `DATA.md` declares (setting
   `hook_result_checks`; `false` in `DATA.md` or the user config turns it
   off; Postgres never). DuckDB too where DuckDB is installed with the
-  checker (`truequery[data]`); the plugin's own hook runs without it, so
-  there a DuckDB query is still left to `truequery verify --query`. It checks a query the agent runs with
+  checker (`truequery[data]`). The plugin's own hook doesn't install it,
+  so there a DuckDB query is usually still left to `truequery verify
+  --query`. It checks a query the agent runs with
   `sqlite3` or `duckdb` (a `.sql` file or inline SQL), and, at the end of
   the turn, a `.sql` file that was never checked or changed since. It
   speaks only on a finding; a clean query gets no message and no nudge.
