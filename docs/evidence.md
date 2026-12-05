@@ -99,7 +99,7 @@ input). On SQLite and DuckDB the hook now runs the checks itself instead
 - We built the harness and labelled the findings ourselves; the
   transcripts aren't published.
 
-## Result checks run by the hook (on by default for SQLite)
+## Result checks run by the hook (on by default)
 
 The hook runs the result checks itself (setting `hook_result_checks`):
 after the agent runs a query with `sqlite3` or `duckdb`, and at the end
@@ -108,38 +108,37 @@ check finds something. We measured three things before making it the
 default: false alarms, cost, and whether anything the old end-of-turn
 nudge covered could slip through.
 
-**False alarms: 0 in 90 live runs.** Claude Code (Sonnet) answered 30
-BIRD dev questions on SQLite, 3 runs each, with the setting on. The hook
-checked a query in 87 of the 90 runs. It reported 8 findings in 4 runs,
-and two labellers, one of them blind, checked each against the data:
-all 8 are true. Seven are on one question whose column is NULL in all
-72 rows. One is borderline: a cross-check total that covered no rows.
-Its claim was exact, but the zero was the right answer; the agent
-checked why and said so. Separately, it reported 3 advisories in 2 runs
-(`sql/case-without-else-in-aggregate`), which ask for a practice rather
-than claim the query is wrong.
+**False alarms: 0 in 90 live sessions.** Claude Code (Sonnet) answered
+30 BIRD dev questions on SQLite, 3 runs each, with the setting on. The
+hook reported 8 findings that claim a query is wrong, in 4 sessions.
+Two labellers, one of them blind, checked each against the data: all 8
+are true. Seven are on one question whose column is NULL in all 72
+rows. One is a cross-check total that covered no rows; there zero was
+the right answer, and the agent checked why and said so. Separately, it
+reported 3 advisories in 2 sessions (`sql/case-without-else-in-aggregate`),
+which ask for a practice rather than claim the query is wrong.
 
-**Replayed: 0 false alarms in 390 earlier runs, after fixing two.** We
-also replayed every query and file from 390 earlier sessions through
+**Replayed: 0 false alarms in 390 earlier sessions, after fixing two.**
+We also replayed every query and file from 390 earlier sessions through
 the hook with the setting on: the same 30 questions with and without
 TrueQuery, and 120 runs on tasks of our own (72 with a planted mistake,
-48 without).
-Replay means no new model calls. These sessions aren't independent of
-the build: an earlier build raised two false alarms in them (a value
-in an `IN` list, and a never-filled column the query only passed
-through), and we fixed both before this replay. The hook reported 27
-findings, and both labellers found all 27 true. It also reported 16
-advisories.
+48 without). Replay means no new model calls. These sessions aren't
+independent of the build: an earlier build raised two false alarms in
+them (a value in an `IN` list, and a never-filled column the query only
+passed through), and we fixed both before this replay. The hook
+reported 27 findings, and both labellers found all 27 true. It also
+reported 16 advisories.
 
-**It costs less than asking the agent to run the checks.** On one day,
-the same 30 questions, 3 runs each, in random order: plain Claude Code
-$0.0649 a run; TrueQuery with the end-of-turn nudge $0.0775 (+19%); with
-the hook running the checks $0.0695 (+7%). The hook's saving over the
-nudge per question, by a paired bootstrap: $0.0079, 95% interval
-$0.0059 to $0.0100. The agent ran `verify --query` itself in 3 of 90
-runs instead of 90 of 90. (This was measured on an earlier build of the
-same feature; the confirmation runs above cost $0.0739 a run on
-average, on another day, so they aren't a paired comparison.)
+**It costs less than asking the agent to run the checks.** A paired
+test on 2026-12-04, on an earlier build of the same feature (`40d518d`):
+Claude Code (Sonnet), the same 30 questions on SQLite, three ways, 3
+runs each, 270 sessions in one random order on one day. Plain Claude
+Code cost $0.0649 per question. TrueQuery with the end-of-turn nudge
+cost 19.3% more ($0.0775). With the hook running the checks it cost
+7.1% more ($0.0695). The hook's saving over the nudge, by a paired
+bootstrap over the 30 questions: $0.0079 per question, 95% interval
+$0.0059 to $0.0100. With the hook, the agent ran `verify --query`
+itself in 3 of 90 runs; with the nudge, in 90 of 90.
 
 **Nothing the nudge covered goes unchecked.** A test
 (`tests/test_hook_stop_guarantee.py`) runs 25 situations with the
@@ -161,9 +160,9 @@ at the end of the turn.
   planted mistake reached a check (a column NULL in every row), and both
   ways of running the checks caught it every time. So these tests say
   little about catches.
-- The hook doesn't check a shell string that holds several statements
-  (`sqlite3 db "SELECT …; SELECT …"`), which is how agents often look
-  at data. It checks a `.sql` file or a single inline statement, within
+- The hook doesn't check yet a shell string that holds several
+  statements (`sqlite3 db "SELECT …; SELECT …"`), which is how agents
+  often look at data, or dot-commands other than `.read`. It checks a `.sql` file or a single inline statement, within
   the time and query caps; at the end of the turn it checks touched
   `.sql` files against the default connection, and asks for `verify
   --query` on any it couldn't check.

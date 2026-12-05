@@ -249,6 +249,12 @@ the key.
   connection is SQLite or DuckDB: the hook checks it instead of asking
   the agent to run `verify --query`.
 
+**Not checked yet:** a shell string or a `.sql` file that holds more
+than one statement (`sqlite3 db.sqlite "SELECT …; SELECT …"`, which is
+how agents often look at data), and dot-commands other than `.read`
+(`.schema`, `.tables`, `.mode`, …). The end of the turn still asks for
+`verify --query` on a `.sql` file the hook couldn't check.
+
 It speaks only when a check finds something: the same finding lines
 `verify --query` prints, the `values in …` hints (never for a `pii`
 column), and one line saying what to do. It never shows the result
