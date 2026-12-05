@@ -2,7 +2,8 @@
 
 Layers, lowest to highest precedence:
   shipped defaults (registry) < user (~/.config/truequery/config.yaml)
-  < project (DATA.md tq-config `rules:` + `interrupt_edits`)
+  < project (DATA.md tq-config `rules:`, `interrupt_edits`,
+    `hook_result_checks`)
   < CLI flags (--rule-tier / --enable-rule / --disable-rule).
 
 Each rule's effective {enabled, tier, severity} remembers which layer
@@ -73,10 +74,14 @@ def _clean_entry(raw) -> dict:
 class Effective:
     """Resolved settings: per-rule effective fields + their sources."""
 
-    def __init__(self, rules, interrupt_edits, interrupt_source):
+    def __init__(self, rules, interrupt_edits, interrupt_source,
+                 hook_result_checks=False, hook_result_source="default"):
         self.rules = rules  # slug -> {enabled, tier, severity|None, source}
         self.interrupt_edits = interrupt_edits
         self.interrupt_source = interrupt_source
+        # The hook runs the result checks itself (hookquery.py); off by default.
+        self.hook_result_checks = hook_result_checks
+        self.hook_result_source = hook_result_source
 
     def check_map(self) -> dict:
         """{slug: {enabled, tier, severity}} for the analyzer."""
@@ -108,14 +113,21 @@ class Effective:
         if not self.interrupt_edits:
             clauses.append(
                 f"interrupt_edits: off ({SOURCE_LABELS[self.interrupt_source]})")
+        if self.hook_result_checks:
+            clauses.append(
+                "hook_result_checks: on "
+                f"({SOURCE_LABELS[self.hook_result_source]})")
         return "; ".join(clauses) if clauses else None
 
     def fingerprint(self) -> str:
         """Stable hash of every effective rule setting, from any layer, so
         an in-session change in DATA.md or the user config is noticed."""
-        blob = json.dumps({"rules": self.check_map(),
-                           "interrupt_edits": self.interrupt_edits},
-                          sort_keys=True)
+        doc = {"rules": self.check_map(),
+               "interrupt_edits": self.interrupt_edits}
+        if self.hook_result_checks:
+            # Only when on, so the fingerprint with it off is unchanged.
+            doc["hook_result_checks"] = True
+        blob = json.dumps(doc, sort_keys=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -140,7 +152,9 @@ def _legacy_overrides(config: dict | None) -> dict:
 def effective(root: str | None = None, project: dict | None = None,
               user: dict | None = None, cli: dict | None = None) -> Effective:
     """Resolve layered settings. `project`/`user`/`cli` are raw config
-    dicts (rules + interrupt_edits); pass None to read from disk."""
+    dicts (rules + interrupt_edits + hook_result_checks); pass None to read
+    from disk. A `hook_result_checks` that isn't true or false is a
+    ConfigError (the project layer's is raised by project.load_config)."""
     if project is None:
         if root is not None:
             project = P.load_config(root) or {}
@@ -180,7 +194,22 @@ def effective(root: str | None = None, project: dict | None = None,
         if isinstance(raw_layer.get("interrupt_edits"), bool):
             interrupt = raw_layer["interrupt_edits"]
             interrupt_source = source
-    return Effective(rules, interrupt, interrupt_source)
+    hook_checks, hook_source = False, "default"
+    for source, raw_layer in [
+            ("user", user or {}), ("project", project or {}),
+            ("cli", cli or {})]:
+        if "hook_result_checks" not in raw_layer:
+            continue
+        value = raw_layer["hook_result_checks"]
+        if not isinstance(value, bool):
+            where = (user_config_path() if source == "user"
+                     else "DATA.md tq-config" if source == "project"
+                     else "the command line")
+            raise P.ConfigError(f"{where}: hook_result_checks must be true "
+                                "or false")
+        hook_checks, hook_source = value, source
+    return Effective(rules, interrupt, interrupt_source, hook_checks,
+                     hook_source)
 
 
 def guard(slug: str, updates: dict, records) -> str | None:

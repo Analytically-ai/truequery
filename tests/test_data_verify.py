@@ -655,9 +655,12 @@ class TestSetupData:
             text = (REPO / "plugin" / "bin" / name).read_text()
             assert f'--with "{V.DUCKDB_SPEC}"' in text
             assert "data-reader" in text
-        # Hooks run their own shim, which never adds the reader.
+        # Hooks run their own shim, which never adds the reader. (It does
+        # name `duckdb` as a command word to let through, for
+        # hook_result_checks; it never installs it.)
         hook = (REPO / "plugin" / "scripts" / "tq-hook.sh").read_text()
-        assert "duckdb" not in hook and "data-reader" not in hook
+        assert V.DUCKDB_SPEC not in hook and "data-reader" not in hook
+        assert "--with" not in hook.replace("--with-editable", "")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher")

@@ -262,6 +262,8 @@ def load_config(root: str) -> dict | None:
             data["bases"] = contract_v2.validate_bases(data.get("bases"))
         if "setup" in data:
             data["setup"] = validate_setup(data.get("setup"))
+        if not isinstance(data.get("hook_result_checks", False), bool):
+            raise ValueError("hook_result_checks must be true or false")
         if "connections" in data or "default_connection" in data:
             data["connections"], data["default_connection"] = (
                 validate_connections(data.get("connections"),

@@ -222,6 +222,44 @@ def _paths_from_shell(command, workdir=None) -> list[str]:
 is_sql_path = P.is_sql_path
 
 
+def _shell_command(payload: dict) -> tuple[str, str | None] | None:
+    """(command, workdir) of a shell tool's payload, else None."""
+    if payload.get("tool_name", payload.get("toolName", "")) not in SHELL_TOOLS:
+        return None
+    tool_input = payload.get("tool_input", payload.get("toolArgs", {}))
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except ValueError:
+            return None
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if isinstance(command, list):
+        command = " ".join(str(part) for part in command)
+    if not isinstance(command, str):
+        return None
+    workdir = tool_input.get("workdir")
+    return command, workdir if isinstance(workdir, str) else None
+
+
+_RUNS_SQL = re.compile(r"(?<![\w.-])(sqlite3|duckdb)(?![\w-])")
+
+
+def _may_run_sql(payload: dict, root: str) -> bool:
+    """A shell command naming sqlite3 or duckdb, with hook_result_checks
+    on (DATA.md or the user config). A broken config counts as off here.
+    Never loads the session."""
+    shell = _shell_command(payload)
+    if shell is None or not _RUNS_SQL.search(shell[0]):
+        return False
+    try:
+        cfg = P.load_config(root)
+        return bool(cfg) and S.effective(project=cfg).hook_result_checks
+    except P.ConfigError:
+        return False
+
+
 def _has_python_sql(path: str) -> bool:
     """A .py file holding SQL fragments or importing pandas (checked
     like a SQL edit)."""
@@ -687,15 +725,21 @@ def _file_sha(root: str, rel: str) -> str | None:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def result_stop_text(root: str, session: dict, config: dict | None
-                     ) -> tuple[str | None, bool]:
-    """(text, block) for the result-check loop, from session.json only
-    (a disk read: never a database). Each message is said once:
+def result_stop_text(root: str, session: dict, config: dict | None,
+                     found: dict | None = None) -> tuple[str | None, bool]:
+    """(text, block) for the result-check loop, from session.json. This
+    function itself never touches a database; with `hook_result_checks` on,
+    the hook first runs the checks (hookquery.stop_checks) and passes the
+    finding lines it got as `found` ({rel: lines}), shown above that file's
+    block. With the setting off (or a default connection the hook can't
+    read), `found` is None and nothing reads a database at Stop. Each
+    message is said once:
     - open result findings, cap not reached: block;
     - the file changed since its last `verify --query`: nudge;
     - a connection is declared and the file never ran: nudge;
     - an override hid a finding: a note (an override is never a pass);
-    - cap reached: silent."""
+    - cap reached: silent, unless the hook's own check at this Stop found
+      something: then its lines and the cap message, without blocking."""
     from truequery.resultcheck import RETRY_CAP, shown_attempt
     entries = session.get("result_checks") or {}
     has_connection = bool((config or {}).get("connections"))
@@ -727,16 +771,26 @@ def result_stop_text(root: str, session: dict, config: dict | None
                     f"verify --query`: re-run `truequery verify --query {rel}`.")
             continue
         if entry.get("cap_reached"):
+            lines = (found or {}).get(rel)
+            if lines and once(f"cap\0{rel}\0{sha}"):
+                nudges.extend(lines)
             continue
         open_ = [s for s in entry.get("open_findings") or []
                  if isinstance(s, str)]
         attempt = shown_attempt(entry.get("attempts"))
         if open_ and once(f"block\0{rel}\0{sha}"):
+            blocks.extend((found or {}).get(rel, []))
+            if found is not None:  # the hook re-checks it at the end
+                todo = (f"fix the query (TrueQuery re-checks it at the end "
+                        f"of the turn; run `truequery verify --query {rel}` "
+                        "to see the rows)")
+            else:
+                todo = f"fix and re-run `truequery verify --query {rel}`"
             blocks.append(
                 f"[TrueQuery] open result finding on {rel} (attempt "
-                f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — fix and re-run "
-                f"`truequery verify --query {rel}`, or ask the user if it is "
-                "intended (row duplication, no rows, an empty column).")
+                f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — {todo}, or "
+                "ask the user if it is intended (row duplication, no rows, "
+                "an empty column).")
         hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]
         if hidden and once(f"override\0{rel}\0{sha}"):
             nudges.append(
@@ -1057,10 +1111,12 @@ def main(args) -> int:
                  if (os.path.isfile(os.path.join(root, p))
                      or os.path.isfile(p))
                  and is_checked_path(p, root)]
-        if not paths and not contract_edits:
+        if not paths and not contract_edits and not _may_run_sql(payload,
+                                                                 root):
             # No SQL or contract/metric in the edited files (or no files at
-            # all: a reminder, a skill load): a silent no-op that never loads
-            # or saves the session.
+            # all: a reminder, a skill load), and no SQL run through the shell
+            # with hook_result_checks on: a silent no-op that never loads or
+            # saves the session.
             return 0
     # A continued turn extends the chain (bounded); a new turn resets it.
     continued = payload.get("stop_hook_active") is True
@@ -1133,7 +1189,11 @@ def main(args) -> int:
             text = _stop_text(root, session, dialect, continued,
                               hook_settings, cfg or {}, harness)
             block = text is not None
-            r_text, r_block = result_stop_text(root, session, cfg)
+            found = None
+            if eff.hook_result_checks and cfg:
+                from truequery import hookquery  # only with the setting on
+                found = hookquery.stop_checks(root, cfg, session, continued)
+            r_text, r_block = result_stop_text(root, session, cfg, found)
             if r_text:
                 block = r_block or text is not None
                 text = r_text if text is None else text + "\n" + r_text
@@ -1146,6 +1206,13 @@ def main(args) -> int:
             if eff.interrupt_edits:
                 text = immediate_pass(root, rels, session, dialect,
                                       settings=hook_settings, config=cfg or {})
+        if event != "stop" and eff.hook_result_checks and cfg:
+            shell = _shell_command(payload)
+            if shell is not None:
+                from truequery import hookquery  # only with the setting on
+                q_text = hookquery.post_tool_use(root, cfg, session, *shell)
+                if q_text:
+                    text = q_text if text is None else text + "\n" + q_text
         mismatch = _version_notice(session)
         if mismatch:
             notice = mismatch if notice is None else mismatch + "\n" + notice
