@@ -217,13 +217,20 @@ how many extra queries ran and how long they took (`probes`).
 
 ### Run by the hook (`hook_result_checks`)
 
-On by default, for SQLite and DuckDB databases that `DATA.md` declares.
-The hook runs the same result checks itself, so the agent doesn't have
-to run `truequery verify --query`. `hook_result_checks: false` in the
-`DATA.md` tq-config (or in `~/.config/truequery/config.yaml`) turns it
-off; then the end of the turn asks the agent to run `verify --query`
-instead, as before. It never runs against Postgres, and nothing changes
-for a project whose `DATA.md` declares no SQLite or DuckDB database.
+On by default, for SQLite databases that `DATA.md` declares. The hook
+runs the same result checks itself, so the agent doesn't have to run
+`truequery verify --query`. `hook_result_checks: false` in the `DATA.md`
+tq-config (or in `~/.config/truequery/config.yaml`) turns it off; then
+the end of the turn asks the agent to run `verify --query` instead, as
+before. It never runs against Postgres, and nothing changes for a
+project whose `DATA.md` declares no SQLite or DuckDB database.
+
+DuckDB is checked the same way where DuckDB is installed with the
+checker (`truequery[data]`). The plugin's own hook runs without it, so
+in the plugin a DuckDB query is left to `truequery verify --query`, and
+the end of the turn still asks for it. The plugin's shell hook also lets
+a `duckdb` command through only when `hook_result_checks: true` is set,
+so it costs nothing by default.
 
 - **After a shell command** that runs a query with `sqlite3` or `duckdb`
   against a database `DATA.md` declares under `connections:`: a `.sql`

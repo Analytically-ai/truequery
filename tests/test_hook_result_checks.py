@@ -790,10 +790,43 @@ def test_shim_exits_early_without_sql(tmp_path):
     assert run("sqlite3 data/a.sqlite < q.sql") is True
     assert run("duckdb shop.duckdb -c 'SELECT 1'") is True
     assert run("cat > q.sql <<'EOF'\nSELECT 1\nEOF") is True
-    # On by default where DATA.md declares SQLite or DuckDB; `false` there
-    # stops it early.
+    # On by default where DATA.md declares SQLite; `false` there stops it
+    # early. Only a line that starts with the key counts.
     assert run("sqlite3 a.sqlite < q.sql", lite) is True
     assert run("sqlite3 a.sqlite < q.sql", lite_off) is False
+
+    def project(name, text, crlf=False):
+        folder = tmp_path / name
+        folder.mkdir()
+        if crlf:
+            text = text.replace("\n", "\r\n")
+        (folder / "DATA.md").write_text(text)
+        return folder
+    block = "connections:\n  lite:\n    kind: sqlite\n    path: a.sqlite\n"
+    cases = [
+        (f"```tq-config\n{block}```\n", True),
+        (f"```tq-config\n{block}```\n", True, True),  # CRLF
+        ('```tq-config\nconnections: {"lite": {"kind": "sqlite", '
+         '"path": "a.sqlite"}}\n```\n', True),
+        (f"```tq-config\n{conn}# hook_result_checks: false (if slow)\n```\n",
+         True),
+        (f"Turn off with `hook_result_checks: false`.\n```tq-config\n{conn}"
+         "```\n", True),
+        (f"```tq-config\n{conn}hook_result_checks: False\n```\n", False),
+        (f"```tq-config\n{conn}hook_result_checks: false\n```\n", False, True),
+        # DuckDB isn't let through by default (the plugin's engine has no
+        # DuckDB); an explicit true lets it through.
+        ("```tq-config\nconnections:\n  d: {kind: duckdb, path: s.duckdb}\n"
+         "```\n", False),
+        ("```tq-config\nconnections:\n  d: {kind: duckdb, path: s.duckdb}\n"
+         "hook_result_checks: true\n```\n", True),
+        ("```tq-config\nconnections:\n  pg: {kind: postgres, dsn_env: X}\n"
+         "```\n", False),
+        ("We used sqlite once.\n```tq-config\nstack: plain\n```\n", False),
+    ]
+    for i, (text, want, *crlf) in enumerate(cases):
+        got = run("sqlite3 a.sqlite < q.sql", project(f"c{i}", text, bool(crlf)))
+        assert got is want, (i, text)
     # No SQLite or DuckDB declared, no setting: a query command stops early.
     assert run("sqlite3 data/a.sqlite < q.sql", off) is False
     assert run("duckdb shop.duckdb -c 'SELECT 1'", off) is False
@@ -803,6 +836,12 @@ def test_shim_exits_early_without_sql(tmp_path):
     (tmp_path / ".config" / "truequery" / "config.yaml").write_text(
         "hook_result_checks: true\n")
     assert run("sqlite3 data/a.sqlite < q.sql", off) is True
+    # `false` in the user config stops it where DATA.md doesn't set it;
+    # DATA.md's own `true` still wins.
+    (tmp_path / ".config" / "truequery" / "config.yaml").write_text(
+        "hook_result_checks: false\n")
+    assert run("sqlite3 a.sqlite < q.sql", lite) is False
+    assert run("sqlite3 data/a.sqlite < q.sql", on) is True
 
 
 @pytest.mark.parametrize("sql,columns,expected", [
