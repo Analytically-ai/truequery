@@ -269,7 +269,11 @@ many weren't checked. A command longer than 64 KB isn't read at all. A
 quoted value in a message is cut to 80 characters. After an inline
 query, an all-NULL column is a finding only when the query computes it
 (an aggregate or any expression) or sorts by it: a bare column the
-query passes through is already in the agent's own output. At the retry
+query passes through is already in the agent's own output. An inline
+query that returns no rows is a finding only when the check names the
+cause, one `WHERE` condition that matches no row of its table: an
+agent looking at the data often expects a zero. A `.sql` file with no
+rows is still a finding without a named cause. At the retry
 cap, a finding from the hook's own check is still said, once, with the
 cap message, without blocking.
 

@@ -869,3 +869,35 @@ def test_shim_exits_early_without_sql(tmp_path):
 def test_computed_or_sorted_duckdb_shapes(sql, columns, expected):
     from truequery.hookquery import _computed_or_sorted
     assert _computed_or_sorted(sql, "duckdb", columns) == expected
+
+
+# -- an inline empty result needs a named cause ---------------------------------
+BOTH_GENDERS = "SELECT member_id FROM members WHERE gender = 'F' AND gender = 'M'"
+NO_JOIN_MATCH = ("SELECT m.member_id FROM members m JOIN tracks t "
+                 "ON t.track_id = m.member_id + 1000")
+
+
+@pytest.mark.parametrize("sql", [BOTH_GENDERS, NO_JOIN_MATCH])
+def test_inline_empty_without_a_cause_is_quiet(proj, monkeypatch, sql):
+    """Each condition matches rows on its own, or a join removes them: the
+    zero may be what the agent was checking, and nothing names a fix."""
+    assert bash(proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"') is None
+    (rec,) = evidence(proj)
+    (empty,) = [c for c in rec["checks"] if c["rule"] == "result/empty-result"]
+    assert empty["status"] == "pass"
+    assert empty["metrics"]["no_named_cause"] is True
+
+
+def test_inline_empty_with_a_cause_is_said(proj, monkeypatch):
+    out = bash(proj, monkeypatch,
+               "sqlite3 data/a.sqlite \"SELECT name FROM tracks "
+               "WHERE country = 'Peru'\"")
+    assert "[result/empty-result]" in out
+    assert "WHERE `country = 'Peru'` matches 0 of 12 rows in tracks" in out
+
+
+@pytest.mark.parametrize("sql", [BOTH_GENDERS, NO_JOIN_MATCH])
+def test_file_empty_without_a_cause_is_still_said(proj, monkeypatch, sql):
+    (proj / "q.sql").write_text(sql + "\n")
+    out = bash(proj, monkeypatch, "sqlite3 data/a.sqlite < q.sql")
+    assert out.startswith("[TrueQuery] q.sql [result/empty-result]")
