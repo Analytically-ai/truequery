@@ -180,7 +180,10 @@ def _add_output(parser) -> None:
     group.add_argument("--sarif", action="store_true",
                        help="SARIF 2.1.0 report")
     parser.add_argument("--dialect", default=None, type=_dialect_arg,
-                        help="sqlglot dialect; else DATA.md tq-config; else auto")
+                        help="sqlglot dialect; else DATA.md tq-config; else, in a "
+                             "Python file, the driver it imports; else the "
+                             "kind of the database DATA.md declares; else "
+                             "auto (`auto` can't override those)")
     parser.add_argument("--mode", default=None,
                         choices=["explore", "build", "change", "assure"],
                         help="override DATA.md mode globs")
@@ -234,7 +237,9 @@ def _review_tables(results, dialect) -> list[str]:
         for frag in result.fragments:
             if not frag.checked:
                 continue
-            for table in P.referenced_tables(frag.sql, dialect):
+            # Parsed as the checks parsed it: the file's driver import
+            # can differ from the project's dialect.
+            for table in P.referenced_tables(frag.sql, frag.dialect):
                 if table.lower() not in seen:
                     seen.add(table.lower())
                     tables.append(table)
@@ -267,10 +272,10 @@ def cmd_review(args: argparse.Namespace) -> int:
     data_doc = DV.run(root, now=now) if DV else None
     _, invalid_metrics = P.load_metrics_reporting(
         root, contracts=contracts)
-    tables = _review_tables(results, args.dialect)
+    config = P.load_config(root)  # run() already refused a broken one
+    tables = _review_tables(results, args.dialect or P.dialect_for(config))
     receipt = RP.build_receipt(results, modes, contracts, tables,
-                               tier_overrides=active_overrides(
-                                   P.load_config(root)),
+                               tier_overrides=active_overrides(config),
                                rule_settings=eff.settings_line(),
                                invalid_contracts=invalid_contracts,
                                invalid_metrics=invalid_metrics,
@@ -1035,7 +1040,7 @@ def cmd_context(args: argparse.Namespace) -> int:
     stale = config is None
     if stale:
         config = P.default_config(P.detect_stack(root), None)
-    dialect = (config or {}).get("dialect")
+    dialect = P.dialect_for(config)
     rel, target_text = None, ""
     if args.target and os.path.isdir(args.target):
         # A folder: every SQL file in it. One MODE when they agree, else
@@ -1129,7 +1134,7 @@ def cmd_context(args: argparse.Namespace) -> int:
     else:
         print(f"# truequery context (project root: {root})")
         print(f"stack={config.get('stack')} "
-              f"dialect={config.get('dialect') or 'auto'}")
+              f"dialect={P.dialect_for(config) or 'auto'}")
         if rel:
             print(f"target={rel}")
         for table in tables:
@@ -1608,7 +1613,8 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     except OSError:
         print(f"truequery: no such file: {raw_path}", file=sys.stderr)
         return EXIT_ERROR
-    spans = E.statement_spans(path, text, (config or {}).get("dialect"))
+    spans = E.statement_spans(path, text, (config or {}).get("dialect"),
+                              P.connection_dialect(config))
     digest = E.stmt_hash_at(spans, line)
     # Outside any SQL statement, only an Airflow DAG (the DAG check) or
     # a file that imports pandas has findings a line ignore can cover.

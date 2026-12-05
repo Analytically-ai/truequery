@@ -481,7 +481,8 @@ def _in_git(root: str) -> bool:
         == "true"
 
 
-def _head_signatures(root: str, rel: str, dialect, mode) -> set | None:
+def _head_signatures(root: str, rel: str, dialect, mode,
+                     fallback=None) -> set | None:
     """{(rule, stmt-hash)} for the file's git HEAD version, or None when
     there is no baseline (no git, untracked file, unreadable HEAD)."""
     if _git(root, "ls-files", "--error-unmatch", "--", rel) is None:
@@ -491,10 +492,12 @@ def _head_signatures(root: str, rel: str, dialect, mode) -> set | None:
         return None
     if rel.endswith(".py"):
         try:
-            findings = E.check_python_file(head, rel, dialect, mode)[0]
+            findings = E.check_python_file(head, rel, dialect, mode,
+                                           fallback=fallback)[0]
         except Exception:
             return None
         return {(f.rule, getattr(f, "_stmt", None)) for f in findings}
+    dialect = dialect or fallback
     try:
         res = analyzer.check_text(head, dialect=dialect, path=rel, mode=mode)
     except Exception:
@@ -504,7 +507,7 @@ def _head_signatures(root: str, rel: str, dialect, mode) -> set | None:
             for finding in res["findings"]}
 
 
-def attribute_findings(root: str, results, dialect) -> None:
+def attribute_findings(root: str, results, dialect, fallback=None) -> None:
     """Tag every finding against the git baseline: new (not in HEAD),
     existing (in HEAD), or attribution unknown (no baseline). HEAD
     content is read with `git show` — local and offline."""
@@ -515,7 +518,7 @@ def attribute_findings(root: str, results, dialect) -> None:
             cache[result.rel] = None
         elif result.rel not in cache:
             cache[result.rel] = _head_signatures(
-                root, result.rel, dialect, result.mode)
+                root, result.rel, dialect, result.mode, fallback)
         baseline = cache[result.rel]
         for finding in result.findings:
             if baseline is None:
@@ -625,7 +628,7 @@ def stop_pass(root: str, session: dict, dialect, continued: bool,
         session["chain"] = 0
     results = run([os.path.join(root, p) for p in touched], root,
                   dialect=dialect, settings=settings, config=config)
-    attribute_findings(root, results, dialect)
+    attribute_findings(root, results, dialect, P.connection_dialect(config))
     known = _reported_keys(session)
     for result in results:
         for finding in result.findings:
@@ -1144,7 +1147,8 @@ def main(args) -> int:
             session["config_error"] = str(problem)
             notice = (f"[TrueQuery] {problem}. Checks ran on shipped "
                       "defaults until it is fixed.")
-        dialect = (cfg or {}).get("dialect")
+        dialect = (cfg or {}).get("dialect")  # the engine adds the
+        # declared database's kind itself (P.connection_dialect)
         fp = eff.fingerprint()
         updated = _settings_baseline(session, fp)
         if updated == "changed":
