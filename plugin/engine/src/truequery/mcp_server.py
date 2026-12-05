@@ -715,6 +715,10 @@ def _status_line(
             base = nothing_line
         elif "outside the project root:" in out:
             base = "not everything could be checked: see Not checked below"
+        elif "open result finding" in out:
+            # review exits 0 on result findings (they live in the session,
+            # not in the files): never call that "no findings".
+            base = "no static findings; open result findings: see Result below"
         else:
             base = "no findings by the checks that ran"
         if with_data:

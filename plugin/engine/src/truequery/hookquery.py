@@ -326,7 +326,10 @@ def run_check(root: str, cfg: dict, session: dict, *, connection: str,
     except Exception as exc:  # noqa: BLE001 - never break the session
         outcome = Outcome("not_run", reason=type(exc).__name__)
     if rel is not None:
-        _note_skip(session, rel, sql, outcome)
+        try:
+            _note_skip(session, rel, sql, outcome)
+        except Exception:  # noqa: BLE001 - the receipt note is optional
+            pass
     return outcome
 
 
@@ -426,6 +429,8 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         entry = RC.record_attempt(entries.get(rel), sha, open_slugs, now)
         entry["overridden"] = hidden
         entry["by"] = "hook"
+        if capped:
+            entry["capped"] = True
         entries[rel] = entry
     queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
                 "duration_ms": result.duration_ms}] + list(extra)

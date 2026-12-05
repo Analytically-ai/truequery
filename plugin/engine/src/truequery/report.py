@@ -379,11 +379,18 @@ def _listed_items(items: list[str]) -> str:
 def _result_item(check: dict) -> str:
     by = "by the hook" if check.get("by") == "hook" else "by verify --query"
     open_ = check.get("open_findings") or []
-    if not open_:
-        state = "no findings"
-    else:
+    hidden = check.get("overridden") or []
+    if open_:
         state = (f"open: {', '.join(open_)}"
                  + (", retry cap reached" if check.get("cap_reached") else ""))
+    elif hidden:
+        state = "no open findings"
+    else:
+        state = "no findings"
+    if hidden:
+        state += f"; overridden, not fixed: {', '.join(hidden)}"
+    if check.get("capped"):
+        state += "; a limit stopped some checks"
     return f"{check['file']} ({by}, {state})"
 
 
@@ -443,6 +450,13 @@ def render_receipt(receipt: dict) -> str:
                 if attributed.get(tag, {}).get(severity)]
         parts.append(_plural(counts[severity], severity)
                      + (f" ({'; '.join(bits)})" if bits else ""))
+    open_results = sum(len(c.get("open_findings") or [])
+                       for c in result.get("checked") or [])
+    if open_results:
+        if not parts:
+            parts.append("no static findings")
+        parts.append(_plural(open_results, "open result finding")
+                     + " (see Result)")
     data_found = (data_lines or {}).get("found", [])
     if data_found:
         parts.append(_plural(len(data_found), "data failure"))
@@ -456,11 +470,13 @@ def render_receipt(receipt: dict) -> str:
     for text in (data_lines or {}).get("not_verified", []):
         lines.append(f"{'Not verified':<13}{text}")
     if result.get("not_checked"):
-        lines.append(f"{'Not checked':<13}against the data: "
+        todo = result["not_checked"]
+        lines.append(f"{'Not checked':<13}results against the data: "
                      + _listed_items([f"{c['file']} ({c['reason']})"
-                                      for c in result["not_checked"]])
-                     + "; run `truequery verify --query <file>` on each "
-                     "before giving a number from it")
+                                      for c in todo])
+                     + ("; run `truequery verify --query <file>` on each "
+                        "read-only query before giving a number from it"
+                        if any(c.get("action", True) for c in todo) else ""))
     unverified = nc.get("unparsed_files", nc["unverified_files"])
     if unverified:
         lines.append(f"{'Not checked':<13}{_plural(len(unverified), 'file')} "
@@ -514,7 +530,7 @@ def render_receipt(receipt: dict) -> str:
         lines.append(f"{'Not checked':<13}"
                      + DATA_NOT_READ.format(names=shown))
     else:
-        ran = result.get("checked") or result.get("inline_by_hook")
+        ran = result.get("database_read")
         lines.append(f"{'Not checked':<13}"
                      f"{DATA_LIMIT_RESULTS if ran else DATA_LIMIT}")
     for limit in nc["recall_limits"]:

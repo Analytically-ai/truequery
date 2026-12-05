@@ -102,7 +102,10 @@ def test_hook_checked_files_are_named(proj, monkeypatch, capsys):
     assert result[1] == ("Result       the hook also checked 1 query run "
                          "inline with sqlite3 or duckdb")
     assert not [line for line in receipt_lines(out, "Not checked")
-                if "against the data:" in line]
+                if "results against the data:" in line]
+    # Static checks found nothing; the open result finding is still counted.
+    assert receipt_lines(out, "Found") == [
+        "Found        no static findings · 1 open result finding (see Result)"]
     # Result checks read the database: the data line only speaks of contracts.
     assert "contracts against your data: no contract points" in out
     assert "so none was read" not in out
@@ -122,8 +125,8 @@ def test_no_value_from_the_data_in_the_receipt(proj, monkeypatch, capsys):
                 assert value not in text, value
     assert doc["receipt"]["result_checks"]["checked"] == [
         {"file": "b.sql", "by": "hook",
-         "open_findings": ["result/value-not-in-column"],
-         "cap_reached": False}]
+         "open_findings": ["result/value-not-in-column"], "overridden": [],
+         "cap_reached": False, "capped": False}]
 
 
 def test_setting_off_verify_changed_and_never_run(proj, monkeypatch, capsys):
@@ -138,10 +141,10 @@ def test_setting_off_verify_changed_and_never_run(proj, monkeypatch, capsys):
     assert receipt_lines(out, "Result") == [
         "Result       checked against the data: a.sql (by verify --query, "
         "no findings)"]
-    assert ("Not checked  against the data: c.sql (changed since its last "
-            "check); d.sql (never run against the data); run `truequery "
-            "verify --query <file>` on each before giving a number from it"
-            ) in out
+    assert ("Not checked  results against the data: c.sql (changed since "
+            "its last check); d.sql (no check recorded yet); run `truequery "
+            "verify --query <file>` on each read-only query before giving a "
+            "number from it") in out
     assert "untouched.sql" not in "".join(receipt_lines(out, "Not checked"))
 
 
@@ -171,7 +174,7 @@ def test_a_stale_skip_reason_isnt_shown(proj, monkeypatch, capsys):
     setting(proj, False)
     (proj / "e.sql").write_text(CLEAN + "\n", "utf-8")
     out = review(monkeypatch, capsys, "e.sql")
-    assert "e.sql (never run against the data)" in out
+    assert "e.sql (no check recorded yet)" in out
 
 
 def test_no_database_no_result_lines(tmp_path, monkeypatch, capsys):
@@ -193,7 +196,7 @@ def test_many_files_are_cut(proj, monkeypatch, capsys):
         write(proj, monkeypatch, f"q{i:02d}.sql", CLEAN)
     out = review(monkeypatch, capsys)
     line = [x for x in receipt_lines(out, "Not checked")
-            if "against the data:" in x][0]
+            if "results against the data:" in x][0]
     assert "q09.sql" in line and "q10.sql" not in line
     assert "and 2 more (--json lists all)" in line
     doc = json.loads(review(monkeypatch, capsys, "--json"))
@@ -211,9 +214,120 @@ def test_bad_session_fields_are_dropped(proj):
     (proj / "a.sql").write_text(CLEAN + "\n", "utf-8")
     summary = hook.result_check_summary(str(proj), ["a.sql"],
                                         {"connections": {"x": {}}})
-    assert summary["not_checked"] == [{"file": "a.sql",
-                                       "reason": "never run against the data"}]
+    assert summary["not_checked"] == [{"file": "a.sql", "action": True,
+                                       "reason": "no check recorded yet"}]
     (proj / ".truequery" / "session.json").write_text("[1, 2]", "utf-8")
     assert hook.result_check_summary(str(proj), ["a.sql"],
                                      {"connections": {"x": {}}}) == {
-        "checked": [], "not_checked": [], "inline_by_hook": 0}
+        "checked": [], "not_checked": [], "inline_by_hook": 0,
+        "database_read": False}
+
+
+# -- the review's fix round ---------------------------------------------------
+def test_an_override_is_never_shown_as_a_pass(proj, monkeypatch, capsys):
+    setting(proj, True)
+    write(proj, monkeypatch, "b.sql", FEMALE)
+    assert cli.main(["ignore", "add", "result/value-not-in-column", "b.sql:1",
+                     "--reason", "test"]) == 0
+    bash(proj, monkeypatch, "sqlite3 data/a.sqlite < b.sql")
+    out = review(monkeypatch, capsys, "b.sql")
+    assert ("b.sql (by the hook, no open findings; overridden, not fixed: "
+            "result/value-not-in-column)") in out
+    doc = json.loads(review(monkeypatch, capsys, "--json", "b.sql"))
+    assert doc["receipt"]["result_checks"]["checked"][0]["overridden"] == [
+        "result/value-not-in-column"]
+
+
+def test_allow_result_is_an_override_too(proj, monkeypatch, capsys):
+    setting(proj, False)
+    write(proj, monkeypatch, "b.sql", FEMALE)
+    cli.main(["verify", "--query", "b.sql"])
+    capsys.readouterr()
+    cli.main(["verify", "--sql", (proj / "b.sql").read_text("utf-8"),
+              "--target", "b.sql",
+              "--allow-result", "result/value-not-in-column"])
+    out = review(monkeypatch, capsys, "b.sql")
+    assert "overridden, not fixed: result/value-not-in-column" in out
+
+
+FAN = ("SELECT m.gender, SUM(v.visit_id) AS total FROM members m "
+       "JOIN visits v ON v.member_id = m.member_id GROUP BY m.gender")
+
+
+def test_a_capped_verify_is_not_a_check(proj, monkeypatch, capsys):
+    """verify --query stopped by the extra-query budget: not "checked"."""
+    from truequery import resultcheck as RC
+    monkeypatch.setattr(RC.Runner.__init__, "__defaults__", (0,))
+    setting(proj, False)
+    write(proj, monkeypatch, "a.sql", FAN)
+    cli.main(["verify", "--query", "a.sql"])
+    capsys.readouterr()
+    sess = json.loads((proj / ".truequery" / "session.json").read_text())
+    assert sess["result_checks"]["a.sql"].get("capped")
+    out = review(monkeypatch, capsys, "a.sql")
+    assert "a.sql (a time or query limit stopped some checks)" in out
+    assert "by verify --query" not in out
+
+
+def test_retry_cap_is_named(proj, monkeypatch, capsys):
+    setting(proj, False)
+    for i in range(3):
+        write(proj, monkeypatch, "b.sql", FEMALE + " " * i)
+        cli.main(["verify", "--query", "b.sql"])
+    out = review(monkeypatch, capsys, "b.sql")
+    assert ("b.sql (by verify --query, open: result/value-not-in-column, "
+            "retry cap reached)") in out
+
+
+def test_jinja_and_write_files_get_their_own_reason(proj, monkeypatch, capsys):
+    setting(proj, False)
+    write(proj, monkeypatch, "j.sql", "SELECT * FROM {{ ref('members') }}")
+    write(proj, monkeypatch, "w.sql", "DELETE FROM members")
+    out = review(monkeypatch, capsys, "j.sql", "w.sql")
+    line = [x for x in receipt_lines(out, "Not checked")
+            if "results against the data:" in x][0]
+    assert line == ("Not checked  results against the data: j.sql (a Jinja "
+                    "template: check the compiled SQL (dbt compile)); w.sql "
+                    "(not a read-only query)")
+
+
+def test_sqlite3_with_the_setting_off_isnt_called_never_run(
+        proj, monkeypatch, capsys):
+    setting(proj, False)
+    write(proj, monkeypatch, "a.sql", CLEAN)
+    bash(proj, monkeypatch, "sqlite3 data/a.sqlite < a.sql")
+    out = review(monkeypatch, capsys, "a.sql")
+    assert "a.sql (no check recorded yet)" in out
+    assert "never run" not in out
+
+
+def test_skip_reason_beats_an_older_record(proj, monkeypatch, capsys):
+    setting(proj, True)
+    write(proj, monkeypatch, "e.sql", CLEAN)
+    bash(proj, monkeypatch, "sqlite3 data/a.sqlite < e.sql")
+    write(proj, monkeypatch, "e.sql", BROKEN)
+    stop(proj, monkeypatch)
+    out = review(monkeypatch, capsys, "e.sql")
+    assert "e.sql (the hook couldn't check it: the query couldn't run)" in out
+
+
+def test_scoped_review_knows_the_database_was_read(proj, monkeypatch, capsys):
+    setting(proj, True)
+    write(proj, monkeypatch, "a.sql", CLEAN)
+    bash(proj, monkeypatch, "sqlite3 data/a.sqlite < a.sql")
+    (proj / "other.sql").write_text(CLEAN + "\n", "utf-8")
+    out = review(monkeypatch, capsys, "other.sql")
+    assert "contracts against your data" in out
+    assert "so none was read" not in out
+
+
+def test_mcp_first_line_never_says_no_findings_on_open_results(
+        proj, monkeypatch, capsys):
+    from truequery import mcp_server as M
+    setting(proj, True)
+    write(proj, monkeypatch, "b.sql", FEMALE)
+    bash(proj, monkeypatch, "sqlite3 data/a.sqlite < b.sql")
+    out = review(monkeypatch, capsys, "b.sql")
+    line, is_error = M._status_line("truequery_review", 0, str(proj), out)
+    assert line == ("no static findings; open result findings: see Result "
+                    "below") and not is_error

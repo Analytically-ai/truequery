@@ -263,21 +263,31 @@ then asks for `verify --query`, which can fetch the reader.
 
 ### In the receipt
 
-When `DATA.md` declares a database, `truequery review`'s receipt lists,
-for each `.sql` file it reviews that the agent touched this session or
-that was checked against the data, whether its current text was
-checked, and by what (the hook or `verify --query`), with its open
-result findings. It also lists the files that weren't checked, each with why:
+When `DATA.md` declares a database, `truequery review`'s receipt covers
+each `.sql` file it reviews that the agent touched this session or that
+was checked against the data. It says whether the file's current text
+was checked, and by what (the hook or `verify --query`), with its open
+result findings and any override. Files that weren't checked are listed
+with the reason:
 
 ```
 Result       checked against the data: answer.sql (by the hook, no findings); totals.sql (by verify --query, open: result/join-fanout)
 Result       the hook also checked 2 queries run inline with sqlite3 or duckdb
-Not checked  against the data: draft.sql (changed since its last check); q3.sql (the hook couldn't check it: the query couldn't run); run `truequery verify --query <file>` on each before giving a number from it
+Found        no static findings · 1 open result finding (see Result)
+Not checked  results against the data: draft.sql (changed since its last check); q3.sql (the hook couldn't check it: the query couldn't run); run `truequery verify --query <file>` on each read-only query before giving a number from it
 ```
+
+- **An override isn't a pass.** A finding hidden by `truequery ignore` or
+  `--allow-result` shows as `overridden, not fixed: <rule>`.
+- **A capped check isn't a check.** A check that a time or query limit
+  stopped before every check ran is listed under `Not checked`.
+- **No `verify --query` advice where it can't run.** A Jinja template
+  (`dbt compile` first) and a statement that isn't a read-only query get
+  their own reason instead.
 
 These lines come from `.truequery/session.json` (the last agent
 session). They hold file and rule names only, never a value from the
-data, and `--json` has them under `receipt.result_checks`.
+data. `--json` has them under `receipt.result_checks`.
 
 ## Install it on its own
 

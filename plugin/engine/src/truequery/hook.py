@@ -17,6 +17,7 @@ deduplicated, with baseline attribution. Session state lives in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -362,47 +363,95 @@ def load_session(root: str, session_id: str | None = None) -> dict:
 def result_check_summary(root: str, rels: list[str], config: dict | None
                          ) -> dict | None:
     """For the receipt: which of the SQL files `rels` (those touched this
-    agent session or checked against the data, others are left out) were
-    checked against the data in their current text, by the hook or by
-    `truequery verify --query`, and which weren't, with why. Reads
-    session.json only, never a database; holds file names, rule names and
-    fixed reasons, never a value from the data. None when DATA.md declares
-    no database (result checks can't run)."""
+    agent session or checked against the data; others are left out) had
+    their current text checked against the data, by the hook or by
+    `truequery verify --query`, and which didn't, with why. Reads
+    session.json and the files only, never a database; holds file names,
+    rule names and fixed reasons, never a value from the data. None when
+    DATA.md declares no database (result checks can't run)."""
     if not isinstance(config, dict) or not config.get("connections"):
         return None
+    from truequery.resultcheck import has_jinja
     session = load_session(root)
     entries = session.get("result_checks") or {}
     skipped = session.get("result_skipped") or {}
     touched = set(session.get("touched") or [])
+    kind = _default_kind(config)
     checked, not_checked = [], []
     for rel in rels:
         if not is_sql_path(rel) or (rel not in touched and rel not in entries):
             continue
-        sha = _file_sha(root, rel)
+        text = _file_text(root, rel)
+        sha = None if text is None else hashlib.sha256(
+            text.encode("utf-8")).hexdigest()
         entry = entries.get(rel)
         if isinstance(entry, dict) and sha is not None \
                 and entry.get("sql_sha256") == sha:
+            open_ = [s for s in entry.get("open_findings") or []
+                     if isinstance(s, str)]
+            if entry.get("capped") and not open_:
+                not_checked.append({
+                    "file": rel, "action": True,
+                    "reason": "a time or query limit stopped some checks"})
+                continue
             checked.append({
                 "file": rel,
                 "by": "hook" if entry.get("by") == "hook" else "verify",
-                "open_findings": [s for s in entry.get("open_findings") or []
-                                  if isinstance(s, str)],
-                "cap_reached": bool(entry.get("cap_reached"))})
+                "open_findings": open_,
+                "overridden": [s for s in entry.get("overridden") or []
+                               if isinstance(s, str)],
+                "cap_reached": bool(entry.get("cap_reached")),
+                "capped": bool(entry.get("capped"))})
             continue
         skip = skipped.get(rel)
-        if isinstance(entry, dict):
-            reason = "changed since its last check"
+        action = True
+        if text is not None and has_jinja(text):
+            reason, action = ("a Jinja template: check the compiled SQL "
+                              "(dbt compile)"), False
+        elif text is not None and kind and not _read_only(text, kind):
+            reason, action = "not a read-only query", False
         elif isinstance(skip, dict) and sha is not None \
                 and skip.get("sql_sha256") == sha \
                 and isinstance(skip.get("reason"), str):
             reason = f"the hook couldn't check it: {skip['reason']}"
+        elif isinstance(entry, dict):
+            reason = "changed since its last check"
         else:
-            reason = "never run against the data"
-        not_checked.append({"file": rel, "reason": reason})
+            reason = "no check recorded yet"
+        not_checked.append({"file": rel, "reason": reason, "action": action})
     inline = sum(1 for k in session.get("result_said") or []
                  if isinstance(k, str) and k.startswith("inline\0"))
     return {"checked": checked, "not_checked": not_checked,
-            "inline_by_hook": inline}
+            "inline_by_hook": inline,
+            # Whether anything this session read the database (any file,
+            # in scope or not, or an inline query).
+            "database_read": bool(entries) or inline > 0}
+
+
+def _default_kind(config: dict) -> str | None:
+    connections = config.get("connections") or {}
+    name = config.get("default_connection")
+    if not name and isinstance(connections, dict) and len(connections) == 1:
+        name = next(iter(connections))
+    spec = connections.get(name) if isinstance(connections, dict) else None
+    kind = spec.get("kind") if isinstance(spec, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+def _read_only(sql: str, kind: str) -> bool:
+    try:
+        from truequery.adapters import sql_gate  # only for the receipt
+        return bool(sql_gate.check_readonly(sql, kind).ok)
+    except Exception:  # noqa: BLE001 - unknown: don't claim it can't run
+        return True
+
+
+def _file_text(root: str, rel: str) -> str | None:
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def session_contracts_changed(root: str) -> list[str]:
