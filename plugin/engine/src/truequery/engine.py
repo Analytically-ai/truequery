@@ -402,6 +402,8 @@ def check_python_source(text: str, path: str, dialect: str | None = None,
     dialect = python_dialect(dialect, extraction, fallback)
     findings, spans = [], []
     for frag in extraction.fragments:
+        frag.dialect = dialect
+    for frag in extraction.fragments:
         if not frag.checked:
             continue
         res = analyzer.check_text(frag.sql, dialect=dialect, path=path,

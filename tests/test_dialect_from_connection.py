@@ -205,3 +205,60 @@ def test_connection_dialect_ignores_the_explicit_one():
     cfg = {"dialect": "bigquery", "connections": {"a": {"kind": "sqlite"}}}
     assert P.connection_dialect(cfg) == "sqlite"
     assert P.dialect_for(cfg) == "bigquery"
+
+
+# -- a Python file whose driver differs from the declared database ----------
+MYSQL_PY = ('import pymysql\ncur = None\n'
+            'cur.execute("""SELECT o.cid, o.name, SUM(o.amount) # c\n'
+            'FROM orders o GROUP BY o.cid""")\n')
+
+
+def test_python_ignore_hash_matches_detect(tmp_path, monkeypatch, capsys):
+    """`#` starts a comment in MySQL only: the statement hash depends on
+    the dialect, so ignore add must use the import as detect does."""
+    _data_md(tmp_path, DUCK)
+    (tmp_path / "my.py").write_text(MYSQL_PY, "utf-8")
+    out = _detect_files(tmp_path, monkeypatch, capsys, "my.py")
+    assert "sql/group-by-bare-column" in out
+    capsys.readouterr()
+    assert cli.main(["ignore", "add", "sql/group-by-bare-column", "my.py:3",
+                     "--reason", "test"]) == 0
+    assert "1 hidden by ignores" in _detect_files(tmp_path, monkeypatch,
+                                                   capsys, "my.py")
+
+
+def test_python_git_baseline_with_a_declared_database(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+    from truequery import engine as E
+    _data_md(tmp_path, DUCK)
+    (tmp_path / "my.py").write_text(MYSQL_PY, "utf-8")
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t",
+           "-c", "user.email=t@example.com"]
+    subprocess.run(git + ["init", "-q"], check=True)
+    subprocess.run(git + ["add", "-A"], check=True)
+    subprocess.run(git + ["commit", "-q", "-m", "base"], check=True)
+    (tmp_path / "my.py").write_text(MYSQL_PY + "x = 1\n", "utf-8")
+    cfg = P.load_config(str(tmp_path))
+    results = E.run([str(tmp_path / "my.py")], str(tmp_path), config=cfg)
+    hook.attribute_findings(str(tmp_path), results, None,
+                            P.connection_dialect(cfg))
+    found = [f for r in results for f in r.findings
+             if f.rule == "sql/group-by-bare-column"]
+    assert found and found[0]._attribution == "existing"
+
+
+def test_review_tables_use_the_python_files_driver(tmp_path, monkeypatch,
+                                                   capsys):
+    """`~` is Postgres regex matching; SQLite can't parse it, so the
+    table list must parse the file's SQL as Postgres, as the checks do."""
+    _data_md(tmp_path, LITE)
+    (tmp_path / "pg.py").write_text(
+        'import psycopg2\ncur = None\n'
+        'cur.execute("SELECT a FROM orders WHERE x ~ \'a\'")\n', "utf-8")
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    cli.main(["review", "pg.py"])
+    assert "No contract  orders" in capsys.readouterr().out

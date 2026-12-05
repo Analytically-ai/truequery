@@ -13,8 +13,8 @@
   column SQLite accepts; with DuckDB, `sql/integer-division-truncation`
   doesn't, because DuckDB's `/` doesn't truncate. Order: `--dialect`,
   then `dialect:` in `DATA.md`, then (in a Python file) the database
-  driver it imports, then the declared database. `dialect: auto` no
-  longer overrides a declared database; set a dialect name instead.
+  driver it imports, then the declared database. `dialect: auto`
+  doesn't override a declared database; set a dialect name instead.
 - New setting `hook_result_checks` (off by default): with it on, the hook
   runs the result checks of `truequery verify --query` itself, on SQLite
   and DuckDB connections only. It checks a query the agent runs with

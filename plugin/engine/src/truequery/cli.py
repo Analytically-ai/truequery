@@ -180,7 +180,10 @@ def _add_output(parser) -> None:
     group.add_argument("--sarif", action="store_true",
                        help="SARIF 2.1.0 report")
     parser.add_argument("--dialect", default=None, type=_dialect_arg,
-                        help="sqlglot dialect; else DATA.md tq-config; else auto")
+                        help="sqlglot dialect; else DATA.md tq-config; else, in a "
+                             "Python file, the driver it imports; else the "
+                             "kind of the database DATA.md declares; else "
+                             "auto (`auto` can't override those)")
     parser.add_argument("--mode", default=None,
                         choices=["explore", "build", "change", "assure"],
                         help="override DATA.md mode globs")
@@ -234,7 +237,9 @@ def _review_tables(results, dialect) -> list[str]:
         for frag in result.fragments:
             if not frag.checked:
                 continue
-            for table in P.referenced_tables(frag.sql, dialect):
+            # Parsed as the checks parsed it: the file's driver import
+            # can differ from the project's dialect.
+            for table in P.referenced_tables(frag.sql, frag.dialect):
                 if table.lower() not in seen:
                     seen.add(table.lower())
                     tables.append(table)
