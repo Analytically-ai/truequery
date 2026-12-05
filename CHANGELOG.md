@@ -53,9 +53,10 @@
   then `dialect:` in `DATA.md`, then (in a Python file) the database
   driver it imports, then the declared database. `dialect: auto`
   doesn't override a declared database; set a dialect name instead.
-- New setting `hook_result_checks` (off by default): with it on, the hook
-  runs the result checks of `truequery verify --query` itself, on SQLite
-  and DuckDB connections only. It checks a query the agent runs with
+- The hook now runs the result checks of `truequery verify --query`
+  itself, by default, on SQLite and DuckDB databases `DATA.md` declares
+  (setting `hook_result_checks`; `false` in `DATA.md` or the user config
+  turns it off; Postgres never). It checks a query the agent runs with
   `sqlite3` or `duckdb` (a `.sql` file or inline SQL), and, at the end of
   the turn, a `.sql` file that was never checked or changed since. It
   speaks only on a finding; a clean query gets no message and no nudge.
@@ -64,7 +65,13 @@
   `verify --query` as before. At most 5 queries are checked per shell
   command, and a command over 64 KB isn't read. Silence means no finding
   was reported, not that the query was checked. With the setting off,
-  nothing changes. See `docs/checker.md`.
+  the end of the turn asks for `verify --query` as before. A project
+  that never set it keeps its settings fingerprint, so updating doesn't
+  say "rule settings changed"; the receipt's settings line says
+  `hook_result_checks: off` when it is off. A shell command running
+  `sqlite3` or `duckdb` now starts the checker in a project whose
+  `DATA.md` declares such a database (about 0.8 s each); elsewhere it still
+  stops early. Measured in `docs/evidence.md`. See `docs/checker.md`.
 - The receipt (`truequery review`) says which `.sql` files were checked
   against the data this session, by the hook or by `truequery verify
   --query`, with their open result findings and overrides, and which

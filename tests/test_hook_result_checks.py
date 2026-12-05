@@ -131,16 +131,25 @@ def members_count(root):
 
 # -- the setting ---------------------------------------------------------------
 def test_setting_layers_and_line(tmp_path, monkeypatch):
+    import hashlib
     eff = S.effective(project={}, user={})
-    assert eff.hook_result_checks is False
-    off_fp = eff.fingerprint()
-    assert S.effective(project={"hook_result_checks": False},
-                       user={}).fingerprint() == off_fp
+    assert eff.hook_result_checks is True  # on by default
+    assert eff.settings_line() is None
+    # A project that never set it keeps the fingerprint it had when the
+    # default was off: no false "rule settings changed" after an update.
+    before = json.dumps({"rules": eff.check_map(), "interrupt_edits": True},
+                        sort_keys=True)
+    assert eff.fingerprint() == hashlib.sha256(before.encode()).hexdigest()
+    # An explicit true keeps its old fingerprint too.
     on = S.effective(project={"hook_result_checks": True}, user={})
-    assert on.hook_result_checks and on.fingerprint() != off_fp
-    assert "hook_result_checks: on (project config)" in on.settings_line()
-    user = S.effective(project={}, user={"hook_result_checks": True})
-    assert user.hook_result_source == "user"
+    was = json.dumps({"rules": on.check_map(), "interrupt_edits": True,
+                      "hook_result_checks": True}, sort_keys=True)
+    assert on.fingerprint() == hashlib.sha256(was.encode()).hexdigest()
+    off = S.effective(project={"hook_result_checks": False}, user={})
+    assert off.hook_result_checks is False and off.fingerprint() != eff.fingerprint()
+    assert "hook_result_checks: off (project config)" in off.settings_line()
+    user = S.effective(project={}, user={"hook_result_checks": False})
+    assert user.hook_result_source == "user" and not user.hook_result_checks
     assert S.effective(project={"hook_result_checks": False},
                        user={"hook_result_checks": True}
                        ).hook_result_checks is False
@@ -175,34 +184,58 @@ OFF_CASES = [
 ]
 
 
-@pytest.mark.parametrize("value", [None, "false"])
-def test_off_is_todays_behaviour(tmp_path, monkeypatch, value):
+def run_cases(root, monkeypatch):
+    got = []
+    for kind, arg in OFF_CASES:
+        if kind == "write":
+            got.append(write(root, monkeypatch, arg))
+        elif kind == "bash":
+            got.append(bash(root, monkeypatch, arg))
+        else:
+            got.append(stop(root, monkeypatch))
+    s = session(root)
+    s.pop("config_fp")  # same value; the paths in it differ
+    return (json.dumps(got).replace(str(root), "ROOT"), s,
+            (root / ".truequery" / "evidence.jsonl").exists())
+
+
+def test_absent_is_on(tmp_path, monkeypatch):
+    """On by default: a project that never sets it behaves as `true`."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "noconfig"))
     monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
     outs = {}
-    for label, v in (("absent", None), ("given", value)):
+    for label, v in (("absent", None), ("true", "true")):
         root = F.make(tmp_path / label)
         setting(root, v)
-        got = []
-        for kind, arg in OFF_CASES:
-            if kind == "write":
-                got.append(write(root, monkeypatch, arg))
-            elif kind == "bash":
-                got.append(bash(root, monkeypatch, arg))
-            else:
-                got.append(stop(root, monkeypatch))
-        s = session(root)
-        s.pop("config_fp")  # same value; the paths in it differ
-        outs[label] = (json.dumps(got).replace(str(root), "ROOT"), s,
-                       (root / ".truequery" / "evidence.jsonl").exists())
-    assert outs["absent"] == outs["given"]
-    assert outs["absent"][2] is False  # nothing ran against the data
-    assert "wasn't run against the data" in outs["absent"][0]
+        outs[label] = run_cases(root, monkeypatch)
+    assert outs["absent"] == outs["true"]
+    assert outs["absent"][2] is True  # the hook read the data
+
+
+def test_off_is_the_old_behaviour(tmp_path, monkeypatch):
+    """`false` in DATA.md or in the user config: nothing reads the data,
+    and Stop nudges as before (the same output either way)."""
+    monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
+    outs = {}
+    for label in ("project", "user"):
+        cfg = tmp_path / f"cfg-{label}"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+        if label == "user":
+            (cfg / "truequery").mkdir(parents=True)
+            (cfg / "truequery" / "config.yaml").write_text(
+                "hook_result_checks: false\n")
+        root = F.make(tmp_path / label)
+        setting(root, "false" if label == "project" else None)
+        outs[label] = run_cases(root, monkeypatch)
+    assert outs["project"] == outs["user"]
+    assert outs["project"][2] is False  # nothing ran against the data
+    assert "wasn't run against the data" in outs["project"][0]
 
 
 def test_off_sql_command_never_loads_session(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "noconfig"))
     root = F.make(tmp_path / "p")
+    setting(root, "false")
     (root / "q.sql").write_text(NULL_SHAPE)
     assert bash(root, monkeypatch, "sqlite3 data/a.sqlite < q.sql") is None
     assert not (root / ".truequery").exists()
@@ -730,11 +763,16 @@ def test_shim_exits_early_without_sql(tmp_path):
     env = {"PATH": f"{fake}:/usr/bin:/bin", "HOME": str(tmp_path),
            "CLAUDE_PLUGIN_ROOT": str(REPO / "plugin")}
 
-    on, off = tmp_path / "on", tmp_path / "off"
-    for folder in (on, off):
+    on, off, lite, lite_off = (tmp_path / n for n in ("on", "off", "lite",
+                                                     "lite-off"))
+    for folder in (on, off, lite, lite_off):
         folder.mkdir()
     (on / "DATA.md").write_text("```tq-config\nhook_result_checks: true\n```\n")
     (off / "DATA.md").write_text("```tq-config\nstack: plain\n```\n")
+    conn = "connections:\n  lite: {kind: sqlite, path: a.sqlite}\n"
+    (lite / "DATA.md").write_text(f"```tq-config\n{conn}```\n")
+    (lite_off / "DATA.md").write_text(
+        f"```tq-config\n{conn}hook_result_checks: false\n```\n")
 
     def run(command, cwd=on):
         payload = json.dumps({"hook_event_name": "PostToolUse",
@@ -752,7 +790,11 @@ def test_shim_exits_early_without_sql(tmp_path):
     assert run("sqlite3 data/a.sqlite < q.sql") is True
     assert run("duckdb shop.duckdb -c 'SELECT 1'") is True
     assert run("cat > q.sql <<'EOF'\nSELECT 1\nEOF") is True
-    # The setting isn't mentioned anywhere: a query command stops early.
+    # On by default where DATA.md declares SQLite or DuckDB; `false` there
+    # stops it early.
+    assert run("sqlite3 a.sqlite < q.sql", lite) is True
+    assert run("sqlite3 a.sqlite < q.sql", lite_off) is False
+    # No SQLite or DuckDB declared, no setting: a query command stops early.
     assert run("sqlite3 data/a.sqlite < q.sql", off) is False
     assert run("duckdb shop.duckdb -c 'SELECT 1'", off) is False
     assert run("sqlite3 data/a.sqlite '.read q.sql' > out.txt", off) is True

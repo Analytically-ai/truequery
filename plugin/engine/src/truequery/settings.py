@@ -75,11 +75,12 @@ class Effective:
     """Resolved settings: per-rule effective fields + their sources."""
 
     def __init__(self, rules, interrupt_edits, interrupt_source,
-                 hook_result_checks=False, hook_result_source="default"):
+                 hook_result_checks=True, hook_result_source="default"):
         self.rules = rules  # slug -> {enabled, tier, severity|None, source}
         self.interrupt_edits = interrupt_edits
         self.interrupt_source = interrupt_source
-        # The hook runs the result checks itself (hookquery.py); off by default.
+        # The hook runs the result checks itself (hookquery.py) on SQLite
+        # and DuckDB; on by default, `hook_result_checks: false` turns it off.
         self.hook_result_checks = hook_result_checks
         self.hook_result_source = hook_result_source
 
@@ -113,9 +114,9 @@ class Effective:
         if not self.interrupt_edits:
             clauses.append(
                 f"interrupt_edits: off ({SOURCE_LABELS[self.interrupt_source]})")
-        if self.hook_result_checks:
+        if not self.hook_result_checks:
             clauses.append(
-                "hook_result_checks: on "
+                "hook_result_checks: off "
                 f"({SOURCE_LABELS[self.hook_result_source]})")
         return "; ".join(clauses) if clauses else None
 
@@ -124,9 +125,12 @@ class Effective:
         an in-session change in DATA.md or the user config is noticed."""
         doc = {"rules": self.check_map(),
                "interrupt_edits": self.interrupt_edits}
-        if self.hook_result_checks:
-            # Only when on, so the fingerprint with it off is unchanged.
-            doc["hook_result_checks"] = True
+        if self.hook_result_source != "default":
+            # Only when a layer sets it, so the fingerprint of a project
+            # that never set it is the same before and after the default
+            # changed (no false "rule settings changed" after an update),
+            # and an explicit `true` gives the same fingerprint as before.
+            doc["hook_result_checks"] = self.hook_result_checks
         blob = json.dumps(doc, sort_keys=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -194,7 +198,7 @@ def effective(root: str | None = None, project: dict | None = None,
         if isinstance(raw_layer.get("interrupt_edits"), bool):
             interrupt = raw_layer["interrupt_edits"]
             interrupt_source = source
-    hook_checks, hook_source = False, "default"
+    hook_checks, hook_source = True, "default"
     for source, raw_layer in [
             ("user", user or {}), ("project", project or {}),
             ("cli", cli or {})]:
