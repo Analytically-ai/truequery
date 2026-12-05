@@ -15,7 +15,13 @@
   shell query no longer counts a table's columns as computed just because
   the query also joins a subquery: `SELECT c.*, t.v FROM (SELECT …) t
   JOIN customers c …` stays quiet on a never-filled column of `customers`
-  it only passes through. A subquery's own columns still count, as before.
+  it only passes through. A subquery's own columns still count, as before,
+  and so does any subquery it can't read for sure (an unnamed expression
+  or a `*` inside it, `LATERAL`).
+- With `hook_result_checks` on, an unaliased computed column of an inline
+  query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
+  key) is now reported when it is all NULL. Before, only an aliased one
+  was: the check matched the result column by its alias.
 - When `DATA.md` sets no `dialect` but declares a database
   (`connections:`), the static checks now use that database's kind
   (the default connection's, or the one kind all connections share;

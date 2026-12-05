@@ -519,6 +519,18 @@ def test_inline_passthrough_null_column_is_quiet(proj, monkeypatch, sql):
      "tracks GROUP BY 1) s JOIN tracks t USING (track_id)", "a"),
     ("SELECT s.* FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
     ("SELECT * FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
+    # Unaliased: the result column is named by the engine.
+    ("SELECT AVG(elevation) FROM tracks WHERE country = 'Chile'",
+     "AVG(elevation)"),
+    ("SELECT country, MAX(elevation) FROM tracks GROUP BY 1",
+     "MAX(elevation)"),
+    # A subquery with an unnamed expression or a star inside: unsure.
+    ("SELECT s.* FROM (SELECT track_id, MAX(elevation) FROM tracks "
+     "GROUP BY 1) s", "MAX(elevation)"),
+    ("SELECT a FROM (SELECT * FROM (SELECT MAX(elevation) AS a FROM "
+     "tracks) i) s", "a"),
+    ("SELECT s.* FROM (SELECT i.* FROM (SELECT MAX(elevation) AS a FROM "
+     "tracks) i) s", "a"),
 ])
 def test_inline_computed_or_sorted_null_column_is_said(proj, monkeypatch,
                                                        sql, column):
