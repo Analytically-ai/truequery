@@ -487,6 +487,11 @@ def test_at_most_five_queries_per_command(proj, monkeypatch):
     "SELECT * FROM tracks WHERE country = 'Chile'",
     "SELECT track_id, name, elevation FROM tracks LIMIT 8",
     "SELECT t.name, t.elevation AS e FROM tracks t WHERE t.track_id < 5",
+    # A subquery in FROM doesn't make a table's columns count.
+    "SELECT t.*, s.n FROM (SELECT track_id, COUNT(*) AS n FROM tracks "
+    "GROUP BY 1) s JOIN tracks t USING (track_id) ORDER BY s.n DESC",
+    "SELECT t.elevation, s.n FROM tracks t JOIN (SELECT track_id, 1 AS n "
+    "FROM tracks) s ON s.track_id = t.track_id",
 ])
 def test_inline_passthrough_null_column_is_quiet(proj, monkeypatch, sql):
     assert bash(proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"') is None
@@ -510,6 +515,10 @@ def test_inline_passthrough_null_column_is_quiet(proj, monkeypatch, sql):
     # Computed inside a CTE or a subquery: every column still counts.
     ("WITH x AS (SELECT AVG(elevation) AS a FROM tracks) SELECT a FROM x", "a"),
     ("SELECT a FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
+    ("SELECT s.a, t.name FROM (SELECT track_id, MAX(elevation) AS a FROM "
+     "tracks GROUP BY 1) s JOIN tracks t USING (track_id)", "a"),
+    ("SELECT s.* FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
+    ("SELECT * FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
 ])
 def test_inline_computed_or_sorted_null_column_is_said(proj, monkeypatch,
                                                        sql, column):

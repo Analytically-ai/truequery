@@ -472,12 +472,18 @@ def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
     if not isinstance(tree, exp.Select) or tree.args.get("with") \
             or tree.args.get("with_"):
         return None
-    # A bare column of a subquery in FROM may be computed inside it.
+    # A column of a subquery in FROM may be computed inside it, so it
+    # counts; a table's columns are passed through.
     from_ = tree.args.get("from") or tree.args.get("from_")
     sources = ([from_.this] if from_ is not None else []) + [
         join.this for join in tree.args.get("joins") or []]
-    if any(isinstance(src, exp.Subquery) for src in sources):
-        return None
+    derived: dict[str, set[str]] = {}   # subquery alias -> its output names
+    for src in sources:
+        if isinstance(src, exp.Subquery):
+            if not src.alias or not isinstance(src.this, exp.Select):
+                return None
+            derived[src.alias.lower()] = {n.lower() for n in src.this.named_selects}
+    from_derived = set().union(*derived.values()) if derived else set()
     out, sorted_cols = set(), set()
     order = tree.args.get("order")
     for ordered in (order.expressions if order else []):
@@ -493,10 +499,35 @@ def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
     for item in tree.expressions:
         inner = item.this if isinstance(item, exp.Alias) else item
         if isinstance(inner, exp.Star):
+            if derived:
+                return None   # `*` mixes a subquery's columns in
             continue
-        if isinstance(inner, exp.Column) and inner.name.lower() not in sorted_cols:
-            continue
+        if isinstance(inner, exp.Column):
+            table = (inner.table or "").lower()
+            if isinstance(inner.this, exp.Star):   # `t.*`
+                if table in derived:
+                    out |= derived[table]
+                elif not table or derived and table not in _aliases(sources):
+                    return None
+                continue
+            if table in derived or (not table and inner.name.lower() in from_derived):
+                out.add((item.alias_or_name or "").lower())
+                continue
+            if inner.name.lower() not in sorted_cols:
+                continue
         out.add((item.alias_or_name or "").lower())
+    return out
+
+
+def _aliases(sources) -> set[str]:
+    """The names a query's FROM and JOIN sources are known by (lowercase)."""
+    from sqlglot import exp
+    out = set()
+    for src in sources:
+        if src.alias:
+            out.add(src.alias.lower())
+        if isinstance(src, exp.Table):
+            out.add(src.name.lower())
     return out
 
 

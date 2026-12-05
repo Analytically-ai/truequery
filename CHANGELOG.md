@@ -11,6 +11,11 @@
   typo or wrong code next to a value that does occur (`country IN ('US',
   'UK')` over `GB`) is no longer a finding; `verify --query` names it on
   screen as a note.
+- With `hook_result_checks` on, `result/all-null-column` on an inline
+  shell query no longer counts a table's columns as computed just because
+  the query also joins a subquery: `SELECT c.*, t.v FROM (SELECT …) t
+  JOIN customers c …` stays quiet on a never-filled column of `customers`
+  it only passes through. A subquery's own columns still count, as before.
 - When `DATA.md` sets no `dialect` but declares a database
   (`connections:`), the static checks now use that database's kind
   (the default connection's, or the one kind all connections share;
