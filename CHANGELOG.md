@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.3.1 (2026-12-03)
+
+`truequery verify --query` now catches a query that answers from
+nothing: an empty result, a filter value no row holds, a column that is
+never filled. Measured on agent-written answers: 0 false alarms in 30
+live runs and 46 replayed answers (Sonnet, BIRD dev questions, SQLite).
+
+**Behaviour change:** a query that returns no rows is now a finding, so
+`verify --query` exits 1 on it, unless the file is under a `tests` or
+`test` folder or you pass `--allow-empty`.
+
+- **Empty results are checked by default.** `verify --query` now treats
+  zero rows as a finding for every query, plain `SELECT … WHERE` included:
+  an agent running a query is answering a question. `--allow-empty` (MCP
+  `allow_empty`) accepts zero rows for an assertion query; files under a
+  `tests` or `test` folder are skipped; `--expect-rows` still forces the
+  check. A total without GROUP BY that covers no rows (`COUNT` is 0, or
+  every aggregate NULL) is flagged as "the total covers no rows".
+- **Which filter removed everything.** When a result is empty, each
+  top-level `AND` condition of the `WHERE` runs on its own table and the
+  first that matches no row is named ("WHERE `elevation IS NOT NULL` matches
+  0 of 12 rows in tracks").
+- **Two new result checks** (eight in all): `result/value-not-in-column`
+  (a column compared with a string literal no row holds, such as
+  `gender = 'Female'` when the column holds `'F'`; the column's common
+  values are printed on screen only, never for `pii: true` columns) and
+  `result/null-input-column` (a column the query filters, joins, groups,
+  sorts or aggregates on that is NULL in every row). At most 8 literals
+  and 10 columns per query, inside the time cap.
+- **`result/join-fanout` no longer flags a lookup table that only
+  decides.** In `COUNT(CASE WHEN p.category = 'toys' THEN 1 END)` over
+  `order_items JOIN products p`, each product row repeats once per item
+  by design, and the count adds up item rows, not products. Only columns an
+  aggregate adds up or counts tie it to a table now; a condition doesn't.
+  `SUM(CASE WHEN o.status = 'paid' THEN o.amount END)` over a join that
+  repeats orders is still flagged.
+- The skill's description now names answering a question from the
+  project's database.
+- **A budget for the result checks' own queries.** At most 40 extra
+  counting queries per `verify --query`, inside the same time cap; a
+  `--metric` check runs first, so the others can't use up its share. A
+  check that a cap stops says why: under "Not checked", or in the
+  finding's own text (which WHERE condition removed everything, a
+  case-only match). `null-input-column` is no longer a finding when the
+  table's row count couldn't run. The evidence record (and `--json`) of
+  `verify --query` and `verify --reconcile` gains `probes`: how many
+  ran, their total milliseconds, the budget, and how many a cap refused.
+
 ## 0.3.0 (2026-12-01)
 
 TrueQuery now checks what a query returns, not only the code, and works

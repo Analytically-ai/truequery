@@ -1,6 +1,6 @@
 ---
 name: truequery
-description: TrueQuery data-work partner. Use for building pipelines/models, defining metrics, analyzing data, or reviewing SQL — one standard, checked offline as you work.
+description: TrueQuery data-work partner. Use for building pipelines/models, defining metrics, analyzing data, answering a question with a query on the project's database (DATA.md), or reviewing SQL — one standard, checked offline as you work.
 ---
 
 # TrueQuery
@@ -84,7 +84,7 @@ data: never checked (your queries are yours). Name each claim's level.
 
 ## Which engine runs
 
-Run the checker as `truequery`, never `tq`. This skill ships with `truequery 0.3.0`: run
+Run the checker as `truequery`, never `tq`. This skill ships with `truequery 0.3.1`: run
 `truequery --version` once. Any other answer means another install comes first on
 `PATH`: run the plugin's own launcher, `../../bin/truequery` from this skill's base
 directory (`.cmd` on Windows), for every command, by its full path, never through a shell

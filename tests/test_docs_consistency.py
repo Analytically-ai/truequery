@@ -117,6 +117,7 @@ CLAIMS = (
 
 # Numbers that read like a count of our checks and aren't.
 NOT_OUR_COUNT = {
+    ("docs/checker.md", "eight checks"): "verify --query's result checks, not the 41",
     ("README.md", "five SQL checks"): "an agent's data checks, quoted",
     ("README.md", "three rules"): "the rules behind 6 false alarms",
     ("docs/evidence.md", "three rules"): "the rules behind 6 false alarms",

@@ -538,9 +538,9 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
             print(f"truequery: --{flag.replace('_', '-')} doesn't go with "
                   "--reconcile", file=sys.stderr)
             return EXIT_ERROR
-    if args.expect_rows or args.rows or args.schema:
-        print("truequery: --expect-rows, --rows and --schema don't go with "
-              "--reconcile", file=sys.stderr)
+    if args.expect_rows or args.allow_empty or args.rows or args.schema:
+        print("truequery: --expect-rows, --allow-empty, --rows and --schema "
+              "don't go with --reconcile", file=sys.stderr)
         return EXIT_ERROR
     try:
         cfg = P.load_config(root) or {}
@@ -583,6 +583,7 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
     finally:
         adapter.close()
     record = RN.evidence_record(rec, name, dialect, runner.queries)
+    record["probes"] = runner.summary()
     record["warnings"] = warnings
     from truequery import verify as V
     try:
@@ -621,6 +622,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     if args.rows and not args.json:
         print("truequery: --rows goes with --json (the text output already "
               "shows the result table)", file=sys.stderr)
+        return EXIT_ERROR
+    if args.expect_rows and args.allow_empty:
+        print("truequery: choose --expect-rows or --allow-empty, not both",
+              file=sys.stderr)
         return EXIT_ERROR
     bad = [a for a in (args.allow_result or []) if a not in RC.OVERRIDABLE]
     if bad:
@@ -718,7 +723,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 contract_keys=RC.contract_keys(contracts), grain=grain or None,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
-                metric=metric)
+                metric=metric, allow_empty=args.allow_empty,
+                assertion_file=RC.is_assertion_path(rel), contracts=contracts)
     finally:
         adapter.close()
     overridden = set(args.allow_result or []) | _result_ignored(
@@ -746,6 +752,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
               "dialect": dialect, "sql_sha256": sha,
               "attempt": entry["attempts"], "row_count": result.row_count,
               "truncated": result.truncated, "queries": queries,
+              "probes": getattr(extra, "summary", None),
               "checks": [{"rule": c.rule, "status": c.status,
                           "metrics": c.metrics} for c in checks],
               "overridden": hidden}
@@ -781,6 +788,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         if args.rows:
             out["columns"] = list(result.columns)
             out["rows"] = RC.shown_rows(result, masked)
+            out["value_hints"] = [line for c in checks for line in c.display]
         print(json.dumps(out, indent=2, sort_keys=True, default=str))
         return code
     for f in static:
@@ -789,6 +797,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         tag = " (ignored at the user's request)" if c.rule in overridden else ""
         print(f"{target} [{c.rule}] {c.why}{tag}" + (f" (fix: {c.fix})"
                                                     if c.fix else ""))
+        for line in c.display:   # values from the data: stdout only
+            print(f"  {line}")
     if static or failing:
         print()
     print(RC.render_result_table(result, masked))
@@ -1733,7 +1743,12 @@ def build_parser() -> argparse.ArgumentParser:
                           help="with --query: the dataset the query builds "
                                "(its confirmed keys are the grain)")
     p_verify.add_argument("--expect-rows", action="store_true",
-                          help="with --query: zero rows is a finding")
+                          help="with --query: zero rows is a finding (the "
+                               "default; also inside a tests folder)")
+    p_verify.add_argument("--allow-empty", action="store_true",
+                          help="with --query: zero rows is an accepted "
+                               "answer (a zero-row assertion query); skips "
+                               "result/empty-result")
     p_verify.add_argument("--metric", default=None, metavar="NAME",
                           help="with --query: compare the result with this "
                                "metric from metrics/, compiled for the same "

@@ -1,8 +1,9 @@
 """Result checks for `truequery verify --query` (0.3).
 
-The query runs read-only through an adapter; then four checks look at what
+The query runs read-only through an adapter; then six checks look at what
 came back: `result/join-fanout`, `result/duplicate-output-grain`,
-`result/empty-result` and `result/all-null-column`. Each yields one
+`result/empty-result`, `result/all-null-column`, and (answercheck.py)
+`result/value-not-in-column` and `result/null-input-column`. Each yields one
 `ResultFinding` per run (fan-out: one per measured table) with a status of
 fail, pass, not_applicable or not_verified, and every status reaches the
 receipt.
@@ -32,7 +33,9 @@ FANOUT = "result/join-fanout"
 GRAIN = "result/duplicate-output-grain"
 EMPTY = "result/empty-result"
 ALL_NULL = "result/all-null-column"
-RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL)
+VALUE = "result/value-not-in-column"     # answercheck.py
+NULL_INPUT = "result/null-input-column"  # answercheck.py
+RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL, VALUE, NULL_INPUT)
 METRIC = "result/metric-reconciles"     # only with --metric (resultmetric.py)
 RECONCILE = "result/row-reconciliation"  # verify --reconcile (reconcile.py)
 OVERRIDABLE = RULES + (METRIC,)
@@ -60,6 +63,9 @@ class ResultFinding:
     why: str                            # plain English, no data values
     fix: str
     metrics: dict[str, Any] = field(default_factory=dict)
+    # Lines with values from the data, for stdout only (never evidence,
+    # session, receipt, or --json without --rows).
+    display: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -79,7 +85,10 @@ class QueryCheckReport:
     evidence_record: dict[str, Any]
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        for check in out["result_checks"]:
+            check.pop("display", None)
+        return out
 
 
 def sql_sha256(sql: str) -> str:
@@ -193,10 +202,38 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     return shape
 
 
+def _value_columns(node) -> list:
+    """The columns whose values an aggregate adds up or counts. A column
+    used only to decide (a CASE WHEN or IIF condition, or a comparison
+    summed as 0/1, like SUM(p.category = 'toys')) isn't one: in
+    COUNT(CASE WHEN p.category = 'toys' THEN 1 END) each row counts once,
+    however often a lookup row of p repeats across the join."""
+    if node is None or isinstance(node, (exp.Predicate, exp.Connector,
+                                         exp.Not)):
+        return []
+    if isinstance(node, exp.Case):
+        out = []
+        for branch in node.args.get("ifs") or []:
+            out += _value_columns(branch.args.get("true"))
+        return out + _value_columns(node.args.get("default"))
+    if isinstance(node, exp.If):
+        return (_value_columns(node.args.get("true"))
+                + _value_columns(node.args.get("false")))
+    if isinstance(node, exp.Column):
+        return [node]
+    out = []
+    for child in node.iter_expressions():
+        out += _value_columns(child)
+    return out
+
+
 def _measures(shape: Shape):
     """(alias or None, aggregate) for SUM/AVG/COUNT(x) in the SELECT list,
     DISTINCT aggregates and COUNT(*) left out; plus a reason when one
-    can't be tied to a single table."""
+    can't be tied to a single table. Only the columns an aggregate adds up
+    or counts tie it to a table (see _value_columns); one whose value is a
+    constant, like COUNT(CASE WHEN … THEN 1 END), counts rows, as COUNT(*)
+    does, and is left out too."""
     out, problem, distinct_only = [], None, False
     for proj in shape.select.expressions:
         for agg in proj.find_all(*_MEASURES):
@@ -207,7 +244,7 @@ def _measures(shape: Shape):
             if isinstance(arg, exp.Star) or arg is None:
                 continue
             aliases = set()
-            for col in arg.find_all(exp.Column):
+            for col in _value_columns(arg):
                 if col.table:
                     aliases.add(col.table.lower())
                 elif len(shape.sources) == 1:
@@ -283,18 +320,42 @@ def fanout_sql(shape: Shape, alias: str, key: tuple[str, ...],
 
 
 # -- running the extra queries --------------------------------------------------
+MAX_PROBES = 40   # extra queries the result checks may run per verify
+
+
+class ProbeLog(list):
+    """The extra queries' records (purpose, bytes, duration: never a value),
+    plus a summary for the run's metrics: how many ran, their total time,
+    the budget, and how many were refused by a cap."""
+
+    def __init__(self, records, summary: dict):
+        super().__init__(records)
+        self.summary = summary
+
+
 class Runner:
     """Extra queries share the original's caps: the time left from
-    timeout_ms, and the row cap."""
+    timeout_ms, and the row cap. They also share one budget: at most
+    `max_probes` extra queries per verify. A query a cap stops is never
+    skipped silently: run() returns the reason, and the check reports it
+    as not verified."""
 
     def __init__(self, adapter, dialect: str, max_rows: int, timeout_ms: int,
-                 started: float):
+                 started: float, max_probes: int = MAX_PROBES):
         self.adapter, self.dialect = adapter, dialect
         self.max_rows, self.timeout_ms, self.started = max_rows, timeout_ms, started
+        self.max_probes = max_probes
         self.queries: list[dict] = []
+        self.attempts = 0
+        self.probe_s = 0.0
+        self.refused: dict[str, int] = {}
 
     def left_ms(self) -> int:
         return self.timeout_ms - int((time.monotonic() - self.started) * 1000)
+
+    def _refuse(self, kind: str, reason: str):
+        self.refused[kind] = self.refused.get(kind, 0) + 1
+        return None, reason
 
     def run(self, sql: str, purpose: str):
         """(result, None) or (None, reason): never raises, never a value."""
@@ -302,22 +363,48 @@ class Runner:
         gate = sql_gate.check_readonly(sql, self.dialect)
         if not gate.ok:
             return None, f"the check's own query was refused ({gate.reason})"
+        if self.attempts >= self.max_probes:
+            n = self.max_probes
+            return self._refuse("budget", (
+                f"the result checks' budget of {n} extra "
+                f"quer{'y' if n == 1 else 'ies'} per verify was used up "
+                "before this check could run"))
         left = self.left_ms()
         if left < 1:
-            return None, (f"the {self.timeout_ms} ms time cap was used up "
-                          "before this check could run")
+            return self._refuse("time", (
+                f"the {self.timeout_ms} ms time cap was used up before this "
+                "check could run"))
+        self.attempts += 1
+        t0 = time.monotonic()
         try:
             res = self.adapter.execute_readonly(sql, max_rows=self.max_rows,
                                                 timeout_ms=left)
         except errors.QueryTimeout:
-            return None, (f"the check's query ran past the {self.timeout_ms} "
-                          "ms time cap")
+            self.probe_s += time.monotonic() - t0
+            return self._refuse("time", (
+                f"the check's query ran past the {self.timeout_ms} ms time cap"))
         except errors.AdapterError as exc:
+            self.probe_s += time.monotonic() - t0
             return None, f"the check's query failed: {exc}"
+        self.probe_s += time.monotonic() - t0
         self.queries.append({"purpose": purpose,
                              "bytes_scanned": res.bytes_scanned,
                              "duration_ms": res.duration_ms})
         return res, None
+
+    def summary(self) -> dict:
+        """Counts and milliseconds only. `probes` counts every extra query
+        sent to the database, including ones that failed or timed out;
+        the `queries` list holds only those that returned. Catalog lookups
+        (columns, keys) aren't counted: they read metadata, not rows."""
+        return {"probes": self.attempts,
+                "probe_ms": round(self.probe_s * 1000, 1),
+                "probe_budget": self.max_probes,
+                "refused_budget": self.refused.get("budget", 0),
+                "refused_time": self.refused.get("time", 0)}
+
+    def log(self) -> ProbeLog:
+        return ProbeLog(self.queries, self.summary())
 
 
 def _n(value: int) -> str:
@@ -529,20 +616,81 @@ def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding
     return finding("pass", f"{label} unique", metrics=metrics)
 
 
-def check_empty(result, runner, shape, wanted: str | None, target,
-                connection) -> ResultFinding:
+def _total_looks_empty(shape: Shape, result) -> tuple[bool, bool]:
+    """(looks empty, known empty) for a total without GROUP BY: a COUNT in
+    the row is 0, or every aggregate in it is NULL. Known empty when a bare
+    COUNT(*) says 0, so no counting query is needed."""
+    projections = shape.select.expressions if shape.select is not None else []
+    if (len(projections) != len(result.columns) or not result.rows
+            or any(p.find(exp.Star) and not p.find(exp.Count)
+                   for p in projections)):
+        return False, False
+    row = result.rows[0]
+    aggs, zero_count, known = [], False, False
+    for i, p in enumerate(projections):
+        inner = p.this if isinstance(p, exp.Alias) else p
+        if not inner.find(exp.AggFunc):
+            continue
+        aggs.append(row[i])
+        if isinstance(inner, exp.Count) and row[i] == 0:
+            zero_count = True
+            known = known or isinstance(inner.this, exp.Star)
+    if not aggs:
+        return False, False
+    return zero_count or all(v is None for v in aggs), known
+
+
+def _covered_rows_sql(shape: Shape, dialect: str) -> str:
+    """COUNT(*) over the query's FROM, JOINs and WHERE: the rows a total
+    without GROUP BY covers."""
+    base = shape.select.copy()
+    for arg in ("group", "having", "order", "limit", "offset", "distinct",
+                "qualify", "windows"):
+        base.set(arg, None)
+    base.set("expressions", [exp.Count(this=exp.Star())])
+    return base.sql(dialect=dialect)
+
+
+EMPTY_FIX = ("check each WHERE value and join condition against the data (a "
+             "misspelled status, a wrong join key, a column that is never "
+             "filled, a time zone); if no rows is the right answer, say so to "
+             "the user")
+TOTAL_FIX = ("check each WHERE value and join condition against the data; if "
+             "zero is the right answer, say so to the user")
+
+
+def check_empty(result, runner, shape, mode: str, target, connection,
+                plan=None, pii=None) -> ResultFinding:
+    """`result/empty-result`. `mode` is "check", or why it's skipped
+    ("allow_empty", "tests"). On a total without GROUP BY, "empty" means a
+    COUNT of 0 or every aggregate NULL, over no rows."""
     def finding(status, why, fix="", metrics=None):
         return ResultFinding(EMPTY, "warning", status, target, connection, why,
                              fix, metrics or {})
-    if wanted is None:
-        return finding("not_applicable", "a plain SELECT … WHERE can be a "
-                       "zero-row assertion query; pass --expect-rows to check "
-                       "it")
-    if shape.aggregate and not shape.grouped and wanted == "aggregate":
-        return finding("not_applicable", "a total without GROUP BY always "
-                       "returns one row; COUNT = 0 isn't covered (a NULL total "
-                       "shows under result/all-null-column)")
-    if result.row_count > 0:
+    if mode == "allow_empty":
+        return finding("not_applicable", "--allow-empty was passed: zero rows "
+                       "is an accepted answer for this query")
+    if mode == "tests":
+        return finding("not_applicable", "the file is under a tests folder, "
+                       "where zero rows is a passing assertion; pass "
+                       "--expect-rows to check it")
+    total = (shape.aggregate and not shape.grouped and shape.select is not None
+             and result.row_count == 1)
+    if total:
+        looks, known = _total_looks_empty(shape, result)
+        if not looks:
+            return finding("pass", "the total covers rows",
+                           metrics={"rows": result.row_count})
+        if not known:
+            res, reason = runner.run(_covered_rows_sql(shape, runner.dialect),
+                                     f"{EMPTY} (rows the total covers)")
+            if res is None:
+                return finding("not_verified", reason)
+            covered = int(res.rows[0][0] or 0)
+            if covered:
+                return finding("pass", f"the total covers {_rows(covered)}",
+                               metrics={"rows": 1, "covered_rows": covered})
+    elif result.row_count > 0:
         return finding("pass", "rows returned",
                        metrics={"rows": result.row_count})
     with_rows = []
@@ -554,17 +702,23 @@ def check_empty(result, runner, shape, wanted: str | None, target,
             return finding("not_verified", reason)
         if res.row_count:
             with_rows.append(table)
-    metrics = {"rows": 0, "tables_with_rows": with_rows}
+    metrics = {"rows": result.row_count, "tables_with_rows": with_rows}
+    if total:
+        metrics["covered_rows"] = 0
     if not with_rows:
         return finding("pass", "no rows, and the tables it reads are empty "
                        "too", metrics=metrics)
-    return finding("fail", f"the query returned 0 rows, though "
-                   f"{', '.join(with_rows)} {'has' if len(with_rows) == 1 else 'have'}"
-                   " rows: a filter or join removes everything",
-                   "check each WHERE value and join condition against the "
-                   "data (a misspelled status, a wrong join key, a time zone); "
-                   "if no rows is the right answer, say so to the user",
-                   metrics)
+    have = f"{', '.join(with_rows)} {'has' if len(with_rows) == 1 else 'have'} rows"
+    why = (f"the total covers no rows, though {have}" if total else
+           f"the query returned 0 rows, though {have}: a filter or join "
+           "removes everything")
+    if plan is not None:
+        from truequery import answercheck as AC
+        text, more = AC.filter_diagnosis(plan, runner, pii or (lambda _t: set()))
+        if text:
+            why += f"; {text}"
+            metrics.update(more)
+    return finding("fail", why, TOTAL_FIX if total else EMPTY_FIX, metrics)
 
 
 def check_all_null(result, target, connection) -> ResultFinding:
@@ -589,42 +743,76 @@ def check_all_null(result, target, connection) -> ResultFinding:
     return finding("pass", "no column all NULL", metrics=metrics)
 
 
-def empty_reason(shape: Shape, grain, dataset, expect_rows) -> str | None:
-    """Why the empty-result check applies, or None (silent)."""
+def empty_mode(expect_rows: bool, allow_empty: bool,
+               assertion_file: bool) -> str:
+    """"check" (the default: an agent that runs a query is answering a
+    question), or why the empty-result check is skipped."""
     if expect_rows:
-        return "expect_rows"
-    if grain or dataset:
-        return "grain"
-    if shape.aggregate or shape.grouped:
-        return "aggregate"
-    return None
+        return "check"
+    if allow_empty:
+        return "allow_empty"
+    if assertion_file:
+        return "tests"
+    return "check"
+
+
+def is_assertion_path(rel: str | None) -> bool:
+    """A file under a folder named `tests` or `test`, where dbt and most
+    projects keep zero-row assertion queries."""
+    if not rel:
+        return False
+    parts = rel.replace("\\", "/").split("/")[:-1]
+    return any(p.lower() in ("tests", "test") for p in parts)
 
 
 def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                contract_keys: dict, grain: list[str] | None,
                dataset: str | None, expect_rows: bool, max_rows: int,
                timeout_ms: int, started: float,
-               metric: tuple | None = None) -> tuple[list, list]:
-    """(findings, extra query records). `started` is when the original
+               metric: tuple | None = None, allow_empty: bool = False,
+               assertion_file: bool = False,
+               contracts: dict | None = None) -> tuple[list, list]:
+    """(findings, extra query records as a ProbeLog, whose `summary` has the
+    probe count and time). `started` is when the original
     query began, so the extra queries use what's left of the time cap.
     `metric` is (name, metric or None, its dataset's contract or None)
-    from `--metric`: then `result/metric-reconciles` runs too."""
+    from `--metric`: then `result/metric-reconciles` runs too. `contracts`
+    tell which columns are pii (their values are never shown)."""
+    from truequery import answercheck as AC
     dialect = adapter.dialect
     shape = parse_shape(sql, dialect)
     runner = Runner(adapter, dialect, max_rows, timeout_ms, started)
-    findings = check_fanout(shape, runner, contract_keys, target, connection)
-    findings.append(check_grain(result, runner, sql, grain, target, connection))
-    findings.append(check_empty(result, runner, shape,
-                                empty_reason(shape, grain, dataset, expect_rows),
-                                target, connection))
-    findings.append(check_all_null(result, target, connection))
+    pii_cache: dict = {}
+
+    def pii(label: str) -> set[str]:
+        bare = label.rpartition(".")[2]
+        if bare.lower() not in pii_cache:
+            pii_cache[bare.lower()] = (contract_pii(contracts, [label, bare])
+                                       if contracts else set())
+        return pii_cache[bare.lower()]
+    catalog = AC.catalog_for(adapter, shape.tables)
+    plan = AC.plan_query(sql, dialect, catalog)
+    # The metric the user asked for runs first, so the automatic checks
+    # can't use up the budget before it; it is still listed last.
+    metric_finding = None
     if metric is not None:
         from truequery import resultmetric
         name, spec, contract = metric
-        findings.append(resultmetric.check_metric(
+        metric_finding = resultmetric.check_metric(
             runner, sql, result, name=name, metric=spec, contract=contract,
-            target=target, connection=connection))
-    return findings, runner.queries
+            target=target, connection=connection)
+    findings = check_fanout(shape, runner, contract_keys, target, connection)
+    findings.append(check_grain(result, runner, sql, grain, target, connection))
+    findings.append(check_empty(result, runner, shape,
+                                empty_mode(expect_rows, allow_empty,
+                                           assertion_file),
+                                target, connection, plan=plan, pii=pii))
+    findings.append(check_all_null(result, target, connection))
+    findings += AC.check_values(plan, runner, pii, target, connection, catalog)
+    findings += AC.check_null_inputs(plan, runner, target, connection)
+    if metric_finding is not None:
+        findings.append(metric_finding)
+    return findings, runner.log()
 
 
 def contract_keys(contracts: dict) -> dict[str, list[list[str]]]:

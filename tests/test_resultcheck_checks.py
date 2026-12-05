@@ -97,6 +97,39 @@ def test_fixed_query_passes(monkeypatch, shop, conn):
     assert fs == {"orders": "pass", "it": "not_applicable"}
 
 
+@pytest.mark.parametrize("agg", [
+    # orders is the lookup here: each item row meets one order, so an
+    # order repeating once per item is the join's shape, and these count
+    # item rows (a condition on o decides; it isn't added up)
+    "COUNT(CASE WHEN o.status = 'paid' THEN 1 END)",
+    "SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END)",
+    "SUM(o.status = 'paid')",
+    "100.0 * COUNT(CASE WHEN o.status = 'paid' THEN 1 END) / COUNT(*)",
+])
+def test_fanout_quiet_when_lookup_only_decides(monkeypatch, shop, conn, agg):
+    sql = (f"SELECT {agg} AS v FROM order_items i "
+           "JOIN orders o ON o.id = i.order_id")
+    _, doc, _ = q(sql, monkeypatch, shop, conn)
+    fs = by_rule(doc, "result/join-fanout")
+    assert [f["status"] for f in fs] == ["not_applicable"], fs
+    assert "orders rows repeat" not in fs[0]["why"]
+
+
+@pytest.mark.parametrize("agg", [
+    "SUM(CASE WHEN o.status = 'paid' THEN o.amount END)",
+    "SUM(CASE WHEN i.qty > 0 THEN o.amount ELSE 0 END)",
+    "COUNT(CASE WHEN o.status = 'paid' THEN o.id END)",
+])
+def test_fanout_still_fires_when_lookup_value_is_added(monkeypatch, shop, conn,
+                                                       agg):
+    sql = (f"SELECT {agg} AS v FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id")
+    _, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "fail", f
+    assert f["metrics"]["joined_rows"] > f["metrics"]["distinct_keys"]
+
+
 @pytest.mark.parametrize("sql", [
     "SELECT u.id, COUNT(o.id) AS n FROM users u LEFT JOIN orders o "
     "ON o.user_id = u.id GROUP BY u.id",
@@ -173,15 +206,21 @@ def test_empty_result(monkeypatch, shop, conn):
     (f,) = by_rule(doc, "result/empty-result")
     assert code == 1 and f["status"] == "fail"
     assert f["metrics"]["tables_with_rows"] == ["orders"]
+    # 0.3.1: a plain SELECT … WHERE is checked by default.
     plain = "SELECT id FROM orders WHERE status = 'refunded'"
     code, doc, _ = q(plain, monkeypatch, shop, conn)
     (f,) = by_rule(doc, "result/empty-result")
-    assert code == 0 and f["status"] == "not_applicable"
+    assert code == 1 and f["status"] == "fail"
+    assert "WHERE `status = 'refunded'` matches 0 of" in f["why"]
     code, doc, _ = q(plain, monkeypatch, shop, conn, "--expect-rows")
     assert code == 1 and by_rule(doc, "result/empty-result")[0]["status"] == "fail"
+    code, doc, _ = q(plain, monkeypatch, shop, conn, "--allow-empty")
+    f = by_rule(doc, "result/empty-result")[0]
+    assert f["status"] == "not_applicable" and "--allow-empty" in f["why"]
     scalar = "SELECT COUNT(*) AS n FROM orders WHERE status = 'refunded'"
     _, doc, _ = q(scalar, monkeypatch, shop, conn)
-    assert "COUNT = 0 isn't covered" in by_rule(doc, "result/empty-result")[0]["why"]
+    f = by_rule(doc, "result/empty-result")[0]
+    assert f["status"] == "fail" and f["why"].startswith("the total covers no rows")
 
 
 def test_all_null(monkeypatch, shop, conn):

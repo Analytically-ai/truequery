@@ -93,7 +93,9 @@ It runs:
 - with `truequery verify --query`, your query, then the result checks'
   own counting queries, all in one read-only, repeatable-read transaction,
   so they see the same snapshot; together they share the time cap
-  (`verify_query: {timeout_ms}`) and the row cap.
+  (`verify_query: {timeout_ms}`) and the row cap, and the checks run at
+  most 40 counting queries of their own per verify (catalog lookups
+  for columns and keys aren't counted).
 
 Every session sets `default_transaction_read_only=on`, a statement timeout
 (15 s per query), a 2 s lock timeout and an idle-in-transaction timeout,
@@ -156,7 +158,11 @@ truequery verify --sql "SELECT …"
 
 The role check runs first, then the read-only gate, then the query and the
 result checks (a join that repeats rows, a duplicate grain, an empty
-result, an all-NULL column), as on SQLite and DuckDB. Table names resolve
+result, an all-NULL column, a string literal no row holds, an input column
+NULL in every row), as on SQLite and DuckDB. Zero rows is a finding by
+default; `--allow-empty` accepts it for an assertion query, and files
+under a `tests` or `test` folder are skipped (see
+[The checker](checker.md#checks-on-a-querys-result)). Table names resolve
 as Postgres resolves them: `shop.orders` as written, a bare `orders`
 through the role's `search_path`. Keys come from a confirmed contract,
 else the table's primary or first unique key. It prints up to 20 result

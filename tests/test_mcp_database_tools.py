@@ -61,9 +61,11 @@ def test_path_and_pii_over_mcp(duck):
 
 def test_nothing_checked_and_partial(duck):
     text, is_error = call(duck, "truequery_verify_query",
-                          {"sql": "SELECT id FROM orders WHERE 1 = 0"})
+                          {"sql": "SELECT id FROM orders WHERE 1 = 0",
+                           "allow_empty": True})
     assert not is_error
     assert text.splitlines()[0].startswith("nothing checked: the query ran")
+    assert "allow_empty was passed" in text and "--allow-empty" not in text
     text, _ = call(duck, "truequery_verify_query",
                    {"sql": "SELECT id, user_id FROM orders"})
     assert text.splitlines()[0] == ("no result findings by the checks that ran; "

@@ -29,7 +29,8 @@ agent.
 **New:**
 - **0.3: check what a query returns.** `truequery verify --query`
   runs the agent's query read-only and checks the result: a join that
-  counts rows twice, duplicate or empty results, all-NULL columns, and
+  counts rows twice, duplicate or empty results, all-NULL columns, a
+  filter value no row holds, a column that's never filled, and
   (with `--metric`) the number your `metrics/` defines. The agent fixes
   what it finds, up to three tries. `verify --reconcile` compares two
   queries or tables.
@@ -156,7 +157,8 @@ Ask in your own words; TrueQuery picks up the task. A few examples:
   you a number, `truequery verify --query` runs its query read-only on
   your database (Postgres, SQLite or DuckDB) and checks what comes back: a
   join that counts orders twice, a duplicate row where there should be
-  one, an empty result, a column that's all NULL. The agent fixes what it
+  one, an empty result, a column that's all NULL, a filter value like
+  `'Female'` when the data says `'F'`. The agent fixes what it
   finds, up to three tries, and tells you what's still open. A Postgres
   role that can write is refused.
 - **"Does the new model match the old one?"** `truequery verify
@@ -404,12 +406,12 @@ That installs `truequery` and the short alias `tq`.
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.3.0
+    rev: v0.3.1
     hooks:
       - id: truequery
 ```
 
-**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.3.0` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
+**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.3.1` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
 
 ### Try it on the demo shop
 
