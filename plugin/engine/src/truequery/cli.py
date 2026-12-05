@@ -282,7 +282,11 @@ def cmd_review(args: argparse.Namespace) -> int:
                                contracts_changed=hook.session_contracts_changed(
                                    root),
                                data=data_doc,
-                               local_data=local_data_contracts(contracts))
+                               local_data=local_data_contracts(contracts),
+                               result_checks=hook.result_check_summary(
+                                   root, [r.rel for r in results
+                                          if r.kind == "sql"],
+                                   P.load_config(root)))
     if args.sarif:
         print(RP.render_sarif(results, ENGINE_VERSION))
     elif args.json:
@@ -743,6 +747,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     entries = session.setdefault("result_checks", {})
     entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
     entry["overridden"] = hidden
+    summary = getattr(extra, "summary", None) or {}
+    if summary.get("refused_time") or summary.get("refused_budget"):
+        entry["capped"] = True  # some checks didn't run (the receipt says so)
     entries[target] = entry
     recorded = True
     try:

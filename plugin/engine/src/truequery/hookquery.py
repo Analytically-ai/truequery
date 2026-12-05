@@ -321,10 +321,42 @@ def run_check(root: str, cfg: dict, session: dict, *, connection: str,
     inline text when `rel` is None) and record them like `verify --query`
     does, marked as run by the hook. Never raises."""
     try:
-        return _run_check(root, cfg, session, connection=connection, sql=sql,
-                          rel=rel, deadline=deadline)
+        outcome = _run_check(root, cfg, session, connection=connection,
+                             sql=sql, rel=rel, deadline=deadline)
     except Exception as exc:  # noqa: BLE001 - never break the session
-        return Outcome("not_run", reason=type(exc).__name__)
+        outcome = Outcome("not_run", reason=type(exc).__name__)
+    if rel is not None:
+        try:
+            _note_skip(session, rel, sql, outcome)
+        except Exception:  # noqa: BLE001 - the receipt note is optional
+            pass
+    return outcome
+
+
+# Why the hook didn't check a file, for the receipt (fixed words, never a
+# value from the data). An internal error is recorded by its type name.
+SKIP_WORDS = {
+    "empty or Jinja": "the file is empty or a Jinja template",
+    "not a local connection": "the hook checks only SQLite and DuckDB",
+    "time cap": "the hook's time limit ran out",
+    "refused by the read-only gate": "not a read-only query",
+    "DuckDB isn't installed": "DuckDB isn't installed",
+    "couldn't open the database": "the database couldn't be opened",
+    "the query couldn't run": "the query couldn't run",
+    "a cap stopped a check": "a time or query limit stopped a check",
+}
+
+
+def _note_skip(session: dict, rel: str, sql: str, outcome: Outcome) -> None:
+    """Record (or clear) why the hook didn't check this text of `rel`."""
+    from truequery import resultcheck as RC
+    skipped = session.setdefault("result_skipped", {})
+    if outcome.status == "not_run":
+        skipped[rel] = {"sql_sha256": RC.sql_sha256(sql),
+                        "reason": SKIP_WORDS.get(outcome.reason,
+                                                 "an internal error")}
+    else:
+        skipped.pop(rel, None)
 
 
 def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
@@ -397,6 +429,8 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         entry = RC.record_attempt(entries.get(rel), sha, open_slugs, now)
         entry["overridden"] = hidden
         entry["by"] = "hook"
+        if capped:
+            entry["capped"] = True
         entries[rel] = entry
     queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
                 "duration_ms": result.duration_ms}] + list(extra)

@@ -17,6 +17,7 @@ deduplicated, with baseline attribution. Session state lives in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -302,7 +303,8 @@ SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
                   "contracts_fp": (dict, type(None)),
                   "contracts_watch": list,
                   "contracts_changed": list,
-                  "result_checks": dict, "result_said": list}
+                  "result_checks": dict, "result_said": list,
+                  "result_skipped": dict}
 
 
 def _fresh_session(session_id=None) -> dict:
@@ -311,7 +313,8 @@ def _fresh_session(session_id=None) -> dict:
             "config_fp": None, "config_version": None, "config_error": None,
             "version_noted": None,
             "contracts_fp": None, "contracts_watch": [],
-            "contracts_changed": [], "result_checks": {}, "result_said": []}
+            "contracts_changed": [], "result_checks": {}, "result_said": [],
+            "result_skipped": {}}
 
 
 def load_session(root: str, session_id: str | None = None) -> dict:
@@ -346,12 +349,130 @@ def load_session(root: str, session_id: str | None = None) -> dict:
         if isinstance(k, str) and isinstance(v, dict)}
     session["result_said"] = [s for s in session["result_said"]
                               if isinstance(s, str)]
+    session["result_skipped"] = {
+        k: v for k, v in session["result_skipped"].items()
+        if isinstance(k, str) and isinstance(v, dict)}
     if isinstance(session["contracts_fp"], dict):
         session["contracts_fp"] = {
             str(k): str(v) for k, v in session["contracts_fp"].items()
             if isinstance(k, str) and isinstance(v, str)
         }
     return session
+
+
+def result_check_summary(root: str, rels: list[str], config: dict | None
+                         ) -> dict | None:
+    """For the receipt: which of the SQL files `rels` (those touched this
+    agent session or checked against the data; others are left out) had
+    their current text checked against the data, by the hook or by
+    `truequery verify --query`, and which didn't, with why. Reads
+    session.json and the files only, never a database; holds file names,
+    rule names and fixed reasons, never a value from the data. None when
+    DATA.md declares no database (result checks can't run)."""
+    if not isinstance(config, dict) or not config.get("connections"):
+        return None
+    from truequery.resultcheck import has_jinja
+    session = load_session(root)
+    entries = session.get("result_checks") or {}
+    skipped = session.get("result_skipped") or {}
+    touched = set(session.get("touched") or [])
+    kinds = _query_kinds(config)
+    checked, not_checked = [], []
+    for rel in rels:
+        if not is_sql_path(rel) or (rel not in touched and rel not in entries):
+            continue
+        text = _file_text(root, rel)
+        sha = None if text is None else hashlib.sha256(
+            text.encode("utf-8")).hexdigest()
+        entry = entries.get(rel)
+        if isinstance(entry, dict) and sha is not None \
+                and entry.get("sql_sha256") == sha:
+            open_ = [s for s in entry.get("open_findings") or []
+                     if isinstance(s, str)]
+            if entry.get("capped") and not open_:
+                not_checked.append({
+                    "file": rel, "action": True,
+                    "reason": "a time or query limit stopped some checks"})
+                continue
+            checked.append({
+                "file": rel,
+                "by": "hook" if entry.get("by") == "hook" else "verify",
+                "open_findings": open_,
+                "overridden": [s for s in entry.get("overridden") or []
+                               if isinstance(s, str)],
+                "cap_reached": bool(entry.get("cap_reached")),
+                "capped": bool(entry.get("capped"))})
+            continue
+        skip = skipped.get(rel)
+        action = True
+        if text is not None and has_jinja(text):
+            reason, action = ("a Jinja template: check the compiled SQL "
+                              "(dbt compile)"), False
+        elif text is not None and kinds and _not_runnable(text, kinds):
+            reason, action = _not_runnable(text, kinds), False
+        elif isinstance(skip, dict) and sha is not None \
+                and skip.get("sql_sha256") == sha \
+                and isinstance(skip.get("reason"), str):
+            reason = f"the hook couldn't check it: {skip['reason']}"
+        elif isinstance(entry, dict):
+            reason = "changed since its last check"
+        else:
+            reason = "no check recorded yet"
+        not_checked.append({"file": rel, "reason": reason, "action": action})
+    inline = sum(1 for k in session.get("result_said") or []
+                 if isinstance(k, str) and k.startswith("inline\0"))
+    return {"checked": checked, "not_checked": not_checked,
+            "inline_by_hook": inline,
+            # Whether anything this session read the database (any file,
+            # in scope or not, or an inline query).
+            "database_read": bool(entries) or inline > 0}
+
+
+def _query_kinds(config: dict) -> list[str]:
+    """The kind of the default connection, else every declared kind."""
+    connections = config.get("connections") or {}
+    if not isinstance(connections, dict):
+        return []
+    name = config.get("default_connection")
+    names = [name] if name in connections else list(connections)
+    kinds = []
+    for n in names:
+        spec = connections.get(n)
+        kind = spec.get("kind") if isinstance(spec, dict) else None
+        if isinstance(kind, str) and kind not in kinds:
+            kinds.append(kind)
+    return kinds
+
+
+def _not_runnable(sql: str, kinds: list[str]) -> str | None:
+    """Why `verify --query` can't run this text on any of `kinds`, in the
+    receipt's words, or None when it can (or when that can't be told)."""
+    try:
+        from truequery.adapters import sql_gate  # only for the receipt
+        reasons = []
+        for kind in kinds:
+            gate = sql_gate.check_readonly(sql, kind)
+            if gate.ok:
+                return None
+            reasons.append(str(gate.reason or ""))
+    except Exception:  # noqa: BLE001 - unknown: don't claim it can't run
+        return None
+    first = reasons[0] if reasons else ""
+    if "no query to run" in first:
+        return "no query in it"
+    if "statements found" in first:
+        return "more than one statement: check each on its own"
+    if "couldn't be parsed" in first:
+        return "the query doesn't parse"
+    return "not a read-only query"
+
+
+def _file_text(root: str, rel: str) -> str | None:
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def session_contracts_changed(root: str) -> list[str]:

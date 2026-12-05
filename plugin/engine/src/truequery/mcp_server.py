@@ -715,6 +715,10 @@ def _status_line(
             base = nothing_line
         elif "outside the project root:" in out:
             base = "not everything could be checked: see Not checked below"
+        elif "open result finding" in out:
+            # review exits 0 on result findings (they live in the session,
+            # not in the files): never call that "no findings".
+            base = "no static findings; open result findings: see Result below"
         else:
             base = "no findings by the checks that ran"
         if with_data:
@@ -818,6 +822,14 @@ def _adapt_mcp_output(
             )
             out = f"{legend}\n{out}"
         return out
+
+    if tool_name == "truequery_review":
+        # The receipt's result-check advice names the CLI; over MCP the
+        # agent may have no shell.
+        out = out.replace(
+            "run `truequery verify --query <file>` on each read-only query",
+            "call truequery_verify_query on each read-only query",
+        )
 
     if tool_name == "truequery_context":
         from truequery import project as P
