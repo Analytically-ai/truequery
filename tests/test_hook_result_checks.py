@@ -299,7 +299,10 @@ INLINE_SHAPES = [
 @pytest.mark.parametrize("shape", INLINE_SHAPES)
 def test_inline_shapes(proj, monkeypatch, shape):
     out = bash(proj, monkeypatch, shape.format(sql=NULL_SHAPE))
-    assert out.startswith("[TrueQuery] inline query [result/empty-result]")
+    # The empty result comes from a NULL test, so on an inline query only
+    # the never-filled column is said.
+    assert out.startswith("[TrueQuery] inline query [result/null-input-column]")
+    assert "[result/empty-result]" not in out
     assert "checked the result of this inline query read-only" in out
     assert session(proj)["result_checks"] == {}
     (rec,) = evidence(proj)
