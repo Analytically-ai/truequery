@@ -190,7 +190,11 @@ top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE el
 with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a
 FILTER clause), even when the query returned rows. If no row holds the
 value, it says so, and prints (on screen only) up to 10 of the column's
-most common values, so the agent can fix the literal. A `pii: true`
+most common values, so the agent can fix the literal. A value in an `IN`
+list with more than one value isn't flagged when another value in the
+same list occurs (`gender IN ('F', 'Female')` is a defensive list), unless
+the column holds that value in a different case the list doesn't name
+(`status IN ('Refunded', 'cancelled')` over `refunded` is still flagged). A `pii: true`
 column's values are never shown, and none goes into the evidence log, the
 session, the receipt or `--json` (unless `--rows`):
 

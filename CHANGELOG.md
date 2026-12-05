@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `result/value-not-in-column` no longer flags a value in an `IN` list
+  when another value in the same list occurs (`gender IN ('F', 'Female')`,
+  `SUM(name IN ('', '-'))`): a defensive list, not a wrong filter. It
+  still flags the value when the column holds it in a different case the
+  list doesn't name, when it's also compared on its own, and when no
+  value in the list occurs.
 - When `DATA.md` sets no `dialect` but declares a database
   (`connections:`), the static checks now use that database's kind
   (the default connection's, or the one kind all connections share;
