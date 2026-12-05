@@ -22,12 +22,24 @@
   query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
   key) is now reported when it is all NULL. Before, only an aliased one
   was: the check matched the result column by its alias.
-- `result/null-input-column` says only what's true about a column that is
-  NULL in every row. When a top-level `AND` condition of the `WHERE` uses
-  it, it says that condition drops every row and nothing more (before,
-  it also said "ORDER BY … picks an arbitrary row", which can't happen
-  when no row is left). Inside an `OR`, it says `… IS NOT NULL` is never
-  true instead of "drops every row".
+- `result/null-input-column`, on a column that is NULL in every row:
+  when a top-level `AND` condition of the outer `WHERE` can't be true for
+  NULL (`IS NOT NULL`, `=`, `<>`, `<`, `IN`, `BETWEEN`, `LIKE`) and the
+  query returned no rows, it says that condition drops every row and
+  nothing more. Before, it also said "ORDER BY … picks an arbitrary row",
+  which can't happen when no row is left. Elsewhere it no longer claims
+  rows were dropped: inside an `OR` it says `… IS NOT NULL` is never
+  true, and other filters on the column "see only NULLs". `IS NOT TRUE`,
+  `IS NOT FALSE` and `IS <value>` are no longer read as `IS NOT NULL`.
+- A result check whose own query failed (a locked database, say) now
+  counts as stopped, like one a time or query limit stopped. Before,
+  `verify --query` recorded such a run as a clean pass, and with
+  `hook_result_checks` on the end-of-turn nudge for that file went away.
+  Now the nudge stays and the receipt lists the file under "Not
+  checked". The evidence record's `probes` gains a `failed` count. The
+  receipt also names the real reason the hook couldn't check a file: no
+  query in it, more than one statement, or the query doesn't parse.
+  Before, all three read "not a read-only query".
 - When `DATA.md` sets no `dialect` but declares a database
   (`connections:`), the static checks now use that database's kind
   (the default connection's, or the one kind all connections share;

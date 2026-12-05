@@ -265,7 +265,7 @@ def test_a_capped_verify_is_not_a_check(proj, monkeypatch, capsys):
     sess = json.loads((proj / ".truequery" / "session.json").read_text())
     assert sess["result_checks"]["a.sql"].get("capped")
     out = review(monkeypatch, capsys, "a.sql")
-    assert "a.sql (a time or query limit stopped some checks)" in out
+    assert "a.sql (a time or query limit, or a failed query, stopped some checks)" in out
     assert "by verify --query" not in out
 
 

@@ -392,7 +392,7 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
             if entry.get("capped") and not open_:
                 not_checked.append({
                     "file": rel, "action": True,
-                    "reason": "a time or query limit stopped some checks"})
+                    "reason": "a time or query limit, or a failed query, stopped some checks"})
                 continue
             checked.append({
                 "file": rel,
@@ -890,9 +890,12 @@ def result_stop_text(root: str, session: dict, config: dict | None,
         sha = _file_sha(root, rel)
         if sha is not None and sha != entry.get("sql_sha256"):
             if once(f"stale\0{rel}\0{sha}"):
+                last = ("TrueQuery last checked it against the data"
+                        if entry.get("by") == "hook" else
+                        "its last `truequery verify --query`")
                 nudges.append(
-                    f"[TrueQuery] {rel} changed since its last `truequery "
-                    f"verify --query`: re-run `truequery verify --query {rel}`.")
+                    f"[TrueQuery] {rel} changed since {last}: run `truequery "
+                    f"verify --query {rel}`.")
             continue
         if entry.get("cap_reached"):
             lines = (found or {}).get(rel)

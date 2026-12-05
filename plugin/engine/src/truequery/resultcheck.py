@@ -362,7 +362,8 @@ class Runner:
         from truequery.adapters import errors, sql_gate
         gate = sql_gate.check_readonly(sql, self.dialect)
         if not gate.ok:
-            return None, f"the check's own query was refused ({gate.reason})"
+            return self._refuse("error", (
+                f"the check's own query was refused ({gate.reason})"))
         if self.attempts >= self.max_probes:
             n = self.max_probes
             return self._refuse("budget", (
@@ -385,7 +386,7 @@ class Runner:
                 f"the check's query ran past the {self.timeout_ms} ms time cap"))
         except errors.AdapterError as exc:
             self.probe_s += time.monotonic() - t0
-            return None, f"the check's query failed: {exc}"
+            return self._refuse("error", f"the check's query failed: {exc}")
         self.probe_s += time.monotonic() - t0
         self.queries.append({"purpose": purpose,
                              "bytes_scanned": res.bytes_scanned,
@@ -401,10 +402,18 @@ class Runner:
                 "probe_ms": round(self.probe_s * 1000, 1),
                 "probe_budget": self.max_probes,
                 "refused_budget": self.refused.get("budget", 0),
-                "refused_time": self.refused.get("time", 0)}
+                "refused_time": self.refused.get("time", 0),
+                "failed": self.refused.get("error", 0)}
 
     def log(self) -> ProbeLog:
         return ProbeLog(self.queries, self.summary())
+
+
+def stopped(summary: dict | None) -> bool:
+    """Whether a cap or a failed query kept a check from finishing."""
+    summary = summary or {}
+    return bool(summary.get("refused_time") or summary.get("refused_budget")
+                or summary.get("failed"))
 
 
 def _n(value: int) -> str:
@@ -813,7 +822,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     nothing = result.row_count == 0 or empty.status == "fail"
     findings += AC.check_values(plan, runner, pii, target, connection, catalog,
                                 quiet_alternatives=not nothing)
-    findings += AC.check_null_inputs(plan, runner, target, connection)
+    findings += AC.check_null_inputs(plan, runner, target, connection,
+                                     nothing=nothing)
     if metric_finding is not None:
         findings.append(metric_finding)
     return findings, runner.log()

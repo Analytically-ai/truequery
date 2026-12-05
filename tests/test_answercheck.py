@@ -62,7 +62,8 @@ def test_null_column_shape(proj, monkeypatch, conn):
     assert null["status"] == "fail"
     assert null["why"] == ("tracks.elevation is NULL in all 12 rows: WHERE "
                            "elevation IS NOT NULL drops every row")
-    assert null["metrics"]["roles"] == ["drops_all", "filter_not_null", "sort"]
+    assert null["metrics"]["roles"] == ["drops_all", "drops_not_null",
+                                        "filter_not_null", "sort"]
 
 
 @pytest.mark.parametrize("sql,why", [
@@ -76,7 +77,22 @@ def test_null_column_shape(proj, monkeypatch, conn):
      "arbitrary row"),
     # Any top-level comparison on it drops every row.
     ("SELECT country, AVG(elevation) FROM tracks WHERE elevation > 100 "
-     "GROUP BY 1", "the WHERE condition on elevation drops every row"),
+     "GROUP BY 1", "a WHERE condition on elevation drops every row"),
+    ("SELECT country FROM tracks WHERE NOT (elevation IS NULL)",
+     "WHERE elevation IS NOT NULL drops every row"),
+    # The condition that drops the rows is the comparison, not the OR.
+    ("SELECT country FROM tracks WHERE elevation > 5 AND (elevation IS NOT "
+     "NULL OR country = 'x')", "a WHERE condition on elevation drops every row"),
+    # Not IS NULL tests: they keep every row, so no "drops" claim.
+    ("SELECT country FROM tracks WHERE elevation IS NOT TRUE",
+     "a filter on elevation sees only NULLs"),
+    ("SELECT country FROM tracks WHERE elevation IS NOT FALSE",
+     "a filter on elevation sees only NULLs"),
+    ("SELECT country FROM tracks WHERE COALESCE(elevation, 0) > -1",
+     "a filter on elevation sees only NULLs"),
+    ("SELECT country FROM tracks WHERE elevation IS NULL ORDER BY elevation",
+     "ORDER BY elevation picks an arbitrary row; elevation IS NULL is true "
+     "for every row"),
     # A filter in a subquery: the outer query's effects still apply.
     ("SELECT AVG(elevation) AS a FROM tracks WHERE track_id IN (SELECT "
      "track_id FROM tracks WHERE elevation IS NOT NULL)",

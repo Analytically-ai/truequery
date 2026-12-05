@@ -340,10 +340,14 @@ SKIP_WORDS = {
     "not a local connection": "the hook checks only SQLite and DuckDB",
     "time cap": "the hook's time limit ran out",
     "refused by the read-only gate": "not a read-only query",
+    "no query in it": "there is no query in it",
+    "more than one statement": "more than one statement: check each on its own",
+    "doesn't parse": "the query doesn't parse",
     "DuckDB isn't installed": "DuckDB isn't installed",
     "couldn't open the database": "the database couldn't be opened",
     "the query couldn't run": "the query couldn't run",
-    "a cap stopped a check": "a time or query limit stopped a check",
+    "a cap stopped a check": ("a time or query limit, or a failed query, "
+                              "stopped a check"),
 }
 
 
@@ -377,7 +381,12 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     from truequery.adapters import errors as AE, sql_gate
     gate = sql_gate.check_readonly(sql, kind)
     if not gate.ok:
-        return Outcome("not_run", reason="refused by the read-only gate")
+        why = str(gate.reason or "")
+        return Outcome("not_run", reason=(
+            "no query in it" if "no query to run" in why else
+            "more than one statement" if "statements found" in why else
+            "doesn't parse" if "couldn't be parsed" in why else
+            "refused by the read-only gate"))
     if kind == "duckdb":
         from truequery import verify as V
         if not V.duckdb_status()["installed"]:
@@ -415,7 +424,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     open_slugs = sorted({c.rule for c in failing if c.rule not in overridden})
     hidden = sorted({c.rule for c in failing if c.rule in overridden})
     summary = getattr(extra, "summary", None) or {}
-    capped = bool(summary.get("refused_time") or summary.get("refused_budget"))
+    capped = RC.stopped(summary)
     sha = RC.sql_sha256(sql)
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     entry = None
