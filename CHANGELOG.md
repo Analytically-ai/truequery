@@ -53,10 +53,12 @@
   then `dialect:` in `DATA.md`, then (in a Python file) the database
   driver it imports, then the declared database. `dialect: auto`
   doesn't override a declared database; set a dialect name instead.
-- The hook now runs the result checks of `truequery verify --query`
-  itself, by default, on SQLite databases `DATA.md` declares (setting
-  `hook_result_checks`; `false` in `DATA.md` or the user config turns it
-  off; Postgres never). DuckDB too where DuckDB is installed with the
+- **Behaviour change:** the hook now runs the result checks of
+  `truequery verify --query` itself, by default, on SQLite databases
+  `DATA.md` declares. To keep the old behaviour (the end of the turn asks
+  the agent to run `verify --query`), set `hook_result_checks: false` in
+  the `DATA.md` tq-config or in `~/.config/truequery/config.yaml`.
+  Postgres never. DuckDB too where DuckDB is installed with the
   checker (`truequery[data]`). The plugin's own hook doesn't install it,
   so there a DuckDB query is usually still left to `truequery verify
   --query`. It checks a query the agent runs with
@@ -66,8 +68,10 @@
   One 5-second time cap per hook event, the row cap and the 40-query
   budget apply; when a cap stops it, the end of the turn asks for
   `verify --query` as before. At most 5 queries are checked per shell
-  command, and a command over 64 KB isn't read. Silence means no finding
-  was reported, not that the query was checked. With the setting off,
+  command, and a command over 64 KB isn't read. Not checked yet: a shell
+  string or `.sql` file with more than one statement, and dot-commands
+  other than `.read`. Silence means no finding was reported, not that
+  the query was checked. With the setting off,
   the end of the turn asks for `verify --query` as before, and the
   receipt's settings line says `hook_result_checks: off`. In the plugin, a
   shell command running `sqlite3` now starts the checker in a project
