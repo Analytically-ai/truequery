@@ -183,7 +183,7 @@ named:
 
 ```
 top [result/empty-result] the query returned 0 rows, though tracks has rows: a filter or join removes everything; WHERE `elevation IS NOT NULL` matches 0 of 12 rows in tracks (fix: check each WHERE value and join condition against the data (a misspelled status, a wrong join key, a column that is never filled, a time zone); if no rows is the right answer, say so to the user)
-top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row; ORDER BY elevation picks an arbitrary row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
+top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
 ```
 
 `result/value-not-in-column` looks at every comparison of a table's column
