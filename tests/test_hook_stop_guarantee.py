@@ -183,16 +183,20 @@ def probe_fails(monkeypatch):
 
 
 def probe_timeout_in_second(monkeypatch):
-    """A check's query of the 2nd of 3 files runs past the time cap."""
+    """Every check query of the 2nd of 3 files runs past the time cap (the
+    files are counted by the hook's run_check, one call per file)."""
     from truequery import resultcheck as RC
-    real, files = RC.Runner.run, []
+    real_check, real_run, calls = HQ.run_check, RC.Runner.run, []
+
+    def check(*a, **k):
+        calls.append(k.get("rel"))
+        return real_check(*a, **k)
 
     def run(self, sql, purpose):
-        if id(self) not in files:
-            files.append(id(self))
-        if len(files) == 2:
+        if len(calls) == 2:
             return self._refuse("time", "the check's query ran past the cap")
-        return real(self, sql, purpose)
+        return real_run(self, sql, purpose)
+    monkeypatch.setattr(HQ, "run_check", check)
     monkeypatch.setattr(RC.Runner, "run", run)
 
 
@@ -297,12 +301,27 @@ def test_hook_mode_checks_or_says_every_file_default_nudges(
             f"{name}: default mode nudges about {rel}, but with the setting "
             f"on it was neither checked at its current text nor named.\n"
             f"default: {default_text!r}\nhook: {hook_text!r}")
+    if name in MUST_STOP:
+        rel = MUST_STOP[name]
+        assert not checked_by_hook(on, rel) and named(hook_text, rel), (
+            name, hook_text)
     # A second Stop in the same turn chain never drops a file silently.
     again = stop(on, monkeypatch, continued=True)
     for rel in sorted(want):
         assert checked_by_hook(on, rel) or named(hook_text, rel) \
             or named(again, rel), (name, rel)
 
+
+# Scenarios where a cap or a failure must really have stopped the hook's
+# check of a file (so the scenario isn't vacuous): that file isn't
+# counted as checked, and Stop names it.
+MUST_STOP = {
+    "time cap": "q.sql", "time cap, clean": "q.sql",
+    "probe budget": "q.sql", "failed check query": "q.sql",
+    "cap after first file": "b.sql",
+    "time cap inside the 2nd of 3 files": "b.sql",
+    "internal error": "q.sql", "duckdb missing": "q.sql",
+}
 
 # Scenarios where default mode itself says nothing (nothing to guarantee).
 NOTHING_TO_NUDGE: set[str] = set()
