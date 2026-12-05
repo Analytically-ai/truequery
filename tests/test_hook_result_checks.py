@@ -195,6 +195,8 @@ def run_cases(root, monkeypatch):
             got.append(stop(root, monkeypatch))
     s = session(root)
     s.pop("config_fp")  # same value; the paths in it differ
+    for entry in (s.get("result_checks") or {}).values():
+        entry.pop("checked_at", None)  # a clock: may tick between projects
     return (json.dumps(got).replace(str(root), "ROOT"), s,
             (root / ".truequery" / "evidence.jsonl").exists())
 
