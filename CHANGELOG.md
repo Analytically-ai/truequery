@@ -11,14 +11,14 @@
   typo or wrong code next to a value that does occur (`country IN ('US',
   'UK')` over `GB`) is no longer a finding; `verify --query` names it on
   screen as a note.
-- With `hook_result_checks` on, `result/all-null-column` on an inline
+- In the hook's own checks, `result/all-null-column` on an inline
   shell query no longer counts a table's columns as computed just because
   the query also joins a subquery: `SELECT c.*, t.v FROM (SELECT …) t
   JOIN customers c …` stays quiet on a never-filled column of `customers`
   it only passes through. A subquery's own columns still count, as before,
   and so does any subquery it can't read for sure (an unnamed expression
   or a `*` inside it, `LATERAL`, DuckDB `* REPLACE`).
-- With `hook_result_checks` on, an unaliased computed column of an inline
+- In the hook's own checks, an unaliased computed column of an inline
   query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
   key) is now reported when it is all NULL. Before, only an aliased one
   was: the check matched the result column by its alias.
@@ -33,8 +33,8 @@
   `IS NOT FALSE` and `IS <value>` are no longer read as `IS NOT NULL`.
 - A result check whose own query failed (a locked database, say) now
   counts as stopped, like one a time or query limit stopped. Before,
-  `verify --query` recorded such a run as a clean pass, and with
-  `hook_result_checks` on the end-of-turn nudge for that file went away.
+  `verify --query` recorded such a run as a clean pass, and when the hook
+  ran the check, the end-of-turn nudge for that file went away.
   Now the nudge stays and the receipt lists the file under "Not
   checked". The evidence record's `probes` gains a `failed` count. The
   receipt also names the real reason the hook couldn't check a file: no
@@ -54,9 +54,11 @@
   driver it imports, then the declared database. `dialect: auto`
   doesn't override a declared database; set a dialect name instead.
 - The hook now runs the result checks of `truequery verify --query`
-  itself, by default, on SQLite and DuckDB databases `DATA.md` declares
-  (setting `hook_result_checks`; `false` in `DATA.md` or the user config
-  turns it off; Postgres never). It checks a query the agent runs with
+  itself, by default, on SQLite databases `DATA.md` declares (setting
+  `hook_result_checks`; `false` in `DATA.md` or the user config turns it
+  off; Postgres never). DuckDB too where DuckDB is installed with the
+  checker (`truequery[data]`); the plugin's own hook runs without it, so
+  there a DuckDB query is still left to `truequery verify --query`. It checks a query the agent runs with
   `sqlite3` or `duckdb` (a `.sql` file or inline SQL), and, at the end of
   the turn, a `.sql` file that was never checked or changed since. It
   speaks only on a finding; a clean query gets no message and no nudge.
@@ -65,13 +67,11 @@
   `verify --query` as before. At most 5 queries are checked per shell
   command, and a command over 64 KB isn't read. Silence means no finding
   was reported, not that the query was checked. With the setting off,
-  the end of the turn asks for `verify --query` as before. A project
-  that never set it keeps its settings fingerprint, so updating doesn't
-  say "rule settings changed"; the receipt's settings line says
-  `hook_result_checks: off` when it is off. A shell command running
-  `sqlite3` or `duckdb` now starts the checker in a project whose
-  `DATA.md` declares such a database (about 0.8 s each); elsewhere it still
-  stops early. Measured in `docs/evidence.md`. See `docs/checker.md`.
+  the end of the turn asks for `verify --query` as before, and the
+  receipt's settings line says `hook_result_checks: off`. In the plugin, a
+  shell command running `sqlite3` now starts the checker in a project
+  whose `DATA.md` declares a SQLite database (about 0.8 s each);
+  elsewhere it still stops early. Measured in `docs/evidence.md`. See `docs/checker.md`.
 - The receipt (`truequery review`) says which `.sql` files were checked
   against the data this session, by the hook or by `truequery verify
   --query`, with their open result findings and overrides, and which

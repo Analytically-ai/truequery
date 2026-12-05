@@ -32,11 +32,13 @@ PAYLOAD=$(cat)
 # ignores (`2>…`, `>&2`, `> /dev/null`) are dropped first. Only the part
 # before the tool's output is looked at, when the command comes first.
 # A command that names sqlite3 or duckdb also goes on (the checker then
-# runs the result checks on the query it ran) when the project's DATA.md
-# declares a SQLite or DuckDB connection and doesn't set
-# hook_result_checks: false, or the user config mentions the setting.
-# Anywhere else it still stops here. When the payload's cwd can't be read,
-# it goes on.
+# runs the result checks on the query it ran) when hook_result_checks is
+# set true (DATA.md first, then the user config), or, when neither sets
+# it false, when DATA.md declares a SQLite connection. DuckDB isn't let
+# through by default: the plugin's own engine has no DuckDB (an extra),
+# so the hook couldn't check it. Only a line that starts with the key
+# counts (not a comment or prose). Anywhere else it still stops here.
+# When the payload's cwd can't be read, it goes on.
 case "$PAYLOAD" in
   *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*|\
   *'"tool_name":"bash"'*|*'"tool_name": "bash"'*)
@@ -53,11 +55,15 @@ case "$PAYLOAD" in
         CFG="${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}/truequery/config.yaml"
         case "$CWD" in
           ''|*'\'*) ;;
-          *) if grep -qsE 'hook_result_checks:[[:space:]]*false' "$CWD/DATA.md"; then
-               exit 0
-             fi
-             grep -qsE 'kind:[[:space:]]*["'"'"']?(sqlite|duckdb)|hook_result_checks' \
-               "$CWD/DATA.md" || grep -qs hook_result_checks "$CFG" || exit 0 ;;
+          *) D="$CWD/DATA.md"
+             ON='^hook_result_checks:[[:space:]]*(true|yes|on)([[:space:]#]|$)'
+             OFF='^hook_result_checks:[[:space:]]*(false|no|off)([[:space:]#]|$)'
+             KIND='kind["'"'"']?:[[:space:]]*["'"'"']?sqlite["'"'"']?([[:space:],}]|$)'
+             if grep -qsiE "$ON" "$D"; then :
+             elif grep -qsiE "$OFF" "$D" || grep -qsiE "$OFF" "$CFG"; then exit 0
+             elif grep -qsiE "$ON" "$CFG" || grep -qsE "$KIND" "$D"; then :
+             else exit 0
+             fi ;;
         esac ;;
       *) exit 0 ;;
     esac ;;
