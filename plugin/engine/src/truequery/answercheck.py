@@ -206,6 +206,17 @@ def plan_query(sql: str, dialect: str, catalog: dict) -> Plan:
                     role = ("filter_not_null" if isinstance(parent.parent, exp.Not)
                             else "filter_null")
                 add_input(n, scope, role)
+        if scope is plan.root_scope:
+            # A top-level AND condition on the column that is never true
+            # when it is NULL: then no row survives, whatever else applies.
+            for cond in _conjuncts(where):
+                col = None
+                if isinstance(cond, exp.Not) and isinstance(cond.this, exp.Is):
+                    col = cond.this.this
+                elif isinstance(cond, _DROPS_NULL):
+                    col = cond.this
+                if isinstance(col, exp.Column):
+                    add_input(col, scope, "drops_all")
         for n in _in_scope(node.args.get("having")):
             if isinstance(n, exp.Column):
                 add_input(n, scope, "filter")
@@ -449,7 +460,7 @@ def _another_listed_value_matches(plan: Plan, key, found: dict) -> bool:
 
 _EFFECTS = {
     "sort": "ORDER BY {c} picks an arbitrary row",
-    "filter_not_null": "WHERE {c} IS NOT NULL drops every row",
+    "filter_not_null": "{c} IS NOT NULL is never true",
     "filter_null": "WHERE {c} IS NULL keeps every row",
     "filter": "a filter on {c} matches no row",
     "join": "a join on {c} matches no row",
@@ -499,7 +510,14 @@ def check_null_inputs(plan: Plan, runner, target, connection) -> list:
         col = ref.ident.name
         order = ["filter_not_null", "sort", "filter_null", "filter", "join",
                  "group", "aggregate"]
-        effects = [_EFFECTS[r].format(c=col) for r in order if r in roles]
+        if "drops_all" in roles:
+            # The WHERE leaves no row: sorting, grouping or adding up
+            # what's left doesn't arise.
+            effects = [("WHERE {c} IS NOT NULL drops every row"
+                        if "filter_not_null" in roles else
+                        "the WHERE condition on {c} drops every row").format(c=col)]
+        else:
+            effects = [_EFFECTS[r].format(c=col) for r in order if r in roles]
         rows = f"all {_rows(n)}"
         out.append(finding(
             "fail", f"{ref.label}.{col} is NULL in {rows}: " + "; ".join(effects),
@@ -519,6 +537,10 @@ def check_null_inputs(plan: Plan, runner, target, connection) -> list:
                            metrics={"checked": checked}))
     return out
 
+
+# Comparisons that are never true when their left side is NULL.
+_DROPS_NULL = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In,
+               exp.Like, exp.ILike, exp.Between)
 
 _SIMPLE = (exp.EQ, exp.NEQ, exp.In, exp.Like, exp.ILike, exp.GT, exp.GTE,
            exp.LT, exp.LTE, exp.Is, exp.Between)

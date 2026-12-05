@@ -61,9 +61,32 @@ def test_null_column_shape(proj, monkeypatch, conn):
     (null,) = by_rule(doc, RC.NULL_INPUT)
     assert null["status"] == "fail"
     assert null["why"] == ("tracks.elevation is NULL in all 12 rows: WHERE "
-                           "elevation IS NOT NULL drops every row; ORDER BY "
-                           "elevation picks an arbitrary row")
-    assert null["metrics"]["roles"] == ["filter_not_null", "sort"]
+                           "elevation IS NOT NULL drops every row")
+    assert null["metrics"]["roles"] == ["drops_all", "filter_not_null", "sort"]
+
+
+@pytest.mark.parametrize("sql,why", [
+    # No filter: the sort is the effect.
+    ("SELECT country FROM tracks ORDER BY elevation DESC LIMIT 1",
+     "ORDER BY elevation picks an arbitrary row"),
+    # Inside an OR the filter doesn't drop every row: say only what's true.
+    ("SELECT country FROM tracks WHERE elevation IS NOT NULL OR country = "
+     "'Chile' ORDER BY elevation LIMIT 1",
+     "elevation IS NOT NULL is never true; ORDER BY elevation picks an "
+     "arbitrary row"),
+    # Any top-level comparison on it drops every row.
+    ("SELECT country, AVG(elevation) FROM tracks WHERE elevation > 100 "
+     "GROUP BY 1", "the WHERE condition on elevation drops every row"),
+    # A filter in a subquery: the outer query's effects still apply.
+    ("SELECT AVG(elevation) AS a FROM tracks WHERE track_id IN (SELECT "
+     "track_id FROM tracks WHERE elevation IS NOT NULL)",
+     "elevation IS NOT NULL is never true; aggregates over elevation are "
+     "NULL (COUNT(elevation) is 0)"),
+])
+def test_null_input_wording(proj, monkeypatch, conn, sql, why):
+    _, doc, _ = q(proj, monkeypatch, conn, sql)
+    (null,) = [f for f in by_rule(doc, RC.NULL_INPUT) if f["status"] == "fail"]
+    assert null["why"] == "tracks.elevation is NULL in all 12 rows: " + why
 
 
 def test_legit_empty_and_allow_empty(proj, monkeypatch, conn):

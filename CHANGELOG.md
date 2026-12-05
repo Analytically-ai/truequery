@@ -22,6 +22,12 @@
   query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
   key) is now reported when it is all NULL. Before, only an aliased one
   was: the check matched the result column by its alias.
+- `result/null-input-column` says only what's true about a column that is
+  NULL in every row. When a top-level `AND` condition of the `WHERE` uses
+  it, it says that condition drops every row and nothing more (before,
+  it also said "ORDER BY … picks an arbitrary row", which can't happen
+  when no row is left). Inside an `OR`, it says `… IS NOT NULL` is never
+  true instead of "drops every row".
 - When `DATA.md` sets no `dialect` but declares a database
   (`connections:`), the static checks now use that database's kind
   (the default connection's, or the one kind all connections share;
