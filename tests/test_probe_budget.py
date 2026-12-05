@@ -47,7 +47,7 @@ def test_probe_summary_in_record(proj, monkeypatch, conn):
     _, doc, _ = q(proj, monkeypatch, conn, NULL_SHAPE)
     probes = doc["evidence_record"]["probes"]
     assert set(probes) == {"probes", "probe_ms", "probe_budget",
-                           "refused_budget", "refused_time"}
+                           "refused_budget", "refused_time", "failed"}
     assert probes["probe_budget"] == RC.MAX_PROBES
     assert 1 <= probes["probes"] <= RC.MAX_PROBES
     assert probes["refused_budget"] == probes["refused_time"] == 0

@@ -183,7 +183,7 @@ named:
 
 ```
 top [result/empty-result] the query returned 0 rows, though tracks has rows: a filter or join removes everything; WHERE `elevation IS NOT NULL` matches 0 of 12 rows in tracks (fix: check each WHERE value and join condition against the data (a misspelled status, a wrong join key, a column that is never filled, a time zone); if no rows is the right answer, say so to the user)
-top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row; ORDER BY elevation picks an arbitrary row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
+top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
 ```
 
 `result/value-not-in-column` looks at every comparison of a table's column
@@ -217,10 +217,23 @@ how many extra queries ran and how long they took (`probes`).
 
 ### Run by the hook (`hook_result_checks`)
 
-Off by default. With `hook_result_checks: true` in the `DATA.md`
-tq-config (or in `~/.config/truequery/config.yaml`), the hook runs the
-same result checks itself, so the agent doesn't have to run
-`truequery verify --query`:
+On by default, for SQLite databases that `DATA.md` declares. The hook
+runs the same result checks itself, so the agent doesn't have to run
+`truequery verify --query`. `hook_result_checks: false` in the `DATA.md`
+tq-config (or in `~/.config/truequery/config.yaml`) turns it off; then
+the end of the turn asks the agent to run `verify --query` instead, as
+before. It never runs against Postgres, and nothing changes for a
+project whose `DATA.md` declares no SQLite or DuckDB database.
+
+DuckDB is checked the same way where DuckDB is installed with the
+checker (`truequery[data]`). The plugin's own hook doesn't install it:
+unless the Python it runs on already has DuckDB, a DuckDB query is left
+to `truequery verify --query`, and the end of the turn still asks for
+it. The plugin's shell hook also lets a `duckdb` command through only
+when `hook_result_checks: true` is set, so it costs nothing by default.
+The shell hook reads the setting from the first tq-config block of
+`DATA.md`, as the checker does, and only from a line that starts with
+the key.
 
 - **After a shell command** that runs a query with `sqlite3` or `duckdb`
   against a database `DATA.md` declares under `connections:`: a `.sql`
@@ -235,6 +248,12 @@ same result checks itself, so the agent doesn't have to run
   never checked, or changed since its last check, when the default
   connection is SQLite or DuckDB: the hook checks it instead of asking
   the agent to run `verify --query`.
+
+**Not checked yet:** a shell string or a `.sql` file that holds more
+than one statement (`sqlite3 db.sqlite "SELECT …; SELECT …"`, which is
+how agents often look at data), and dot-commands other than `.read`
+(`.schema`, `.tables`, `.mode`, …). The end of the turn still asks for
+`verify --query` on a `.sql` file the hook couldn't check.
 
 It speaks only when a check finds something: the same finding lines
 `verify --query` prints, the `values in …` hints (never for a `pii`
@@ -287,8 +306,9 @@ Not checked  results against the data: draft.sql (changed since its last check);
 
 - **An override isn't a pass.** A finding hidden by `truequery ignore` or
   `--allow-result` shows as `overridden, not fixed: <rule>`.
-- **A capped check isn't a check.** A check that a time or query limit
-  stopped before every check ran is listed under `Not checked`.
+- **A capped check isn't a check.** A check that a time or query limit,
+  or a failed query, stopped before every check ran is listed under
+  `Not checked`.
 - **No `verify --query` advice where it can't run.** A Jinja template
   (`dbt compile` first) and a statement that isn't a read-only query get
   their own reason instead.
@@ -325,8 +345,8 @@ truequery rules set sql/between-date-on-timestamp --enabled off
 ```
 
 Two more settings sit next to `rules:`: `interrupt_edits: false` keeps
-per-edit findings for the end of the turn, and `hook_result_checks: true`
-lets the hook check query results (see above). Agents never change rule settings: the skill forbids it, and if settings
+per-edit findings for the end of the turn, and `hook_result_checks: false`
+stops the hook from checking query results itself (see above). Agents never change rule settings: the skill forbids it, and if settings
 change during a session, the agent is told to check with you. An agent may
 only ignore a single line, and must give a reason
 (`truequery ignore add <rule> <path:line> --reason "..."`). Every rule

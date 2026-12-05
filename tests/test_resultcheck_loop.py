@@ -29,7 +29,9 @@ class Args:
 
 @pytest.fixture
 def shop(tmp_path):
-    root = make_shop(tmp_path)
+    # The loop driven by `verify --query` (the hook's own checks off; they
+    # are tested in test_hook_result_checks.py and test_hook_stop_guarantee.py).
+    root = make_shop(tmp_path, extra="hook_result_checks: false\n")
     (root / "models").mkdir()
     return root
 
