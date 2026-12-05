@@ -224,6 +224,8 @@ SHAPES = [
     ("duckdb -readonly data/a.duckdb -f q.sql", None),
     ("duckdb -json data/a.duckdb -c '.read q.sql'", None),
     ("cat q.sql | duckdb data/a.duckdb", None),
+    ("sqlite3.exe data/a.sqlite < q.sql", None),
+    ("/usr/bin/sqlite3 data/a.sqlite < q.sql", None),
     ("cat > q.sql <<'EOF'\nSELECT 1\nEOF\nsqlite3 data/a.sqlite < q.sql", None),
     ("echo start\nsqlite3 -header data/a.sqlite < q.sql", None),
 ]

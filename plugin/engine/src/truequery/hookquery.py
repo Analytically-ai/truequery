@@ -219,7 +219,9 @@ def queries_from_shell(command, workdir, root: str, connections: dict
             cwd = target if os.path.isabs(target) else os.path.join(cwd, target)
             previous = (words, op)
             continue
-        tool = os.path.basename(words[0])
+        tool = os.path.basename(words[0].replace("\\", "/")).lower()
+        if tool.endswith(".exe"):
+            tool = tool[:-4]
         if tool not in TOOLS:
             previous = (words, op)
             continue
