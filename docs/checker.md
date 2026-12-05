@@ -226,11 +226,14 @@ before. It never runs against Postgres, and nothing changes for a
 project whose `DATA.md` declares no SQLite or DuckDB database.
 
 DuckDB is checked the same way where DuckDB is installed with the
-checker (`truequery[data]`). The plugin's own hook runs without it, so
-in the plugin a DuckDB query is left to `truequery verify --query`, and
-the end of the turn still asks for it. The plugin's shell hook also lets
-a `duckdb` command through only when `hook_result_checks: true` is set,
-so it costs nothing by default.
+checker (`truequery[data]`). The plugin's own hook doesn't install it:
+unless the Python it runs on already has DuckDB, a DuckDB query is left
+to `truequery verify --query`, and the end of the turn still asks for
+it. The plugin's shell hook also lets a `duckdb` command through only
+when `hook_result_checks: true` is set, so it costs nothing by default.
+The shell hook reads the setting from the first tq-config block of
+`DATA.md`, as the checker does, and only from a line that starts with
+the key.
 
 - **After a shell command** that runs a query with `sqlite3` or `duckdb`
   against a database `DATA.md` declares under `connections:`: a `.sql`
