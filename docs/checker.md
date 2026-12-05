@@ -287,8 +287,9 @@ Not checked  results against the data: draft.sql (changed since its last check);
 
 - **An override isn't a pass.** A finding hidden by `truequery ignore` or
   `--allow-result` shows as `overridden, not fixed: <rule>`.
-- **A capped check isn't a check.** A check that a time or query limit
-  stopped before every check ran is listed under `Not checked`.
+- **A capped check isn't a check.** A check that a time or query limit,
+  or a failed query, stopped before every check ran is listed under
+  `Not checked`.
 - **No `verify --query` advice where it can't run.** A Jinja template
   (`dbt compile` first) and a statement that isn't a read-only query get
   their own reason instead.

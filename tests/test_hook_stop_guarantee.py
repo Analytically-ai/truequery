@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import io
 import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -89,21 +88,43 @@ def nudged(text: str) -> set[str]:
     out = set()
     for line in text.split("\n"):
         for tail in (" wasn't run against the data this session",
-                     " changed since its last `truequery verify --query`"):
+                     " changed since its last `truequery verify --query`",
+                     " changed since TrueQuery last checked it"):
             if line.startswith("[TrueQuery] ") and tail in line:
                 out.add(line[len("[TrueQuery] "):line.index(tail)])
     return out
 
 
 def checked_by_hook(root: Path, rel: str) -> bool:
+    """Every check ran by the hook on the file's current text (a check a
+    cap or a failed query stopped doesn't count)."""
+    sha = hook._file_sha(str(root), rel)
     entry = (session(root).get("result_checks") or {}).get(rel)
-    return (isinstance(entry, dict) and entry.get("by") == "hook"
-            and entry.get("sql_sha256") == hook._file_sha(str(root), rel))
+    if not (isinstance(entry, dict) and entry.get("by") == "hook"
+            and not entry.get("capped") and entry.get("sql_sha256") == sha):
+        return False
+    # The evidence must agree: the hook's record of this text, with no
+    # check query capped, refused or failed.
+    path = root / ".truequery" / "evidence.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()
+               if line.strip()] if path.exists() else []
+    mine = [r for r in records if r.get("by") == "hook"
+            and r.get("target") == rel and r.get("sql_sha256") == sha]
+    if not mine:
+        return False
+    probes = mine[-1].get("probes") or {}
+    return not any(probes.get(k) for k in ("refused_time", "refused_budget",
+                                           "failed"))
 
 
 def named(text: str, rel: str) -> bool:
-    return any(f" {rel} " in f" {line} " or f" {rel}:" in line
-               for line in text.split("\n"))
+    """A result line about rel: its finding, its open-finding block, or
+    the nudge. Static-check lines don't count."""
+    heads = (f"[TrueQuery] {rel} [result/",
+             f"[TrueQuery] {rel} wasn't run against the data",
+             f"[TrueQuery] {rel} changed since ",
+             f"[TrueQuery] open result finding on {rel} ")
+    return any(line.startswith(heads) for line in text.split("\n"))
 
 
 # -- scenarios: (name, setup(root, monkeypatch), environment(monkeypatch)) ----
@@ -148,6 +169,31 @@ def cap_after_first(monkeypatch):
             k["deadline"] = HQ.Deadline(cap_ms=0)
         return real(*a, **k)
     monkeypatch.setattr(HQ, "run_check", run)
+
+
+def probe_fails(monkeypatch):
+    """Every query after the answer's own fails (a locked database)."""
+    from truequery import resultcheck as RC
+    from truequery.adapters import errors
+
+    def run(self, sql, purpose):
+        return self._refuse("error", "the check's query failed: "
+                            + str(errors.AdapterError("database is locked")))
+    monkeypatch.setattr(RC.Runner, "run", run)
+
+
+def probe_timeout_in_second(monkeypatch):
+    """A check's query of the 2nd of 3 files runs past the time cap."""
+    from truequery import resultcheck as RC
+    real, files = RC.Runner.run, []
+
+    def run(self, sql, purpose):
+        if id(self) not in files:
+            files.append(id(self))
+        if len(files) == 2:
+            return self._refuse("time", "the check's query ran past the cap")
+        return real(self, sql, purpose)
+    monkeypatch.setattr(RC.Runner, "run", run)
 
 
 def no_duckdb(monkeypatch):
@@ -209,6 +255,12 @@ SCENARIOS = [
      probe_cap),
     ("cap after first file", files(("a.sql", CLEAN), ("b.sql", FEMALE),
                                    ("c.sql", CLEAN)), cap_after_first),
+    ("failed check query", files(("q.sql", CLEAN + " WHERE gender = 'Q'")),
+     probe_fails),
+    ("failed check query, clean", files(("q.sql", CLEAN)), probe_fails),
+    ("time cap inside the 2nd of 3 files",
+     files(("a.sql", CLEAN), ("b.sql", CLEAN + " WHERE gender = 'Q'"),
+           ("c.sql", CLEAN)), probe_timeout_in_second),
     ("duckdb missing", default_conn("duck"), no_duckdb),
     ("postgres default", default_conn("pg"), none),
     ("internal error", files(("q.sql", CLEAN)), crash),
@@ -225,17 +277,18 @@ def test_hook_mode_checks_or_says_every_file_default_nudges(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "noconfig"))
     monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
     monkeypatch.delenv("TRUEQUERY_PLUGIN_VERSION", raising=False)
-    base = F.make(tmp_path / "base")
-    setting(base, False)
-    setup(base, monkeypatch)
-    off, on = tmp_path / "off", tmp_path / "on"
-    shutil.copytree(base, off)
-    shutil.copytree(base, on)
+    # The same steps on two projects, the setting fixed before the session
+    # starts (no "rule settings changed" block in either).
+    off, on = F.make(tmp_path / "off"), F.make(tmp_path / "on")
+    setting(off, False)
     setting(on, True)
+    setup(off, monkeypatch)
+    setup(on, monkeypatch)
     environment(monkeypatch)
     default_text = stop(off, monkeypatch)
     hook_text = stop(on, monkeypatch)
     want = nudged(default_text)
+    assert "rule settings changed" not in default_text + hook_text
     assert want or name in NOTHING_TO_NUDGE, (name, default_text)
     if setup in (stale_after_verify, stale_clean, at_retry_cap_then_changed):
         assert "changed since its last" in default_text, default_text
