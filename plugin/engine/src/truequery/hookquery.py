@@ -588,18 +588,20 @@ def _inline_all_null(checks, sql, dialect, result):
 
 def _inline_empty(checks):
     """On an inline query (often the agent looking at the data), no rows is
-    a finding only when the diagnosis names the cause: one WHERE condition
-    that matches no row of its table. Otherwise, zero may be the answer
-    the agent was checking for, and nothing points at a fix."""
+    a finding only when the diagnosis names the cause and it looks like a
+    mistake: one WHERE condition that looks up a value (`=`, `IN`, `LIKE`
+    against a literal) and matches no row of its table. A zero from a NULL
+    test, a range or a join is often the answer the agent was checking
+    for, and nothing points at a fix."""
     from dataclasses import replace
     from truequery import resultcheck as RC
     out = []
     for c in checks:
         if (c.rule == RC.EMPTY and c.status == "fail"
-                and "zero_condition" not in (c.metrics or {})):
-            c = replace(c, status="pass", fix="",
-                        why="no rows, but no single condition was found to "
-                            "remove them (an inline query: not reported)",
+                and not (c.metrics or {}).get("zero_lookup")):
+            c = replace(c, status="not_applicable", fix="",
+                        why="no rows, but no value lookup was found to remove "
+                            "them (an inline query: not reported)",
                         metrics={**(c.metrics or {}), "no_named_cause": True})
         out.append(c)
     return out

@@ -600,6 +600,20 @@ def cond_sql(cond: exp.Expression, dialect: str) -> str:
     return cond.sql(dialect=dialect)
 
 
+def _is_value_lookup(cond) -> bool:
+    """`col = 'x'`, `col IN ('x', 'y')`, `col LIKE 'x%'`: a condition that
+    looks up a value, where no match usually means a wrong value. Not a
+    NULL test, a range, `<>` or a NOT: there, zero is often the answer."""
+    if isinstance(cond, (exp.EQ, exp.Like, exp.ILike)):
+        sides = (cond.this, cond.expression)
+        return (any(isinstance(s, exp.Literal) for s in sides)
+                and any(isinstance(s, exp.Column) for s in sides))
+    if isinstance(cond, exp.In) and not cond.args.get("query"):
+        values = cond.expressions or []
+        return bool(values) and all(isinstance(v, exp.Literal) for v in values)
+    return False
+
+
 def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
     """(text, metrics) naming the first top-level WHERE condition that
     matches 0 rows of its table; text is "" when there is no WHERE."""
@@ -644,7 +658,8 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
                     else f"WHERE `{cond_sql(cond, runner.dialect)}`")
             return (f"{text} matches 0 of {_rows(total)} in {ref.label}",
                     {"conditions": len(conds), "conditions_checked": checked,
-                     "zero_condition": checked + not_checked})
+                     "zero_condition": checked + not_checked,
+                     "zero_lookup": _is_value_lookup(cond)})
     not_checked += max(0, len(conds) - MAX_CONDITIONS)
     metrics = {"conditions": len(conds), "conditions_checked": checked}
     if not checked:
