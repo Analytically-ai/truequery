@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- When `DATA.md` sets no `dialect` but declares a database
+  (`connections:`), the static checks now parse with that database's
+  kind (the default connection's, or the one kind all connections
+  share). Before, a project that declared only a SQLite database
+  parsed its SQL with no dialect, so a backtick-quoted name made the
+  file "could not parse (not checked)". A `dialect` in `DATA.md` or
+  `--dialect` still wins.
 - New setting `hook_result_checks` (off by default): with it on, the hook
   runs the result checks of `truequery verify --query` itself, on SQLite
   and DuckDB connections only. It checks a query the agent runs with

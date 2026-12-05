@@ -29,7 +29,9 @@ Snowflake, Redshift and SQLite. Databricks and Spark, T-SQL, MySQL, Trino
 and sqlglot's other dialects are parsed too, with less test coverage, so
 false alarms there are especially welcome. `/truequery init` detects the
 dialect from your dbt or SQLMesh config. You can also set it in `DATA.md`
-or with `--dialect`. A file that doesn't parse is reported as not
+or with `--dialect`. When `DATA.md` sets none but declares a database
+(`connections:`), the checks use that database's kind: SQLite, DuckDB or
+Postgres. A file that doesn't parse is reported as not
 checked, never as clean.
 
 **What do I do about a false alarm?**

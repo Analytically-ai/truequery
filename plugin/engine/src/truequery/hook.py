@@ -1144,7 +1144,7 @@ def main(args) -> int:
             session["config_error"] = str(problem)
             notice = (f"[TrueQuery] {problem}. Checks ran on shipped "
                       "defaults until it is fixed.")
-        dialect = (cfg or {}).get("dialect")
+        dialect = P.dialect_for(cfg)
         fp = eff.fingerprint()
         updated = _settings_baseline(session, fp)
         if updated == "changed":

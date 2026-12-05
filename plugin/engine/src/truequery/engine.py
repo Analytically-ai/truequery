@@ -628,7 +628,7 @@ def run(paths: list[str], root: str, dialect: str | None = None,
     sql_files = P.discover(paths)
     if config is None:
         config = P.load_config(root)
-    base_dialect = dialect or (config or {}).get("dialect")
+    base_dialect = dialect or P.dialect_for(config)
     if settings is None:
         settings = S.effective(project=config).check_map()
     ignores = load_ignores(root)
