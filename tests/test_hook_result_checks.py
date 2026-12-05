@@ -761,3 +761,15 @@ def test_shim_exits_early_without_sql(tmp_path):
     (tmp_path / ".config" / "truequery" / "config.yaml").write_text(
         "hook_result_checks: true\n")
     assert run("sqlite3 data/a.sqlite < q.sql", off) is True
+
+
+@pytest.mark.parametrize("sql,columns,expected", [
+    ("SELECT * REPLACE (disc * 2 AS disc) FROM orders", ["id", "disc"], None),
+    ("SELECT o.* RENAME (disc AS d) FROM orders o", ["id", "d"], None),
+    ("SELECT * EXCLUDE (disc) FROM orders", ["id"], set()),
+    ("SELECT t.v FROM customers c JOIN LATERAL (SELECT SUM(o.disc) AS v "
+     "FROM orders o WHERE o.cid = c.id) t ON TRUE", ["v"], None),
+])
+def test_computed_or_sorted_duckdb_shapes(sql, columns, expected):
+    from truequery.hookquery import _computed_or_sorted
+    assert _computed_or_sorted(sql, "duckdb", columns) == expected

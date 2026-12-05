@@ -510,6 +510,9 @@ def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
     for at, item in enumerate(items):
         inner = item.this if isinstance(item, exp.Alias) else item
         if stars[at]:
+            star = inner.this if isinstance(inner, exp.Column) else inner
+            if star.args.get("replace") or star.args.get("rename"):
+                return None   # DuckDB `* REPLACE (…)`: computed in place
             table = (inner.table or "").lower() \
                 if isinstance(inner, exp.Column) else ""
             if table in derived:

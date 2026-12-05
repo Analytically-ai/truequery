@@ -17,7 +17,7 @@
   JOIN customers c …` stays quiet on a never-filled column of `customers`
   it only passes through. A subquery's own columns still count, as before,
   and so does any subquery it can't read for sure (an unnamed expression
-  or a `*` inside it, `LATERAL`).
+  or a `*` inside it, `LATERAL`, DuckDB `* REPLACE`).
 - With `hook_result_checks` on, an unaliased computed column of an inline
   query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
   key) is now reported when it is all NULL. Before, only an aliased one
