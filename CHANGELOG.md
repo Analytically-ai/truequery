@@ -3,12 +3,18 @@
 ## Unreleased
 
 - When `DATA.md` sets no `dialect` but declares a database
-  (`connections:`), the static checks now parse with that database's
-  kind (the default connection's, or the one kind all connections
-  share). Before, a project that declared only a SQLite database
-  parsed its SQL with no dialect, so a backtick-quoted name made the
-  file "could not parse (not checked)". A `dialect` in `DATA.md` or
-  `--dialect` still wins.
+  (`connections:`), the static checks now use that database's kind
+  (the default connection's, or the one kind all connections share;
+  with mixed kinds and no default, auto as before). Before, a project
+  that declared only a SQLite database parsed its SQL with no dialect,
+  so a backtick-quoted name made the file "could not parse (not
+  checked)". Findings that depend on the engine follow it too: with a
+  SQLite database, `sql/group-by-bare-column` now fires on a bare
+  column SQLite accepts; with DuckDB, `sql/integer-division-truncation`
+  doesn't, because DuckDB's `/` doesn't truncate. Order: `--dialect`,
+  then `dialect:` in `DATA.md`, then (in a Python file) the database
+  driver it imports, then the declared database. `dialect: auto` no
+  longer overrides a declared database; set a dialect name instead.
 - New setting `hook_result_checks` (off by default): with it on, the hook
   runs the result checks of `truequery verify --query` itself, on SQLite
   and DuckDB connections only. It checks a query the agent runs with

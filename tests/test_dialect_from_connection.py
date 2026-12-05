@@ -109,3 +109,99 @@ def test_stop_hook_checks_the_file(tmp_path, monkeypatch):
     text = event({"hook_event_name": "Stop"})
     assert "could not parse" not in text
     assert "UNVERIFIED" not in text
+
+
+# -- findings follow the engine; a Python driver import comes first ---------
+DIVISION = 'cur = None\ncur.execute("SELECT 1/2 AS r, a FROM orders")\n'
+BARE = ("SELECT o.`customer_id`, o.name, SUM(o.amount) FROM orders o "
+        "GROUP BY o.`customer_id`;\n")
+DUCK = "connections:\n  s: {kind: duckdb, path: s.duckdb}\n"
+LITE = "connections:\n  s: {kind: sqlite, path: s.sqlite}\n"
+
+
+def _detect_files(root, monkeypatch, capsys, *files) -> str:
+    monkeypatch.chdir(root)
+    capsys.readouterr()
+    cli.main(["detect", *files])
+    return capsys.readouterr().out
+
+
+def test_python_import_beats_the_declared_database(tmp_path, monkeypatch,
+                                                   capsys):
+    _data_md(tmp_path, DUCK)
+    (tmp_path / "pg.py").write_text("import psycopg2\n" + DIVISION, "utf-8")
+    (tmp_path / "plain.py").write_text(DIVISION, "utf-8")
+    out = _detect_files(tmp_path, monkeypatch, capsys, "pg.py", "plain.py")
+    # psycopg2 says Postgres, where 1/2 truncates; with no import, the
+    # declared DuckDB database decides, and DuckDB's / doesn't truncate.
+    assert "pg.py:3" in out and "sql/integer-division-truncation" in out
+    assert "plain.py" not in out
+
+
+def test_python_without_import_follows_the_declared_database(
+        tmp_path, monkeypatch, capsys):
+    _data_md(tmp_path, LITE)
+    (tmp_path / "plain.py").write_text(DIVISION, "utf-8")
+    out = _detect_files(tmp_path, monkeypatch, capsys, "plain.py")
+    assert "plain.py:2" in out and "sql/integer-division-truncation" in out
+
+
+def test_sqlite_finding_and_ignore_round_trip(tmp_path, monkeypatch, capsys):
+    _data_md(tmp_path, LITE)
+    (tmp_path / "q.sql").write_text(BARE, "utf-8")
+    out = _detect_files(tmp_path, monkeypatch, capsys, "q.sql")
+    assert "sql/group-by-bare-column" in out
+    capsys.readouterr()
+    assert cli.main(["ignore", "add", "sql/group-by-bare-column", "q.sql:1",
+                     "--reason", "test"]) == 0
+    out = _detect_files(tmp_path, monkeypatch, capsys, "q.sql")
+    assert "1 hidden by ignores" in out
+
+
+def test_review_lists_tables_read_with_the_declared_dialect(
+        tmp_path, monkeypatch, capsys):
+    _data_md(tmp_path, LITE)
+    (tmp_path / "q.sql").write_text(BACKTICKS, "utf-8")
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    cli.main(["review", "q.sql"])
+    out = capsys.readouterr().out
+    assert "No contract  schools" in out
+    assert "could not parse" not in out
+
+
+def test_git_baseline_uses_the_same_dialect(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+    from truequery import engine as E
+    _data_md(tmp_path, LITE)
+    (tmp_path / "q.sql").write_text(BARE, "utf-8")
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t",
+           "-c", "user.email=t@example.com"]
+    subprocess.run(git + ["init", "-q"], check=True)
+    subprocess.run(git + ["add", "-A"], check=True)
+    subprocess.run(git + ["commit", "-q", "-m", "base"], check=True)
+    (tmp_path / "q.sql").write_text(BARE + "SELECT 1;\n", "utf-8")
+    cfg = P.load_config(str(tmp_path))
+    results = E.run([str(tmp_path / "q.sql")], str(tmp_path), config=cfg)
+    hook.attribute_findings(str(tmp_path), results, None,
+                            P.connection_dialect(cfg))
+    found = [f for r in results for f in r.findings
+             if f.rule == "sql/group-by-bare-column"]
+    assert found and found[0]._attribution == "existing"
+
+
+def test_context_with_a_postgres_connection(tmp_path, monkeypatch, capsys):
+    _data_md(tmp_path, "connections:\n  pg: {kind: postgres, dsn_env: PG}\n")
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    cli.main(["context"])
+    assert "dialect=postgres" in capsys.readouterr().out
+
+
+def test_connection_dialect_ignores_the_explicit_one():
+    cfg = {"dialect": "bigquery", "connections": {"a": {"kind": "sqlite"}}}
+    assert P.connection_dialect(cfg) == "sqlite"
+    assert P.dialect_for(cfg) == "bigquery"

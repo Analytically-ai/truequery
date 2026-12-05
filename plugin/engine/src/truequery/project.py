@@ -274,16 +274,24 @@ def load_config(root: str) -> dict | None:
 
 
 def dialect_for(config) -> str | None:
-    """The dialect the static checks parse with: tq-config's `dialect`;
-    when it isn't set, the kind of the database DATA.md declares (the
-    default connection's, or the one kind every connection shares; each
-    kind is also a sqlglot dialect name); else None (auto). Without it, a
-    project that declares only a SQLite database parses its SQL with no
-    dialect, and backtick-quoted names read as "could not parse"."""
+    """The dialect a SQL file is parsed and checked with: tq-config's
+    `dialect`, else the kind of the database DATA.md declares
+    (connection_dialect), else None (auto). Python files put their own
+    driver imports between the two: see engine.python_dialect."""
     if not isinstance(config, dict):
         return None
-    if config.get("dialect"):
-        return config["dialect"]
+    return config.get("dialect") or connection_dialect(config)
+
+
+def connection_dialect(config) -> str | None:
+    """The kind of the database DATA.md declares: the default
+    connection's, or the one kind every connection shares (each kind is
+    also a sqlglot dialect name); None with no connections or mixed kinds
+    and no default. Without it, a project that declares only a SQLite
+    database parses its SQL with no dialect, and backtick-quoted names
+    read as "could not parse"."""
+    if not isinstance(config, dict):
+        return None
     conns = config.get("connections")
     if not isinstance(conns, dict) or not conns:
         return None

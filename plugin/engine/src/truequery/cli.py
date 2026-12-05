@@ -267,11 +267,10 @@ def cmd_review(args: argparse.Namespace) -> int:
     data_doc = DV.run(root, now=now) if DV else None
     _, invalid_metrics = P.load_metrics_reporting(
         root, contracts=contracts)
-    tables = _review_tables(
-        results, args.dialect or P.dialect_for(P.load_config(root)))
+    config = P.load_config(root)  # run() already refused a broken one
+    tables = _review_tables(results, args.dialect or P.dialect_for(config))
     receipt = RP.build_receipt(results, modes, contracts, tables,
-                               tier_overrides=active_overrides(
-                                   P.load_config(root)),
+                               tier_overrides=active_overrides(config),
                                rule_settings=eff.settings_line(),
                                invalid_contracts=invalid_contracts,
                                invalid_metrics=invalid_metrics,
@@ -1609,7 +1608,8 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     except OSError:
         print(f"truequery: no such file: {raw_path}", file=sys.stderr)
         return EXIT_ERROR
-    spans = E.statement_spans(path, text, P.dialect_for(config))
+    spans = E.statement_spans(path, text, (config or {}).get("dialect"),
+                              P.connection_dialect(config))
     digest = E.stmt_hash_at(spans, line)
     # Outside any SQL statement, only an Airflow DAG (the DAG check) or
     # a file that imports pandas has findings a line ignore can cover.
