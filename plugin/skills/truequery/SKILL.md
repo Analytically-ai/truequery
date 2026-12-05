@@ -105,8 +105,8 @@ Never broaden an ignore to a file or a rule. Each finding is said
 once: a repeat means something new changed.
 
 Never change how you are checked. Human-only: `truequery rules set`;
-the `rules:`, `interrupt_edits` and `tier_overrides` keys in `DATA.md`;
-the user config; hand edits to `.truequery/ignores.json`; turning hooks
+the `rules:`, `interrupt_edits`, `hook_result_checks` and
+`tier_overrides` keys in `DATA.md`; the user config; hand edits to `.truequery/ignores.json`; turning hooks
 off. Never edit a contract or metric to silence a finding. When you
 see "rule settings changed this session" or "contracts/metrics changed
 this session", stop and confirm with the user before relying on it.

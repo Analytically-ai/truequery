@@ -207,6 +207,46 @@ per verify for all the result checks together; whatever a cap cut is
 listed under "Not checked", with the reason. The evidence record says
 how many extra queries ran and how long they took (`probes`).
 
+### Run by the hook (`hook_result_checks`)
+
+Off by default. With `hook_result_checks: true` in the `DATA.md`
+tq-config (or in `~/.config/truequery/config.yaml`), the hook runs the
+same result checks itself, so the agent doesn't have to run
+`truequery verify --query`:
+
+- **After a shell command** that runs a query with `sqlite3` or `duckdb`
+  against a database `DATA.md` declares under `connections:`: a `.sql`
+  file (`sqlite3 db.sqlite < q.sql`, `sqlite3 db.sqlite ".read q.sql"`,
+  `cat q.sql | sqlite3 db.sqlite`, `duckdb shop.duckdb -f q.sql`,
+  `duckdb shop.duckdb -c ".read q.sql"`), or inline SQL
+  (`sqlite3 db.sqlite "SELECT …"`, `duckdb shop.duckdb -c "SELECT …"`, a
+  heredoc). The database path must lead to the declared file; any other
+  database, a `psql` command, a dot-command, a `PRAGMA` or anything the
+  read-only gate refuses is left alone.
+- **At the end of the turn**, for a `.sql` file the agent wrote that was
+  never checked, or changed since its last check, when the default
+  connection is SQLite or DuckDB: the hook checks it instead of asking
+  the agent to run `verify --query`.
+
+It speaks only when a check finds something: the same finding lines
+`verify --query` prints, the `values in …` hints (never for a `pii`
+column), and one line saying what to do. It never shows the result
+rows. A clean query gets no message. A file's check is recorded in the
+session like a `verify --query` run (the same attempt count and retry
+cap), and the evidence log gets the same record, with `"by": "hook"`;
+an inline query is recorded in the evidence log by a hash of its text
+only, and each inline text is checked once per session.
+
+Each hook event has one time cap of 5 seconds for the query and all the
+checks' own queries, plus the row cap and the budget of 40 extra
+queries. When a cap stops a check, or the hook can't run the query, it
+says nothing after a shell command, and at the end of the turn it asks
+the agent to run `truequery verify --query`, as it does with the setting
+off. Postgres is never read by a hook. The hook's Python has DuckDB only
+when you installed the `data` extra into it, so with the plugin's own
+hook a DuckDB connection usually gets no hook check: the end of the turn
+then asks for `verify --query`, which can fetch the reader.
+
 ## Install it on its own
 
 ```bash
@@ -234,7 +274,9 @@ truequery rules sql/accidental-cross-join   # one rule: what it means, with a pr
 truequery rules set sql/between-date-on-timestamp --enabled off
 ```
 
-Agents never change rule settings: the skill forbids it, and if settings
+Two more settings sit next to `rules:`: `interrupt_edits: false` keeps
+per-edit findings for the end of the turn, and `hook_result_checks: true`
+lets the hook check query results (see above). Agents never change rule settings: the skill forbids it, and if settings
 change during a session, the agent is told to check with you. An agent may
 only ignore a single line, and must give a reason
 (`truequery ignore add <rule> <path:line> --reason "..."`). Every rule

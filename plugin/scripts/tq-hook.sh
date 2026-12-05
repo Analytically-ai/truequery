@@ -31,6 +31,11 @@ PAYLOAD=$(cat)
 # stop here, before the uv start-up (about 0.7 s). Redirects the checker
 # ignores (`2>…`, `>&2`, `> /dev/null`) are dropped first. Only the part
 # before the tool's output is looked at, when the command comes first.
+# A command that names sqlite3 or duckdb also goes on, but only when the
+# project's DATA.md or the user config mentions hook_result_checks (then
+# the checker re-runs the query it ran): with the setting off, as by
+# default, it still stops here. When the payload's cwd can't be read, it
+# goes on.
 case "$PAYLOAD" in
   *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*|\
   *'"tool_name":"bash"'*|*'"tool_name": "bash"'*)
@@ -41,6 +46,14 @@ case "$PAYLOAD" in
       -e 's#(^|[^0-9])(1|&)?>>?[[:space:]]*/dev/null([[:space:];|&)"\\]|$)#\1\3#g')
     case "$HEAD" in
       *'>'*|*'\u003e'*|*'\u003E'*|*tee*) ;;
+      *sqlite3*|*duckdb*)
+        CWD=$(printf '%s' "$PAYLOAD" | sed -n \
+          's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+        CFG="${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}/truequery/config.yaml"
+        case "$CWD" in
+          ''|*'\'*) ;;
+          *) grep -qs hook_result_checks "$CWD/DATA.md" "$CFG" || exit 0 ;;
+        esac ;;
       *) exit 0 ;;
     esac ;;
 esac

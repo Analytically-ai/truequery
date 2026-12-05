@@ -84,7 +84,10 @@ duplicate grain, a literal no row holds: use the values it prints) and run
 it again. Ask about intent-dependent ones (an empty result, an all-NULL
 column, a column NULL in every row, a fan-out where row-level counts may
 be wanted) under the conflict rule; if zero is the right answer, say so.
-Pass `--allow-empty` only for a query whose right answer is no rows. At "retry cap reached (3/3)", stop fixing
+Pass `--allow-empty` only for a query whose right answer is no rows.
+With `hook_result_checks` on, TrueQuery also checks a query you run with
+`sqlite3` or `duckdb` and speaks only on a finding: silence there means
+its checks found nothing. At "retry cap reached (3/3)", stop fixing
 and quote its receipt. The count starts again in a new agent session, or
 when the target's last check is more than 30 minutes old. Never pass `--allow-result` unless the user said so.
 If it says the connection's role can write, stop: give the user its fix
