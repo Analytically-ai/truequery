@@ -748,7 +748,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
     entry["overridden"] = hidden
     summary = getattr(extra, "summary", None) or {}
-    if summary.get("refused_time") or summary.get("refused_budget"):
+    if RC.stopped(summary):
         entry["capped"] = True  # some checks didn't run (the receipt says so)
     entries[target] = entry
     recorded = True

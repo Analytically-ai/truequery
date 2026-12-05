@@ -31,9 +31,8 @@ def setting(root: Path, on: bool) -> None:
     text = (root / "DATA.md").read_text("utf-8")
     text = "\n".join(line for line in text.split("\n")
                      if not line.startswith("hook_result_checks:"))
-    if on:
-        text = text.replace("stack: plain\n",
-                            "stack: plain\nhook_result_checks: true\n")
+    text = text.replace("stack: plain\n", "stack: plain\nhook_result_checks: "
+                        f"{'true' if on else 'false'}\n")
     (root / "DATA.md").write_text(text, "utf-8")
 
 
@@ -265,7 +264,7 @@ def test_a_capped_verify_is_not_a_check(proj, monkeypatch, capsys):
     sess = json.loads((proj / ".truequery" / "session.json").read_text())
     assert sess["result_checks"]["a.sql"].get("capped")
     out = review(monkeypatch, capsys, "a.sql")
-    assert "a.sql (a time or query limit stopped some checks)" in out
+    assert "a.sql (a time or query limit, or a failed query, stopped some checks)" in out
     assert "by verify --query" not in out
 
 

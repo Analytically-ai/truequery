@@ -11,17 +11,35 @@
   typo or wrong code next to a value that does occur (`country IN ('US',
   'UK')` over `GB`) is no longer a finding; `verify --query` names it on
   screen as a note.
-- With `hook_result_checks` on, `result/all-null-column` on an inline
+- In the hook's own checks, `result/all-null-column` on an inline
   shell query no longer counts a table's columns as computed just because
   the query also joins a subquery: `SELECT c.*, t.v FROM (SELECT …) t
   JOIN customers c …` stays quiet on a never-filled column of `customers`
   it only passes through. A subquery's own columns still count, as before,
   and so does any subquery it can't read for sure (an unnamed expression
   or a `*` inside it, `LATERAL`, DuckDB `* REPLACE`).
-- With `hook_result_checks` on, an unaliased computed column of an inline
+- In the hook's own checks, an unaliased computed column of an inline
   query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
   key) is now reported when it is all NULL. Before, only an aliased one
   was: the check matched the result column by its alias.
+- `result/null-input-column`, on a column that is NULL in every row:
+  when a top-level `AND` condition of the outer `WHERE` can't be true for
+  NULL (`IS NOT NULL`, `=`, `<>`, `<`, `IN`, `BETWEEN`, `LIKE`) and the
+  query returned no rows, it says that condition drops every row and
+  nothing more. Before, it also said "ORDER BY … picks an arbitrary row",
+  which can't happen when no row is left. Elsewhere it no longer claims
+  rows were dropped: inside an `OR` it says `… IS NOT NULL` is never
+  true, and other filters on the column "see only NULLs". `IS NOT TRUE`,
+  `IS NOT FALSE` and `IS <value>` are no longer read as `IS NOT NULL`.
+- A result check whose own query failed (a locked database, say) now
+  counts as stopped, like one a time or query limit stopped. Before,
+  `verify --query` recorded such a run as a clean pass, and when the hook
+  ran the check, the end-of-turn nudge for that file went away.
+  Now the nudge stays and the receipt lists the file under "Not
+  checked". The evidence record's `probes` gains a `failed` count. The
+  receipt also names the real reason the hook couldn't check a file: no
+  query in it, more than one statement, or the query doesn't parse.
+  Before, all three read "not a read-only query".
 - When `DATA.md` sets no `dialect` but declares a database
   (`connections:`), the static checks now use that database's kind
   (the default connection's, or the one kind all connections share;
@@ -35,18 +53,30 @@
   then `dialect:` in `DATA.md`, then (in a Python file) the database
   driver it imports, then the declared database. `dialect: auto`
   doesn't override a declared database; set a dialect name instead.
-- New setting `hook_result_checks` (off by default): with it on, the hook
-  runs the result checks of `truequery verify --query` itself, on SQLite
-  and DuckDB connections only. It checks a query the agent runs with
+- **Behaviour change:** the hook now runs the result checks of
+  `truequery verify --query` itself, by default, on SQLite databases
+  `DATA.md` declares. To keep the old behaviour (the end of the turn asks
+  the agent to run `verify --query`), set `hook_result_checks: false` in
+  the `DATA.md` tq-config or in `~/.config/truequery/config.yaml`.
+  Postgres never. DuckDB too where DuckDB is installed with the
+  checker (`truequery[data]`). The plugin's own hook doesn't install it,
+  so there a DuckDB query is usually still left to `truequery verify
+  --query`. It checks a query the agent runs with
   `sqlite3` or `duckdb` (a `.sql` file or inline SQL), and, at the end of
   the turn, a `.sql` file that was never checked or changed since. It
   speaks only on a finding; a clean query gets no message and no nudge.
   One 5-second time cap per hook event, the row cap and the 40-query
   budget apply; when a cap stops it, the end of the turn asks for
   `verify --query` as before. At most 5 queries are checked per shell
-  command, and a command over 64 KB isn't read. Silence means no finding
-  was reported, not that the query was checked. With the setting off,
-  nothing changes. See `docs/checker.md`.
+  command, and a command over 64 KB isn't read. Not checked yet: a shell
+  string or `.sql` file with more than one statement, and dot-commands
+  other than `.read`. Silence means no finding was reported, not that
+  the query was checked. With the setting off,
+  the end of the turn asks for `verify --query` as before, and the
+  receipt's settings line says `hook_result_checks: off`. In the plugin, a
+  shell command running `sqlite3` now starts the checker in a project
+  whose `DATA.md` declares a SQLite database (about 0.8 s each);
+  elsewhere it still stops early. Measured in `docs/evidence.md`. See `docs/checker.md`.
 - The receipt (`truequery review`) says which `.sql` files were checked
   against the data this session, by the hook or by `truequery verify
   --query`, with their open result findings and overrides, and which

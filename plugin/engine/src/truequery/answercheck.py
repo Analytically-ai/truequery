@@ -200,12 +200,19 @@ def plan_query(sql: str, dialect: str, catalog: dict) -> Plan:
         where = node.args.get("where")
         for n in _in_scope(where):
             if isinstance(n, exp.Column):
-                role = "filter"
-                parent = n.parent
-                if isinstance(parent, exp.Is):
-                    role = ("filter_not_null" if isinstance(parent.parent, exp.Not)
-                            else "filter_null")
-                add_input(n, scope, role)
+                add_input(n, scope, _where_role(n))
+        if scope is plan.root_scope:
+            # A top-level AND condition on the column that is never true
+            # when it is NULL: then no row survives, whatever else applies.
+            for cond in _conjuncts(where):
+                negated = isinstance(cond, exp.Not)
+                inner = _unparen(cond.this) if negated else cond
+                if negated and _is_null_test(inner):
+                    add_input(_unparen(inner.this), scope, "drops_not_null")
+                    add_input(_unparen(inner.this), scope, "drops_all")
+                elif not negated and isinstance(cond, _DROPS_NULL) \
+                        and isinstance(_unparen(cond.this), exp.Column):
+                    add_input(_unparen(cond.this), scope, "drops_all")
         for n in _in_scope(node.args.get("having")):
             if isinstance(n, exp.Column):
                 add_input(n, scope, "filter")
@@ -449,17 +456,19 @@ def _another_listed_value_matches(plan: Plan, key, found: dict) -> bool:
 
 _EFFECTS = {
     "sort": "ORDER BY {c} picks an arbitrary row",
-    "filter_not_null": "WHERE {c} IS NOT NULL drops every row",
-    "filter_null": "WHERE {c} IS NULL keeps every row",
-    "filter": "a filter on {c} matches no row",
+    "filter_not_null": "{c} IS NOT NULL is never true",
+    "filter_null": "{c} IS NULL is true for every row",
+    "filter": "a filter on {c} sees only NULLs",
     "join": "a join on {c} matches no row",
     "group": "GROUP BY {c} puts every row in one NULL group",
     "aggregate": "aggregates over {c} are NULL (COUNT({c}) is 0)",
 }
 
 
-def check_null_inputs(plan: Plan, runner, target, connection) -> list:
-    """`result/null-input-column`."""
+def check_null_inputs(plan: Plan, runner, target, connection,
+                      nothing: bool | None = None) -> list:
+    """`result/null-input-column`. `nothing`: whether the query returned
+    no rows (or a total over none); "drops every row" is said only then."""
     from truequery.resultcheck import ResultFinding, _n, _rows
 
     def finding(status, why, fix="", metrics=None):
@@ -499,7 +508,14 @@ def check_null_inputs(plan: Plan, runner, target, connection) -> list:
         col = ref.ident.name
         order = ["filter_not_null", "sort", "filter_null", "filter", "join",
                  "group", "aggregate"]
-        effects = [_EFFECTS[r].format(c=col) for r in order if r in roles]
+        if "drops_all" in roles and nothing is not False:
+            # The WHERE leaves no row: sorting, grouping or adding up
+            # what's left doesn't arise.
+            effects = [("WHERE {c} IS NOT NULL drops every row"
+                        if "drops_not_null" in roles else
+                        "a WHERE condition on {c} drops every row").format(c=col)]
+        else:
+            effects = [_EFFECTS[r].format(c=col) for r in order if r in roles]
         rows = f"all {_rows(n)}"
         out.append(finding(
             "fail", f"{ref.label}.{col} is NULL in {rows}: " + "; ".join(effects),
@@ -519,6 +535,36 @@ def check_null_inputs(plan: Plan, runner, target, connection) -> list:
                            metrics={"checked": checked}))
     return out
 
+
+def _unparen(node):
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
+def _is_null_test(node) -> bool:
+    """`<column> IS NULL` (not IS TRUE, IS FALSE or IS <value>)."""
+    return (isinstance(node, exp.Is) and isinstance(node.expression, exp.Null)
+            and isinstance(_unparen(node.this), exp.Column))
+
+
+def _where_role(col) -> str:
+    """The column's role in a WHERE: an IS NULL / IS NOT NULL test on it,
+    or any other filter."""
+    up = col.parent
+    while isinstance(up, exp.Paren):
+        up = up.parent
+    if _is_null_test(up) and _unparen(up.this) is col:
+        outer = up.parent
+        while isinstance(outer, exp.Paren):
+            outer = outer.parent
+        return "filter_not_null" if isinstance(outer, exp.Not) else "filter_null"
+    return "filter"
+
+
+# Comparisons that are never true when their left side is NULL.
+_DROPS_NULL = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In,
+               exp.Like, exp.ILike, exp.Between)
 
 _SIMPLE = (exp.EQ, exp.NEQ, exp.In, exp.Like, exp.ILike, exp.GT, exp.GTE,
            exp.LT, exp.LTE, exp.Is, exp.Between)
