@@ -235,7 +235,21 @@ rows. A clean query gets no message. A file's check is recorded in the
 session like a `verify --query` run (the same attempt count and retry
 cap), and the evidence log gets the same record, with `"by": "hook"`;
 an inline query is recorded in the evidence log by a hash of its text
-only, and each inline text is checked once per session.
+only, and what the hook says about an inline text is said once per
+session (per connection). One shell command gets at most 5 queries
+checked; when there are more and something was said, one line says how
+many weren't checked. A command longer than 64 KB isn't read at all. A
+quoted value in a message is cut to 80 characters. After an inline
+query, an all-NULL column is a finding only when the query computes it
+(an aggregate or any expression) or sorts by it: a bare column the
+query passes through is already in the agent's own output. At the retry
+cap, a finding from the hook's own check is still said, once, with the
+cap message, without blocking.
+
+Silence from the hook means no finding was reported. It does not mean
+the query was checked: a cap, the read-only gate, a missing DuckDB, a
+command it can't read, an undeclared database or a text it already
+checked all leave it silent too.
 
 Each hook event has one time cap of 5 seconds for the query and all the
 checks' own queries, plus the row cap and the budget of 40 extra

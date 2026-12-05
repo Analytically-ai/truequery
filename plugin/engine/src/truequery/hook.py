@@ -731,13 +731,15 @@ def result_stop_text(root: str, session: dict, config: dict | None,
     function itself never touches a database; with `hook_result_checks` on,
     the hook first runs the checks (hookquery.stop_checks) and passes the
     finding lines it got as `found` ({rel: lines}), shown above that file's
-    block. With the setting off, `found` is None and nothing reads a
-    database at Stop. Each message is said once:
+    block. With the setting off (or a default connection the hook can't
+    read), `found` is None and nothing reads a database at Stop. Each
+    message is said once:
     - open result findings, cap not reached: block;
     - the file changed since its last `verify --query`: nudge;
     - a connection is declared and the file never ran: nudge;
     - an override hid a finding: a note (an override is never a pass);
-    - cap reached: silent."""
+    - cap reached: silent, unless the hook's own check at this Stop found
+      something: then its lines and the cap message, without blocking."""
     from truequery.resultcheck import RETRY_CAP, shown_attempt
     entries = session.get("result_checks") or {}
     has_connection = bool((config or {}).get("connections"))
@@ -769,17 +771,26 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                     f"verify --query`: re-run `truequery verify --query {rel}`.")
             continue
         if entry.get("cap_reached"):
+            lines = (found or {}).get(rel)
+            if lines and once(f"cap\0{rel}\0{sha}"):
+                nudges.extend(lines)
             continue
         open_ = [s for s in entry.get("open_findings") or []
                  if isinstance(s, str)]
         attempt = shown_attempt(entry.get("attempts"))
         if open_ and once(f"block\0{rel}\0{sha}"):
             blocks.extend((found or {}).get(rel, []))
+            if found is not None:  # the hook re-checks it at the end
+                todo = (f"fix the query (TrueQuery re-checks it at the end "
+                        f"of the turn; run `truequery verify --query {rel}` "
+                        "to see the rows)")
+            else:
+                todo = f"fix and re-run `truequery verify --query {rel}`"
             blocks.append(
                 f"[TrueQuery] open result finding on {rel} (attempt "
-                f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — fix and re-run "
-                f"`truequery verify --query {rel}`, or ask the user if it is "
-                "intended (row duplication, no rows, an empty column).")
+                f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — {todo}, or "
+                "ask the user if it is intended (row duplication, no rows, "
+                "an empty column).")
         hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]
         if hidden and once(f"override\0{rel}\0{sha}"):
             nudges.append(

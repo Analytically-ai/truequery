@@ -10,8 +10,10 @@
   speaks only on a finding; a clean query gets no message and no nudge.
   One 5-second time cap per hook event, the row cap and the 40-query
   budget apply; when a cap stops it, the end of the turn asks for
-  `verify --query` as before. With the setting off, nothing changes. See
-  `docs/checker.md`.
+  `verify --query` as before. At most 5 queries are checked per shell
+  command, and a command over 64 KB isn't read. Silence means no finding
+  was reported, not that the query was checked. With the setting off,
+  nothing changes. See `docs/checker.md`.
 
 ## 0.3.1 (2026-12-03)
 

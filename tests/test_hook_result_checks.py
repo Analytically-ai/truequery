@@ -372,6 +372,162 @@ def test_retry_cap(proj, monkeypatch):
     assert stop(proj, monkeypatch) == (None, None)  # silent at the cap, as today
 
 
+def test_stop_cap_finding_is_said_not_blocking(proj, monkeypatch):
+    """The review's p2 sequence: a finding from the hook's own Stop check at
+    the retry cap is said, once per text, with the cap message."""
+    sql = FEMALE + "\n"
+    write(proj, monkeypatch, sql)
+    doc, text = stop(proj, monkeypatch, harness="muse")
+    assert doc["decision"] == "block" and "(attempt 1/3)" in text
+    assert stop(proj, monkeypatch, continued=True, harness="muse") == (None, None)
+    assert stop(proj, monkeypatch, harness="muse") == (None, None)  # unchanged
+    texts = []
+    for i in range(4):
+        write(proj, monkeypatch, sql.replace("women", f"w{i}"))
+        texts.append(stop(proj, monkeypatch, harness="muse"))
+    doc, text = texts[0]
+    assert doc["decision"] == "block" and "(attempt 2/3)" in text
+    for doc, text in texts[1:]:  # attempts 3, 4, 5: at the cap
+        assert "decision" not in doc  # said, never blocking
+        lines = text.split("\n")
+        assert lines[0].startswith(
+            "[TrueQuery] q.sql [result/value-not-in-column] no row in members "
+            "has gender = 'Female'")
+        assert "  values in members.gender: 'F' 20 · 'M' 20" in lines
+        assert lines[-1] == ("[TrueQuery] retry cap reached (3/3): stop fixing "
+                             "and report the open findings in the receipt.")
+    entry = session(proj)["result_checks"]["q.sql"]
+    assert entry["cap_reached"] is True and entry["attempts"] == 5
+    # Said once: the same text at the next Stop is silent.
+    assert stop(proj, monkeypatch, harness="muse") == (None, None)
+    # Fixed: recorded clean, nothing said.
+    write(proj, monkeypatch, sql.replace("'Female'", "'F'"))
+    assert stop(proj, monkeypatch, harness="muse") == (None, None)
+    assert session(proj)["result_checks"]["q.sql"]["open_findings"] == []
+
+
+def test_stop_block_line_with_setting_on(proj, monkeypatch):
+    write(proj, monkeypatch, FEMALE)
+    doc, text = stop(proj, monkeypatch)
+    assert text.split("\n")[-1] == (
+        "[TrueQuery] open result finding on q.sql (attempt 1/3): "
+        "result/value-not-in-column — fix the query (TrueQuery re-checks it "
+        "at the end of the turn; run `truequery verify --query q.sql` to see "
+        "the rows), or ask the user if it is intended (row duplication, no "
+        "rows, an empty column).")
+
+
+def test_stop_block_line_postgres_default_keeps_verify(proj, monkeypatch):
+    # The hook can't re-check on Postgres: the line still points at verify.
+    write(proj, monkeypatch, NULL_SHAPE)
+    bash(proj, monkeypatch, "sqlite3 data/a.sqlite < q.sql")
+    text = (proj / "DATA.md").read_text().replace(
+        "default_connection: lite", "default_connection: pg")
+    (proj / "DATA.md").write_text(text)
+    doc, text = stop(proj, monkeypatch)
+    assert "fix and re-run `truequery verify --query q.sql`" in text
+
+
+def test_inline_said_once_per_connection(proj, monkeypatch):
+    sql = "SELECT member_id FROM members WHERE gender = 'Female'"
+    assert "[result/value-not-in-column]" in bash(
+        proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"')
+    assert bash(proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"') is None
+    out = bash(proj, monkeypatch, f'duckdb data/a.duckdb -c "{sql}"')
+    assert "[result/value-not-in-column]" in out
+    assert "on connection duck" in out
+
+
+def test_long_command_is_skipped_fast(proj, monkeypatch):
+    import time
+    big = "sqlite3 data/a.sqlite \"SELECT member_id FROM members WHERE " \
+          "gender = '" + "x" * (2 * 1024 * 1024) + "'\""
+    started = time.monotonic()
+    assert bash(proj, monkeypatch, big) is None
+    assert time.monotonic() - started < 1.0
+    assert evidence(proj) == []
+    # Just over 64 KB: skipped too; just under: read.
+    over = "sqlite3 data/a.sqlite \"SELECT 1 FROM members WHERE gender = 'Female'" \
+           " -- " + "y" * (64 * 1024) + "\""
+    assert bash(proj, monkeypatch, over) is None
+    under = over[:60 * 1024] + "\""
+    assert "[result/value-not-in-column]" in bash(proj, monkeypatch, under)
+
+
+def test_long_literal_is_cut_in_the_message(proj, monkeypatch):
+    value = "Q" * 300
+    out = bash(proj, monkeypatch, "sqlite3 data/a.sqlite \"SELECT member_id "
+               f"FROM members WHERE gender = '{value}'\"")
+    assert "[result/value-not-in-column]" in out
+    assert value not in out
+    assert "'" + "Q" * 79 + "…'" in out
+    assert len(out) < 1500
+
+
+def test_at_most_five_queries_per_command(proj, monkeypatch):
+    command = " ; ".join(
+        f"sqlite3 data/a.sqlite \"SELECT 1 FROM members WHERE gender = 'Q{i}'\""
+        for i in range(8))
+    out = bash(proj, monkeypatch, command)
+    assert out.count("[result/value-not-in-column]") == 5
+    assert out.split("\n")[-1] == (
+        "[TrueQuery] 3 more queries in this command weren't checked (the hook "
+        "checks at most 5 per command): run the ones your answer uses on "
+        "their own to have them checked.")
+    assert len(evidence(proj)) == 5
+    # Clean queries over the cap: nothing said, no line about the rest.
+    command = " ; ".join(f"sqlite3 data/a.sqlite \"SELECT {i} AS n FROM members\""
+                         for i in range(8))
+    assert bash(proj, monkeypatch, command) is None
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM tracks WHERE country = 'Chile'",
+    "SELECT track_id, name, elevation FROM tracks LIMIT 8",
+    "SELECT t.name, t.elevation AS e FROM tracks t WHERE t.track_id < 5",
+])
+def test_inline_passthrough_null_column_is_quiet(proj, monkeypatch, sql):
+    assert bash(proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"') is None
+    (rec,) = evidence(proj)
+    (check,) = [c for c in rec["checks"] if c["rule"] == "result/all-null-column"]
+    assert check["status"] == "pass"
+    assert check["metrics"]["passed_through"] == [
+        "e" if " AS e " in sql else "elevation"]
+
+
+@pytest.mark.parametrize("sql,column", [
+    ("SELECT name, elevation FROM tracks ORDER BY elevation ASC LIMIT 5",
+     "elevation"),
+    ("SELECT name, elevation FROM tracks ORDER BY 2 LIMIT 5", "elevation"),
+    ("SELECT AVG(elevation) AS avg_e FROM tracks WHERE country = 'Chile'",
+     "avg_e"),
+    ("SELECT name, elevation + 1 AS e FROM tracks", "e"),
+    ("SELECT t.name, t.elevation AS e FROM tracks t ORDER BY t.elevation "
+     "LIMIT 5", "e"),
+    ("SELECT * FROM tracks ORDER BY elevation LIMIT 5", "elevation"),
+    # Computed inside a CTE or a subquery: every column still counts.
+    ("WITH x AS (SELECT AVG(elevation) AS a FROM tracks) SELECT a FROM x", "a"),
+    ("SELECT a FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
+])
+def test_inline_computed_or_sorted_null_column_is_said(proj, monkeypatch,
+                                                       sql, column):
+    out = bash(proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"')
+    assert (f"[TrueQuery] inline query [result/all-null-column] {column} is "
+            "100% NULL") in out
+
+
+def test_inline_partial_null_columns(proj, monkeypatch):
+    out = bash(proj, monkeypatch, 'sqlite3 data/a.sqlite "SELECT elevation, '
+               'elevation * 2 AS dbl FROM tracks"')
+    assert "[result/all-null-column] dbl is 100% NULL across 12 rows" in out
+
+
+def test_file_passthrough_null_column_still_said(proj, monkeypatch):
+    (proj / "q.sql").write_text("SELECT * FROM tracks WHERE country = 'Chile'\n")
+    out = bash(proj, monkeypatch, "sqlite3 data/a.sqlite < q.sql")
+    assert "[TrueQuery] q.sql [result/all-null-column] elevation is" in out
+
+
 # -- Stop on a never-run file ---------------------------------------------------
 def test_stop_runs_never_run_file_clean(proj, monkeypatch):
     write(proj, monkeypatch, CLEAN)
@@ -527,13 +683,16 @@ def test_offline_with_setting_on(proj, monkeypatch):
     monkeypatch.setattr(socket, "socket", deny)
     monkeypatch.setattr(socket, "create_connection", deny)
     monkeypatch.setattr(socket, "getaddrinfo", deny)
+    before = set(sys.modules)
     write(proj, monkeypatch, NULL_SHAPE)
     assert "[result/empty-result]" in bash(
         proj, monkeypatch, "sqlite3 data/a.sqlite < q.sql")
     assert stop(proj, monkeypatch)[1]
     assert bash(proj, monkeypatch, "psql -c 'SELECT 1'") is None
-    assert not any(m == "psycopg" or m.startswith("psycopg.")
-                   for m in sys.modules)
+    # psycopg may be loaded already by the Postgres tests run earlier in
+    # the same process: what matters is that this test loads none.
+    assert not {m for m in set(sys.modules) - before
+                if m == "psycopg" or m.startswith("psycopg.")}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the shim is a POSIX shell script")

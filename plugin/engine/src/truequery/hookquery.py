@@ -32,6 +32,13 @@ from truequery import project as P
 HOOK_TIME_CAP_MS = 5_000
 # Below this much time left, a check isn't started (Stop then nudges).
 MIN_START_MS = 200
+# A longer shell command isn't read at all (the shell parser is slow on
+# huge pastes); Stop's nudge still applies to the files.
+MAX_COMMAND_CHARS = 64 * 1024
+# At most this many queries checked per shell command.
+MAX_QUERIES_PER_EVENT = 5
+# A quoted literal in a hook message is cut to this many characters.
+LITERAL_WIDTH = 80
 LOCAL_KINDS = ("sqlite", "duckdb")
 TOOLS = ("sqlite3", "duckdb")
 INLINE = "inline query"
@@ -189,6 +196,8 @@ def queries_from_shell(command, workdir, root: str, connections: dict
     declared sqlite/duckdb connection. Anything unclear: none."""
     if isinstance(command, list):
         command = " ".join(str(part) for part in command)
+    if not isinstance(command, str) or len(command) > MAX_COMMAND_CHARS:
+        return []
     if not mentions_query_tool(command):
         return []
     local = _local_paths(root, connections)
@@ -364,6 +373,8 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             contracts=contracts)
     finally:
         adapter.close()
+    if rel is None:
+        checks = _inline_all_null(checks, sql, kind, result)
     overridden = set()
     if rel is not None:
         from truequery.cli import _result_ignored
@@ -413,6 +424,92 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         open_slugs=open_slugs, entry=entry)
 
 
+def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
+                        ) -> set[str] | None:
+    """The output columns (lowercase) of an inline query that are computed
+    (an aggregate or any expression, not a bare column) or that it sorts
+    by. None when the query can't be read (then every column counts)."""
+    import sqlglot
+    from sqlglot import exp
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except Exception:  # noqa: BLE001 - unreadable: keep the check as it is
+        return None
+    if not isinstance(tree, exp.Select) or tree.args.get("with") \
+            or tree.args.get("with_"):
+        return None
+    # A bare column of a subquery in FROM may be computed inside it.
+    from_ = tree.args.get("from") or tree.args.get("from_")
+    sources = ([from_.this] if from_ is not None else []) + [
+        join.this for join in tree.args.get("joins") or []]
+    if any(isinstance(src, exp.Subquery) for src in sources):
+        return None
+    out, sorted_cols = set(), set()
+    order = tree.args.get("order")
+    for ordered in (order.expressions if order else []):
+        key = ordered.this
+        if isinstance(key, exp.Literal) and key.is_int:
+            at = int(key.this) - 1
+            if 0 <= at < len(columns):
+                out.add(str(columns[at]).lower())
+            continue
+        for col in key.find_all(exp.Column):
+            sorted_cols.add(col.name.lower())
+    out |= sorted_cols
+    for item in tree.expressions:
+        inner = item.this if isinstance(item, exp.Alias) else item
+        if isinstance(inner, exp.Star):
+            continue
+        if isinstance(inner, exp.Column) and inner.name.lower() not in sorted_cols:
+            continue
+        out.add((item.alias_or_name or "").lower())
+    return out
+
+
+def _inline_all_null(checks, sql, dialect, result):
+    """On an inline query, an all-NULL bare column the query only passes
+    through is in the agent's own output: not a finding. Computed columns
+    and the columns it sorts by still are."""
+    from dataclasses import replace
+    from truequery import resultcheck as RC
+    out = []
+    for c in checks:
+        if c.rule == RC.ALL_NULL and c.status == "fail":
+            keep = _computed_or_sorted(sql, dialect, list(result.columns))
+            if keep is not None:
+                nulls = list(c.metrics.get("columns") or [])
+                kept = [n for n in nulls if str(n).lower() in keep]
+                if not kept:
+                    c = replace(c, status="pass",
+                                why="no computed or sorted column all NULL",
+                                fix="", metrics={**c.metrics, "columns": [],
+                                                 "passed_through": nulls})
+                elif kept != nulls:
+                    scope = c.why.partition(" 100% NULL ")[2]
+                    verb = "is" if len(kept) == 1 else "are"
+                    c = replace(c, why=f"{', '.join(kept)} {verb} 100% NULL "
+                                       f"{scope}",
+                                metrics={**c.metrics, "columns": kept,
+                                         "passed_through": [
+                                             n for n in nulls
+                                             if n not in kept]})
+        out.append(c)
+    return out
+
+
+_QUOTED = re.compile(r"'((?:[^'\n]|'')*)'")
+
+
+def _short_literals(line: str) -> str:
+    """Cut every quoted literal longer than LITERAL_WIDTH characters."""
+    def cut(match):
+        inner = match.group(1)
+        if len(inner) <= LITERAL_WIDTH:
+            return match.group(0)
+        return "'" + inner[:LITERAL_WIDTH - 1] + "…'"
+    return _QUOTED.sub(cut, line)
+
+
 def _finding_lines(failing, open_slugs, rel, connection, entry) -> list[str]:
     from truequery import resultcheck as RC
     label = rel or INLINE
@@ -420,9 +517,9 @@ def _finding_lines(failing, open_slugs, rel, connection, entry) -> list[str]:
     for c in failing:
         if c.rule not in open_slugs:
             continue
-        lines.append(f"[TrueQuery] {label} [{c.rule}] {c.why}"
-                     + (f" (fix: {c.fix})" if c.fix else ""))
-        lines.extend(f"  {line}" for line in c.display)
+        lines.append(_short_literals(f"[TrueQuery] {label} [{c.rule}] {c.why}"
+                     + (f" (fix: {c.fix})" if c.fix else "")))
+        lines.extend(_short_literals(f"  {line}") for line in c.display)
     if entry is not None and entry.get("cap_reached"):
         lines.append("[TrueQuery] " + RC.CAP_MESSAGE.format(cap=RC.RETRY_CAP)
                      + ".")
@@ -454,7 +551,11 @@ def post_tool_use(root: str, cfg: dict, session: dict, command, workdir
     said = session.setdefault("result_said", [])
     texts = []
     real_root = os.path.realpath(root)
+    checked = skipped = 0
     for query in queries:
+        if checked >= MAX_QUERIES_PER_EVENT:
+            skipped += 1
+            continue
         if query.kind == "file":
             real = os.path.realpath(query.path)
             if not os.path.isfile(real) or not (
@@ -470,22 +571,30 @@ def post_tool_use(root: str, cfg: dict, session: dict, command, workdir
             if isinstance(entry, dict) and entry.get(
                     "sql_sha256") == RC.sql_sha256(sql):
                 continue  # this text was checked already
+            checked += 1
             outcome = run_check(root, cfg, session, connection=query.connection,
                                 sql=sql, rel=rel, deadline=deadline)
             if outcome.status == "finding":
                 texts.append("\n".join(outcome.lines))
             continue
         sql = query.sql or ""
-        sha = RC.sql_sha256(sql)
-        if f"inline\0{sha}" in said:
-            continue  # this text was checked already this session
+        key = f"inline\0{query.connection}\0{RC.sql_sha256(sql)}"
+        if key in said:
+            continue  # this text was said already this session
+        checked += 1
         outcome = run_check(root, cfg, session, connection=query.connection,
                             sql=sql, rel=None, deadline=deadline)
         if outcome.status == "not_run":
             continue
-        said.append(f"inline\0{sha}")
+        said.append(key)
         if outcome.status == "finding":
             texts.append("\n".join(outcome.lines))
+    if texts and skipped:
+        texts.append(
+            f"[TrueQuery] {skipped} more {'query' if skipped == 1 else 'queries'}"
+            f" in this command weren't checked (the hook checks at most "
+            f"{MAX_QUERIES_PER_EVENT} per command): run the ones your answer "
+            "uses on their own to have them checked.")
     return "\n".join(texts) if texts else None
 
 
@@ -493,19 +602,21 @@ TRY_PREFIX = "hooktry\0"
 
 
 def stop_checks(root: str, cfg: dict, session: dict, continued: bool
-                ) -> dict[str, list[str]]:
+                ) -> dict[str, list[str]] | None:
     """Check the touched `.sql` files that `result_stop_text` would nudge
     about (never run, or changed since their last check), on the default
     connection when it is sqlite or duckdb. Returns {rel: finding lines}
-    for the files with an open finding; a clean file is recorded, so no
-    nudge comes. A file's text is tried once per turn chain."""
+    for the files with an open finding (at the retry cap, the lines end
+    with the cap message); a clean file is recorded, so no nudge comes.
+    A file's text is tried once per turn chain. None when the default
+    connection isn't sqlite or duckdb (the hook can't re-check at Stop)."""
     from truequery import resultcheck as RC
     conn = stop_connection(cfg)
     said = session.setdefault("result_said", [])
     if not continued:
         said[:] = [k for k in said if not k.startswith(TRY_PREFIX)]
     if conn is None:
-        return {}
+        return None
     entries = session.get("result_checks") or {}
     deadline = Deadline()
     out: dict[str, list[str]] = {}
@@ -529,7 +640,8 @@ def stop_checks(root: str, cfg: dict, session: dict, continued: bool
         outcome = run_check(root, cfg, session, connection=conn[0], sql=sql,
                             rel=rel, deadline=deadline)
         if outcome.status == "finding":
+            # Stop says its own last line (block, or at the cap the cap
+            # message, kept here).
             out[rel] = [line for line in outcome.lines
-                        if not line.startswith("[TrueQuery] checked the result")
-                        and "retry cap reached" not in line]
+                        if not line.startswith("[TrueQuery] checked the result")]
     return out
