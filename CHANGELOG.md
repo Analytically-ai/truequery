@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- `result/value-not-in-column` no longer flags a value in an `IN` list
+  when another value in the same list occurs (`gender IN ('F', 'Female')`,
+  `SUM(name IN ('', '-'))`): a defensive list, not a wrong filter. It
+  still flags the value when the column holds it in a different case the
+  list doesn't name, when it's also compared on its own, when no value in
+  the list occurs, and when the query returned no rows. The trade-off: a
+  typo or wrong code next to a value that does occur (`country IN ('US',
+  'UK')` over `GB`) is no longer a finding; `verify --query` names it on
+  screen as a note.
+- With `hook_result_checks` on, `result/all-null-column` on an inline
+  shell query no longer counts a table's columns as computed just because
+  the query also joins a subquery: `SELECT c.*, t.v FROM (SELECT …) t
+  JOIN customers c …` stays quiet on a never-filled column of `customers`
+  it only passes through. A subquery's own columns still count, as before,
+  and so does any subquery it can't read for sure (an unnamed expression
+  or a `*` inside it, `LATERAL`, DuckDB `* REPLACE`).
+- With `hook_result_checks` on, an unaliased computed column of an inline
+  query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
+  key) is now reported when it is all NULL. Before, only an aliased one
+  was: the check matched the result column by its alias.
 - When `DATA.md` sets no `dialect` but declares a database
   (`connections:`), the static checks now use that database's kind
   (the default connection's, or the one kind all connections share;

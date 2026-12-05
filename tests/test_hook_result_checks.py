@@ -487,6 +487,11 @@ def test_at_most_five_queries_per_command(proj, monkeypatch):
     "SELECT * FROM tracks WHERE country = 'Chile'",
     "SELECT track_id, name, elevation FROM tracks LIMIT 8",
     "SELECT t.name, t.elevation AS e FROM tracks t WHERE t.track_id < 5",
+    # A subquery in FROM doesn't make a table's columns count.
+    "SELECT t.*, s.n FROM (SELECT track_id, COUNT(*) AS n FROM tracks "
+    "GROUP BY 1) s JOIN tracks t USING (track_id) ORDER BY s.n DESC",
+    "SELECT t.elevation, s.n FROM tracks t JOIN (SELECT track_id, 1 AS n "
+    "FROM tracks) s ON s.track_id = t.track_id",
 ])
 def test_inline_passthrough_null_column_is_quiet(proj, monkeypatch, sql):
     assert bash(proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"') is None
@@ -510,6 +515,22 @@ def test_inline_passthrough_null_column_is_quiet(proj, monkeypatch, sql):
     # Computed inside a CTE or a subquery: every column still counts.
     ("WITH x AS (SELECT AVG(elevation) AS a FROM tracks) SELECT a FROM x", "a"),
     ("SELECT a FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
+    ("SELECT s.a, t.name FROM (SELECT track_id, MAX(elevation) AS a FROM "
+     "tracks GROUP BY 1) s JOIN tracks t USING (track_id)", "a"),
+    ("SELECT s.* FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
+    ("SELECT * FROM (SELECT MAX(elevation) AS a FROM tracks) s", "a"),
+    # Unaliased: the result column is named by the engine.
+    ("SELECT AVG(elevation) FROM tracks WHERE country = 'Chile'",
+     "AVG(elevation)"),
+    ("SELECT country, MAX(elevation) FROM tracks GROUP BY 1",
+     "MAX(elevation)"),
+    # A subquery with an unnamed expression or a star inside: unsure.
+    ("SELECT s.* FROM (SELECT track_id, MAX(elevation) FROM tracks "
+     "GROUP BY 1) s", "MAX(elevation)"),
+    ("SELECT a FROM (SELECT * FROM (SELECT MAX(elevation) AS a FROM "
+     "tracks) i) s", "a"),
+    ("SELECT s.* FROM (SELECT i.* FROM (SELECT MAX(elevation) AS a FROM "
+     "tracks) i) s", "a"),
 ])
 def test_inline_computed_or_sorted_null_column_is_said(proj, monkeypatch,
                                                        sql, column):
@@ -740,3 +761,15 @@ def test_shim_exits_early_without_sql(tmp_path):
     (tmp_path / ".config" / "truequery" / "config.yaml").write_text(
         "hook_result_checks: true\n")
     assert run("sqlite3 data/a.sqlite < q.sql", off) is True
+
+
+@pytest.mark.parametrize("sql,columns,expected", [
+    ("SELECT * REPLACE (disc * 2 AS disc) FROM orders", ["id", "disc"], None),
+    ("SELECT o.* RENAME (disc AS d) FROM orders o", ["id", "d"], None),
+    ("SELECT * EXCLUDE (disc) FROM orders", ["id"], set()),
+    ("SELECT t.v FROM customers c JOIN LATERAL (SELECT SUM(o.disc) AS v "
+     "FROM orders o WHERE o.cid = c.id) t ON TRUE", ["v"], None),
+])
+def test_computed_or_sorted_duckdb_shapes(sql, columns, expected):
+    from truequery.hookquery import _computed_or_sorted
+    assert _computed_or_sorted(sql, "duckdb", columns) == expected

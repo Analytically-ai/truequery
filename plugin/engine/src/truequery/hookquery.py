@@ -461,8 +461,10 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
 def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
                         ) -> set[str] | None:
     """The output columns (lowercase) of an inline query that are computed
-    (an aggregate or any expression, not a bare column) or that it sorts
-    by. None when the query can't be read (then every column counts)."""
+    (an aggregate or any expression, not a bare column of a table) or that
+    it sorts by. A subquery's columns count as computed. None when the
+    query can't be read for sure (then every column counts). A view is
+    read as a table."""
     import sqlglot
     from sqlglot import exp
     try:
@@ -472,11 +474,26 @@ def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
     if not isinstance(tree, exp.Select) or tree.args.get("with") \
             or tree.args.get("with_"):
         return None
-    # A bare column of a subquery in FROM may be computed inside it.
     from_ = tree.args.get("from") or tree.args.get("from_")
     sources = ([from_.this] if from_ is not None else []) + [
         join.this for join in tree.args.get("joins") or []]
-    if any(isinstance(src, exp.Subquery) for src in sources):
+    derived: dict[str, list[str]] = {}   # subquery alias -> its output names
+    for src in sources:
+        if isinstance(src, exp.Lateral):
+            return None
+        if isinstance(src, exp.Subquery):
+            inner = src.this
+            if not src.alias or not isinstance(inner, exp.Select):
+                return None
+            names = [n.lower() for n in inner.named_selects]
+            if len(names) != len(inner.expressions) or "*" in names \
+                    or any(_is_star(e) for e in inner.expressions):
+                return None   # an unnamed expression or a star inside
+            derived[src.alias.lower()] = names
+    from_derived = {n for names in derived.values() for n in names}
+    items = list(tree.expressions)
+    stars = [_is_star(item) for item in items]
+    if not any(stars) and len(items) != len(columns):
         return None
     out, sorted_cols = set(), set()
     order = tree.args.get("order")
@@ -490,14 +507,41 @@ def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
         for col in key.find_all(exp.Column):
             sorted_cols.add(col.name.lower())
     out |= sorted_cols
-    for item in tree.expressions:
+    for at, item in enumerate(items):
         inner = item.this if isinstance(item, exp.Alias) else item
-        if isinstance(inner, exp.Star):
+        if stars[at]:
+            star = inner.this if isinstance(inner, exp.Column) else inner
+            if star.args.get("replace") or star.args.get("rename"):
+                return None   # DuckDB `* REPLACE (…)`: computed in place
+            table = (inner.table or "").lower() \
+                if isinstance(inner, exp.Column) else ""
+            if table in derived:
+                out.update(derived[table])     # `s.*` over a subquery
+            elif not table and derived:
+                return None   # a bare `*` mixes a subquery's columns in
             continue
-        if isinstance(inner, exp.Column) and inner.name.lower() not in sorted_cols:
-            continue
-        out.add((item.alias_or_name or "").lower())
+        if isinstance(inner, exp.Column):
+            table = (inner.table or "").lower()
+            if not (table in derived
+                    or (not table and inner.name.lower() in from_derived)
+                    or inner.name.lower() in sorted_cols):
+                continue   # a table's column, passed through
+        # Its name in the result: by position when the list has no star,
+        # else its own name (an unnamed expression beside a star: unsure).
+        if not any(stars):
+            out.add(str(columns[at]).lower())
+        elif isinstance(item, exp.Alias) or isinstance(inner, exp.Column):
+            out.add(item.alias_or_name.lower())
+        else:
+            return None
     return out
+
+
+def _is_star(node) -> bool:
+    """`*` or `t.*`."""
+    from sqlglot import exp
+    return isinstance(node, exp.Star) or (
+        isinstance(node, exp.Column) and isinstance(node.this, exp.Star))
 
 
 def _inline_all_null(checks, sql, dialect, result):

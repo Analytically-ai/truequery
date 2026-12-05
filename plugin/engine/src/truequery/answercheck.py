@@ -56,6 +56,11 @@ class Plan:
     ok: bool = True
     why: str = ""
     literals: list = field(default_factory=list)  # (ColRef, op, exp.Literal)
+    # Where each literal (ref.key, op, value) occurs: the IN lists it is one
+    # of the alternatives in (a frozenset of the list's literal keys each),
+    # and whether it also occurs on its own (=, LIKE, or a one-value IN).
+    in_lists: dict = field(default_factory=dict)  # key -> [frozenset(keys)]
+    alone: set = field(default_factory=set)       # keys compared on their own
     unresolved_literals: int = 0
     inputs: dict = field(default_factory=dict)    # key -> (ColRef, set(roles))
     root_scope: object = None
@@ -173,12 +178,20 @@ def plan_query(sql: str, dialect: str, catalog: dict) -> Plan:
                     and isinstance(n.this, exp.Column) and _string(n.expression):
                 pairs.append((n.this, "ILIKE" if isinstance(n, exp.ILike)
                               else "LIKE", n.expression))
+            resolved = []
             for col, op, lit in pairs:
                 ref = resolve(col, scope, catalog)
                 if ref is None:
                     plan.unresolved_literals += 1
                 else:
                     plan.literals.append((ref, op, lit))
+                    resolved.append((ref.key, op, lit.this))
+            group = frozenset(resolved)
+            if isinstance(n, exp.In) and len(group) > 1:
+                for key in resolved:
+                    plan.in_lists.setdefault(key, []).append(group)
+            else:
+                plan.alone.update(resolved)
             if isinstance(n, exp.AggFunc):
                 for col in n.find_all(exp.Column):
                     add_input(col, scope, "aggregate")
@@ -278,9 +291,12 @@ def _lit_text(lit: exp.Literal) -> str:
 
 
 # -- the checks ---------------------------------------------------------------------
-def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
+def check_values(plan: Plan, runner, pii, target, connection, catalog,
+                 quiet_alternatives: bool = True) -> list:
     """`result/value-not-in-column`. `pii(label)` gives the lowercase pii
-    column names for a table."""
+    column names for a table. With `quiet_alternatives` (the query returned
+    rows), a value no row holds that is one of several in an IN list where
+    another value occurs isn't a finding; it is named on screen only."""
     from truequery.resultcheck import ResultFinding, _n
 
     def finding(status, why, fix="", metrics=None, display=()):
@@ -306,6 +322,8 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
         return [finding("not_applicable", why)]
     out, checked, skipped, reason = [], 0, max(0, len(todo) - MAX_LITERALS), None
     shown_cols: set = set()
+    found: dict = {}   # (ref.key, op, value) -> True (a row holds it) / False
+    missing = []
     for ref, op, lit in todo[:MAX_LITERALS]:
         res, reason_now = runner.run(
             _exists_sql(ref, _compare(ref, op, lit, False), runner.dialect),
@@ -315,7 +333,24 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
             skipped += 1
             continue
         checked += 1
-        if res.row_count:
+        found[(ref.key, op, lit.this)] = bool(res.row_count)
+        if not res.row_count:
+            missing.append((ref, op, lit))
+    listed: list[str] = []   # on screen only (never a pii column's value)
+    for ref, op, lit in missing:
+        key = (ref.key, op, lit.this)
+        if quiet_alternatives \
+                and _another_listed_value_matches(plan, key, found) \
+                and not _case_variant_outside_lists(plan, ref, op, lit, key,
+                                                    runner):
+            # One of several alternatives in an IN list: not a wrong filter.
+            col = ref.ident.name
+            listed.append(
+                f"{ref.label}.{col}: {_lit_text(lit)} isn't in any row; "
+                "another value in its IN list is"
+                if col.lower() not in pii(ref.label) else
+                f"{ref.label}.{col}: one IN-list value isn't in any row; "
+                "another value in its list is (a contract marks it pii)")
             continue
         col = ref.ident.name
         is_pii = col.lower() in pii(ref.label)
@@ -374,10 +409,42 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
         out.append(finding("not_verified", why,
                            metrics={"checked": checked, "not_checked": skipped}))
     if not any(f.status == "fail" for f in out) and checked:
-        out.append(finding("pass", f"every string literal found in its column "
-                           f"({_n(checked)} checked)",
-                           metrics={"checked": checked}))
+        why = f"every string literal found in its column ({_n(checked)} checked)"
+        if listed:
+            why = (f"every string literal found in its column, or listed in "
+                   f"an IN list beside one that was ({_n(checked)} checked)")
+        out.append(finding("pass", why,
+                           metrics={"checked": checked,
+                                    "in_list_alternatives": len(listed)},
+                           display=listed))
     return out
+
+
+def _case_variant_outside_lists(plan: Plan, ref, op, lit, key, runner) -> bool:
+    """True when the column holds `lit` in another case that none of its IN
+    lists names (`IN ('Refunded', 'cancelled')` over 'refunded': the
+    refunded rows are silently left out). Unknown (a cap) counts as True:
+    then the literal is reported as before."""
+    values = sorted({k[2] for group in plan.in_lists.get(key, ())
+                     for k in group})
+    cond = exp.and_(_compare(ref, op, lit, True), exp.Not(this=exp.In(
+        this=_col(ref), expressions=[exp.Literal.string(v) for v in values])))
+    res, _ = runner.run(_exists_sql(ref, cond, runner.dialect),
+                        f"{VALUE} on {ref.label}")
+    return res is None or bool(res.row_count)
+
+
+def _another_listed_value_matches(plan: Plan, key, found: dict) -> bool:
+    """True when `key` (a literal no row holds) appears only as one of the
+    alternatives of IN lists, and in each of them another value does
+    occur: `status IN ('paid', 'Paid')` is a defensive list, not a wrong
+    filter. A literal also compared on its own, or in a list where no
+    other value was found (or checked), still counts."""
+    lists = plan.in_lists.get(key)
+    if not lists or key in plan.alone:
+        return False
+    return all(any(found.get(other) for other in group if other != key)
+               for group in lists)
 
 
 _EFFECTS = {

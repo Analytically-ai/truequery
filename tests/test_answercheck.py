@@ -312,3 +312,67 @@ def test_postgres(pg, tmp_path, monkeypatch):
     _, out, _ = text(root, monkeypatch, "pg",
                      "SELECT member_id FROM members WHERE email = 'x@y.z'")
     assert not any(v in out for v in EMAILS) and "pii" in out
+
+
+# -- IN lists: a value no row holds, beside one that matches -----------------
+@pytest.mark.parametrize("sql,flagged", [
+    # A defensive list: 'Female' isn't there, 'F' is: not a wrong filter.
+    ("SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Female')", []),
+    # Inside a profiling expression too.
+    ("SELECT SUM(gender IN ('M', 'Male', '')) AS n FROM members", []),
+    # Nothing in the list matches: each value is still named.
+    ("SELECT COUNT(*) FROM members WHERE gender IN ('Female', 'Woman')",
+     ["Female", "Woman"]),
+    # The same value also compared on its own: still a wrong filter there.
+    ("SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Female') "
+     "OR gender = 'Female'", ["Female"]),
+    # A one-value list is a plain comparison.
+    ("SELECT COUNT(*) FROM members WHERE gender IN ('Female')", ["Female"]),
+    # Two lists: in the second, nothing else matches.
+    ("SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Woman') "
+     "AND gender IN ('Woman', 'Lady')", ["Woman", "Lady"]),
+])
+def test_in_list_alternatives(proj, monkeypatch, conn, sql, flagged):
+    _, doc, _ = q(proj, monkeypatch, conn, sql, "--allow-empty")
+    fails = [f["why"] for f in by_rule(doc, "result/value-not-in-column")
+             if f["status"] == "fail"]
+    assert sorted(fails) == sorted(f"no row in members has gender = '{v}'"
+                                   for v in flagged)
+
+
+def test_in_list_case_variant_still_flagged(proj, monkeypatch, conn):
+    """The data holds 'f'-cased values the list doesn't name: the other
+    value matching doesn't hide that 'f' rows are left out."""
+    _, doc, _ = q(proj, monkeypatch, conn,
+                  "SELECT COUNT(*) FROM members WHERE gender IN ('m', 'M', 'f')",
+                  "--allow-empty")
+    fails = [f for f in by_rule(doc, "result/value-not-in-column")
+             if f["status"] == "fail"]
+    # 'm' sits beside 'M' (a defensive list); 'f' has no 'F' beside it.
+    assert [f["metrics"]["case_only"] for f in fails] == [True]
+    assert fails[0]["why"].split(";")[0] == "no row in members has gender = 'f'"
+
+
+def test_in_list_pass_line_says_so(proj, monkeypatch, conn):
+    _, doc, _ = q(proj, monkeypatch, conn,
+                  "SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Female')")
+    passed = [f for f in by_rule(doc, "result/value-not-in-column")
+              if f["status"] == "pass"]
+    assert passed[0]["why"] == (
+        "every string literal found in its column, or listed in an IN list "
+        "beside one that was (2 checked)")
+    code, out, _ = text(proj, monkeypatch, conn,
+                        "SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Female')")
+    assert ("note: members.gender: 'Female' isn't in any row; another value "
+            "in its IN list is") in out
+
+
+def test_in_list_value_kept_when_the_answer_is_empty(proj, monkeypatch, conn):
+    """No rows (or a total over none): the missing listed value may be the
+    cause, so it is still flagged."""
+    _, doc, _ = q(proj, monkeypatch, conn,
+                  "SELECT COUNT(*) FROM members WHERE gender IN ('F', 'Female') "
+                  "AND member_id < 0")
+    fails = [f["why"] for f in by_rule(doc, "result/value-not-in-column")
+             if f["status"] == "fail"]
+    assert fails == ["no row in members has gender = 'Female'"]

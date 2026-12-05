@@ -811,7 +811,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                                                     if c.fix else ""))
         for line in c.display:   # values from the data: stdout only
             print(f"  {line}")
-    if static or failing:
+    notes = [line for c in checks if c.status == "pass" for line in c.display]
+    for line in notes:   # e.g. an IN-list value no row holds: stdout only
+        print(f"note: {line}")
+    if static or failing or notes:
         print()
     print(RC.render_result_table(result, masked))
     print()
