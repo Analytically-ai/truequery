@@ -394,6 +394,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="DuckDB isn't installed")
     from truequery import adapters
     contracts, _ = P.load_contracts_reporting(root)
+    grain, metric, auto = RC.auto_facts(root, sql, kind, rel, contracts)
     try:
         adapter = adapters.connect(root, connection, connections,
                                    timeout_ms=timeout_ms)
@@ -408,11 +409,12 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="the query couldn't run")
         checks, extra = RC.run_checks(
             adapter, sql, result, target=rel or INLINE, connection=connection,
-            contract_keys=RC.contract_keys(contracts), grain=None,
+            contract_keys=RC.contract_keys(contracts), grain=grain,
             dataset=None, expect_rows=False, max_rows=max_rows,
-            timeout_ms=timeout_ms, started=started, metric=None,
+            timeout_ms=timeout_ms, started=started, metric=metric,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
             contracts=contracts)
+        checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()
     if rel is None:

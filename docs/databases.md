@@ -165,10 +165,20 @@ under a `tests` or `test` folder are skipped (see
 [The checker](checker.md#checks-on-a-querys-result)). Table names resolve
 as Postgres resolves them: `shop.orders` as written, a bare `orders`
 through the role's `search_path`. Keys come from a confirmed contract,
-else the table's primary or first unique key. It prints up to 20 result
+else the table's primary or first unique key. A `.sql` file named after a
+confirmed contract's dataset (`orders_daily.sql` and `dataset:
+orders_daily`) is held to that contract's first key with no `--grain`. Not for a file
+under `tests/`, nor one that reads a table of the same name (it queries
+the dataset rather than building it); when the result doesn't return the
+whole key, that check isn't applied. The file name is matched against
+the contract's `dataset` as written, so `dataset: analytics.daily_sales`
+doesn't link `daily_sales.sql`. It prints up to 20 result
 rows, `pii: true` columns as `<pii>`.
 
-With `--metric revenue`, it also compiles `revenue` from `metrics/` for the
+With `--metric revenue`, or with no flag when a plain aggregate output
+column is named after a metric declared on a table the query reads
+(`SUM(...) AS revenue`, maybe inside `ROUND` or `COALESCE(…, 0)`; only one
+metric may match), it also compiles `revenue` from `metrics/` for the
 same slice, runs it read-only, and compares the two
 (`result/metric-reconciles`, a warning when they differ). It runs only
 when the query's GROUP BY is the metric's grain (or both are totals) and

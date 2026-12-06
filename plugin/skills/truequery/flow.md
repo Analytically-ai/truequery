@@ -77,7 +77,8 @@ one it did.
 
 When `context` prints `EVIDENCE_AVAILABLE: file, data` and a `CONNECTION:`
 line, run `truequery verify --query <file.sql>` (or `--sql "..."`, with
-`--grain` or `--dataset` when the grain is known) on each query **before
+`--grain` when the grain is known and no contract names the file; alias a
+metric's value `AS <metric name>` so it is compared with `metrics/`) on each query **before
 giving any number to the user**. It runs the query read-only and checks
 what came back. Fix mechanical failures (a fan-out under an aggregate, a
 duplicate grain, a literal no row holds: use the values it prints) and run

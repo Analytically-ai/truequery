@@ -36,7 +36,7 @@ ALL_NULL = "result/all-null-column"
 VALUE = "result/value-not-in-column"     # answercheck.py
 NULL_INPUT = "result/null-input-column"  # answercheck.py
 RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL, VALUE, NULL_INPUT)
-METRIC = "result/metric-reconciles"     # only with --metric (resultmetric.py)
+METRIC = "result/metric-reconciles"     # --metric, or a column named after one (resultmetric.py)
 RECONCILE = "result/row-reconciliation"  # verify --reconcile (reconcile.py)
 OVERRIDABLE = RULES + (METRIC,)
 RETRY_CAP = 3
@@ -614,7 +614,7 @@ def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding
         bits = []
         if dups:
             bits.append(f"{_n(dups)} {label} value"
-                        f"{'' if dups == 1 else 's'} appear more than once")
+                        f"{' appears' if dups == 1 else 's appear'} more than once")
         if nulls:
             bits.append(f"{_rows(nulls)} have a NULL in the grain")
         return finding("fail", f"{label} isn't unique {scope}: "
@@ -806,10 +806,11 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     metric_finding = None
     if metric is not None:
         from truequery import resultmetric
-        name, spec, contract = metric
+        name, spec, contract = metric[:3]
         metric_finding = resultmetric.check_metric(
             runner, sql, result, name=name, metric=spec, contract=contract,
-            target=target, connection=connection)
+            target=target, connection=connection,
+            auto=len(metric) > 3 and bool(metric[3]))
     findings = check_fanout(shape, runner, contract_keys, target, connection)
     findings.append(check_grain(result, runner, sql, grain, target, connection))
     empty = check_empty(result, runner, shape,
@@ -841,6 +842,104 @@ def contract_keys(contracts: dict) -> dict[str, list[list[str]]]:
         keys = [[str(c) for c in k] for k in keys if k]
         if keys:
             out[str(table).lower()] = keys
+    return out
+
+
+def _output_names(sql: str, dialect: str) -> set[str]:
+    """The lowercase names of a query's output columns (its first SELECT
+    for a set operation); empty when it doesn't parse."""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except Exception:  # noqa: BLE001 - best effort
+        return set()
+    while isinstance(tree, exp.SetOperation):
+        tree = tree.this
+    if not isinstance(tree, exp.Select):
+        return set()
+    return {e.alias_or_name.lower() for e in tree.expressions
+            if e.alias_or_name}
+
+
+def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
+               contracts: dict, *, grain=None, metric=None,
+               grain_given: bool = False):
+    """(grain, metric, notes): what contracts/ and metrics/ declare for this
+    query, where no flag gave it.
+
+    - Grain: a `.sql` file named after a confirmed contract's dataset
+      (`orders_daily.sql` and `dataset: orders_daily`) is held to that
+      contract's first key. Not when a flag gave the grain, not for a
+      file under `tests/` (assertions), and not when the file reads a
+      table of that name: then it queries the dataset, it doesn't build it.
+    - Metric: a query that reads a metric's dataset and names an output
+      column after the metric (`... AS net_revenue`) is compared with it.
+      Only when exactly one metric matches.
+
+    `notes` says which were found this way, for the check's wording."""
+    import os
+    from truequery import project as P
+    notes: dict = {}
+    stem, ext = os.path.splitext(os.path.basename(rel or ""))
+    if (not grain and not grain_given and rel and ext.lower() == ".sql"
+            and not is_assertion_path(rel)):
+        contract = dataset_contract(contracts, stem)
+        try:
+            reads = {t.split(".")[-1].strip('"`[]').lower()
+                     for t in P.referenced_tables(sql, dialect)}
+        except Exception:  # noqa: BLE001 - best effort
+            reads = set()
+        if (contract is not None and not P.is_draft_contract(contract)
+                and stem.lower() not in reads):
+            keys = contract_keys({stem: contract}).get(stem.lower())
+            if keys:
+                grain = list(keys[0])
+                notes["grain"] = str(contract.get("dataset")
+                                     or contract.get("table") or stem)
+                notes["grain_cols"] = list(keys[0])
+    if metric is None:
+        try:
+            metrics = P.load_metrics_reporting(root, contracts)[0]
+        except Exception:  # noqa: BLE001 - a broken metrics/ isn't this check's
+            metrics = {}
+        names = _output_names(sql, dialect) if metrics else set()
+        if names:
+            tables = P.referenced_tables(sql, dialect)
+            found = [m for name, m in P.metrics_for_tables(
+                tables, contracts, metrics).items() if name.lower() in names]
+            if len(found) == 1:
+                spec = found[0]
+                metric = (str(spec.get("metric")), spec, dataset_contract(
+                    contracts, str(spec.get("dataset") or "")), True)
+                notes["metric"] = str(spec.get("metric"))
+    return grain or None, metric, notes
+
+
+def note_auto(checks: list, notes: dict) -> list:
+    """Say where an automatic grain or metric came from. A grain found by
+    the file's name whose key isn't in the result is not applicable: the
+    file may not build that dataset after all."""
+    from dataclasses import replace
+    out = []
+    for c in checks:
+        if c.rule == GRAIN and "grain" in notes:
+            ds = notes["grain"]
+            if c.status == "not_verified" and c.why.startswith(
+                    "the result has no column"):
+                c = replace(c, status="not_applicable", why=(
+                    f"the result doesn't return the key of the {ds} contract "
+                    f"this file is named after ({', '.join(notes['grain_cols'])}"
+                    "), so its grain wasn't checked"))
+            else:
+                c = replace(c, why=f"{c.why} (grain from the {ds} contract: "
+                                   "the file is named after it)")
+        elif (c.rule == FANOUT and "grain" in notes
+                and c.why.endswith("pass --grain)")):
+            c = replace(c, why=c.why.replace(
+                "pass --grain)", f"done here from the {notes['grain']} contract)"))
+        elif c.rule == METRIC and "metric" in notes:
+            c = replace(c, why=f"{c.why} (metric {notes['metric']}: an output "
+                               "column has its name)")
+        out.append(c)
     return out
 
 
