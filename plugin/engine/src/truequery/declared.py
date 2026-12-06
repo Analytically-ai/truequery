@@ -85,25 +85,6 @@ def declaration_of(finding) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def label(finding) -> str:
-    """` (metric:revenue)` after a declared finding's rule, else ""."""
-    decl = declaration_of(finding)
-    return f" ({decl})" if decl else ""
-
-
-def tag(checks: list, *, grain_decl: str | None = None,
-        metric_decl: str | None = None) -> list:
-    """Mark the declared findings: a grain from a contract, a metric."""
-    out = []
-    for c in checks:
-        decl = (grain_decl if c.rule == GRAIN else
-                metric_decl if c.rule == METRIC else None)
-        if decl:
-            c = replace(c, metrics={**(c.metrics or {}), "declaration": decl})
-        out.append(c)
-    return out
-
-
 def today() -> date:
     """Today's date in UTC (tests replace this)."""
     return datetime.now(timezone.utc).date()
@@ -149,6 +130,67 @@ def _covers(exc: dict, rel: str | None) -> bool:
     return rel is not None and rel in files
 
 
+FAR_DAYS = 365
+
+
+def far_ahead(expires: str, today_: date | None = None) -> bool:
+    """An exception ending more than a year from today (a warning, not an
+    error: an exception should end soon)."""
+    from datetime import timedelta
+    try:
+        end = date.fromisoformat(str(expires))
+    except ValueError:
+        return False
+    return end > (today_ or today()) + timedelta(days=FAR_DAYS)
+
+
+def exception_warnings(root: str, today_: date | None = None) -> list[dict]:
+    """{file, kind, message} for each exception that ends more than a year
+    ahead, for `truequery contract validate`."""
+    from truequery import project as P
+    c_src: dict = {}
+    m_src: dict = {}
+    try:
+        contracts, _ = P.load_contracts_reporting(root, sources=c_src)
+        metrics, _ = P.load_metrics_reporting(root, contracts, sources=m_src)
+    except Exception:  # noqa: BLE001 - validate reports the errors itself
+        return []
+    out = []
+    for kind, items, src in (("contract", contracts, c_src),
+                             ("metric", metrics, m_src)):
+        for key, spec in sorted(items.items()):
+            for i, exc in enumerate(spec.get("exceptions") or []):
+                if far_ahead(exc.get("expires"), today_):
+                    out.append({"file": src.get(key, key), "kind": kind,
+                                "message": f"exceptions[{i}] expires on "
+                                           f"{exc['expires']}, more than a year "
+                                           "ahead: an exception should end "
+                                           "soon"})
+    return out
+
+
+# -- declarations that can't be used ---------------------------------------------------
+def invalid_declarations(root: str) -> list[str]:
+    """One sentence per contract or metric file that doesn't load, said
+    where its checks would have run: a broken or duplicate declaration
+    must not drop its check without a word."""
+    from truequery import project as P
+    try:
+        contracts, c_problems = P.load_contracts_reporting(root)
+        _, m_problems = P.load_metrics_reporting(root, contracts)
+    except Exception:  # noqa: BLE001 - a broken DATA.md is said elsewhere
+        return []
+    out = []
+    for problems, tail in ((c_problems, "its key and exceptions weren't used"),
+                           (m_problems, "its checks didn't run")):
+        for problem in problems:
+            path, sep, why = problem.partition(": ")
+            if not sep or not path.endswith((".yaml", ".yml")):
+                path, why = "a contract or metric", problem
+            out.append(f"{path} is not valid ({why.strip()}): {tail}")
+    return out
+
+
 # -- the decision for one run ---------------------------------------------------------
 @dataclass
 class Outcome:
@@ -156,8 +198,14 @@ class Outcome:
     open_slugs: list[str] = field(default_factory=list)
     hidden: dict = field(default_factory=dict)       # rule -> [why it's hidden]
     requested: list = field(default_factory=list)    # {rule, declaration, reason}
-    excepted: list = field(default_factory=list)     # {rule, declaration, source, reason, expires}
+    excepted: list = field(default_factory=list)     # {rule, declaration, source, reason, expires, uncommitted}
     not_waivable: list = field(default_factory=list)  # {rule, declaration, source}
+    hidden_ids: set = field(default_factory=set)     # id() of each hidden finding
+
+    def is_open(self, finding) -> bool:
+        """A failing finding no ignore hid (two grain checks can share a
+        rule: one declared, one from --grain)."""
+        return finding.status == "fail" and id(finding) not in self.hidden_ids
 
     @property
     def hidden_slugs(self) -> list[str]:
@@ -177,7 +225,8 @@ class Outcome:
                                 for r in self.requested]
         if self.excepted:
             out["excepted"] = [{k: e[k] for k in ("rule", "declaration",
-                                                  "source", "expires")}
+                                                  "source", "expires",
+                                                  "uncommitted")}
                                for e in self.excepted]
         return out
 
@@ -202,13 +251,16 @@ ALLOW_WORDS = "ignored: --allow-result was passed"
 
 def resolve(checks: list, *, root: str, rel: str | None, sql: str, dialect,
             contracts: dict | None = None, allow_result=(),
-            today_: date | None = None) -> Outcome:
+            today_: date | None = None, changed=None) -> Outcome:
     """Apply ignores, waiver requests and the owner's exceptions to one
     run's findings. Declared findings: an exception that covers the file
     and hasn't expired makes the finding `excepted` (not a fail); an
     expired one leaves it open and says so; a request is recorded and
     changes nothing else. Own guesses: an ignore entry without a
-    declaration, or `--allow-result`, hides them as an override."""
+    declaration, or `--allow-result`, hides them as an override.
+    `changed`: the set of declaring files that differ from git's HEAD or
+    changed during the agent session (read lazily when None); an
+    exception in one of them is marked uncommitted."""
     entries = file_entries(root, rel, sql, dialect)
     allow = set(allow_result or ())
     out = Outcome(checks=[])
@@ -237,6 +289,20 @@ def resolve(checks: list, *, root: str, rel: str | None, sql: str, dialect,
                                          else "contracts/")
         return sources[decl.id]
 
+    changed_cache: dict = {}
+
+    def uncommitted(path: str) -> bool:
+        if "c" not in changed_cache:
+            if changed is not None:
+                changed_cache["c"] = set(changed)
+            else:
+                try:
+                    from truequery import hook
+                    changed_cache["c"] = hook.declared_change_paths(root)
+                except Exception:  # noqa: BLE001 - unknown: not marked
+                    changed_cache["c"] = set()
+        return path in changed_cache["c"]
+
     when = (today_ or today()).isoformat()
     for c in checks:
         decl_text = declaration_of(c)
@@ -256,12 +322,16 @@ def resolve(checks: list, *, root: str, rel: str | None, sql: str, dialect,
                 if live:
                     exc = max(live, key=lambda e: str(e["expires"]))
                     src = source(decl)
+                    fresh = uncommitted(src)
                     out.excepted.append({
                         "rule": c.rule, "declaration": decl.id, "source": src,
-                        "reason": exc["reason"], "expires": exc["expires"]})
+                        "reason": exc["reason"], "expires": exc["expires"],
+                        "uncommitted": fresh,
+                        "far": far_ahead(exc["expires"], today_)})
                     c = replace(c, status="excepted", metrics={
                         **c.metrics, "exception": {"source": src,
-                                                   "expires": exc["expires"]}})
+                                                   "expires": exc["expires"],
+                                                   "uncommitted": fresh}})
                     out.checks.append(c)
                     continue
                 if excs:
@@ -299,9 +369,9 @@ def resolve(checks: list, *, root: str, rel: str | None, sql: str, dialect,
         if why:
             out.hidden.setdefault(c.rule, [])
             out.hidden[c.rule] += [w for w in why if w not in out.hidden[c.rule]]
+            out.hidden_ids.add(id(c))
         out.checks.append(c)
-    out.open_slugs = sorted({c.rule for c in out.checks
-                             if c.status == "fail" and c.rule not in out.hidden})
+    out.open_slugs = sorted({c.rule for c in out.checks if out.is_open(c)})
     return out
 
 
@@ -310,14 +380,13 @@ def finding_tag(finding, outcome: Outcome) -> str:
     message: the declaration, and whether it's hidden or requested."""
     decl = declaration_of(finding)
     if decl:
-        bits = [decl]
+        # The id once: a why that names it already (the file's link, a
+        # linked metric) doesn't get it again.
+        bits = [] if decl in finding.why else [decl]
         if any(r["declaration"] == decl and r["rule"] == finding.rule
                for r in outcome.requested):
             bits.append("waiver requested by the agent, not approved")
-        if any(r["declaration"] == decl and r["rule"] == finding.rule
-               for r in outcome.not_waivable):
-            bits.append("--allow-result doesn't cover a declared finding")
-        return f" ({'; '.join(bits)})"
-    if finding.rule in outcome.hidden:
+        return f" ({'; '.join(bits)})" if bits else ""
+    if id(finding) in outcome.hidden_ids:
         return f" ({'; '.join(outcome.hidden[finding.rule])})"
     return ""

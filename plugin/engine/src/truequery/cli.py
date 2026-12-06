@@ -288,8 +288,7 @@ def cmd_review(args: argparse.Namespace) -> int:
                                    root, [r.rel for r in results
                                           if r.kind == "sql"],
                                    P.load_config(root)),
-                               declared_changed=hook.session_declared_changes(
-                                   root))
+                               declared_changed=hook.declared_changes(root))
     if args.sarif:
         print(RP.render_sarif(results, ENGINE_VERSION))
     elif args.json:
@@ -674,19 +673,23 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         print(f"truequery: not run: {gate.reason}", file=sys.stderr)
         return EXIT_ERROR
     contracts, _ = P.load_contracts_reporting(root)
-    grain = [g.strip() for g in (args.grain or "").split(",") if g.strip()]
-    grain_decl = None   # a grain from a contract is a declaration
-    if args.dataset and not grain:
-        contract = RC.dataset_contract(contracts, args.dataset)
-        if contract is None or P.is_draft_contract(contract):
+    # A flag adds a check; it never replaces or quiets a declared one.
+    flag_grain = [g.strip() for g in (args.grain or "").split(",")
+                  if g.strip()]
+    declared_grains = []   # (columns, id): a contract's key is a declaration
+    contract = (RC.dataset_contract(contracts, args.dataset)
+                if args.dataset else None)
+    if args.dataset and (contract is None or P.is_draft_contract(contract)):
+        if not flag_grain:  # with --grain, --dataset only names the target
             print(f"truequery: no confirmed contract for dataset "
                   f"{args.dataset}", file=sys.stderr)
             return EXIT_ERROR
+    elif args.dataset:
         keys = RC.contract_keys({args.dataset: contract}).get(
             args.dataset.lower())
-        grain = list(keys[0]) if keys else []
-        if grain:
-            grain_decl = D.key_id(RC.contract_name(contract, args.dataset))
+        if keys:
+            declared_grains.append((list(keys[0]), D.key_id(
+                RC.contract_name(contract, args.dataset))))
     metric = None
     if args.metric:
         metrics = P.load_metrics(root)
@@ -698,13 +701,12 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             return EXIT_ERROR
         metric = (str(spec_m.get("metric") or args.metric), spec_m,
                   RC.dataset_contract(contracts, str(spec_m.get("dataset") or "")))
-    # What contracts/ and metrics/ declare, where no flag said it.
-    grain, metric, auto = RC.auto_facts(
-        root, sql, dialect, rel, contracts, grain=grain, metric=metric,
-        grain_given=bool(args.grain or args.dataset))
-    if "grain" in auto:
-        grain_decl = D.key_id(auto["grain"])
-    metric_decl = D.metric_id(metric[0]) if metric is not None else None
+    # What contracts/ and metrics/ declare for this file and query, always.
+    auto = RC.auto_facts(root, sql, dialect, rel, contracts)
+    if auto.grain:
+        declared_grains.insert(0, (auto.grain["cols"], auto.grain["decl"]))
+    grains = RC.plan_grains(declared_grains, flag_grain)
+    metrics_run = RC.plan_metrics(metric, auto.metrics)
     # 4. One capped read-only run.
     # On Postgres, connecting runs the role check first: a role that can
     # write is refused (exit 2) unless DATA.md allows it for this connection.
@@ -731,19 +733,26 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             # 5. The result checks.
             checks, extra = RC.run_checks(
                 adapter, sql, result, target=target, connection=name,
-                contract_keys=RC.contract_keys(contracts), grain=grain or None,
+                contract_keys=RC.contract_keys(contracts), grains=grains,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
-                metric=metric, allow_empty=args.allow_empty,
+                metrics=metrics_run, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts)
-            checks = RC.note_auto(checks, auto)
+            checks = RC.note_auto(checks, auto,
+                                  flag_metric=metric[0] if metric else None)
     finally:
         adapter.close()
     # Ignores hide our own guesses; a declared finding stays open unless
-    # the owner's exception in its contract or metric file covers it.
-    checks = D.tag(checks, grain_decl=grain_decl, metric_decl=metric_decl)
+    # an exception in its contract or metric file covers it.
+    changes = hook.declared_changes(root)
     waived = D.resolve(checks, root=root, rel=rel, sql=sql, dialect=dialect,
-                       contracts=contracts, allow_result=args.allow_result)
+                       contracts=contracts, allow_result=args.allow_result,
+                       changed={p for p, _ in changes["git"]
+                                + changes["session"]})
+    # Said once: a contract the grain line names already isn't repeated.
+    invalid = [note for note in D.invalid_declarations(root)
+               if not any(note.split(" is not valid", 1)[0] + "," in c.why
+                          for c in checks)]
     checks = waived.checks
     failing = [c for c in checks if c.status == "fail"]
     open_slugs = waived.open_slugs
@@ -795,7 +804,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 if entry["cap_reached"] else None)
     levels = FAIL_LEVELS[:FAIL_LEVELS.index(args.fail_on) + 1]
     code = EXIT_FINDINGS if (
-        any(c.rule in open_slugs and c.severity in levels for c in failing)
+        any(waived.is_open(c) and c.severity in levels for c in failing)
         or any(f.severity in levels for f in static)) else EXIT_CLEAN
     # The result's values: stdout only, never evidence, session or receipt.
     masked = RC.masked_columns(sql, dialect, result.columns, contracts)
@@ -837,12 +846,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         report, counts, overrides=[(r, target, why)
                                    for r, why in waived.override_lines()],
         cap_line=cap_line, evidence=evidence, warnings=warnings,
-        waivers=waived, changed=hook.session_declared_changes(root)))
-    for item in waived.not_waivable:
-        print(f"truequery: --allow-result doesn't cover {item['rule']} "
-              f"({item['declaration']}): it comes from a declaration; only "
-              f"the owner can waive it, with an exception in "
-              f"{item['source']}", file=sys.stderr)
+        waivers=waived, changed=changes, invalid=invalid))
+
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "
               "the retry count wasn't recorded", file=sys.stderr)
@@ -1353,6 +1358,9 @@ def cmd_contract_validate(args: argparse.Namespace) -> int:
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
     problems = report["problems"]
+    warnings = D.exception_warnings(root)
+    if warnings:
+        report["warnings"] = warnings
     nc = len(report["contracts_checked"])
     nm = len(report["metrics_checked"])
     if args.sarif:
@@ -1396,6 +1404,8 @@ def cmd_contract_validate(args: argparse.Namespace) -> int:
     else:
         for p in problems:
             print(f"{p['file']}: [error] {p['kind']}: {p['message']}")
+        for w in warnings:
+            print(f"{w['file']}: [warning] {w['kind']}: {w['message']}")
         checked_parts = []
         if nc or not nm:
             checked_parts.append(RP._plural(nc, "contract"))
@@ -1701,9 +1711,9 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
               "user: only the owner can waive it, by adding an exception "
               f"(reason, expires) under `exceptions:` in {source}.")
         if decl.check == "key":
-            print(f"If {path} doesn't build {decl.name}, the fix is declaring "
-                  f"the files that do with `built_by:` in {source}, not a "
-                  "waiver.")
+            print(f"If {path} doesn't build {decl.name}, ask the user (the "
+                  "data's owner) to declare the files that do with "
+                  f"`built_by:` in {source}; a waiver isn't the fix.")
         return EXIT_CLEAN
     print(f"ignore added: {args.rule} on {path}:{line} "
           f"(reason recorded)")

@@ -814,6 +814,9 @@ def validate_exceptions(raw, path: str, contract: bool) -> list[dict]:
                     raise ValueError(
                         f"{where}: files entry {f!r} must be a path relative "
                         "to the project, inside it")
+                if any(ch in f for ch in "*?["):
+                    raise ValueError(f"{where}: files entry {f!r} must name "
+                                     "one file (no wildcards)")
             entry["files"] = [_norm_rel(f) for f in files]
         out.append(entry)
     return out

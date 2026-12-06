@@ -102,10 +102,13 @@ declaration doesn't fit, you may file a request, `truequery ignore add
 neither the exit code nor the verdict, and you must tell the user. Only
 the owner approves, with an `exceptions:` entry (reason, expires) in the
 contract or metric file. If the file doesn't build that dataset (it is
-only named like it), the fix is `built_by:` in the contract, which the
-owner confirms; never an ignore. The receipt names any change to
-`contracts/`, `metrics/` or `.truequery/ignores.json` during the session:
-say each one to the user. Our own guesses (fan-out, empty result,
+only named like it), ask the user (the data's owner) to declare
+`built_by:` in the contract; never add it, an exception or an ignore
+yourself. A `--grain`, `--dataset` or `--metric` flag adds a check, it
+never replaces a declared one. The receipt's `Changed` line names
+contracts, metrics and `.truequery/ignores.json` that differ from git or
+changed this session, and `Not checked` names a contract or metric that
+isn't valid: say each one to the user. Our own guesses (fan-out, empty result,
 all-NULL, a value no row holds, a NULL input, a grain you gave with
 `--grain`) take the narrowest ignore with the user's reason, as before.
 If it says the connection's role can write, stop: give the user its fix

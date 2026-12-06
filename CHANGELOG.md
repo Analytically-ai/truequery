@@ -29,23 +29,32 @@
   names files under `contracts/`, `metrics/` and `.truequery/ignores.json`
   added, changed or removed since the agent session's first hook event.
   The hook applies the same rules. The JSON schemas for contracts and
-  metrics have the new fields.
+  metrics have the new fields. Flags add checks: `--grain`, `--dataset`
+  and `--metric` never replace or quiet a grain or metric the project
+  declares. The receipt, the MCP tools' first line and the hook's
+  end-of-turn message name contracts, metrics and ignores that differ
+  from git's `HEAD` (local `git status`, read-only) or changed in the
+  session, and a contract or metric file that isn't valid; an exception
+  in an uncommitted change says so. `contract validate` warns about an
+  exception that ends more than a year ahead, and refuses wildcards in
+  its `files:`.
 - The grain and metric checks no longer need a flag when the project
   declares the facts. `verify --query`, the MCP tool and the hook hold a
   `.sql` file named after a confirmed contract's dataset
   (`orders_daily.sql`, `dataset: orders_daily`) to that contract's first
-  key, and compare an output column named after a metric in `metrics/`
+  key, and compare each output column named after a metric in `metrics/`
   (`... AS net_revenue`, on a table the metric is declared on) with the
-  metric for the same slice. Only one metric may match, and the column
+  metric for the same slice. The column
   must be a plain aggregate (`ROUND` and `COALESCE(…, 0)` around it are
   fine; a cast or arithmetic isn't compared without `--metric`); a slice
-  the metric never counts isn't compared; a flag still wins. No grain is taken from the
+  the metric never counts isn't compared; every metric matched is
+  compared, and a flag adds a check beside them. No grain is taken from the
   file name for a file under `tests/`, a file that reads the table it's
   named after (it queries the dataset, it doesn't build it), or a result
   without the contract's whole key. The receipt says where each came
   from. **Behaviour change:** `verify --query` can now exit 1 on such a
-  query with no flag; fix the query, declare which files build a dataset
-  with `built_by:`, or have the owner add an exception (see the entry
+  query with no flag; fix the query, have the owner declare which files
+  build a dataset with `built_by:`, or have the owner add an exception (see the entry
   above: these findings come from a declaration, so an ignore no longer
   hides them).
 - `result/metric-reconciles` (also with `--metric`): a column that isn't

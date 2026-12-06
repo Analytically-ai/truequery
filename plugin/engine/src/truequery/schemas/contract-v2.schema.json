@@ -142,7 +142,7 @@
           "files": {
             "type": "array",
             "minItems": 1,
-            "items": {"$ref": "#/$defs/safeRelPath"},
+            "items": {"allOf": [{"$ref": "#/$defs/safeRelPath"}, {"not": {"pattern": "[*?\\[]"}}]},
             "description": "The files the exception covers (default: every file linked to the contract)."
           },
           "reason": {"type": "string", "pattern": "\\S"},

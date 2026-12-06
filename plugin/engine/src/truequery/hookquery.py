@@ -394,7 +394,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="DuckDB isn't installed")
     from truequery import adapters
     contracts, _ = P.load_contracts_reporting(root)
-    grain, metric, auto = RC.auto_facts(root, sql, kind, rel, contracts)
+    auto = RC.auto_facts(root, sql, kind, rel, contracts)
     try:
         adapter = adapters.connect(root, connection, connections,
                                    timeout_ms=timeout_ms)
@@ -409,9 +409,11 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="the query couldn't run")
         checks, extra = RC.run_checks(
             adapter, sql, result, target=rel or INLINE, connection=connection,
-            contract_keys=RC.contract_keys(contracts), grain=grain,
+            contract_keys=RC.contract_keys(contracts),
+            grains=RC.plan_grains([(auto.grain["cols"], auto.grain["decl"])]
+                                  if auto.grain else [], None),
             dataset=None, expect_rows=False, max_rows=max_rows,
-            timeout_ms=timeout_ms, started=started, metric=metric,
+            timeout_ms=timeout_ms, started=started, metrics=auto.metrics,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
             contracts=contracts)
         checks = RC.note_auto(checks, auto)
@@ -423,10 +425,6 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     # The same split as verify --query: ignores hide our own guesses; a
     # declared finding stays open unless the owner's exception covers it.
     from truequery import declared as D
-    checks = D.tag(checks, grain_decl=(D.key_id(auto["grain"])
-                                       if "grain" in auto else None),
-                   metric_decl=(D.metric_id(metric[0])
-                                if metric is not None else None))
     waived = D.resolve(checks, root=root, rel=rel, sql=sql, dialect=kind,
                        contracts=contracts)
     checks = waived.checks
@@ -636,7 +634,8 @@ def _finding_lines(failing, open_slugs, rel, connection, entry,
     label = rel or INLINE
     lines = []
     for c in failing:
-        if c.rule not in open_slugs:
+        if (not waived.is_open(c) if waived is not None
+                else c.rule not in open_slugs):
             continue
         tag = D.finding_tag(c, waived) if waived is not None else ""
         # Each part on its own: an apostrophe in the why and one in the
@@ -714,6 +713,14 @@ def post_tool_use(root: str, cfg: dict, session: dict, command, workdir
         said.append(key)
         if outcome.status == "finding":
             texts.append("\n".join(outcome.lines))
+    if checked:
+        # A contract or metric that doesn't load drops its checks: said
+        # once per session, where they would have run.
+        from truequery.hook import declared_notes
+        try:
+            texts += declared_notes(root, session, changed=False)
+        except Exception:  # noqa: BLE001 - the note is optional
+            pass
     if texts and skipped:
         texts.append(
             f"[TrueQuery] {skipped} more {'query' if skipped == 1 else 'queries'}"

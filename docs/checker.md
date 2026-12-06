@@ -246,8 +246,10 @@ Waiver       result/metric-reconciles on models/q.sql (metric:revenue): waiver r
 
 The owner approves an exception in the file that declares the fact, with
 a reason and an end date. `check: key` covers the contract's key as the
-grain; `files:` (optional) limits it to some files; `expires` is a date
-(UTC) after which the exception no longer applies:
+grain; `files:` (optional) lists the files it covers, one path each (no
+wildcards); `expires` is a date, read in UTC, after which the exception
+no longer applies (`contract validate` warns when it is more than a year
+ahead):
 
 ```yaml
 # contracts/orders_wide.yaml
@@ -263,29 +265,43 @@ exceptions:
 ```
 
 A finding an exception covers is `excepted`, not a failure (exit 0 for
-it); an expired one stays open and says so:
+it); an expired one stays open and says so. The receipt never says who
+wrote an exception: when the file that declares it differs from git's
+`HEAD` or isn't tracked yet, the line adds "in an uncommitted change:
+confirm with the owner that they wrote it" (the exception still applies):
 
 ```
 Excepted     result/metric-reconciles on models/q.sql (metric:revenue): exception in metrics/revenue.yaml: Finance: gross revenue for the board pack, expires 2027-01-31
-models/q.sql [result/metric-reconciles] the query gives 25,599, but revenue as metrics/ defines it gives 23,800 for the same slice (metric revenue: an output column has its name); the exception in metrics/revenue.yaml expired on 2027-01-31 (metric:revenue) (fix: …)
+models/q.sql [result/metric-reconciles] the query gives 25,599, but revenue as metrics/ defines it gives 23,800 for the same slice (metric:revenue, linked: an output column has its name); the exception in metrics/revenue.yaml expired on 2027-01-31 (fix: …)
 ```
 
-When a file is only named like a dataset it doesn't build, the fix is
-declaring which files do, not an ignore: `built_by:` in the contract (see
-[Databases](databases.md)). The id `contract:<dataset>:reconciles_with:<other>`
+A flag adds a check and never replaces a declared one: with `--grain`,
+the contract's grain is still checked, and `--metric` runs beside every
+metric an output column is named after. When a file is only named like a
+dataset it doesn't build, the fix is declaring which files do, not an
+ignore: the owner adds `built_by:` to the contract (see
+[Databases](databases.md)). A link by name is easy to lose: a copy of the
+file under `tests/`, or an output column renamed, isn't compared any
+more; `built_by:` names the files for good. A contract or metric file
+that isn't valid is named under `Not checked` (and by the hook, once a
+session) instead of its checks silently not running. The id `contract:<dataset>:reconciles_with:<other>`
 is reserved for a contract's `reconciles_with`, not checked yet. The
 static contract checks (`contract/…`, `sem/…`, off by default) keep
 the plain line ignore.
 
-The receipt (`truequery review` and `verify --query`) also names every
-file under `contracts/`, `metrics/` and `.truequery/ignores.json` added,
-changed or removed since the agent session's first hook event:
+The receipt (`truequery review` and `verify --query`), the MCP tools'
+first line and the hook's end-of-turn message also name every file under
+`contracts/`, `metrics/` and `.truequery/ignores.json` that differs from
+git's `HEAD` (changed, deleted, renamed or not tracked; read with local
+`git status`, nothing outside the project) or changed since the agent
+session's first hook event:
 
 ```
-Changed      during the last agent session: .truequery/ignores.json (added), metrics/revenue.yaml (declarations and waivers: confirm with the owner)
+Changed      not committed: metrics/revenue.yaml (deleted); during the last agent session: .truequery/ignores.json (new) (declarations and waivers: confirm with the owner)
 ```
 
-Without a hook session there is nothing to compare with, and no line.
+Outside a git work tree only the session's changes are named; with no
+hook session either, there is nothing to compare with, and no line.
 One gap: a change made before the session's first hook event (an edit,
 a `sqlite3` command, or the end of a turn) isn't seen.
 

@@ -217,7 +217,7 @@ def test_unknown_metric_and_receipt(shop, monkeypatch):
     # without --metric, a column named after the metric is still compared
     code, out, _ = run_cli(["verify", "--sql", FANOUT], monkeypatch, shop)
     assert "[result/metric-reconciles] the query gives 45,800" in out
-    assert "(metric revenue: an output column has its name)" in out
+    assert "(metric:revenue, linked: an output column has its name)" in out
     # no column has a metric's name: the check isn't listed at all
     code, out, _ = run_cli(["verify", "--sql", FANOUT.replace("AS revenue",
                                                               "AS total")],

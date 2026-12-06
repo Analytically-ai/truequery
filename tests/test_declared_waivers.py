@@ -98,15 +98,16 @@ def test_agent_request_leaves_the_metric_failure_open(shop, monkeypatch):
     assert code == 1                                  # exit code unchanged
     assert ("models/q.sql [result/metric-reconciles] the query gives "
             in out)
-    assert ("(metric:revenue; waiver requested by the agent, not approved)"
-            in out)
+    assert ("(metric:revenue, linked: an output column has its name) "
+            "(waiver requested by the agent, not approved)") in out
     assert ("Waiver       result/metric-reconciles on models/q.sql "
             "(metric:revenue): waiver requested by the agent, not approved: "
             "user: gross") in out
     found = [ln for ln in out.splitlines() if ln.startswith("Found")]
     assert found and found[0].startswith("Found        1 warning "
                                          "(result/metric-reconciles on "
-                                         "models/q.sql (metric:revenue): ")
+                                         "models/q.sql: ")
+    assert found[0].count("metric:revenue") == 1      # the id, said once
     assert "Ignored" not in out
     entry = session(shop)["result_checks"]["models/q.sql"]
     assert entry["open_findings"] == [RC.METRIC]
@@ -130,18 +131,19 @@ def test_agent_request_leaves_a_contract_key_failure_open(shop, monkeypatch):
                             "contract:orders_wide:key", reason="per item")
     assert code == 0, err
     assert "for contract:orders_wide:key" in out
-    assert ("If models/orders_wide.sql doesn't build orders_wide, the fix is "
-            "declaring the files that do with `built_by:` in "
-            "contracts/orders_wide.yaml, not a waiver.") in out
+    assert ("If models/orders_wide.sql doesn't build orders_wide, ask the "
+            "user (the data's owner) to declare the files that do with "
+            "`built_by:` in contracts/orders_wide.yaml; a waiver isn't the "
+            "fix.") in out
     code, out, _ = verify(shop, monkeypatch, "models/orders_wide.sql")
     assert code == 1
     assert ("Waiver       result/duplicate-output-grain on "
             "models/orders_wide.sql (contract:orders_wide:key): waiver "
             "requested by the agent, not approved: per item") in out
     # The fix text sends a wrong link to built_by, not to an ignore.
-    assert ("if this file does not build orders_wide, declare the files that "
-            "do with `built_by:` in contracts/orders_wide.yaml (not an "
-            "ignore)") in out
+    assert ("if this file does not build orders_wide, ask the user (the "
+            "data's owner) to declare the files that do with `built_by:` in "
+            "contracts/orders_wide.yaml (not an ignore)") in out
     # review's receipt shows the request with the open finding.
     code, out, _ = run_cli(["review", "models/orders_wide.sql"], monkeypatch,
                            shop)
@@ -268,7 +270,8 @@ def test_allow_result_cannot_silence_a_declared_finding(shop, monkeypatch):
     assert code == 1
     assert ("Not ignored  result/metric-reconciles on ad-hoc (metric:revenue): "
             "--allow-result doesn't cover a finding from a declaration") in out
-    assert "--allow-result doesn't cover result/metric-reconciles" in err
+    # Said once, in the receipt.
+    assert out.count("--allow-result") == 1 and "--allow-result" not in err
 
 
 # -- the owner's exceptions -------------------------------------------------------
@@ -286,16 +289,19 @@ def test_an_exception_that_applies_is_excepted(shop, monkeypatch):
     (m,) = by_rule(doc, RC.METRIC)
     assert m["status"] == "excepted"
     assert m["metrics"]["exception"] == {"source": "metrics/revenue.yaml",
-                                         "expires": "2099-01-31"}
+                                         "expires": "2099-01-31",
+                                         "uncommitted": False}
     entry = session(shop)["result_checks"]["models/q.sql"]
     assert entry["open_findings"] == []
     assert entry["excepted"] == [{"rule": RC.METRIC,
                                   "declaration": "metric:revenue",
                                   "source": "metrics/revenue.yaml",
-                                  "expires": "2099-01-31"}]
+                                  "expires": "2099-01-31",
+                                  "uncommitted": False}]
     code, out, _ = run_cli(["review", "models/q.sql"], monkeypatch, shop)
-    assert ("excepted by the owner: result/metric-reconciles (metric:revenue; "
+    assert ("excepted: result/metric-reconciles (metric:revenue; "
             "exception in metrics/revenue.yaml, expires 2099-01-31)") in out
+    assert "by the owner" not in out
 
 
 def test_an_expired_exception_leaves_it_open(shop, monkeypatch):
@@ -466,11 +472,13 @@ def test_built_by_replaces_the_name_link(shop, monkeypatch):
     with_built_by(shop, ["models/build_wide.sql"])
     g = grain_of(shop, monkeypatch, "models/orders_wide.sql", FANNED)
     assert g["status"] == "not_applicable"
-    assert g["why"].startswith("no grain was given")
+    assert g["why"] == ("built_by in the orders_wide contract does not list "
+                        "this file, so no grain was checked against its key")
     g = grain_of(shop, monkeypatch, "models/build_wide.sql", FANNED)
     assert g["status"] == "fail"
-    assert g["why"].endswith("(grain from the orders_wide contract: its "
-                             "built_by lists this file)")
+    assert g["why"].endswith("(grain from the orders_wide contract, "
+                             "contract:orders_wide:key: its built_by lists "
+                             "this file)")
     assert g["metrics"]["declaration"] == "contract:orders_wide:key"
     assert "built_by" not in g["fix"]   # declared: no hint to declare it
 
@@ -521,8 +529,8 @@ def test_hook_says_a_request_and_keeps_the_finding_open(shop, monkeypatch):
     sess: dict = {}
     out = hook_run(shop, "sqlite3 data/shop.sqlite < models/q.sql", sess)
     assert out and "[TrueQuery] models/q.sql [result/metric-reconciles]" in out
-    assert ("(metric:revenue; waiver requested by the agent, not approved)"
-            in out)
+    assert ("(metric:revenue, linked: an output column has its name) "
+            "(waiver requested by the agent, not approved)") in out
     entry = sess["result_checks"]["models/q.sql"]
     assert entry["open_findings"] == [RC.METRIC]
     assert entry["requested"] == [{"rule": RC.METRIC,
@@ -551,7 +559,7 @@ def test_hook_honours_built_by(shop):
     out = hook_run(shop, "sqlite3 data/shop.sqlite < models/build_wide.sql")
     assert out and ("models/build_wide.sql [result/duplicate-output-grain]"
                     in out)
-    assert "(contract:orders_wide:key)" in out
+    assert "contract:orders_wide:key: its built_by lists this file" in out
 
 
 def test_hook_plain_ignore_on_a_declared_grain_hides_nothing(shop, monkeypatch):
@@ -561,8 +569,8 @@ def test_hook_plain_ignore_on_a_declared_grain_hides_nothing(shop, monkeypatch):
     assert out and "[result/duplicate-output-grain]" in out
     # Whole: the apostrophes in the why and the fix aren't read as one
     # long quoted literal and cut.
-    assert ("(grain from the orders_wide contract: the file is named after "
-            "it) (contract:orders_wide:key) (fix: ") in out
+    assert ("(grain from the orders_wide contract, contract:orders_wide:key: "
+            "the file is named after it) (fix: ") in out
     assert "contracts/orders_wide.yaml (not an ignore))" in out
 
 
@@ -616,8 +624,8 @@ def edit_event(root, monkeypatch, rel):
 
 
 CHANGED = ("Changed      during the last agent session: "
-           ".truequery/ignores.json (added), contracts/orders.yaml, "
-           "metrics/paid_share.yaml (removed) (declarations and waivers: "
+           ".truequery/ignores.json (new), contracts/orders.yaml, "
+           "metrics/paid_share.yaml (deleted) (declarations and waivers: "
            "confirm with the owner)")
 
 
@@ -714,3 +722,205 @@ def test_parse_id_shapes():
                 "other:x"):
         with pytest.raises(ValueError):
             D.parse_id(bad)
+
+
+# -- review fixes: flags add checks, never replace a declared one ------------------
+def test_grain_flag_keeps_the_declared_grain(shop, monkeypatch):
+    write(shop, "models/orders_wide.sql", FANNED)
+    code, doc = verify_json(shop, monkeypatch, "models/orders_wide.sql",
+                            "--grain", "id,sku")
+    assert code == 1
+    declared, flag = by_rule(doc, RC.GRAIN)
+    assert declared["status"] == "fail"
+    assert declared["metrics"]["declaration"] == "contract:orders_wide:key"
+    assert flag["status"] == "pass" and "declaration" not in flag["metrics"]
+    # An ignore on the flag's own guess never hides the declared one.
+    ignore(shop, monkeypatch, RC.GRAIN, "models/orders_wide.sql:1")
+    code, _, _ = verify(shop, monkeypatch, "models/orders_wide.sql",
+                        "--grain", "id,sku")
+    assert code == 1
+
+
+def test_dataset_flag_adds_its_key_beside_the_file_link(shop, monkeypatch):
+    write(shop, "models/orders_wide.sql", FANNED)
+    code, doc = verify_json(shop, monkeypatch, "models/orders_wide.sql",
+                            "--dataset", "orders")
+    assert code == 1
+    ids = sorted(g["metrics"].get("declaration", "") for g in
+                 by_rule(doc, RC.GRAIN))
+    assert ids == ["contract:orders:key", "contract:orders_wide:key"]
+
+
+def test_metric_flag_keeps_the_linked_metric(shop, monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    code, doc = verify_json(shop, monkeypatch, "models/q.sql", "--metric",
+                            "revenue_by_user")
+    assert code == 1
+    by_name = {m["metrics"]["metric"]: m for m in by_rule(doc, RC.METRIC)}
+    assert by_name["revenue"]["status"] == "fail"
+    assert by_name["revenue"]["metrics"]["declaration"] == "metric:revenue"
+    assert by_name["revenue_by_user"]["status"] == "not_applicable"
+
+
+def test_mcp_flags_add_checks(shop):
+    from truequery import mcp_server
+    write(shop, "models/orders_wide.sql", FANNED)
+    write(shop, "models/q.sql", GROSS)
+
+    def call(arguments):
+        srv = mcp_server.MCPServer(root=str(shop))
+        srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": "2025-11-25",
+                                       "capabilities": {},
+                                       "clientInfo": {"name": "t",
+                                                      "version": "0"}}})
+        resp = srv.handle_message({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "truequery_verify_query",
+                       "arguments": arguments}})
+        return resp["result"]["content"][0]["text"]
+    text = call({"path": "models/orders_wide.sql", "grain": "id,sku"})
+    assert text.startswith("findings reported")
+    assert "contract:orders_wide:key" in text
+    text = call({"path": "models/q.sql", "metric": "revenue_by_user"})
+    assert text.startswith("findings reported")
+    assert "[result/metric-reconciles] the query gives" in text
+
+
+def test_hook_compares_every_metric_named_column(shop):
+    write(shop, "models/q.sql", "SELECT SUM(amount) AS revenue, "
+                                "COUNT(*) AS paid_share FROM orders")
+    sess: dict = {}
+    out = hook_run(shop, "sqlite3 data/shop.sqlite < models/q.sql", sess)
+    assert out and "metric:revenue" in out and "metric:paid_share" in out
+
+
+# -- review fixes: deleted, broken and uncommitted declarations ---------------------
+git = pytest.mark.skipif(__import__("shutil").which("git") is None,
+                         reason="git not installed")
+
+
+def commit_all(root):
+    import subprocess
+    run = dict(cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q"], **run)
+    subprocess.run(["git", "add", "-A"], **run)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+                   **run)
+
+
+@git
+def test_a_deleted_metric_is_named_without_a_hook(shop, monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    commit_all(shop)
+    (shop / "metrics" / "revenue.yaml").unlink()     # before any hook event
+    code, out, _ = verify(shop, monkeypatch, "models/q.sql")
+    assert ("Changed      not committed: metrics/revenue.yaml (deleted) "
+            "(declarations and waivers: confirm with the owner)") in out
+    code, out, _ = run_cli(["review", "models/q.sql"], monkeypatch, shop)
+    assert "metrics/revenue.yaml (deleted)" in out
+    assert "Changed" in out
+
+
+@git
+def test_stop_names_a_deleted_metric(shop, monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    commit_all(shop)
+    (shop / "metrics" / "revenue.yaml").unlink()
+    hook_event(shop, monkeypatch, {
+        "hook_event_name": "PostToolUse", "tool_name": "Bash",
+        "tool_input": {"command": "sqlite3 data/shop.sqlite < models/q.sql"}})
+    out = hook_event(shop, monkeypatch, {"hook_event_name": "Stop",
+                                         "stop_hook_active": False})
+    assert ("[TrueQuery] declarations and waivers changed (not committed: "
+            "metrics/revenue.yaml (deleted)): tell the user") in out
+
+
+@git
+def test_an_uncommitted_exception_says_so(shop, monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    commit_all(shop)
+    set_metric(shop, "exceptions:\n  - reason: gross\n    expires: 2027-01-01\n")
+    monkeypatch.setattr(D, "today", lambda: date(2026, 12, 5))
+    code, out, _ = verify(shop, monkeypatch, "models/q.sql")
+    assert code == 0                    # it still applies: the owner decides
+    assert ("Excepted     result/metric-reconciles on models/q.sql "
+            "(metric:revenue): exception in metrics/revenue.yaml: gross, "
+            "expires 2027-01-01 (in an uncommitted change: confirm with the "
+            "owner that they wrote it)") in out
+    assert "by the owner" not in out
+    commit_all(shop)                    # committed: no note
+    code, out, _ = verify(shop, monkeypatch, "models/q.sql")
+    assert "expires 2027-01-01\n" in out and "uncommitted" not in out
+
+
+def test_no_git_no_changed_line(shop, monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    monkeypatch.setattr(hook, "_git", lambda *a, **k: None)
+    (shop / "metrics" / "revenue.yaml").unlink()
+    code, out, _ = verify(shop, monkeypatch, "models/q.sql")
+    assert "Changed" not in out
+
+
+def test_an_invalid_metric_is_said_where_it_would_run(shop, monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    set_metric(shop, "bogus: 1\n")
+    code, out, _ = verify(shop, monkeypatch, "models/q.sql")
+    assert ("Not checked  metrics/revenue.yaml is not valid (unknown keys "
+            "['bogus']): its checks didn't run") in out
+    sess: dict = {}
+    first = hook_run(shop, "sqlite3 data/shop.sqlite < models/q.sql", sess)
+    assert first and ("[TrueQuery] metrics/revenue.yaml is not valid "
+                      "(unknown keys ['bogus']): its checks didn't run. "
+                      "Tell the user.") in first
+    write(shop, "models/q.sql", GROSS + " WHERE 1 = 1")
+    again = hook_run(shop, "sqlite3 data/shop.sqlite < models/q.sql", sess)
+    assert not again or "is not valid" not in again     # once per session
+
+
+def test_an_invalid_contract_named_after_the_file_says_why(shop, monkeypatch):
+    write(shop, "models/orders_wide.sql", FANNED)
+    (shop / "contracts" / "orders_wide.yaml").write_text(WIDE + "bogus: 1\n",
+                                                         encoding="utf-8")
+    code, doc = verify_json(shop, monkeypatch, "models/orders_wide.sql")
+    (g,) = by_rule(doc, RC.GRAIN)
+    assert g["status"] == "not_applicable"
+    assert g["why"].startswith("contracts/orders_wide.yaml, which this file "
+                               "is named after, is not valid (")
+    assert "no grain was given" not in g["why"]
+    code, out, _ = verify(shop, monkeypatch, "models/orders_wide.sql")
+    assert out.count("contracts/orders_wide.yaml") == 1   # said once
+
+
+def test_a_draft_contract_named_after_the_file_says_why(shop, monkeypatch):
+    write(shop, "models/orders_wide.sql", FANNED)
+    (shop / "contracts" / "orders_wide.yaml").write_text(
+        WIDE + "status: draft\ninferred_from: data/orders.csv\n",
+        encoding="utf-8")
+    _, doc = verify_json(shop, monkeypatch, "models/orders_wide.sql")
+    (g,) = by_rule(doc, RC.GRAIN)
+    assert g["why"].startswith("the orders_wide contract is a draft")
+
+
+# -- review fixes: validation ----------------------------------------------------
+@pytest.mark.parametrize("pattern", ["models/*.sql", "models/q?.sql",
+                                     "models/[a].sql"])
+def test_exception_files_take_no_wildcards(shop, pattern):
+    set_metric(shop, "exceptions:\n  - reason: x\n    expires: 2027-01-01\n"
+                     f"    files: [\"{pattern}\"]\n")
+    _, problems = P.load_metrics_reporting(str(shop))
+    assert any("no wildcards" in p for p in problems)
+
+
+def test_far_expiry_is_a_warning(shop, monkeypatch):
+    set_metric(shop, "exceptions:\n  - reason: x\n    expires: 2099-01-01\n")
+    monkeypatch.setattr(D, "today", lambda: date(2026, 12, 5))
+    code, out, _ = run_cli(["contract", "validate"], monkeypatch, shop)
+    assert code == 0
+    assert ("metrics/revenue.yaml: [warning] metric: exceptions[0] expires on "
+            "2099-01-01, more than a year ahead: an exception should end "
+            "soon") in out
+    set_metric(shop, "exceptions:\n  - reason: x\n    expires: 2027-06-01\n")
+    code, out, _ = run_cli(["contract", "validate"], monkeypatch, shop)
+    assert "[warning]" not in out

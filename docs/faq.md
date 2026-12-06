@@ -44,8 +44,8 @@ checked, never as clean.
 2. Ignore one line, with a reason:
    `truequery ignore add <rule> <path:line> --reason "..."`. A result
    finding from your own contract or metric (`metric:<name>`,
-   `contract:<dataset>:key`) can't be ignored: add an exception, with a
-   reason and an end date, to that contract or metric file (see
+   `contract:<dataset>:key`) isn't hidden by an ignore: add an exception,
+   with a reason and an end date, to that contract or metric file (see
    [Who can waive a finding](checker.md#who-can-waive-a-finding)).
 3. Or switch the rule off for the project:
    `truequery rules set <rule> --enabled off` (add `--scope user` to

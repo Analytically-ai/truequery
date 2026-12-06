@@ -775,19 +775,24 @@ def is_assertion_path(rel: str | None) -> bool:
 
 
 def run_checks(adapter, sql: str, result, *, target: str, connection: str,
-               contract_keys: dict, grain: list[str] | None,
+               contract_keys: dict, grains=None,
                dataset: str | None, expect_rows: bool, max_rows: int,
                timeout_ms: int, started: float,
-               metric: tuple | None = None, allow_empty: bool = False,
+               metrics=None, allow_empty: bool = False,
                assertion_file: bool = False,
                contracts: dict | None = None) -> tuple[list, list]:
     """(findings, extra query records as a ProbeLog, whose `summary` has the
     probe count and time). `started` is when the original
     query began, so the extra queries use what's left of the time cap.
-    `metric` is (name, metric or None, its dataset's contract or None)
-    from `--metric`: then `result/metric-reconciles` runs too. `contracts`
+    `grains` is [(columns, declaration id or None)]: a grain a contract
+    declares (its id, `contract:<dataset>:key`) and one given with
+    `--grain` (None) each get their own check. `metrics` is [(name, metric
+    or None, its dataset's contract or None, linked by name)]: each runs
+    `result/metric-reconciles`, with the id `metric:<name>`. `contracts`
     tell which columns are pii (their values are never shown)."""
+    from dataclasses import replace
     from truequery import answercheck as AC
+    from truequery import declared as D
     dialect = adapter.dialect
     shape = parse_shape(sql, dialect)
     runner = Runner(adapter, dialect, max_rows, timeout_ms, started)
@@ -801,18 +806,28 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
         return pii_cache[bare.lower()]
     catalog = AC.catalog_for(adapter, shape.tables)
     plan = AC.plan_query(sql, dialect, catalog)
-    # The metric the user asked for runs first, so the automatic checks
-    # can't use up the budget before it; it is still listed last.
-    metric_finding = None
-    if metric is not None:
+    # The metrics run first, so the automatic checks can't use up the
+    # budget before them; they are still listed last.
+    metric_findings = []
+    for metric in metrics or []:
         from truequery import resultmetric
         name, spec, contract = metric[:3]
-        metric_finding = resultmetric.check_metric(
+        found = resultmetric.check_metric(
             runner, sql, result, name=name, metric=spec, contract=contract,
             target=target, connection=connection,
             auto=len(metric) > 3 and bool(metric[3]))
+        metric_findings.append(replace(found, metrics={
+            **found.metrics, "declaration": D.metric_id(name)}))
     findings = check_fanout(shape, runner, contract_keys, target, connection)
-    findings.append(check_grain(result, runner, sql, grain, target, connection))
+    if not grains:
+        findings.append(check_grain(result, runner, sql, None, target,
+                                    connection))
+    for cols, decl in grains or []:
+        found = check_grain(result, runner, sql, cols, target, connection)
+        if decl:
+            found = replace(found, metrics={**found.metrics,
+                                            "declaration": decl})
+        findings.append(found)
     empty = check_empty(result, runner, shape,
                         empty_mode(expect_rows, allow_empty, assertion_file),
                         target, connection, plan=plan, pii=pii)
@@ -825,9 +840,35 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                                 quiet_alternatives=not nothing)
     findings += AC.check_null_inputs(plan, runner, target, connection,
                                      nothing=nothing)
-    if metric_finding is not None:
-        findings.append(metric_finding)
+    findings += metric_findings
     return findings, runner.log()
+
+
+def plan_grains(declared: list, flag: list | None) -> list:
+    """[(columns, id or None)]: every declared grain (deduplicated by id),
+    then the `--grain` one unless a declared grain has the same columns."""
+    out, seen = [], set()
+    for cols, decl in declared:
+        if cols and decl not in seen:
+            seen.add(decl)
+            out.append((list(cols), decl))
+    if flag:
+        low = [c.lower() for c in flag]
+        if not any([c.lower() for c in cols] == low for cols, _ in out):
+            out.append((list(flag), None))
+    return out
+
+
+def plan_metrics(flag: tuple | None, linked: list) -> list:
+    """The `--metric` one first, then every metric linked by an output
+    column's name that isn't the same metric."""
+    out = [flag] if flag is not None else []
+    names = {str(m[0]).lower() for m in out}
+    for m in linked:
+        if str(m[0]).lower() not in names:
+            names.add(str(m[0]).lower())
+            out.append(m)
+    return out
 
 
 def contract_keys(contracts: dict) -> dict[str, list[list[str]]]:
@@ -879,11 +920,22 @@ def contract_name(contract: dict, fallback: str = "") -> str:
     return str(contract.get("dataset") or contract.get("table") or fallback)
 
 
+@dataclass
+class Facts:
+    """What contracts/ and metrics/ declare for one query, flags aside.
+    `grain`: {cols, decl, dataset, link ("built_by" | "name"), source} or
+    None; `metrics`: [(name, spec, contract, True)]; `skip`: why a file
+    named after a dataset isn't held to its key (built_by leaves it out,
+    the contract is a draft or not valid), or None."""
+    grain: dict | None = None
+    metrics: list = field(default_factory=list)
+    skip: str | None = None
+
+
 def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
-               contracts: dict, *, grain=None, metric=None,
-               grain_given: bool = False):
-    """(grain, metric, notes): what contracts/ and metrics/ declare for this
-    query, where no flag gave it.
+               contracts: dict) -> Facts:
+    """What contracts/ and metrics/ declare for this query. Flags never
+    change it: a flag adds a check, it never replaces a declared one.
 
     - Grain, declared link: a `.sql` file a confirmed contract lists under
       `built_by:` is held to that contract's first key (even when it reads
@@ -894,24 +946,23 @@ def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
       `built_by:` (then only the files it lists build it), not for a file
       under `tests/` (assertions), and not when the file reads a table of
       that name: then it queries the dataset, it doesn't build it.
-      Never when a flag gave the grain.
-    - Metric: a query that reads a metric's dataset and names an output
-      column after the metric (`... AS net_revenue`) is compared with it.
-      Only when exactly one metric matches.
-
-    `notes` says which were found this way, for the check's wording:
-    grain (the dataset), grain_cols, grain_link ("built_by" or "name"),
-    grain_source (the contract's file)."""
+    - Metrics: each metric a query's output column is named after (`...
+      AS net_revenue`), on a table the query reads, is compared with it."""
     import os
+    from truequery import declared as D
     from truequery import project as P
-    notes: dict = {}
+    facts = Facts()
     stem, ext = os.path.splitext(os.path.basename(rel or ""))
-    if not grain and not grain_given and rel and ext.lower() == ".sql":
+    if rel and ext.lower() == ".sql":
         contract, link = built_by_contract(contracts, rel), "built_by"
         if contract is None and not is_assertion_path(rel):
             link = "name"
             contract = dataset_contract(contracts, stem)
             if contract is not None and contract.get("built_by") is not None:
+                facts.skip = (
+                    f"built_by in the {contract_name(contract, stem)} contract "
+                    "does not list this file, so no grain was checked against "
+                    "its key")
                 contract = None  # declared: only the listed files build it
             if contract is not None:
                 try:
@@ -921,79 +972,116 @@ def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
                     reads = set()
                 if stem.lower() in reads:
                     contract = None
-        if contract is not None and not P.is_draft_contract(contract):
+            elif facts.skip is None:
+                facts.skip = _unusable_contract(root, stem)
+        if contract is not None and P.is_draft_contract(contract):
+            facts.skip = (f"the {contract_name(contract, stem)} contract is a "
+                          "draft (status: draft or an unconfirmed grain), so "
+                          "its key isn't used as the grain")
+        elif contract is not None:
             name = contract_name(contract, stem)
             keys = contract_keys({name: contract}).get(name.lower())
             if keys:
-                grain = list(keys[0])
-                notes["grain"] = name
-                notes["grain_cols"] = list(keys[0])
-                notes["grain_link"] = link
                 try:
                     source = P.declaration_source(root, "contract", name)
                 except Exception:  # noqa: BLE001 - wording only
                     source = None
-                notes["grain_source"] = source or "contracts/"
-    if metric is None:
+                facts.grain = {"cols": list(keys[0]), "decl": D.key_id(name),
+                               "dataset": name, "link": link,
+                               "source": source or "contracts/"}
+    try:
+        metrics = P.load_metrics_reporting(root, contracts)[0]
+    except Exception:  # noqa: BLE001 - a broken metrics/ isn't this check's
+        metrics = {}
+    names = _output_names(sql, dialect) if metrics else set()
+    if names:
+        tables = P.referenced_tables(sql, dialect)
+        for name, spec in sorted(P.metrics_for_tables(
+                tables, contracts, metrics).items()):
+            if name.lower() in names:
+                facts.metrics.append((str(spec.get("metric")), spec,
+                                      dataset_contract(
+                                          contracts,
+                                          str(spec.get("dataset") or "")),
+                                      True))
+    return facts
+
+
+def _unusable_contract(root: str, stem: str) -> str | None:
+    """Why contracts/<stem>.yaml, which this file is named after, gives
+    no key: it is not valid. None when there is no such file."""
+    import os
+    from truequery import project as P
+    for ext in (".yaml", ".yml"):
+        rel = f"contracts/{stem}{ext}"
+        if not os.path.isfile(os.path.join(root, rel)):
+            continue
         try:
-            metrics = P.load_metrics_reporting(root, contracts)[0]
-        except Exception:  # noqa: BLE001 - a broken metrics/ isn't this check's
-            metrics = {}
-        names = _output_names(sql, dialect) if metrics else set()
-        if names:
-            tables = P.referenced_tables(sql, dialect)
-            found = [m for name, m in P.metrics_for_tables(
-                tables, contracts, metrics).items() if name.lower() in names]
-            if len(found) == 1:
-                spec = found[0]
-                metric = (str(spec.get("metric")), spec, dataset_contract(
-                    contracts, str(spec.get("dataset") or "")), True)
-                notes["metric"] = str(spec.get("metric"))
-    return grain or None, metric, notes
+            _, problems = P.load_contracts_reporting(root)
+        except Exception:  # noqa: BLE001 - wording only
+            return None
+        for problem in problems:
+            if problem.startswith(rel + ":"):
+                why = problem[len(rel) + 1:].strip()
+                return (f"{rel}, which this file is named after, is not valid "
+                        f"({why}), so its key wasn't used as the grain")
+    return None
 
 
 def built_by_hint(dataset: str, source: str) -> str:
     # No apostrophes: the hook shortens quoted text, and two of them in a
     # message read as one long literal.
-    return (f"if this file does not build {dataset}, declare the files that "
-            f"do with `built_by:` in {source} (not an ignore)")
+    return (f"if this file does not build {dataset}, ask the user (the data's "
+            f"owner) to declare the files that do with `built_by:` in "
+            f"{source} (not an ignore)")
 
 
-def note_auto(checks: list, notes: dict) -> list:
-    """Say where an automatic grain or metric came from. A grain found by
-    the file's name whose key isn't in the result is not applicable: the
-    file may not build that dataset after all (`built_by:` in the contract
-    says which files do). A file `built_by` lists is declared to build it:
-    its grain is checked as is."""
+def note_auto(checks: list, facts: Facts, flag_metric: str | None = None
+              ) -> list:
+    """Say where a declared grain or a linked metric came from, with its
+    id in the same parentheses. A grain found by the file's name whose key
+    isn't in the result is not applicable: the file may not build that
+    dataset after all (`built_by:` in the contract says which files do).
+    A file `built_by` lists is declared to build it: its grain is checked
+    as is."""
     from dataclasses import replace
+    grain = facts.grain or {}
+    linked = {str(m[0]).lower() for m in facts.metrics} - {
+        str(flag_metric or "").lower()}
     out = []
     for c in checks:
-        if c.rule == GRAIN and "grain" in notes:
-            ds = notes["grain"]
-            source = notes.get("grain_source") or "contracts/"
-            if notes.get("grain_link") == "built_by":
-                c = replace(c, why=f"{c.why} (grain from the {ds} contract: "
-                                   f"its built_by lists this file)")
+        decl = (c.metrics or {}).get("declaration")
+        if c.rule == GRAIN and grain and decl == grain["decl"]:
+            ds, source = grain["dataset"], grain["source"]
+            if grain["link"] == "built_by":
+                c = replace(c, why=f"{c.why} (grain from the {ds} contract, "
+                                   f"{decl}: its built_by lists this file)")
             elif c.status == "not_verified" and c.why.startswith(
                     "the result has no column"):
                 c = replace(c, status="not_applicable", why=(
                     f"the result doesn't return the key of the {ds} contract "
-                    f"this file is named after ({', '.join(notes['grain_cols'])}"
+                    f"this file is named after ({', '.join(grain['cols'])}"
                     "), so its grain wasn't checked; "
                     + built_by_hint(ds, source).replace(" (not an ignore)",
                                                         "")))
             else:
-                c = replace(c, why=f"{c.why} (grain from the {ds} contract: "
-                                   "the file is named after it)")
+                c = replace(c, why=f"{c.why} (grain from the {ds} contract, "
+                                   f"{decl}: the file is named after it)")
                 if c.status == "fail":
                     c = replace(c, fix=f"{c.fix}; {built_by_hint(ds, source)}")
-        elif (c.rule == FANOUT and "grain" in notes
+        elif (c.rule == GRAIN and facts.skip and c.status == "not_applicable"
+                and c.why.startswith("no grain was given")):
+            c = replace(c, why=facts.skip)
+        elif (c.rule == FANOUT and grain
                 and c.why.endswith("pass --grain)")):
             c = replace(c, why=c.why.replace(
-                "pass --grain)", f"done here from the {notes['grain']} contract)"))
-        elif c.rule == METRIC and "metric" in notes:
-            c = replace(c, why=f"{c.why} (metric {notes['metric']}: an output "
-                               "column has its name)")
+                "pass --grain)", f"done here from the {grain['dataset']} "
+                "contract)"))
+        elif (c.rule == METRIC and decl and c.metrics.get("metric")
+                and str(c.metrics["metric"]).lower() in linked
+                and decl.startswith("metric:")):
+            c = replace(c, why=f"{c.why} ({decl}, linked: an output column "
+                               "has its name)")
         out.append(c)
     return out
 

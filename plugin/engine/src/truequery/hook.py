@@ -397,6 +397,100 @@ def record_declared_baseline(root: str, session: dict, edited=()) -> None:
     session["declared_edits"] = sorted(set(edited))
 
 
+DECLARED_PATHS = ("contracts", "metrics", IGNORES_REL)
+
+
+def _declared_path(rel: str) -> bool:
+    if rel == IGNORES_REL:
+        return True
+    top = rel.split("/", 1)[0]
+    return (top in ("contracts", "metrics") and rel.count("/") == 1
+            and rel.lower().endswith((".yaml", ".yml")))
+
+
+def git_declared_changes(root: str) -> list[tuple[str, str]]:
+    """[(path, "changed" | "deleted" | "new" | "renamed from <old>")] for
+    the root's contracts/*.yaml, metrics/*.yaml and .truequery/ignores.json
+    that differ from git's HEAD (staged or not) or aren't tracked yet.
+    Local git only, read-only, short timeout; [] outside a git work tree
+    or without git."""
+    prefix = _git(root, "rev-parse", "--show-prefix", timeout=5)
+    if prefix is None:
+        return []
+    prefix = prefix.strip()
+    raw = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+               "--", *DECLARED_PATHS, timeout=5)
+    if raw is None:
+        return []
+    out: dict[str, str] = {}
+    items = raw.split("\0")
+    i = 0
+    while i < len(items):
+        item = items[i]
+        i += 1
+        if len(item) < 4:
+            continue
+        code, path = item[:2], item[3:]
+        old = None
+        if "R" in code or "C" in code:
+            old = items[i] if i < len(items) else None
+            i += 1
+        if not path.startswith(prefix):
+            continue
+        rel = path[len(prefix):]
+        if not _declared_path(rel):
+            continue
+        if code == "??" or "A" in code:
+            how = "new"
+        elif "D" in code:
+            how = "deleted"
+        elif old is not None and old.startswith(prefix):
+            how = f"renamed from {old[len(prefix):]}"
+        else:
+            how = "changed"
+        out[rel] = how
+    return sorted(out.items())
+
+
+def declared_changes(root: str) -> dict:
+    """{"git": [...], "session": [...]}: what changed in the files that
+    declare or waive findings, against git's HEAD and since the agent
+    session's first hook event. A file in both is listed once, under
+    session."""
+    session = session_declared_changes(root)
+    in_session = {p for p, _ in session}
+    git = [(p, how) for p, how in git_declared_changes(root)
+           if p not in in_session]
+    return {"git": git, "session": session}
+
+
+def declared_change_paths(root: str) -> set[str]:
+    changes = declared_changes(root)
+    return {p for p, _ in changes["git"] + changes["session"]}
+
+
+def declared_notes(root: str, session: dict, changed: bool = True
+                   ) -> list[str]:
+    """`[TrueQuery]` lines about declarations: contracts, metrics or
+    ignores.json that differ from git's HEAD or changed this session
+    (with `changed`), and contract or metric files that don't load. Each
+    is said once per session (and again when it changes)."""
+    from truequery import declared as D
+    said = session.setdefault("result_said", [])
+    lines = []
+    text = RP.changed_text(declared_changes(root)) if changed else None
+    if text and f"changed\0{text}" not in said:
+        said.append(f"changed\0{text}")
+        lines.append(f"[TrueQuery] declarations and waivers changed ({text}): "
+                     "tell the user, and confirm them with the owner before "
+                     "relying on a result they decide.")
+    for note in D.invalid_declarations(root):
+        if f"invalid\0{note}" not in said:
+            said.append(f"invalid\0{note}")
+            lines.append(f"[TrueQuery] {note}. Tell the user.")
+    return lines
+
+
 def session_declared_changes(root: str) -> list[tuple[str, str]]:
     """[(path, "changed" | "added" | "removed")] for contracts/, metrics/
     and .truequery/ignores.json since the last agent session's first hook
@@ -415,13 +509,13 @@ def session_declared_changes(root: str) -> list[tuple[str, str]]:
     out: dict[str, str] = {}
     for rel in set(base) | set(now):
         if base.get(rel) != now.get(rel):
-            out[rel] = ("added" if rel not in base else
-                        "removed" if rel not in now else "changed")
+            out[rel] = ("new" if rel not in base else
+                        "deleted" if rel not in now else "changed")
     for key in ("declared_edits", "contracts_changed"):
         for rel in data.get(key) or []:
             if isinstance(rel, str) and rel not in out:
                 out[rel] = "changed" if os.path.exists(
-                    os.path.join(root, rel)) else "removed"
+                    os.path.join(root, rel)) else "deleted"
     return sorted(out.items())
 
 
@@ -654,12 +748,12 @@ def unverified_block(diagnostics) -> str:
     return "\n".join(lines)
 
 
-def _git(root: str, *argv: str) -> str | None:
+def _git(root: str, *argv: str, timeout: float = 30) -> str | None:
     """stdout of a read-only, local git command; None on any failure."""
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     try:
         proc = subprocess.run(["git", "-C", root, *argv], capture_output=True,
-                              text=True, timeout=30, env=env)
+                              text=True, timeout=timeout, env=env)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if proc.returncode == 0 else None
@@ -1411,6 +1505,14 @@ def main(args) -> int:
             if r_text:
                 block = r_block or text is not None
                 text = r_text if text is None else text + "\n" + r_text
+            # After data work, the end of the turn names changed or broken
+            # declarations, so the agent tells the user (a nudge).
+            if (session.get("touched") or session.get("result_checks")
+                    or session_declared_changes(root)):
+                d_lines = declared_notes(root, session)
+                if d_lines:
+                    d_text = "\n".join(d_lines)
+                    text = d_text if text is None else text + "\n" + d_text
         elif paths:
             rels = [P._rel(p if os.path.isabs(p) else os.path.join(root, p),
                            root) for p in paths]

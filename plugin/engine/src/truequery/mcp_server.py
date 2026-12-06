@@ -694,6 +694,18 @@ def _status_line(
     stats = stats or {}
     if tool_name in _DATABASE_TOOLS:
         return _database_status(tool_name, exit_code, out, err)
+    line, is_error = _plain_status(tool_name, exit_code, real_root, out,
+                                   data_requested=data_requested, stats=stats,
+                                   scope=scope)
+    if tool_name == "truequery_review" and "\nChanged      " in out:
+        line += ("; contracts, metrics or ignores changed (see Changed "
+                 "below): tell the user")
+    return line, is_error
+
+
+def _plain_status(tool_name: str, exit_code: int, real_root: str, out: str,
+                  *, data_requested: bool, stats: dict, scope: str
+                  ) -> tuple[str, bool]:
     if exit_code == 2:
         return "tool could not run: invalid input or configuration error", True
     if tool_name == "truequery_context":
@@ -791,6 +803,13 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     capped = "\nStopped      retry cap reached" in out
     ran = len(RC.RULES) + (RC.METRIC in out)  # the metric check, with metric
     nothing = not_checked >= ran
+    # Changed or broken declarations decide what was checked: always said.
+    if any(ln.startswith(("Not checked  contracts/", "Not checked  metrics/"))
+           for ln in out.splitlines()):
+        warn += "; a contract or metric isn't valid, so its checks didn't run"
+    if "\nChanged      " in out:
+        warn += ("; contracts, metrics or ignores changed (see Changed below): "
+                 "tell the user")
     if exit_code == 1:
         if capped:
             return ("retry cap reached (3/3): stop fixing and tell the user "
@@ -804,8 +823,8 @@ def _database_status(tool_name: str, exit_code: int, out: str,
         tail = ("; not everything checked: see Not checked below"
                 if not_checked else "")
         if "\nExcepted     " in out:
-            tail += ("; an owner's exception covers a finding (see Excepted "
-                     "below)")
+            tail += ("; an exception in a contract or metric file covers a "
+                     "finding (see Excepted below)")
         return "no result findings by the checks that ran" + tail + warn, False
     return "query check finished with an unexpected status", True
 

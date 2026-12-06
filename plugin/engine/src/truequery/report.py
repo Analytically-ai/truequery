@@ -251,7 +251,7 @@ def build_receipt(results, modes: list[str], contracts: dict,
                   data: dict | None = None,
                   local_data: list[str] | None = None,
                   result_checks: dict | None = None,
-                  declared_changed: list | None = None) -> dict:
+                  declared_changed: dict | None = None) -> dict:
     """`data` is this run's `review --data` result (None: data not read);
     `local_data` names the contracts whose data could be read here;
     `result_checks` is hook.result_check_summary (None: no database)."""
@@ -362,8 +362,9 @@ def build_receipt(results, modes: list[str], contracts: dict,
         "result_checks": result_checks,
         # Only when a hook session recorded a baseline and something under
         # contracts/, metrics/ or .truequery/ignores.json changed since.
-        **({"declared_changed": [list(c) for c in declared_changed]}
-           if declared_changed else {}),
+        **({"declared_changed": {k: [list(c) for c in v]
+                                 for k, v in declared_changed.items()}}
+           if declared_changed and any(declared_changed.values()) else {}),
     }
 
 
@@ -400,10 +401,12 @@ def _result_item(check: dict) -> str:
         state += ("; waiver requested by the agent, not approved: "
                   + ", ".join(requested))
     excepted = [f"{e.get('rule')} ({e.get('declaration')}; exception in "
-                f"{e.get('source')}, expires {e.get('expires')})"
+                f"{e.get('source')}, expires {e.get('expires')}"
+                + ("; in an uncommitted change: confirm with the owner that "
+                   "they wrote it" if e.get("uncommitted") else "") + ")"
                 for e in check.get("excepted") or [] if isinstance(e, dict)]
     if excepted:
-        state += "; excepted by the owner: " + ", ".join(excepted)
+        state += "; excepted: " + ", ".join(excepted)
     if check.get("capped"):
         state += "; a limit stopped some checks"
     return f"{check['file']} ({by}, {state})"
@@ -560,7 +563,8 @@ def render_receipt(receipt: dict) -> str:
                      + ", ".join(receipt["contracts_missing"]))
     if receipt.get("declared_changed"):
         lines.append(changed_line(receipt["declared_changed"]))
-    elif receipt.get("contracts_changed"):
+    if receipt.get("contracts_changed") and not (
+            receipt.get("declared_changed") or {}).get("session"):
         changed = ", ".join(receipt["contracts_changed"])
         lines.append(f"{'Session':<13}Contracts changed in the last agent "
                      f"session: {changed} (confirm with the user)")
@@ -610,7 +614,10 @@ def result_found_line(findings) -> str | None:
 
 def _declared(finding) -> str:
     decl = (getattr(finding, "metrics", None) or {}).get("declaration")
-    return f" ({decl})" if isinstance(decl, str) else ""
+    if not isinstance(decl, str) or decl in (getattr(finding, "why", "")
+                                             or ""):
+        return ""   # the why names it already
+    return f" ({decl})"
 
 
 def result_not_checked_lines(findings) -> list[str]:
@@ -631,6 +638,16 @@ def result_override_lines(overrides) -> list[str]:
     return out
 
 
+UNCOMMITTED = ("in an uncommitted change: confirm with the owner that "
+               "they wrote it")
+
+
+def _excepted_notes(e: dict) -> str:
+    notes = (["more than a year ahead"] if e.get("far") else []) + (
+        [UNCOMMITTED] if e.get("uncommitted") else [])
+    return f" ({'; '.join(notes)})" if notes else ""
+
+
 def waiver_lines(waivers, target: str) -> list[str]:
     """Waiver requests (still open), the owner's exceptions that apply, and
     --allow-result passed on a declared finding (declared.Outcome)."""
@@ -641,7 +658,8 @@ def waiver_lines(waivers, target: str) -> list[str]:
              for r in waivers.requested]
     lines += [f"{'Excepted':<13}{e['rule']} on {target} ({e['declaration']}): "
               f"exception in {e['source']}: {e['reason']}, expires "
-              f"{e['expires']}" for e in waivers.excepted]
+              f"{e['expires']}" + _excepted_notes(e)
+              for e in waivers.excepted]
     lines += [f"{'Not ignored':<13}{n['rule']} on {target} "
               f"({n['declaration']}): --allow-result doesn't cover a finding "
               f"from a declaration; only the owner can waive it, with an "
@@ -649,19 +667,36 @@ def waiver_lines(waivers, target: str) -> list[str]:
     return lines
 
 
-def changed_line(changed) -> str:
-    """Contracts, metrics and ignores.json changed during the last agent
-    session: [(path, "changed" | "added" | "removed"), ...]."""
-    names = ", ".join(path if how == "changed" else f"{path} ({how})"
-                      for path, how in changed)
-    return (f"{'Changed':<13}during the last agent session: {names} "
-            "(declarations and waivers: confirm with the owner)")
+def changed_text(changes) -> str | None:
+    """`not committed: a (deleted), b; during the last agent session: c`
+    from hook.declared_changes, or None when nothing changed."""
+    if not changes:
+        return None
+
+    def names(items):
+        return ", ".join(path if how == "changed" else f"{path} ({how})"
+                         for path, how in items)
+    parts = []
+    if changes.get("git"):
+        parts.append("not committed: " + names(changes["git"]))
+    if changes.get("session"):
+        parts.append("during the last agent session: "
+                     + names(changes["session"]))
+    return "; ".join(parts) or None
+
+
+def changed_line(changes) -> str:
+    """Contracts, metrics and ignores.json that differ from git's HEAD or
+    changed during the last agent session."""
+    return (f"{'Changed':<13}{changed_text(changes)} (declarations and "
+            "waivers: confirm with the owner)")
 
 
 def render_query_receipt(report, static_counts: dict, overrides=(),
                          cap_line: str | None = None,
                          evidence: str | None = None,
-                         warnings=(), waivers=None, changed=()) -> str:
+                         warnings=(), waivers=None, changed=None,
+                         invalid=()) -> str:
     """The receipt for one `verify --query` run."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
@@ -679,9 +714,10 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     lines.append(found or f"{'Found':<13}no result findings by the checks "
                  "that ran")
     lines.extend(result_not_checked_lines(checks))
+    lines.extend(f"{'Not checked':<13}{text}" for text in invalid)
     lines.extend(result_override_lines(list(overrides)))
     lines.extend(waiver_lines(waivers, report.target))
-    if changed:
+    if changed and changed_text(changed):
         lines.append(changed_line(changed))
     if evidence:
         lines.append(f"{'Evidence':<13}{evidence}")
