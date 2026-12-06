@@ -260,7 +260,7 @@ the `verify --query` receipt and by the hook. Each entry is one
 the direction and where it was declared:
 
 ```
-models/order_summary.sql [result/row-reconciliation] 2 keys (order_id) of order_summary are not in raw.orders, but the contract says order_summary is a subset of raw.orders: every key of order_summary is in raw.orders (declared in contracts/order_summary.yaml reconciles_with by the owner) (contract:order_summary:reconciles_with:raw.orders) (fix: change the filters and joins of the query so this holds; if the data really changed, ask the owner whether reconciles_with in contracts/order_summary.yaml still holds, and do not edit it yourself)
+models/order_summary.sql [result/row-reconciliation] 2 keys (order_id) of order_summary are not in raw.orders, but the contract says order_summary is a subset of raw.orders: every key of order_summary is in raw.orders (declared in contracts/order_summary.yaml reconciles_with by the owner) (contract:order_summary:reconciles_with:raw.orders) (fix: check which is wrong: if the query drops or adds rows it should not, change its filters and joins; if the query is right, ask the owner whether reconciles_with in contracts/order_summary.yaml holds (its relation, against or keys may be wrong, or the data changed), and do not edit it yourself)
   keys of order_summary not in raw.orders (order_id; 2 keys): 9001; 9002
 ```
 

@@ -173,6 +173,37 @@ def test_measures_exact_unless_tolerance(shop, monkeypatch, tolerance, status):
         assert "the total of amount differs over the keys both have" in rec["why"]
         assert ("compared exactly, no tolerance declared" in rec["why"]) \
             == (tolerance == "")
+        # Outside a declared tolerance says so; never "within".
+        assert ("more than the declared tolerance, " in rec["why"]) \
+            == (tolerance != "")
+        assert "within" not in rec["why"]
+
+
+def test_outside_the_tolerance_detail_line(shop, monkeypatch):
+    declare(shop, "  - {against: orders, relation: subset_of, measures: "
+                  "[amount], tolerance: {abs: 3}}\n")
+    (shop / "models" / "order_summary.sql").write_text(PLUS_ONE + "\n",
+                                                       encoding="utf-8")
+    code, out, _ = run_cli(["verify", "--query", "models/order_summary.sql"],
+                           monkeypatch, shop)
+    assert code == 1
+    assert ("the total of amount differs over the keys both have (more than "
+            "the declared tolerance, abs 3)") in out
+    assert "(difference 4; more than the declared tolerance, abs 3)" in out
+
+
+def test_a_relation_declared_the_wrong_way_gets_a_fix_that_doubts_it(
+        shop, monkeypatch):
+    """A correct query against a relation declared in the wrong direction:
+    the fix must not tell the agent to bend the query to it."""
+    code, rec = one(shop, monkeypatch, PAID, SUPERSET)   # PAID is a subset
+    assert rec["status"] == "fail"
+    assert rec["fix"] == (
+        "check which is wrong: if the query drops or adds rows it should not, "
+        "change its filters and joins; if the query is right, ask the owner "
+        "whether reconciles_with in contracts/order_summary.yaml holds (its "
+        "relation, against or keys may be wrong, or the data changed), and do "
+        "not edit it yourself")
 
 
 def test_subset_totals_are_over_the_keys_both_have(shop, monkeypatch):
