@@ -400,7 +400,7 @@ off (for a file whose checks a limit stopped, it says so and asks the
 agent to tell the user what wasn't checked; for a `reconciles_with`
 comparison it couldn't decide, it points at the contract instead). After
 a cap (or such a comparison), later shell runs of the same file text
-aren't checked again: they would stop the same way. Postgres is never read by a hook. The hook's Python has DuckDB only
+aren't checked again: they would stop the same way. Postgres and MySQL are never read by a hook. The hook's Python has DuckDB only
 when you installed the `data` extra into it, so with the plugin's own
 hook a DuckDB connection usually gets no hook check: the end of the turn
 then asks for `verify --query`, which can fetch the reader.

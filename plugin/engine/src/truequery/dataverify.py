@@ -646,6 +646,7 @@ def write_role_lines(doc: dict) -> list[str]:
     """One line per connection whose role can write but was allowed
     (`allow_write_role: true`): every run and every receipt says so."""
     # Same words as adapters.postgres.WRITE_ROLE_NOTE (not imported here:
+    # MySQL's says "user"; this line covers both kinds as "role";
     # the MCP server loads this module and must not load the adapters).
     return [f"connection {name}: connected as a role that can write; reads "
             "only, in a read-only transaction (`allow_write_role: "

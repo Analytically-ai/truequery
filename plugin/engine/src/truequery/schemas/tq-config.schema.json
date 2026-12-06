@@ -74,7 +74,7 @@
     },
     "connections": {
       "type": "object",
-      "description": "Named databases TrueQuery may read, read-only. No secrets: a local file is a path inside the project; a Postgres connection is named only through an environment variable. Keys such as password, token, secret, private_key or passphrase, and values like scheme://user:pass@host, are refused.",
+      "description": "Named databases TrueQuery may read, read-only. No secrets: a local file is a path inside the project; a Postgres or MySQL connection is named only through an environment variable. Keys such as password, token, secret, private_key or passphrase, and values like scheme://user:pass@host, are refused.",
       "additionalProperties": {
         "oneOf": [
           {
@@ -113,6 +113,23 @@
               "allow_write_role": {
                 "type": "boolean",
                 "description": "Allow a role that can write (refused by default). Read-only transactions and the read-only gate still apply."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "dsn_env"],
+            "properties": {
+              "kind": {"const": "mysql"},
+              "dsn_env": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                "description": "Environment variable that holds the connection string (mysql://user:password@host:3306/database)."
+              },
+              "allow_write_role": {
+                "type": "boolean",
+                "description": "Allow a user that can write, directly or through its roles (refused by default). Read-only transactions and the read-only gate still apply."
               }
             }
           }

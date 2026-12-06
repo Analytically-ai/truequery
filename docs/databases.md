@@ -1,9 +1,13 @@
-# Databases: Postgres, read-only
+# Databases: Postgres and MySQL, read-only
 
 TrueQuery can read a Postgres database to draft contracts from it and to
 check its tables against them. It can't change anything there: it checks
 the role, runs every query in a read-only transaction, and lets only one
 SELECT through.
+
+MySQL works the same way, with the same commands: see
+[MySQL](#mysql-read-only) below. **MySQL is not released yet:** it is on
+the `next` branch and ships in a later release.
 
 ## 1. Install the driver
 
@@ -311,6 +315,124 @@ may suggest a pair and ask the owner for the relation.
 `truequery_verify_reconcile` and `truequery_verify` do the same, with the connection string only from the
 MCP server's environment (`dsn_env`): see [MCP](mcp.md).
 
+## MySQL, read-only
+
+**Not released yet:** this section describes the `next` branch.
+
+Every command above works on a `kind: mysql` connection: `init --from-db`,
+`verify`, `verify --schema`, `verify --query` with every result check,
+`--reconcile`, `--metric`, `reconciles_with`, `context`, and the MCP
+tools. In MySQL a schema is a database: `--schema shop` reads the
+database `shop`, and a relation is `shop.orders`.
+
+**Install the driver:**
+
+```
+pip install "truequery[mysql]"
+```
+
+This adds PyMySQL (pure Python). Only the database commands and the MCP
+tools that run them load it; the checker and the hooks never do. Without
+it, a command that needs MySQL prints
+`MySQL needs the driver. Run: pip install "truequery[mysql]"` and exits 2.
+MySQL 8.0 or later; tested on 8.4. MariaDB isn't tested.
+
+**Make a read-only user.** As an administrator, once per database
+TrueQuery should read:
+
+```sql
+CREATE USER 'truequery_ro'@'%' IDENTIFIED BY '…';
+GRANT SELECT, SHOW VIEW ON `shop`.* TO 'truequery_ro'@'%';
+```
+
+Grant it no roles, and keep writing roles out of the server's
+`mandatory_roles`.
+
+**What the user check reads.** On every connect TrueQuery asks MySQL for
+the user's grants (`SHOW GRANTS`) twice: with no role active
+(`SET ROLE NONE`), and with every role it holds active (`SET ROLE ALL`).
+MySQL expands the second through default roles, roles that aren't active,
+mandatory roles and roles granted to roles. Then the session goes back to
+the user's default roles. Grants count at every level: global (`*.*`),
+database, table, column and routine. Read privileges are accepted:
+`SELECT`, `USAGE`, `SHOW VIEW`, `SHOW DATABASES`, `SHOW_ROUTINE`, and
+`REFERENCES` (it has an effect only with CREATE or ALTER, which are
+refused). Everything else is refused, including privileges TrueQuery
+doesn't know and any grant line it can't read:
+
+| Privilege | Why it's refused |
+|---|---|
+| INSERT, UPDATE, DELETE, ALL | change data |
+| CREATE, DROP, ALTER, INDEX, CREATE VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE TABLESPACE | change tables, views or routines |
+| FILE | read and write files on the server (`INTO OUTFILE`, `LOAD_FILE`) |
+| CREATE TEMPORARY TABLES | a read-only transaction still lets it fill temporary tables |
+| EXECUTE | stored routines can change data with their definer's rights |
+| LOCK TABLES | locks tables for other sessions |
+| PROCESS | sees every session's running statements |
+| TRIGGER, EVENT | statements that run later |
+| SUPER, RELOAD, SHUTDOWN, REPLICATION SLAVE, REPLICATION CLIENT, CREATE USER, CREATE ROLE, dynamic `*_ADMIN` privileges | change or watch the server |
+| WITH GRANT OPTION, roles WITH ADMIN OPTION, PROXY | give privileges away, or act as another user |
+
+A refusal says what the user can do (such as "it can change data (INSERT,
+UPDATE) on 1 table, through its roles", with no table or role names) and
+prints the SQL above. `allow_write_role: true` works as on Postgres, for a
+local development database only. With it, the read-only transaction still
+refuses data and schema changes, but MySQL treats `SELECT … INTO OUTFILE`
+and `SET GLOBAL` as outside a transaction: for a user with FILE or SUPER,
+only the gate stops those.
+
+**Declare the connection:**
+
+```yaml
+connections:
+  sales_my: {kind: mysql, dsn_env: SALES_MYSQL_DSN}
+```
+
+```
+export SALES_MYSQL_DSN="mysql://truequery_ro:…@db.internal:3306/sales"
+```
+
+The connection string comes from the environment only (no dbt profile for
+MySQL). Options after `?`: `ssl_ca`, `ssl_cert`, `ssl_key`,
+`ssl_verify_cert`, `ssl_verify_identity`, `ssl_disabled`, `unix_socket`,
+`charset`. The driver uses TLS when the server offers it; pass `ssl_ca` to
+check the server's certificate. An unknown option is refused, and no
+error repeats the string.
+
+**The session.** After connecting: `transaction_read_only` on, no
+autocommit, every query in a `READ ONLY` transaction that is rolled back,
+`time_zone` UTC, 2 s lock waits, and `max_execution_time` per query. A
+query still running 2 s past its time is stopped with `KILL QUERY` from a
+second connection as the same user, so nothing is left running on the
+server. The driver runs one statement per call (no multi-statements) and
+never sends a local file (`LOAD DATA LOCAL` is off). The session's
+`sql_mode` drops `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`, so the server
+reads quotes and backslashes the way the gate does. `verify --query` runs
+the query and the checks' own queries in one
+`START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`.
+
+**The gate on MySQL.** Before anything reaches the server, TrueQuery reads
+the text as MySQL's lexer does. It refuses executable comments
+(`/*! … */`, `/*!50000 … */`: MySQL runs what's inside) and optimizer
+hints (`/*+ … */`: one can lift the time cap). It drops every other
+comment, reads a `--` without a space as two minus signs, as MySQL does,
+and sends the server that comment-free text. Then only one SELECT passes:
+no `INTO OUTFILE`, `INTO DUMPFILE` or `INTO @var`; no `FOR UPDATE`,
+`FOR SHARE` or `LOCK IN SHARE MODE`; no `@x := …`; no `SLEEP`,
+`BENCHMARK`, `GET_LOCK`, `RELEASE_LOCK`, `LOAD_FILE`, `LAST_INSERT_ID` or
+the replication-wait and locking-service functions; no
+`schema.function()` call; no `HANDLER`, `CALL`, `DO`, `SET`, `LOAD`,
+`LOCK TABLES` or several statements.
+
+**Names and types.** A bare table name reads the connection's database
+(the one in the connection string), as MySQL resolves it. `TIMESTAMP` is
+stored as UTC, so `init --from-db` writes `time_zone: UTC` for it;
+`DATETIME` has no zone and gets a question. `tinyint(1)` reads as boolean.
+Errors keep MySQL's error number (`OperationalError [1054]`) and drop
+everything between the first and the last quote, where MySQL puts values,
+and the `near '…'` echo of the query.
+
 ## 6. Not supported yet
 
 - BigQuery and Snowflake.
+- MySQL through a dbt profile (use `dsn_env`).

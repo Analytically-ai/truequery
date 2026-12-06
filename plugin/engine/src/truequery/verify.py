@@ -856,13 +856,18 @@ def _run_sql_assertion(
     # Special case: `tz_marker` on real native TIMESTAMP columns (Parquet and
     # DuckDB tables only; SQLite and text columns always check values).
     if comp.assertion == "tz_marker" and source_format in (
-            "parquet", "duckdb", "postgres"):
+            "parquet", "duckdb", "postgres", "mysql"):
         col_name = str(comp.target)
         tz = str(params["time_zone"])
         phys = physical_types.get(col_name.lower(), "VARCHAR")
+        if source_format == "mysql":
+            # MySQL keeps TIMESTAMP as UTC (the adapter reads it in UTC);
+            # DATETIME has no zone.
+            phys = {"TIMESTAMP": "TIMESTAMP WITH TIME ZONE"}.get(phys, phys)
         src_col_label = {
             "parquet": f"Parquet column {col_name!r}",
             "postgres": f"Postgres column {col_name!r}",
+            "mysql": f"MySQL column {col_name!r}",
         }.get(source_format, f"DuckDB table column {col_name!r}")
         if phys in _NATIVE_TZ_TS_TYPES:
             if tz == "UTC":
@@ -1818,8 +1823,9 @@ def _stops_the_run(exc: BaseException) -> bool:
     """A refused role or a missing database driver: the whole run stops
     (exit 2), rather than one dataset being "not checked"."""
     import sys
-    pg = sys.modules.get("truequery.adapters.postgres")
-    return pg is not None and isinstance(exc, (pg.RoleRefused, pg.DriverMissing))
+    errs = sys.modules.get("truequery.adapters.errors")
+    return errs is not None and isinstance(
+        exc, (errs.RoleRefused, errs.DriverMissing))
 
 
 def _open_adapter(project_root: str, name: str, connections: dict,
@@ -1829,10 +1835,9 @@ def _open_adapter(project_root: str, name: str, connections: dict,
     retrying. A refused role or a missing driver propagates."""
     from truequery import adapters
     from truequery.adapters import errors as adapter_errors
-    from truequery.adapters import postgres as pg
     try:
         return adapters.connect(project_root, name, connections)
-    except (pg.RoleRefused, pg.DriverMissing):
+    except (adapter_errors.RoleRefused, adapter_errors.DriverMissing):
         raise
     except adapter_errors.AdapterError as exc:
         failed[name] = exc
@@ -1857,8 +1862,8 @@ def verify_project(
     dataset names that have no valid contract.
 
     Tables on a `location.connection` are read through that connection's
-    adapter, opened once per run. A Postgres role that can write is
-    refused (`adapters.postgres.RoleRefused`), and a missing driver
+    adapter, opened once per run. A Postgres role or MySQL user that can
+    write is refused (`adapters.errors.RoleRefused`), and a missing driver
     (`DriverMissing`) stops the run: both propagate to the caller. With
     `allow_write_role: true`, `write_role` names the connections that went
     ahead anyway."""

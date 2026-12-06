@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- **Read-only MySQL (not released yet; ships in a later release).** A
+  `kind: mysql` connection in `DATA.md` (connection string from
+  `dsn_env` only) works everywhere Postgres does: `init --from-db`,
+  `verify`, `verify --schema`, `verify --query` with every result check,
+  `--reconcile`, `--metric`, `reconciles_with`, `context` and the MCP
+  tools. Install with `pip install "truequery[mysql]"` (PyMySQL). On every
+  connect a user check reads the user's grants with no role and with every
+  role it holds (default, inactive, mandatory, roles granted to roles) and
+  refuses any privilege beyond reading: data or schema changes, FILE,
+  CREATE TEMPORARY TABLES, EXECUTE, LOCK TABLES, PROCESS, TRIGGER, EVENT,
+  SUPER and other admin privileges, GRANT OPTION; the refusal prints the
+  SQL for a read-only user. Each session is read-only, without
+  autocommit, one statement per call and no local files; `verify --query`
+  runs in one `WITH CONSISTENT SNAPSHOT, READ ONLY` transaction; each query
+  has `max_execution_time`, and one still running past its time is stopped
+  with `KILL QUERY` from a second connection. The gate reads MySQL's
+  comments as the server does and refuses executable comments and
+  optimizer hints, `INTO OUTFILE`/`DUMPFILE`/`@var`, locking reads,
+  `@x :=`, `SLEEP`, `BENCHMARK`, `GET_LOCK`, `LOAD_FILE` and similar
+  functions, `HANDLER`, `CALL`, `DO`, `SET` and several statements. Errors
+  keep MySQL's error number and drop the values. Static checks read a
+  MySQL connection's SQL as MySQL. See
+  [Databases](docs/databases.md#mysql-read-only).
+
 ## 0.3.2 (2026-12-06)
 
 TrueQuery now runs the checks your project declares, with no flags. A

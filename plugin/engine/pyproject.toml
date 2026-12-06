@@ -43,12 +43,17 @@ data = ["duckdb>=1.2.0"]
 # `init --from-db` on a `kind: postgres` connection. Imported only by
 # truequery/adapters/postgres.py, never by the checker, hooks or MCP.
 postgres = ["psycopg[binary]>=3.2"]
+# The MySQL driver for `truequery verify`, `verify --query`, `verify
+# --schema` and `init --from-db` on a `kind: mysql` connection. Pure
+# Python. Imported only by truequery/adapters/mysql.py, never by the
+# checker, hooks or MCP.
+mysql = ["PyMySQL>=1.2"]
 # pandas and numpy run the pandas proofs in the tests (pinned: the
 # versions the proofs were checked against). Never a runtime dependency.
 # pyarrow runs the Parquet half of `truequery scaffold`'s generated tests
 # (pandas writes and reads Parquet with it); without it they're skipped.
 test = ["duckdb>=1.2.0", "pytest", "pandas==3.1.0", "numpy==2.4.6", "jsonschema",
-        "pyarrow==26.0.1", "psycopg[binary]>=3.2"]
+        "pyarrow==26.0.1", "psycopg[binary]>=3.2", "PyMySQL>=1.2"]
 
 [project.scripts]
 truequery = "truequery.cli:main"

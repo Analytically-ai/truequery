@@ -30,7 +30,7 @@ Root jail (under ``truequery mcp`` only; the CLI is unchanged):
   never read, and the upward lookups for contracts, metrics and ``DATA.md``
   stop at the root.
 - the database tools use only connections in the root's own ``DATA.md``,
-  and a Postgres connection string only from the server's environment
+  and a Postgres or MySQL connection string only from the server's environment
   (``dsn_env``), never a dbt profile.
 """
 
@@ -251,8 +251,8 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "name": "truequery_verify",
         "description": (
             "Verify local data files (CSV, JSONL, JSON, Parquet), local "
-            "SQLite or DuckDB databases, and tables on a DATA.md Postgres "
-            "connection read-only against contracts/*.yaml. Checks keys, "
+            "SQLite or DuckDB databases, and tables on a DATA.md Postgres or "
+            "MySQL connection read-only against contracts/*.yaml. Checks keys, "
             "nullability, statuses, time zones, paths, sizes, and freshness. "
             "Never modifies your data."
         ),
@@ -275,8 +275,8 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "name": "truequery_verify_query",
         "description": (
             "Run a query read-only on the project's declared database "
-            "(DATA.md connections: SQLite, DuckDB, Postgres) and check what "
-            "it returns: rows repeated by a join, duplicate grain, an empty "
+            "(DATA.md connections: SQLite, DuckDB, Postgres, MySQL) and check "
+            "what it returns: rows repeated by a join, duplicate grain, an empty "
             "result, all-NULL columns, a string literal no row holds, an "
             "input column NULL in every row. Shows up to 20 rows, personal "
             "data masked. Call it before giving the user any number from a "
@@ -766,6 +766,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
             if "role that can write" in out + err else "")
     if "the role can write, so TrueQuery won't use it" in err:
         return ("not run: the connection's role can write, so TrueQuery "
+                "won't use it (the fix is below)"), True
+    if "the user can write, so TrueQuery won't use it" in err:  # MySQL
+        return ("not run: the connection's user can write, so TrueQuery "
                 "won't use it (the fix is below)"), True
     if exit_code == 2:
         return "not run: invalid input, configuration or query (see below)", True

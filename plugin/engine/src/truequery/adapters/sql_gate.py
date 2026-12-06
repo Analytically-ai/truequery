@@ -11,6 +11,14 @@ This gate is not the guarantee: every adapter also opens its database
 read-only (a read-only file, a read-only transaction, a read-only role).
 The reason it gives names the statement type or the function, never the
 query text.
+
+MySQL runs text sqlglot treats as a comment (`/*! … */` executable
+comments, `/*+ … */` hints that can lift the time cap), and its lexer and
+sqlglot's disagree on `--` without a space. So for MySQL the gate first
+reads the text the way MySQL's lexer does (`mysql_text`): it refuses
+executable comments and hints, drops every comment, and spaces out a `--`
+that isn't one. The gate checks that text, and the MySQL adapter sends
+exactly that text, so the server never sees a comment.
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ from dataclasses import dataclass
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
+from sqlglot.tokens import TokenType
 
 
 @dataclass(frozen=True)
@@ -107,7 +116,145 @@ _FILE_LIKE_NAME = re.compile(
     r"[/\\:*?]|\.(?:csv|tsv|txt|json|jsonl|ndjson|parquet|xlsx|gz|zst|arrow)$",
     re.IGNORECASE)
 
+# MySQL: functions that sleep, burn time, take or wait on locks, read
+# server files, set session state, or reach plugins and components that
+# change the server.
+_FUNCS_MYSQL = (
+    "sleep", "benchmark", "get_lock", "release_lock", "release_all_locks",
+    "load_file", "last_insert_id", "master_pos_wait", "source_pos_wait",
+    "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids",
+    "service_get_read_locks", "service_get_write_locks",
+    "service_release_locks", "version_tokens_*", "keyring_*", "audit_log_*",
+    "group_replication_*", "asynchronous_connection_failover_*",
+    "mysql_firewall_*", "firewall_*", "set_firewall_mode",
+    "gen_dictionary_*", "masking_dictionary_*", "sys_exec", "sys_eval",
+)
+# MySQL keywords that, anywhere outside a string or a quoted name, mean a
+# write, a file or a lock (`SELECT … INTO OUTFILE`, `LOCK IN SHARE MODE`).
+_MYSQL_WORDS = {
+    "INTO": "SELECT … INTO (a file or a variable)",
+    "OUTFILE": "INTO OUTFILE", "DUMPFILE": "INTO DUMPFILE",
+    "LOCK": "LOCK (LOCK IN SHARE MODE, LOCK TABLES)", "HANDLER": "HANDLER",
+}
+# Statements sqlglot can't read, named by their first word.
+_MYSQL_FIRST_WORDS = ("DO", "HANDLER", "LOAD", "IMPORT", "CLONE", "BINLOG",
+                      "XA", "PURGE", "RESET", "RESTART", "SHUTDOWN", "FLUSH",
+                      "CHECKSUM", "OPTIMIZE", "REPAIR", "CHECK", "CACHE",
+                      "INSTALL", "UNINSTALL", "SIGNAL", "RESIGNAL", "GET",
+                      "PREPARE", "DEALLOCATE", "RENAME", "START", "STOP",
+                      "CHANGE", "HELP", "TABLE")
+
 _DIALECT_ALIASES = {"postgresql": "postgres", "pg": "postgres"}
+
+
+def mysql_text(sql: str) -> tuple[str | None, str]:
+    """(the text to check and send, "") or (None, why it's refused).
+
+    Reads `sql` as MySQL 8.4's lexer does: '…' and "…" strings with
+    backslash escapes and doubled quotes, `…` names with doubled backticks,
+    and three comments: `#` and `-- ` (a space or control character after
+    the dashes) to the end of the line, and `/* … */`, which doesn't nest.
+    `/*!` (MySQL runs what's inside) and `/*+` (optimizer hints, which can
+    lift the time cap) are refused; every other comment is dropped; a `--`
+    that isn't a comment becomes `- -`, as MySQL reads it. Trailing `;`
+    and spaces go. The adapter sets the session's sql_mode so the server
+    reads strings the same way (no ANSI_QUOTES, no NO_BACKSLASH_ESCAPES).
+    """
+    if any(ord(ch) < 32 and ch not in "\t\n\r\f\v" for ch in sql):
+        return None, "the query has a control character in it"
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in "'\"`":
+            j = i + 1
+            while j < n:
+                if ch != "`" and sql[j] == "\\":
+                    j += 2
+                    continue
+                if sql[j] == ch:
+                    if j + 1 < n and sql[j + 1] == ch:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None, "the query has a quote that isn't closed"
+            out.append(sql[i:j + 1])
+            i = j + 1
+        elif ch == "#" or (sql.startswith("--", i) and (
+                i + 2 >= n or ord(sql[i + 2]) <= 32 or ord(sql[i + 2]) == 127)):
+            j = sql.find("\n", i)
+            out.append(" ")
+            i = n if j < 0 else j
+        elif sql.startswith("--", i):
+            out.append("- ")
+            i += 1
+        elif sql.startswith("/*", i):
+            if sql.startswith("/*!", i):
+                return None, ("an executable comment (/*! … */) isn't "
+                              "allowed: MySQL runs what's inside it")
+            if sql.startswith("/*+", i):
+                return None, ("an optimizer hint (/*+ … */) isn't allowed: "
+                              "it can change the time limit")
+            j = sql.find("*/", i + 2)
+            if j < 0:
+                return None, "the query has a comment that isn't closed"
+            out.append(" ")
+            i = j + 2
+        else:
+            out.append(ch)
+            i += 1
+    text = "".join(out).rstrip()
+    while text.endswith(";"):
+        text = text[:-1].rstrip()
+    return text, ""
+
+
+def text_to_run(sql: str, dialect: str) -> str:
+    """The text an adapter sends after `check_readonly` let `sql` through:
+    for MySQL the comment-free text the gate checked, else `sql` itself."""
+    d = _DIALECT_ALIASES.get(str(dialect or "").lower(), str(dialect or "").lower())
+    if d == "mysql":
+        text, why = mysql_text(sql)
+        if text is None:
+            raise ValueError(why)
+        return text
+    return sql
+
+
+_NOT_WORDS = (TokenType.STRING, TokenType.IDENTIFIER, TokenType.NATIONAL_STRING,
+              TokenType.HEX_STRING, TokenType.BIT_STRING, TokenType.BYTE_STRING)
+
+
+def _mysql_word_refusal(sql: str) -> str | None:
+    """MySQL-only refusals on the comment-free text's words (not inside a
+    string or a quoted name), before parsing, so the reason names them."""
+    try:
+        tokens = sqlglot.tokenize(sql, read="mysql")
+    except (SqlglotError, ValueError, RecursionError):
+        return None  # parsing refuses it next
+    words = [str(t.text).upper() for t in tokens if t.token_type not in _NOT_WORDS]
+    if words and words[0] in _MYSQL_FIRST_WORDS:
+        return f"{words[0]} isn't allowed: {_ALLOWED}"
+    if not words or words[0] not in ("SELECT", "WITH", "("):
+        return None  # not a SELECT: the tree check names it
+    for word in words:
+        if word in _MYSQL_WORDS:
+            return f"{_MYSQL_WORDS[word]} isn't allowed: {_ALLOWED}"
+    return None
+
+
+def _mysql_tree_refusal(root: exp.Expression) -> str | None:
+    """MySQL-only refusals on the parsed tree."""
+    for node in root.walk():
+        if isinstance(node, exp.PropertyEQ):
+            return ("assigning a variable (@x := …) isn't allowed: "
+                    f"{_ALLOWED}")
+        if isinstance(node, exp.Dot) and isinstance(node.expression, exp.Func):
+            return ("a stored function call (schema.function()) isn't "
+                    "allowed: it can run anything")
+    return None
 
 
 def _refused(reason: str) -> GateResult:
@@ -182,6 +329,15 @@ def check_readonly(sql: str, dialect: str) -> GateResult:
         sqlglot.Dialect.get_or_raise(d)
     except (ValueError, SqlglotError):
         return _refused("unknown SQL dialect")
+    if d == "mysql":
+        sql, why = mysql_text(sql)
+        if sql is None:
+            return _refused(why)
+        if not sql.strip():
+            return _refused("there is no query to run")
+        why = _mysql_word_refusal(sql)
+        if why:
+            return _refused(why)
     try:
         with _quiet_sqlglot():
             statements = [s for s in sqlglot.parse(sql, read=d)
@@ -211,6 +367,11 @@ def check_readonly(sql: str, dialect: str) -> GateResult:
             return _refused(f"this statement isn't a SELECT: {_ALLOWED}")
         return _refused(f"{name} isn't allowed: {_ALLOWED}")
 
+    if d == "mysql":
+        why = _mysql_tree_refusal(root)
+        if why:
+            return _refused(why)
+
     for node in root.walk():
         if isinstance(node, exp.Func):
             names = _func_names(node)
@@ -218,6 +379,8 @@ def check_readonly(sql: str, dialect: str) -> GateResult:
                 hit = _matches(name, _FUNCS_ALL_DIALECTS)
                 if hit is None and d == "duckdb":
                     hit = _matches(name, _FUNCS_DUCKDB)
+                if hit is None and d == "mysql":
+                    hit = _matches(name, _FUNCS_MYSQL)
                 if hit is not None:  # `name` matched the list: a function name, not data
                     return _refused(
                         f"the function {name} isn't allowed (it has side "

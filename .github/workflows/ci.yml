@@ -49,6 +49,14 @@ jobs:
           python tools/generate_registry.py
           python tools/generate_skill.py
           git diff --exit-code
+      # A MySQL 8.4 for tests/test_mysql_*.py, on Linux only, like
+      # Postgres below; started first, since it takes longest to be ready.
+      # Port 3307: the runner has its own (stopped) MySQL on 3306.
+      - name: Start MySQL 8.4 for the MySQL tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          docker run -d --name tq-my -e MYSQL_ROOT_PASSWORD=ci-only-fixture \
+            -p 127.0.0.1:3307:3306 mysql:8.4
       # A Postgres 16 for tests/test_postgres_*.py, on Linux only (macOS
       # and Windows runners have no Docker service containers; the tests
       # skip there). The tests make their own database and roles.
@@ -63,6 +71,18 @@ jobs:
           done
           docker exec tq-pg psql -U postgres -h 127.0.0.1 -c 'SELECT 1'
           echo "TRUEQUERY_TEST_PG_DSN=postgresql://postgres:ci-only-fixture@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
+      - name: Wait for MySQL 8.4
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for i in $(seq 1 120); do
+            docker exec tq-my mysql -h 127.0.0.1 -uroot -pci-only-fixture \
+              -e 'SELECT 1' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec tq-my mysql -h 127.0.0.1 -uroot -pci-only-fixture -e 'SELECT VERSION()'
+          echo "TRUEQUERY_TEST_MYSQL_DSN=mysql://root:ci-only-fixture@127.0.0.1:3307/mysql" >> "$GITHUB_ENV"
+          # This job's own server: the test that sets a global may run.
+          echo "TRUEQUERY_TEST_MYSQL_GLOBALS=1" >> "$GITHUB_ENV"
       - name: Tests
         run: python -m pytest -q
       - name: The wheel ships the standard and the licenses

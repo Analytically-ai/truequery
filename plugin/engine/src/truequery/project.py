@@ -327,11 +327,12 @@ def validate_setup(block) -> dict:
     return dict(block)
 
 
-CONNECTION_KINDS = ("sqlite", "duckdb", "postgres")
+CONNECTION_KINDS = ("sqlite", "duckdb", "postgres", "mysql")
 _CONNECTION_KEYS = {
     "sqlite": ("kind", "path", "allow_write_role"),
     "duckdb": ("kind", "path", "allow_write_role"),
     "postgres": ("kind", "dsn_env", "dbt_profile", "allow_write_role"),
+    "mysql": ("kind", "dsn_env", "allow_write_role"),
 }
 # DATA.md is committed: a key with one of these in its name holds a secret.
 _SECRET_KEY_PARTS = ("password", "passwd", "token", "secret", "private_key",
@@ -383,10 +384,11 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
         connections:
           shop_local: {kind: duckdb, path: data/shop.duckdb}
           prod_ro:    {kind: postgres, dsn_env: TRUEQUERY_PG_DSN}
+          sales_ro:   {kind: mysql, dsn_env: TRUEQUERY_MYSQL_DSN}
         default_connection: shop_local
 
-    A local path stays inside the project; a Postgres connection is named
-    only through an environment variable. Inline secrets are refused, and
+    A local path stays inside the project; a Postgres or MySQL connection
+    is named only through an environment variable. Inline secrets are refused, and
     the error names the key and the connection, never the value. Returns
     ({name: {kind, path | dsn_env, allow_write_role}}, default)."""
     secret = _find_secret({"connections": block, "default_connection": default}, "")
@@ -443,6 +445,14 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
                     "(or use dbt_profile: {profile: …, target: …})")
             else:
                 entry["dsn_env"] = env
+        elif kind == "mysql":
+            env = spec.get("dsn_env")
+            if not isinstance(env, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*", env):
+                raise ValueError(
+                    f"{where}.dsn_env must name the environment variable that "
+                    "holds the connection string, such as TRUEQUERY_MYSQL_DSN")
+            entry["dsn_env"] = env
         else:
             path = spec.get("path")
             if not isinstance(path, str) or not contract_v2.is_safe_rel_path(path) \

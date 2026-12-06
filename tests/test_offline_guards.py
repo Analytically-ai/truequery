@@ -31,6 +31,7 @@ SRC = str(REPO / "plugin" / "engine" / "src")
 BANNED_IMPORT_PREFIXES = (
     "psycopg",
     "psycopg2",
+    "pymysql",
     "google.cloud",
     "snowflake",
     "truequery.adapters",

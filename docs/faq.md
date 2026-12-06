@@ -30,8 +30,8 @@ and sqlglot's other dialects are parsed too, with less test coverage, so
 false alarms there are especially welcome. `/truequery init` detects the
 dialect from your dbt or SQLMesh config. You can also set it in `DATA.md`
 or with `--dialect`. When neither is set but `DATA.md` declares a
-database (`connections:`), the checks use its kind (SQLite, DuckDB or
-Postgres): the default connection's, or the one kind all connections
+database (`connections:`), the checks use its kind (SQLite, DuckDB,
+Postgres, or MySQL once it's released): the default connection's, or the one kind all connections
 share; with mixed kinds and no default, auto. In a Python file, the
 database driver it imports comes before the declared database. Findings
 that depend on the engine follow it (SQLite accepts a bare column that
