@@ -86,9 +86,10 @@ def test_agent_request_leaves_the_metric_failure_open(shop, monkeypatch):
     code, out, err = ignore(shop, monkeypatch, RC.METRIC, "models/q.sql:1",
                             "--declaration", "metric:revenue")
     assert code == 0, err
-    assert out.startswith("waiver requested: result/metric-reconciles on "
-                          "models/q.sql:1 for metric:revenue")
-    assert "Not approved: the finding stays open" in out
+    assert out.startswith("waiver requested with truequery ignore add: "
+                          "result/metric-reconciles on models/q.sql:1 for "
+                          "metric:revenue (reason recorded), not approved by "
+                          "the owner: the finding stays open")
     assert "under `exceptions:` in metrics/revenue.yaml" in out
     (entry,) = ignores(shop)
     assert entry["declaration"] == "metric:revenue"
@@ -952,3 +953,21 @@ def test_far_expiry_is_a_warning(shop, monkeypatch):
     set_metric(shop, "exceptions:\n  - reason: x\n    expires: 2027-06-01\n")
     code, out, _ = run_cli(["contract", "validate"], monkeypatch, shop)
     assert "[warning]" not in out
+
+
+def test_stop_says_a_requested_waiver_is_not_approved(shop, monkeypatch):
+    """Stop names the open finding the agent asked to waive, with the
+    request's wording, and leaves it to the owner."""
+    write(shop, "models/q.sql", GROSS)
+    code, _, err = ignore(shop, monkeypatch, RC.METRIC, "models/q.sql:1",
+                          "--declaration", "metric:revenue")
+    assert code == 0, err
+    edit_event(shop, monkeypatch, "models/q.sql")    # the agent wrote it
+    out = hook_event(shop, monkeypatch, {"hook_event_name": "Stop",
+                                         "stop_hook_active": False})
+    assert "[TrueQuery] open result finding on models/q.sql" in out
+    assert ("[TrueQuery] waiver requested with truequery ignore add, not "
+            "approved by the owner: result/metric-reconciles (metric:revenue) "
+            "on models/q.sql stays open. Tell the user; only the owner can "
+            "waive it, with an exception (reason, expires) in the contract or "
+            "metric file.") in out

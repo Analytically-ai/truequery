@@ -192,6 +192,28 @@ def test_outside_the_tolerance_detail_line(shop, monkeypatch):
     assert "(difference 4; more than the declared tolerance, abs 3)" in out
 
 
+def test_a_null_total_is_not_said_to_be_over_the_tolerance(shop, monkeypatch):
+    declare(shop, "  - {against: orders, relation: subset_of, measures: "
+                  "[amount], tolerance: {abs: 3}}\n")
+    (shop / "models" / "order_summary.sql").write_text(
+        "SELECT id, NULL AS amount FROM orders WHERE status = 'paid'\n",
+        encoding="utf-8")
+    code, out, _ = run_cli(["verify", "--query", "models/order_summary.sql"],
+                           monkeypatch, shop)
+    assert code == 1
+    assert ("the total of amount differs over the keys both have (one total "
+            "is NULL or not a number)") in out
+    assert "more than the declared tolerance" not in out
+
+
+def test_both_bounds_failed_say_and(shop, monkeypatch):
+    code, rec = one(shop, monkeypatch, PLUS_ONE,
+                    "  - {against: orders, relation: subset_of, measures: "
+                    "[amount], tolerance: {abs: 3, rel: 0.0001}}\n")
+    assert rec["status"] == "fail"
+    assert "(more than the declared tolerance, abs 3 and rel 0.0001)" in rec["why"]
+
+
 def test_a_relation_declared_the_wrong_way_gets_a_fix_that_doubts_it(
         shop, monkeypatch):
     """A correct query against a relation declared in the wrong direction:
@@ -972,8 +994,9 @@ def test_a_request_for_one_entry_leaves_every_failure_open(shop, monkeypatch):
     verify(shop, monkeypatch, PAID)
     code, out, err = request(shop, monkeypatch, ID_ORDERS)
     assert code == 0, err
-    assert out.startswith(f"waiver requested: {RC.RECONCILE} on {REL}:1 for "
-                          f"{ID_ORDERS} (reason recorded). Not approved")
+    assert out.startswith(f"waiver requested with truequery ignore add: "
+                          f"{RC.RECONCILE} on {REL}:1 for {ID_ORDERS} (reason "
+                          "recorded), not approved by the owner")
     assert ("under `exceptions:` in contracts/order_summary.yaml with check: "
             "reconciles_with:orders.") in out
     code, recs, doc = verify(shop, monkeypatch, PAID)

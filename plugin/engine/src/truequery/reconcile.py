@@ -410,12 +410,16 @@ def _shared_totals_sql(a: Side, b: Side, keys, measures) -> str:
             f"WHERE {_not_null(keys)}) AS _tq_k ON {on}")
 
 
-def _tolerance_text(tol: dict | None) -> str:
-    """How a total that differs was compared (said only on a failure)."""
+def _tolerance_text(tol: dict | None, comparable: bool = True) -> str:
+    """How a total that differs was compared (said only on a failure).
+    `comparable`: both totals are numbers. A NULL total isn't "more than"
+    anything. With both bounds, a failure is over both: "and"."""
+    if not comparable:
+        return "one total is NULL or not a number"
     if not tol:
         return "compared exactly, no tolerance declared"
     bits = [f"{k} {tol[k]}" for k in ("abs", "rel") if k in tol]
-    return "more than the declared tolerance, " + " or ".join(bits)
+    return "more than the declared tolerance, " + " and ".join(bits)
 
 
 def _type_name(value) -> str:
@@ -674,7 +678,7 @@ def check_declared(runner, sql: str, plan: dict, *, target: str,
                 display.append(
                     f"total of {c}{scope}: {ta} in {this}, {tb} in {against}"
                     + (f" (difference {diff}" if diff else " (")
-                    + f"{'; ' if diff else ''}{_tolerance_text(tol)})")
+                    + f"{'; ' if diff else ''}{_tolerance_text(tol, bool(diff))})")
                 rounding = (not tol and any(isinstance(v, float) for v in (a, b))
                             and same_total(a, b))
                 if rounding:
@@ -685,7 +689,7 @@ def check_declared(runner, sql: str, plan: dict, *, target: str,
                 else:
                     broken.append(("totals", (
                         f"the total of {c} differs{scope} ("
-                        f"{_tolerance_text(tol)})")))
+                        f"{_tolerance_text(tol, bool(diff))})")))
     # Which comparison and which side: several entries can each leave rows
     # out, and the Result line lists them together.
     sides = [f"{_plural(n, 'row')} of {name}" for n, name in (

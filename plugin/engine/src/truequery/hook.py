@@ -1133,8 +1133,9 @@ def result_stop_text(root: str, session: dict, config: dict | None,
             if asked:
                 blocks.append(
                     f"[TrueQuery] waiver requested with truequery ignore "
-                    f"add, not approved by the owner: {', '.join(asked)} on {rel} stays open. Tell "
-                    "the user; only the owner can waive it, with an "
+                    f"add, not approved by the owner: {', '.join(asked)} on "
+                    f"{rel} stays open. Tell the user; only the owner can "
+                    "waive it, with an "
                     "exception (reason, expires) in the contract or metric "
                     "file.")
         hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]

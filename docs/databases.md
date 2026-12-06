@@ -290,8 +290,8 @@ can only ask, for one entry: `truequery ignore add
 result/row-reconciliation <file:line> --reason "..." --declaration
 contract:order_summary:reconciles_with:raw.orders` files a request; the
 finding stays open, the other entries are untouched, and the receipt says
-"waiver requested with truequery ignore add, not approved by the owner". The owner excepts one
-entry in the contract:
+"waiver requested with truequery ignore add, not approved by the owner".
+The owner excepts one entry in the contract:
 
 ```yaml
 exceptions:
