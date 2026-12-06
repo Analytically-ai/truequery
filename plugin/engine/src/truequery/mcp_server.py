@@ -721,15 +721,13 @@ def _changed_warning(out: str) -> str:
     """The first line's words for the receipt's Changed lines: changed
     declarations, and the user's own config changed this session."""
     lines = out.splitlines()
-    warn = ""
-    if any(ln.startswith("Changed      ")
-           and not ln.startswith(_USER_CONFIG_CHANGED) for ln in lines):
-        warn += ("; contracts, metrics or ignores changed (see Changed "
-                 "below): tell the user")
-    if any(ln.startswith(_USER_CONFIG_CHANGED) for ln in lines):
-        warn += ("; the user's TrueQuery config changed (see Changed "
-                 "below): tell the user")
-    return warn
+    declared = any(ln.startswith("Changed      ")
+                   and not ln.startswith(_USER_CONFIG_CHANGED) for ln in lines)
+    user = any(ln.startswith(_USER_CONFIG_CHANGED) for ln in lines)
+    what = " and ".join(
+        (["contracts, metrics or ignores"] if declared else [])
+        + (["the user's TrueQuery config"] if user else []))
+    return f"; {what} changed (see Changed below): tell the user" if what else ""
 
 
 def _plain_status(tool_name: str, exit_code: int, real_root: str, out: str,

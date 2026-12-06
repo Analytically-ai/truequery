@@ -13,6 +13,7 @@ set` write path validates strictly instead (see guard()).
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -123,9 +124,14 @@ def write_role_allowed(project_root: str, name: str,
 
 
 def _load_yaml(path: str) -> dict:
-    """A missing user config is empty; a broken one is a ConfigError."""
+    """A missing user config is empty; a broken one is a ConfigError. Only
+    a regular file is opened (links followed): a pipe would block the hook
+    for good, so it reads as missing, like a folder."""
     try:
-        with open(path, encoding="utf-8") as handle:
+        raw = _open_regular(path)
+        if raw is None:
+            return {}
+        with io.TextIOWrapper(raw, encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
     except OSError:
         return {}
@@ -176,30 +182,63 @@ def mysql_functions(path: str | None = None) -> frozenset[str]:
 
 
 # -- the user config changed during an agent session ------------------------------
-# The hook keeps a fingerprint of the user config at a session's first hook
-# event (hook.record_user_config_baseline); the receipt and the end of the
-# turn name the settings that changed since. Only a hash of the bytes, the
-# top-level keys and a hash per key's value are kept (in the project's
-# session.json): never the file's text or a value, since the file is outside
-# the project and may hold anything (other projects' folders, for one).
-USER_CONFIG_MAX_BYTES = 1 << 20  # larger: hashed, its settings not named
-USER_CONFIG_STATES = ("absent", "unreadable", "invalid", "large", "ok")
+# The hook keeps a fingerprint of the user config when an agent session starts
+# (hook.record_user_config_baseline); the receipt and the end of the turn
+# name the settings that changed since. Only hashes and setting names are
+# kept (in the project's session.json): never the file's text or a value,
+# since the file is outside the project and may hold anything (other
+# projects' folders, for one).
+USER_CONFIG_MAX_BYTES = 1 << 20  # larger: not parsed, its settings not named
+USER_CONFIG_STATES = ("absent", "unreadable", "invalid", "large", "ok",
+                      "broken")
+# Settings TrueQuery reads from the user config: always named in a Changed
+# line, never folded into "N other settings".
+KNOWN_USER_SETTINGS = ("allow_write_role", "mysql_functions", "rules",
+                       "hook_result_checks", "interrupt_edits", "version")
+SETTING_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_DIGEST_BUDGET = 100_000   # values (aliases counted once) hashed per file
 
 
-def _digest(value) -> str:
-    try:
-        blob = json.dumps(value, sort_keys=True, default=repr)
-    except (TypeError, ValueError, RecursionError):
-        blob = repr(value)
-    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+class _TooBig(Exception):
+    pass
 
 
-def _setting_digest(key: str, value) -> str:
-    """A hash of one top-level setting's value. `allow_write_role` and
-    `mysql_functions` are normalised first (folders normalised, names
-    sorted, function names upper case), so writing the same setting another
-    way isn't a change."""
-    if key == "allow_write_role" and isinstance(value, dict):
+def _value_digest(value, memo: dict, budget: list) -> str:
+    """A stable hash of a YAML value: mappings and sets don't depend on
+    order or on the process's hash seed. A value reached twice through a
+    YAML alias is hashed once (memo by id), so a "billion laughs" file
+    costs as many steps as it has distinct values; past the budget,
+    _TooBig."""
+    key = id(value)
+    if isinstance(value, (dict, list, tuple, set, frozenset)) and key in memo:
+        return memo[key]
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise _TooBig
+    if isinstance(value, dict):
+        parts = sorted(_value_digest(k, memo, budget) + ":"
+                       + _value_digest(v, memo, budget)
+                       for k, v in value.items())
+        blob = "map(" + ",".join(parts) + ")"
+    elif isinstance(value, (list, tuple)):
+        blob = "seq(" + ",".join(_value_digest(v, memo, budget)
+                                 for v in value) + ")"
+    elif isinstance(value, (set, frozenset)):
+        blob = "set(" + ",".join(sorted(_value_digest(v, memo, budget)
+                                        for v in value)) + ")"
+    else:
+        blob = f"{type(value).__name__}:{value!r}"
+    digest = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        memo[key] = digest
+    return digest
+
+
+def _normalised(name: str, value):
+    """`allow_write_role` and `mysql_functions` as TrueQuery reads them
+    (folders normalised, names sorted, function names upper case), so
+    writing the same setting another way isn't a change."""
+    if name == "allow_write_role" and isinstance(value, dict):
         norm: dict[str, list] = {}
         for folder, names in value.items():
             where = (os.path.normpath(folder) if isinstance(folder, str)
@@ -209,60 +248,109 @@ def _setting_digest(key: str, value) -> str:
                 norm.setdefault(where, []).extend(names)
             else:
                 norm.setdefault(where, []).append(repr(names))
-        value = {k: sorted(set(v)) for k, v in norm.items()}
-    elif key == MYSQL_FUNCTIONS_KEY and isinstance(value, list) and all(
+        return {k: sorted(set(v)) for k, v in norm.items()}
+    if name == MYSQL_FUNCTIONS_KEY and isinstance(value, list) and all(
             isinstance(n, str) for n in value):
-        value = sorted({n.upper() for n in value})
-    return _digest(value)
+        return sorted({n.upper() for n in value})
+    return value
+
+
+def setting_label(key) -> str:
+    """A top-level key as the fingerprint keeps it: its name when that is
+    plain (letters, digits, _ . -, at most 64), else `other:<hash>`, so a
+    name with a newline or a folder path never reaches a receipt or
+    session.json."""
+    name = str(key)
+    if SETTING_NAME.fullmatch(name):
+        return name
+    return "other:" + hashlib.sha256(name.encode("utf-8", "replace")
+                                     ).hexdigest()[:12]
+
+
+def _config_where(path: str) -> str:
+    """A hash of the config's path (not resolved: a link retargeted is a
+    change, not another file), so a receipt read with another HOME or
+    XDG_CONFIG_HOME than the hook's is never compared with it."""
+    return hashlib.sha256(os.path.abspath(path).encode(
+        "utf-8", "replace")).hexdigest()
+
+
+def _open_regular(path: str):
+    """A binary file object for `path` if it is a regular file (links
+    followed), else None; never blocks on a pipe (opened non-blocking,
+    then checked on the open descriptor). Raises OSError."""
+    import stat as _stat
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def user_config_state(path: str | None = None) -> dict:
-    """{"state", "sha256", "keys": {name: hash of its value}} of the user
-    config (`user_config_path()`, links followed, as the settings are
-    read). state: absent, unreadable (not a regular file, or can't be
+    """{"state", "sha256", "keys": {name: hash of its value}, "where"} of
+    the user config (`user_config_path()`, links followed, as the settings
+    are read). state: absent, unreadable (not a regular file, or can't be
     opened), invalid (not UTF-8 YAML key: value settings), large (over
-    USER_CONFIG_MAX_BYTES: hashed, settings not read) or ok. Reads one
-    file; never raises."""
-    import stat as _stat
+    USER_CONFIG_MAX_BYTES: not parsed; fingerprinted by size, time and its
+    first MiB) or ok. Reads one file; never raises, never blocks."""
     path = path or user_config_path()
+    out = {"state": "absent", "sha256": None, "keys": {},
+           "where": _config_where(path)}
     try:
-        info = os.stat(path)
+        handle = _open_regular(path)
     except (FileNotFoundError, NotADirectoryError):
-        return {"state": "absent", "sha256": None, "keys": {}}
+        return out
     except (OSError, ValueError):
-        return {"state": "unreadable", "sha256": None, "keys": {}}
-    if not _stat.S_ISREG(info.st_mode):   # a folder, a pipe: never opened
-        return {"state": "unreadable", "sha256": None, "keys": {}}
-    digest = hashlib.sha256()
-    kept = bytearray()
+        return {**out, "state": "unreadable"}
+    if handle is None:   # a folder, a pipe: never read
+        return {**out, "state": "unreadable"}
     try:
-        with open(path, "rb") as handle:
-            while True:
-                chunk = handle.read(1 << 16)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                if len(kept) <= USER_CONFIG_MAX_BYTES:
-                    kept.extend(chunk)
+        with handle:
+            data = handle.read(USER_CONFIG_MAX_BYTES + 1)
+            if len(data) > USER_CONFIG_MAX_BYTES:
+                info = os.fstat(handle.fileno())
+                sha = hashlib.sha256(
+                    f"{info.st_size}:{info.st_mtime_ns}:".encode()
+                    + data).hexdigest()
+                return {**out, "state": "large", "sha256": sha}
     except OSError:
-        return {"state": "unreadable", "sha256": None, "keys": {}}
-    sha = digest.hexdigest()
-    if len(kept) > USER_CONFIG_MAX_BYTES:
-        return {"state": "large", "sha256": sha, "keys": {}}
+        return {**out, "state": "unreadable"}
+    sha = hashlib.sha256(data).hexdigest()
     try:
-        data = yaml.safe_load(bytes(kept).decode("utf-8"))
+        doc = yaml.safe_load(data.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError, RecursionError, ValueError):
-        return {"state": "invalid", "sha256": sha, "keys": {}}
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):
-        return {"state": "invalid", "sha256": sha, "keys": {}}
+        return {**out, "state": "invalid", "sha256": sha}
+    if doc is None:
+        doc = {}
+    if not isinstance(doc, dict):
+        return {**out, "state": "invalid", "sha256": sha}
     keys: dict[str, str] = {}
-    for key, value in data.items():
-        name = str(key)
-        keys[name] = (_setting_digest(name, value) if name not in keys
-                      else _digest([keys[name], _setting_digest(name, value)]))
-    return {"state": "ok", "sha256": sha, "keys": keys}
+    memo: dict = {}
+    budget = [_DIGEST_BUDGET]
+    for key, value in doc.items():
+        name = setting_label(key)
+        try:
+            digest = _value_digest(_normalised(str(key), value), memo, budget)
+        except (_TooBig, RecursionError):
+            # Too big or deep to hash: tied to the whole file, so any
+            # change to the file counts as a change to it.
+            digest = "opaque:" + sha
+        keys[name] = (digest if name not in keys
+                      else hashlib.sha256((keys[name] + digest).encode())
+                      .hexdigest())
+    return {**out, "state": "ok", "sha256": sha, "keys": keys}
+
+
+BROKEN_BASELINE = {"state": "broken", "sha256": None, "keys": {}}
 
 
 def valid_user_config_state(value) -> bool:
@@ -273,6 +361,8 @@ def valid_user_config_state(value) -> bool:
     if value.get("state") not in USER_CONFIG_STATES:
         return False
     if not isinstance(value.get("sha256"), (str, type(None))):
+        return False
+    if not isinstance(value.get("where", ""), str):
         return False
     keys = value.get("keys")
     if not isinstance(keys, dict) or not all(
@@ -288,9 +378,17 @@ def user_config_changes(base, now) -> dict | None:
     changed (settings named), edited (bytes changed, no setting did),
     created, deleted, unreadable, invalid, large, unknown_before (it
     couldn't be read at the baseline and can now), first_edit (the
-    session's first hook event edited it: the earlier version is gone).
-    Names only, never a value."""
-    if not valid_user_config_state(base) or not valid_user_config_state(now):
+    session's first hook event edited it: the earlier version is gone),
+    no_record (the session's record of it is damaged). None, too, when the
+    two fingerprints are of different files (another HOME or
+    XDG_CONFIG_HOME). Names only, never a value."""
+    if not valid_user_config_state(now):
+        return None
+    if isinstance(base, dict) and base.get("state") == "broken":
+        return {"how": "no_record", "settings": [], "sets": []}
+    if not valid_user_config_state(base):
+        return None
+    if base.get("where") and base["where"] != now.get("where"):
         return None
     out = _compare_user_config(base, now)
     if base.get("edited") and (out is None

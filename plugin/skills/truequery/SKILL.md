@@ -109,8 +109,9 @@ the `rules:`, `interrupt_edits`, `hook_result_checks` and
 `tier_overrides` keys in `DATA.md`; the user config; hand edits to `.truequery/ignores.json`; turning hooks
 off. Never edit a contract or metric (`exceptions:`, `built_by:`) to silence a finding. When you
 see "rule settings changed this session", "contracts/metrics changed
-this session" or a line about "the user's TrueQuery config", stop and
-confirm with the user before relying on it.
+this session" or a line about the user's TrueQuery config (from the hook,
+or the receipt's `Changed      your config (…)`), stop and confirm with
+the user before relying on it.
 
 ## Reference
 

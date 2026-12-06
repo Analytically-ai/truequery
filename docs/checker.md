@@ -316,8 +316,9 @@ Inside a git work tree, changes are also found by comparing these files
 with the last commit (`git status`, read-only and local), so an edit
 made before the session's first hook event, or with no hook at all, is
 seen. Outside git, only the session's changes are seen: a change made
-before the session's first hook event (an edit, a `sqlite3` command, or
-the end of a turn) isn't, and with no hook an exception the agent wrote
+before the session's first hook event (in Claude Code with the plugin,
+the session's start; otherwise an edit, a `sqlite3` command, or the end
+of a turn) isn't, and with no hook an exception the agent wrote
 gets no "uncommitted" note. A file git ignores (`metrics/` listed in
 `.gitignore`) is never seen as changed.
 
@@ -325,10 +326,12 @@ Your own config (`~/.config/truequery/config.yaml`, or
 `$XDG_CONFIG_HOME/truequery/config.yaml`) holds `allow_write_role`,
 `mysql_functions` and your rule settings, so a change to it during an
 agent session is named in the same places. At the session's first hook
-event the hook keeps a fingerprint of it in `.truequery/session.json`: a
-hash of the file, its top-level setting names and a hash of each one's
-value, never its text or a value. The receipt then names the settings
-that changed since (names only, never values):
+event (in Claude Code with the plugin, when the session starts, before
+the agent does anything) the hook keeps a fingerprint of it in
+`.truequery/session.json`: a hash of the file, its top-level setting
+names and a hash of each one's value, never its text or a value. The
+receipt then names the settings that changed since (names only, never
+values):
 
 ```
 Changed      your config (~/.config/truequery/config.yaml) changed since the last agent session started: allow_write_role (added), mysql_functions. Check that you made these changes yourself.
@@ -339,10 +342,22 @@ more gets its own wording (an invalid config also stops `review` and
 `verify --query` with its own error, as before). Rewriting a setting
 another way (the same `mysql_functions` in another order or case, a
 folder with a trailing `/`) is "edited, but no setting in it changed";
-restoring the exact bytes says nothing. With no hook session (a
-terminal, CI, MCP without hooks) nothing is said: the file has no git
-history to compare with. Like the line for declarations, it is a notice:
-exit codes don't change.
+restoring the exact bytes says nothing. The settings TrueQuery reads
+(`allow_write_role`, `mysql_functions`, `rules`, `hook_result_checks`,
+`interrupt_edits`, `version`) are always named; other names are named up
+to 10, and a name that isn't plain letters, digits, `_`, `.` or `-` is
+only counted. With no hook session (a terminal, CI, MCP without hooks)
+nothing is said: the file has no git history to compare with. Nothing is
+said either when the receipt reads a different config file than the hook
+did (another `HOME` or `XDG_CONFIG_HOME`). Where no session-start event
+runs (Muse Code and Codex aren't tested with it yet, and `truequery
+install` doesn't add one), a change made before the session's first hook
+event isn't seen, unless that event itself writes the config (an edit
+tool, or a shell `>`/`tee` into it), which is then named as "edited
+before TrueQuery first looked at it". This is a tripwire, not a lock:
+the record sits in the project folder, which the agent can write; a
+damaged record is named, a deleted one isn't. Like the line for
+declarations, it is a notice: exit codes don't change.
 
 ### Run by the hook (`hook_result_checks`)
 

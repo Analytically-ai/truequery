@@ -120,10 +120,13 @@ def session_key(harness: str, payload: dict) -> str | None:
 
 
 def detect_event(payload: dict) -> str:
-    """PostToolUse (immediate) or Stop. Anything else means immediate."""
+    """PostToolUse (immediate), Stop or SessionStart (baselines only).
+    Anything else means immediate."""
     event = payload.get("hook_event_name", payload.get("hookEventName", ""))
     if isinstance(event, str) and event.lower() == "stop":
         return "stop"
+    if isinstance(event, str) and event.lower() == "sessionstart":
+        return "session_start"
     return "post"
 
 
@@ -367,8 +370,7 @@ def load_session(root: str, session_id: str | None = None) -> dict:
             if isinstance(k, str) and isinstance(v, str)}
     session["declared_edits"] = [p for p in session["declared_edits"]
                                  if isinstance(p, str)]
-    if not S.valid_user_config_state(session["user_config_base"]):
-        session["user_config_base"] = None
+    session["user_config_base"] = _user_config_base(data)
     return session
 
 
@@ -419,19 +421,49 @@ def record_user_config_baseline(session: dict, edited: bool = False) -> None:
     session["user_config_base"] = state
 
 
+def _user_config_base(data) -> dict | None:
+    """The baseline in a session.json's data: None when there is none; a
+    record that isn't one user_config_state() makes (changed or damaged)
+    becomes S.BROKEN_BASELINE, so it is said, never silently dropped."""
+    base = data.get("user_config_base") if isinstance(data, dict) else None
+    if base is None:
+        return None
+    return base if S.valid_user_config_state(base) else dict(
+        S.BROKEN_BASELINE)
+
+
+_SHELL_VARS = re.compile(r"\$(?:\{(HOME|XDG_CONFIG_HOME)\}|(HOME|XDG_CONFIG_HOME)\b)")
+
+
 def is_user_config_path(path: str, root: str) -> bool:
-    """`path` (as a tool gave it: absolute, ~ or relative to the root)
-    is the user config, links resolved."""
+    """`path` (as a tool gave it: absolute, ~, $HOME or $XDG_CONFIG_HOME,
+    or relative to the root) is the user config, links resolved."""
     if not isinstance(path, str) or not path or "\0" in path:
         return False
     try:
-        full = os.path.expanduser(path)
+        full = _SHELL_VARS.sub(lambda m: os.environ.get(
+            m.group(1) or m.group(2)) or m.group(0), path)
+        full = os.path.expanduser(full)
         if not os.path.isabs(full):
             full = os.path.join(root, full)
-        return (os.path.realpath(full)
-                == os.path.realpath(S.user_config_path()))
+        return (os.path.normcase(os.path.realpath(full))
+                == os.path.normcase(os.path.realpath(S.user_config_path())))
     except (OSError, ValueError):
         return False
+
+
+def _shell_write_targets(payload: dict) -> list[str]:
+    """Every file a shell tool's command writes by redirect or tee, as
+    written (with `$HOME`-style paths, which _paths_from_shell skips)."""
+    shell = _shell_command(payload)
+    if shell is None:
+        return []
+    command = shell[0]
+    found = [next(g for g in m.groups() if g)
+             for m in _REDIRECT.finditer(command)]
+    for m in _TEE.finditer(command):
+        found.extend(m.group(2).split())
+    return found
 
 
 def user_config_change(session: dict | None) -> dict | None:
@@ -439,7 +471,7 @@ def user_config_change(session: dict | None) -> dict | None:
     config now; None with no baseline (no hook session: nothing to compare
     with, and the config has no git history to guess from)."""
     base = (session or {}).get("user_config_base")
-    if not S.valid_user_config_state(base):
+    if base is None:
         return None
     return S.user_config_changes(base, S.user_config_state())
 
@@ -452,7 +484,10 @@ def session_user_config_change(root: str) -> dict | None:
             data = json.load(handle)
     except (OSError, ValueError, RecursionError):
         return None
-    return user_config_change(data if isinstance(data, dict) else None)
+    base = _user_config_base(data)
+    if base is None:
+        return None
+    return S.user_config_changes(base, S.user_config_state())
 
 
 def user_config_note(session: dict, change: dict | None) -> str | None:
@@ -466,10 +501,7 @@ def user_config_note(session: dict, change: dict | None) -> str | None:
     if f"userconfig\0{text}" in said:
         return None
     said.append(f"userconfig\0{text}")
-    several = len(change.get("settings") or []) > 1
-    return (f"[TrueQuery] {text} Tell the user and ask them to confirm they "
-            f"made {'these changes' if several else 'this change'}; never "
-            "change their config yourself.")
+    return f"[TrueQuery] {text} {RP.user_config_ask(change, who='agent')}"
 
 
 def _declared_path(rel: str) -> bool:
@@ -1517,9 +1549,10 @@ def main(args) -> int:
     contract_edits = []
     ignores_edits = []
     config_edit = False
-    if event != "stop":
+    if event == "post":
         raw_paths = extract_paths(payload)
-        config_edit = any(is_user_config_path(p, root) for p in raw_paths)
+        config_edit = any(is_user_config_path(p, root) for p in
+                          raw_paths + _shell_write_targets(payload))
         real_root = os.path.realpath(root)
         for p in raw_paths:
             full = os.path.realpath(p if os.path.isabs(p)
@@ -1554,6 +1587,11 @@ def main(args) -> int:
         record_user_config_baseline(session, config_edit)
     except Exception:  # noqa: BLE001 - never break the session
         pass
+    if event == "session_start":
+        # Only the baselines, before the agent can change anything; says
+        # nothing (what SessionStart prints goes into the agent's context).
+        save_session(root, session)
+        return 0
     notice = None
     updated = None  # rule-settings baseline result, see _settings_baseline
     block = False  # only result-check nudges alone stay non-blocking

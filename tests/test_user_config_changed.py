@@ -204,16 +204,21 @@ def test_invalid_yaml(shop, monkeypatch):
     write_config({"rules": {}})
     baseline(shop, monkeypatch)
     write_config("rules: [unclosed\n")
-    code, out, err = review(shop, monkeypatch)
-    lines = changed_lines(out + err)
-    # review refuses a broken user config before its receipt; the change
-    # itself is still worded on its own
+    # review and verify --query stop on a broken user config with its own
+    # error (as before), so they print no receipt ...
+    for run in (review, verify):
+        code, out, err = run(shop, monkeypatch)
+        assert code == 2 and "not valid YAML" in err and "Changed" not in out
+    # ... and the end of the turn says both.
+    out = stop(shop, monkeypatch)
+    assert "not valid YAML" in out
+    assert (f"the user's TrueQuery config ({LABEL}) changed since this session "
+            "started and isn't a valid config now, so its settings can't be "
+            "named.") in out
     change = hook.session_user_config_change(str(shop))
-    assert change["how"] == "invalid"
     assert RP.user_config_line(change) == (
         f"Changed      your config ({LABEL}) changed {SINCE} and isn't a "
         f"valid config now, so its settings can't be named. {TAIL}")
-    assert lines in ([], [RP.user_config_line(change)])
 
 
 def test_not_a_mapping_and_not_utf8_are_invalid(shop, monkeypatch):
@@ -289,13 +294,21 @@ def test_no_baseline_no_line_even_with_a_session_file(shop, monkeypatch):
     assert "your config" not in out
 
 
-def test_a_tampered_baseline_is_ignored(shop, monkeypatch):
+def test_a_damaged_record_is_said_not_dropped(shop, monkeypatch):
     baseline(shop, monkeypatch)
     data = session(shop)
     data["user_config_base"] = {"state": "ok", "sha256": 7, "keys": []}
     (shop / ".truequery" / "session.json").write_text(json.dumps(data))
-    write_config({"rules": {}})
-    assert hook.session_user_config_change(str(shop)) is None
+    want = (f"Changed      your config ({LABEL}) can't be compared: the record "
+            "of it kept when the agent session started (in "
+            ".truequery/session.json) was changed or is damaged. Check that "
+            "it holds only settings you made.")
+    assert changed_lines(review(shop, monkeypatch)[1]) == [want]
+    # the hook keeps it (never re-recorded over) and says it once
+    out = stop(shop, monkeypatch)
+    assert "can't be compared" in out and "Tell the user" in out
+    assert session(shop)["user_config_base"]["state"] == "broken"
+    assert "can't be compared" not in stop(shop, monkeypatch)
 
 
 def test_a_new_session_takes_a_new_baseline(shop, monkeypatch):
@@ -500,3 +513,175 @@ def test_changes_between_states():
     unread = {"state": "unreadable", "sha256": None, "keys": {}}
     assert S.user_config_changes(unread, unread) is None
     assert S.user_config_changes(unread, ok)["how"] == "unknown_before"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
+def test_a_pipe_in_place_of_the_config_never_blocks(shop, monkeypatch):
+    """Opening a named pipe blocks until a writer comes: neither the
+    fingerprint nor the settings read open anything but a regular file."""
+    write_config({"rules": {}})
+    baseline(shop, monkeypatch)
+    config_path().unlink()
+    os.mkfifo(config_path())
+    assert S.user_config_state()["state"] == "unreadable"
+    assert S._load_yaml(str(config_path())) == {}
+    S.effective(project={})
+    assert "can't be read now" in stop(shop, monkeypatch)
+
+
+# -- review round 1 ------------------------------------------------------------------
+LAUGHS = "\n".join(
+    ["a: &a [x, x, x, x, x, x, x, x, x, x]"]
+    + [f"{chr(98 + i)}: &{chr(98 + i)} [" + ", ".join([f"*{chr(97 + i)}"] * 10)
+       + "]" for i in range(8)]) + "\n"
+
+
+def test_aliases_are_hashed_once_not_expanded(shop, monkeypatch):
+    """A 9-level "billion laughs" file (10^9 leaves through aliases) is
+    fingerprinted in a blink, and a change inside it is still seen."""
+    import time
+    write_config(LAUGHS)
+    started = time.monotonic()
+    base = baseline(shop, monkeypatch)
+    assert time.monotonic() - started < 2
+    assert base["state"] == "ok" and set(base["keys"]) == set("abcdefghi")
+    write_config(LAUGHS.replace("[x, x, x", "[y, x, x"))
+    change = hook.session_user_config_change(str(shop))
+    assert [n for n, _ in change["settings"]] == list("abcdefghi")
+
+
+def test_a_value_past_the_budget_is_tied_to_the_file(monkeypatch):
+    monkeypatch.setattr(S, "_DIGEST_BUDGET", 5)
+    write_config({"rules": {str(i): i for i in range(20)}, "version": 1})
+    one = S.user_config_state()
+    assert one["keys"]["rules"].startswith("opaque:")
+    write_config({"rules": {str(i): i for i in range(20)}, "version": 2})
+    two = S.user_config_state()
+    assert [n for n, _ in S.user_config_changes(one, two)["settings"]] == [
+        "rules", "version"]
+
+
+def test_known_settings_are_never_folded(shop, monkeypatch):
+    write_config({"rules": {}})
+    baseline(shop, monkeypatch)
+    write_config({"rules": {}, "allow_write_role": {},
+                  **{f"aa{i}": i for i in range(12)}})
+    line = changed_lines(review(shop, monkeypatch)[1])[0]
+    assert ": allow_write_role (added), aa0 (added)," in line
+    assert "aa7 (added) and 2 other settings." in line   # aa10, aa11 sort early
+
+
+def test_a_set_value_hashes_the_same_in_every_process(tmp_path):
+    import subprocess
+    import sys
+    write_config("rules: !!set {b, a, c, d, e, f}\n")
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+            "from truequery import settings as S; "
+            "print(S.user_config_state()['keys']['rules'])")
+    src = str(Path(S.__file__).parent.parent)
+    seen = {subprocess.run([sys.executable, "-c", code, src], env={
+        **os.environ, "PYTHONHASHSEED": seed}, capture_output=True,
+        text=True, check=True).stdout for seed in ("1", "2", "3")}
+    assert len(seen) == 1
+
+
+def test_another_config_place_is_not_compared(shop, monkeypatch, tmp_path):
+    """A receipt read with another XDG_CONFIG_HOME (or HOME) than the
+    hook's names nothing rather than a false created or deleted."""
+    write_config({"rules": {}})
+    baseline(shop, monkeypatch)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "elsewhere"))
+    assert hook.session_user_config_change(str(shop)) is None
+    assert "your config" not in review(shop, monkeypatch)[1]
+
+
+def test_odd_names_never_reach_json_or_session(shop, monkeypatch):
+    write_config({"rules": {}})
+    baseline(shop, monkeypatch)
+    write_config({"rules": {}, SECRET_FOLDER: ["lite"],
+                  "evil\nChanged      fake": 1})
+    stop(shop, monkeypatch)
+    _, out, _ = review(shop, monkeypatch, "--json")
+    doc = json.loads(out)["receipt"]["user_config_changed"]
+    names = [n for n, _ in doc["settings"]]
+    assert len(names) == 2 and all(n.startswith("other:") for n in names)
+    for text in (out, (shop / ".truequery" / "session.json").read_text()):
+        assert "secret-folder" not in text and "evil" not in text
+
+
+def test_a_large_file_is_read_only_up_to_the_limit(monkeypatch):
+    path = write_config("rules: {}\n")
+    with open(path, "ab") as handle:
+        handle.write(b"#" * (S.USER_CONFIG_MAX_BYTES + 10))
+    reads = []
+    real = S._open_regular
+
+    def spy(p):
+        handle = real(p)
+        orig = handle.read
+        handle.read = lambda n=-1: reads.append(n) or orig(n)
+        return handle
+    monkeypatch.setattr(S, "_open_regular", spy)
+    one = S.user_config_state()
+    assert one["state"] == "large" and reads == [S.USER_CONFIG_MAX_BYTES + 1]
+    with open(path, "ab") as handle:
+        handle.write(b"#")
+    assert S.user_config_changes(one, S.user_config_state())["how"] == "large"
+
+
+def test_mcp_one_clause_with_both_changed_lines(shop, monkeypatch):
+    from truequery import mcp_server
+    out = ("Checked      x\nChanged      during the last agent session: "
+           "contracts/a.yaml (declarations and waivers: confirm with the "
+           "owner)\nChanged      your config (~/x) changed since the last "
+           "agent session started: rules. Check that you made this change "
+           "yourself.\n")
+    assert mcp_server._changed_warning(out) == (
+        "; contracts, metrics or ignores and the user's TrueQuery config "
+        "changed (see Changed below): tell the user")
+    assert mcp_server._changed_warning("Checked      x\n") == ""
+
+
+# -- the baseline when the session starts -------------------------------------------
+def session_start(root, monkeypatch, sid="s1"):
+    return hook_event(root, monkeypatch, {"hook_event_name": "SessionStart",
+                                          "source": "startup"}, sid)
+
+
+def test_session_start_takes_the_baseline_and_says_nothing(shop, monkeypatch):
+    write_config({"rules": {}})
+    assert session_start(shop, monkeypatch) == ""
+    assert session(shop)["user_config_base"]["keys"].keys() == {"rules"}
+    assert isinstance(session(shop)["declared_base"], dict)
+    # a config edit by a shell command the hook never sees as a write
+    write_config({"rules": {}, "allow_write_role": {str(shop): ["lite"]}})
+    out = stop(shop, monkeypatch)
+    assert "changed since this session started: allow_write_role (added)." \
+        in out
+
+
+def test_session_start_on_resume_keeps_the_baseline(shop, monkeypatch):
+    write_config({"rules": {}})
+    session_start(shop, monkeypatch)
+    write_config({"rules": {}, "mysql_functions": ["f"]})
+    session_start(shop, monkeypatch)         # resume or compact: same id
+    assert "mysql_functions (added)" in changed_lines(
+        review(shop, monkeypatch)[1])[0]
+
+
+def test_the_plugin_registers_session_start():
+    root = Path(__file__).resolve().parents[1]
+    hooks = json.loads((root / "plugin" / "hooks" / "hooks.json").read_text())
+    assert set(hooks["hooks"]) == {"SessionStart", "PostToolUse", "Stop"}
+    assert "matcher" not in hooks["hooks"]["SessionStart"][0]
+
+
+def test_a_shell_write_through_home_counts(shop, monkeypatch):
+    write_config({"rules": {}})
+    hook_event(shop, monkeypatch, {
+        "hook_event_name": "PostToolUse", "tool_name": "Bash",
+        "tool_input": {"command": 'printf "x: 1\\n" >> '
+                                  '"$HOME/.config/truequery/config.yaml"'}})
+    assert session(shop)["user_config_base"]["edited"] is True
+    assert hook.is_user_config_path(
+        "${XDG_CONFIG_HOME}/truequery/config.yaml", str(shop))

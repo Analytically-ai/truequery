@@ -195,6 +195,7 @@ def run_cases(root, monkeypatch):
             got.append(stop(root, monkeypatch))
     s = session(root)
     s.pop("config_fp")  # same value; the paths in it differ
+    s.pop("user_config_base")  # the user config's own fingerprint differs
     for entry in (s.get("result_checks") or {}).values():
         entry.pop("checked_at", None)  # a clock: may tick between projects
     return (json.dumps(got).replace(str(root), "ROOT"), s,

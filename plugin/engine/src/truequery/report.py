@@ -5,7 +5,6 @@ review receipt. All deterministic: sorted input, sorted output,
 from __future__ import annotations
 
 import json
-import re
 
 from truequery import engine as E
 from truequery import project as P
@@ -710,24 +709,27 @@ def changed_line(changes) -> str:
             "waivers: confirm with the owner)")
 
 
-_SETTING_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-_MAX_SETTINGS = 10
+_MAX_OTHER_SETTINGS = 10
 
 
 def _setting_names(items) -> str:
-    """`a (added), b, c (removed)`: setting names only (never a value);
-    a name that isn't plain letters, digits, _ . - is counted, not shown."""
-    shown, other = [], 0
+    """`a (added), b, c (removed)`: setting names only (never a value).
+    The settings TrueQuery reads are always named; up to 10 others are,
+    the rest (and any name that isn't plain, kept as `other:<hash>`) are
+    counted."""
+    from truequery import settings as S
+    known, others, hidden = [], [], 0
     for item in items:
         name, how = item if isinstance(item, (list, tuple)) else (item,
                                                                   "changed")
-        if not _SETTING_NAME.fullmatch(name):
-            other += 1
+        if not S.SETTING_NAME.fullmatch(name):
+            hidden += 1
             continue
-        shown.append(name if how == "changed" else f"{name} ({how})")
-    more = len(shown) - _MAX_SETTINGS
-    text = ", ".join(shown[:_MAX_SETTINGS])
-    rest = max(more, 0) + other
+        text = name if how == "changed" else f"{name} ({how})"
+        (known if name in S.KNOWN_USER_SETTINGS else others).append(text)
+    shown = known + others[:_MAX_OTHER_SETTINGS]
+    rest = max(len(others) - _MAX_OTHER_SETTINGS, 0) + hidden
+    text = ", ".join(shown)
     if rest:
         tail = f"{rest} other setting{'s' if rest != 1 else ''}"
         text = f"{text} and {tail}" if text else tail
@@ -770,6 +772,10 @@ def user_config_text(change, whose: str = "your config",
     if how == "unknown_before":
         return (f"{where} changed {since}; it couldn't be read before, and "
                 + (f"now sets: {sets}." if sets else "now sets nothing."))
+    if how == "no_record":
+        return (f"{where} can't be compared: the record of it kept when the "
+                "agent session started (in .truequery/session.json) was "
+                "changed or is damaged.")
     if how == "first_edit":
         return (f"{where} was edited {since}, before TrueQuery first looked "
                 "at it, so which settings changed isn't known"
@@ -784,9 +790,21 @@ def user_config_line(change) -> str | None:
     text = user_config_text(change)
     if not text:
         return None
+    return f"{'Changed':<13}{text} {user_config_ask(change)}"
+
+
+def user_config_ask(change, who: str = "you") -> str:
+    """What to check, after user_config_text."""
+    if change.get("how") == "no_record":
+        return ("Check that it holds only settings you made." if who == "you"
+                else "Tell the user and ask them to check that it holds only "
+                "settings they made; never change their config yourself.")
     several = len(change.get("settings") or []) > 1
-    return (f"{'Changed':<13}{text} Check that you made "
-            f"{'these changes' if several else 'this change'} yourself.")
+    what = "these changes" if several else "this change"
+    if who == "you":
+        return f"Check that you made {what} yourself."
+    return (f"Tell the user and ask them to confirm they made {what}; never "
+            "change their config yourself.")
 
 
 def render_query_receipt(report, static_counts: dict, overrides=(),
