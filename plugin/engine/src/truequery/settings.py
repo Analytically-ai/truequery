@@ -37,6 +37,91 @@ def user_config_path(env: dict | None = None) -> str:
     return os.path.join(base, "truequery", "config.yaml")
 
 
+def write_role_snippet(project_root: str, name: str) -> str:
+    """`allow_write_role: {<project folder>: [<name>]}`, as one YAML line
+    that a person can paste into their own config."""
+    real = os.path.realpath(project_root)
+    body = yaml.safe_dump({real: [name]}, default_flow_style=True,
+                          width=10_000).strip()
+    return f"allow_write_role: {body}"
+
+
+_WRITE_ROLE_SHAPE = ("allow_write_role must be a mapping of project folder "
+                     "(a full path) to a list of connection names, such as "
+                     "`allow_write_role: {/Users/me/work/shop: [shop_pg]}`")
+
+
+def _write_role_entries(block, where: str) -> list[tuple[str, list[str]]]:
+    """The user config's `allow_write_role:`, validated strictly: every key
+    a full path (no `~`, nothing relative), every value a list of plain
+    connection names. Raises ConfigError naming the problem."""
+    from truequery import contract_v2
+    if not isinstance(block, dict):
+        raise P.ConfigError(f"{where}: {_WRITE_ROLE_SHAPE}")
+    out = []
+    for folder, names in block.items():
+        if not isinstance(folder, str) or not folder.strip() \
+                or "\0" in folder:
+            raise P.ConfigError(f"{where}: {_WRITE_ROLE_SHAPE}")
+        if folder.startswith("~"):
+            raise P.ConfigError(
+                f"{where}: allow_write_role: {folder!r} starts with ~; write "
+                "the project folder's full path instead")
+        if not os.path.isabs(folder):
+            raise P.ConfigError(
+                f"{where}: allow_write_role: {folder!r} isn't a full path; "
+                "write the project folder's full path (the folder that holds "
+                "DATA.md)")
+        if not isinstance(names, list):
+            raise P.ConfigError(
+                f"{where}: allow_write_role: {folder!r} must be a list of "
+                "connection names, such as [shop_pg]")
+        for item in names:
+            if not contract_v2.is_valid_ident(item):
+                label = (repr(item) if isinstance(item, str) and len(item) <= 60
+                         else "an entry")
+                raise P.ConfigError(
+                    f"{where}: allow_write_role: {folder!r}: {label} isn't a "
+                    "connection name (letters, digits, _ or -, as under "
+                    "`connections:` in DATA.md)")
+        out.append((folder, [str(n) for n in names]))
+    return out
+
+
+def _same_folder(a: str, b: str) -> bool:
+    """Both paths name the same folder once links are resolved, by the
+    operating system's case rules: equal real paths, or (on a file system
+    that ignores case) the same folder on disk."""
+    ra, rb = os.path.realpath(a), os.path.realpath(b)
+    if os.path.normcase(ra) == os.path.normcase(rb):
+        return True
+    try:
+        return os.path.samefile(ra, rb)
+    except OSError:
+        return False
+
+
+def write_role_allowed(project_root: str, name: str,
+                       env: dict | None = None) -> bool:
+    """True when the person's own config (`user_config_path()`, never
+    DATA.md) allows a database user that can write for connection `name` of
+    the project in `project_root`:
+
+        allow_write_role:
+          /Users/me/work/shop: [shop_pg]
+
+    Only that project folder and that connection name. A broken config is
+    a ConfigError, not a quiet no."""
+    path = user_config_path(env)
+    data = _load_yaml(path)
+    if "allow_write_role" not in data:
+        return False
+    for folder, names in _write_role_entries(data["allow_write_role"], path):
+        if name in names and _same_folder(folder, project_root):
+            return True
+    return False
+
+
 def _load_yaml(path: str) -> dict:
     """A missing user config is empty; a broken one is a ConfigError."""
     try:
@@ -47,6 +132,8 @@ def _load_yaml(path: str) -> dict:
     except yaml.YAMLError as exc:
         raise P.ConfigError(f"{path}: not valid YAML: "
                             f"{P._yaml_problem(exc)}") from None
+    except UnicodeDecodeError:
+        raise P.ConfigError(f"{path}: not UTF-8 text") from None
     return data if isinstance(data, dict) else {}
 
 

@@ -270,7 +270,13 @@ def cmd_review(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     modes = [r.mode for r in results]
     contracts, invalid_contracts = P.load_contracts_reporting(root)
-    data_doc = DV.run(root, now=now) if DV else None
+    try:
+        data_doc = DV.run(root, now=now) if DV else None
+    except Exception as exc:  # noqa: BLE001 - a refused role or setting, no driver
+        if not _database_stop(exc):
+            raise
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     _, invalid_metrics = P.load_metrics_reporting(
         root, contracts=contracts)
     config = P.load_config(root)  # run() already refused a broken one
@@ -351,7 +357,8 @@ def _open_connection(root: str, name: str):
     if getattr(adapter, "allow_write_role", False):
         print(f"truequery: connection {name}: connected as a role that can "
               "write; reads only, in a read-only transaction "
-              "(`allow_write_role: true` in DATA.md)", file=sys.stderr)
+              "(allowed by `allow_write_role` in your own config)",
+              file=sys.stderr)
     for notice in getattr(adapter, "notices", ()):
         print(f"truequery: {notice}", file=sys.stderr)
     return adapter, None
@@ -505,7 +512,8 @@ def _query_connection(args, cfg) -> tuple[str, str]:
 def _connect_for_query(root, name, connections, timeout_ms):
     """(adapter, warnings, None) or (None, [], exit code). On Postgres and
     MySQL, connecting runs the role check first: a role that can write is
-    refused (exit 2) unless DATA.md allows it for this connection."""
+    refused (exit 2) unless the person's own config allows it for this
+    project and connection (never DATA.md)."""
     from truequery import adapters
     from truequery.adapters import errors as AE
     try:
@@ -513,7 +521,7 @@ def _connect_for_query(root, name, connections, timeout_ms):
                                    timeout_ms=timeout_ms)
     except AE.AdapterError as exc:
         if type(exc).__name__ in ("RoleRefused", "DriverMissing",
-                                  "ServerUnsupported"):
+                                  "ServerUnsupported", "ConfigRefused"):
             print(f"truequery: {exc}", file=sys.stderr)
             return None, [], EXIT_ERROR
         print(f"truequery: can't open {name}: {exc}", file=sys.stderr)
@@ -521,8 +529,9 @@ def _connect_for_query(root, name, connections, timeout_ms):
     warnings = []
     if getattr(adapter, "allow_write_role", False):
         warnings.append(f"connection {name} uses a role that can write "
-                        "(`allow_write_role: true` in DATA.md); TrueQuery "
-                        "read only, in a read-only transaction")
+                        "(allowed by `allow_write_role` in your own "
+                        "config); TrueQuery read only, in a read-only "
+                        "transaction")
         print(f"truequery: {warnings[-1]}", file=sys.stderr)
     for notice in getattr(adapter, "notices", ()):
         warnings.append(notice)
@@ -717,8 +726,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     reconcile_plans = RC.declared_reconciles(root, sql, dialect, rel, contracts)
     # 4. One capped read-only run.
     # On Postgres and MySQL, connecting runs the role check first: a role
-    # that can write is refused (exit 2) unless DATA.md allows it for this
-    # connection.
+    # that can write is refused (exit 2) unless the person's own config
+    # allows it for this project and connection (never DATA.md).
     adapter, warnings, code = _connect_for_query(root, name, connections,
                                                  timeout_ms)
     if adapter is None:
@@ -1071,6 +1080,13 @@ def _context_catalog(root, name, connections, tables) -> str:
             adapter.close()
     except Exception as exc:  # noqa: BLE001 - context must never fail on this
         head = f"TABLES on {name} ({kind}): "
+        if type(exc).__name__ == "ConfigRefused":
+            # An agent reads this line: say who decides, not the user's fix.
+            if "allow_write_role in DATA.md" in str(exc):
+                return head + "not read: " + adapters.AGENT_WRITE_ROLE_NOTE
+            return (head + "not read: the user's own TrueQuery config isn't "
+                    "valid; run `truequery verify --sql 'SELECT 1' "
+                    f"--connection {name}` for the error, and tell the user")
         if kind not in ("postgres", "mysql"):
             return (head + "the catalog couldn't be read; check the "
                     "connection's path in DATA.md")

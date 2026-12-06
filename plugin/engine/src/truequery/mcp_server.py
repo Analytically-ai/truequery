@@ -69,6 +69,15 @@ ANNOTATIONS_VERSIONS: frozenset[str] = frozenset({
 META_PROTOCOL_KEY = "io.modelcontextprotocol/protocolVersion"
 META_SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 
+# Same words as adapters.AGENT_WRITE_ROLE_NOTE (not imported: this module
+# must not load the adapters; a test keeps the two equal). Only connections
+# with a database user to check (Postgres, MySQL) are refused for it.
+AGENT_WRITE_ROLE_NOTE = ("DATA.md says allow_write_role: true, which is no "
+                         "longer read; only the user can allow a role that "
+                         "can write, in their own config, so don't change it "
+                         "yourself: tell the user")
+_DATA_MD_WRITE_ROLE = "allow_write_role in DATA.md is no longer read"
+
 # JSON-RPC 2.0 / MCP error codes.
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
@@ -694,6 +703,8 @@ def _status_line(
     stats = stats or {}
     if tool_name in _DATABASE_TOOLS:
         return _database_status(tool_name, exit_code, out, err)
+    if exit_code == 2 and _DATA_MD_WRITE_ROLE in err:
+        return "tool could not run: " + AGENT_WRITE_ROLE_NOTE, True
     line, is_error = _plain_status(tool_name, exit_code, real_root, out,
                                    data_requested=data_requested, stats=stats,
                                    scope=scope)
@@ -764,6 +775,8 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     when nothing could run: refused, no connection, or the query failed."""
     warn = ("; warning: the connection's role can write (see Warning below)"
             if "role that can write" in out + err else "")
+    if _DATA_MD_WRITE_ROLE in err:
+        return "not run: " + AGENT_WRITE_ROLE_NOTE, True
     if "the role can write, so TrueQuery won't use it" in err:
         return ("not run: the connection's role can write, so TrueQuery "
                 "won't use it (the fix is below)"), True

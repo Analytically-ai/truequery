@@ -139,7 +139,11 @@ def test_write_capable_users_are_refused_with_the_fix(shop, who):
     assert "CREATE USER 'truequery_ro'@'%' IDENTIFIED BY '…';" in text
     assert (f"GRANT SELECT, SHOW VIEW ON `{shop.db}`.* TO "
             "'truequery_ro'@'%';") in text
-    assert "allow_write_role: true" in text
+    # Opened directly (no project): the fix points at the person's own
+    # config, never DATA.md.
+    assert "allow_write_role: {<this project's folder>: [shop_my]}" in text
+    assert "use this user anyway" in text
+    assert "config.yaml), not DATA.md" in text
     assert "TQ_DSN" in text
     # No table, user or role names in what the user can do.
     problems = "\n".join(line for line in text.splitlines()

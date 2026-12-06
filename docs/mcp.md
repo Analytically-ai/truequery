@@ -190,7 +190,7 @@ Windsurf isn't listed: its documentation now redirects to Devin's, and no curren
   - `DATA.md`, `contracts/*.yaml` and `metrics/*.yaml` that are links out of the root (or inside a `contracts/` or `metrics/` folder that is one);
   - the lookups for contracts, metrics and `DATA.md` in parent folders: they stop at the root.
 - Three things outside the root are read on purpose, as on the CLI:
-  - your user settings (`~/.config/truequery/config.yaml`);
+  - your user settings (`~/.config/truequery/config.yaml`: rule settings, and `allow_write_role` when a database connection is opened);
   - in a dbt project without its own `profiles.yml`, `~/.dbt/profiles.yml` (TrueQuery uses only its adapter type, to pick the SQL dialect);
   - data under a base declared in `DATA.md` (`bases:`) that points outside the root (an absolute path, or the folder its environment variable names): `truequery_verify` and `truequery_review` (`data: true`) read the data files there, because that is where the project says its data lives. Only read, never written.
 - If the root contains no project files (`DATA.md`, `contracts/`, `dbt_project.yml`, `.sql`, or `.py`), the tool says so and explains how to pass `--root`.
@@ -211,7 +211,7 @@ No MCP tool ever writes to `DATA.md`, `contracts/`, `metrics/`, `.truequery/igno
 ## What it never does
 
 - **No network calls, except to your database.** The server talks to the client only over stdin/stdout. The only connection it ever opens is to a Postgres connection declared in the root's `DATA.md`, when `truequery_verify_query`, `truequery_verify_reconcile`, `truequery_verify_schema`, `truequery_verify` or `truequery_review` (`data: true`) needs it; then the role check runs first, and every query runs in a read-only transaction. The other tools never load a database driver. (The `uvx` launcher downloads the package once; see Setup.)
-- **No writes to a database.** A role that can write is refused (unless `DATA.md` says `allow_write_role: true` for a local development database, and every result says so), and only one SELECT passes the read-only gate.
+- **No writes to a database.** A Postgres role or MySQL user that can write is refused (unless your own config, `~/.config/truequery/config.yaml`, allows it for this project and connection with `allow_write_role`, for a local development database, and every result says so; `DATA.md` can't allow it), and only one SELECT passes the read-only gate.
 - **No model calls.** Every check is deterministic Python (`sqlglot` and `ast`).
 
 ## Protocol versions

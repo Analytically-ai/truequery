@@ -49,10 +49,33 @@ as "it can change 1 table through its membership in another role", with no
 table names) and prints the SQL above.
 
 **A local development database.** If you connect as `postgres` to a
-database on your own machine, add `allow_write_role: true` to that
-connection. TrueQuery then goes ahead, still in a read-only transaction
-and still through the gate, and every run and receipt says "connected as a
-role that can write; reads only, in a read-only transaction".
+database on your own machine, you can let TrueQuery use that user anyway.
+Only you can: the setting lives in your own config
+(`~/.config/truequery/config.yaml`, or `$XDG_CONFIG_HOME/truequery/config.yaml`),
+keyed by the project's folder and the connection's name, so it never
+applies to another project:
+
+```yaml
+allow_write_role:
+  /Users/me/work/shop: [shop_pg]
+```
+
+Write the folder that holds `DATA.md` as a full path (no `~`). The
+setting follows the connection's name: if `DATA.md` later points
+`shop_pg` at another database, it still applies, so keep it for local
+development databases only. TrueQuery then goes ahead, still in a
+read-only transaction and still through the gate, and every run and
+receipt says "connected as a role that can write; reads only, in a
+read-only transaction".
+
+`DATA.md` can't set this, because it is shared with the project: a
+cloned repository could otherwise turn the role check off for whatever
+connection string your environment holds. `allow_write_role: false` in
+`DATA.md` changes nothing; `allow_write_role: true` on a Postgres or
+MySQL connection is refused (exit 2) with the line to add to your own
+config. SQLite and DuckDB files have no database user and are always
+opened read-only, so there the line changes nothing: commands show a
+one-line warning that it can be removed, and nothing else changes.
 
 ## 3. Declare the connection
 
@@ -382,8 +405,10 @@ doesn't know and any grant line it can't read:
 A refusal starts "the user can do more than read its data, so TrueQuery
 won't use it", says what the user can do (such as "it can change data
 (INSERT, UPDATE) on 1 table, through its roles", with no table or role
-names) and prints the SQL above. `allow_write_role: true` works as on Postgres, for a
-local development database only. With it, the read-only transaction still
+names) and prints the SQL above. `allow_write_role` works as on Postgres:
+only in your own config, keyed by the project's folder and the
+connection's name (`DATA.md`'s `true` is refused), for a local
+development database only. With it, the read-only transaction still
 refuses data and schema changes, but MySQL treats `SELECT … INTO OUTFILE`
 and `SET GLOBAL` as outside a transaction: for a user with FILE or SUPER,
 only the gate stops those.

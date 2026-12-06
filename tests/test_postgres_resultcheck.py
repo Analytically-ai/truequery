@@ -10,6 +10,7 @@ import json
 import pytest
 
 import pg_shop
+import userconfig
 from resultcheck_shop import S, by_rule, make_shop, run_cli
 
 ENV = "TQ_SHOP_DSN"
@@ -131,12 +132,13 @@ def test_refused_role(tmp_path, monkeypatch, shop, who):
     code, out, err = run_cli(["verify", "--sql", "SELECT 1 AS x"], monkeypatch, root)
     assert code == 2 and out == ""
     assert "the role can write, so TrueQuery won't use it" in err
-    assert "allow_write_role: true" in err and "GRANT SELECT" in err
+    assert "allow_write_role: {" in err and "GRANT SELECT" in err
+    assert "config.yaml), not DATA.md" in err
 
 
 def test_allow_write_role_warns_in_the_receipt(tmp_path, monkeypatch, shop):
-    root = project(tmp_path, monkeypatch, shop, who="super",
-                   conn_extra=", allow_write_role: true")
+    root = project(tmp_path, monkeypatch, shop, who="super")
+    userconfig.allow_write_role_for(root)
     code, out, err = run_cli(["verify", "--sql", "SELECT COUNT(*) AS n FROM orders"],
                              monkeypatch, root)
     assert code == 0, err

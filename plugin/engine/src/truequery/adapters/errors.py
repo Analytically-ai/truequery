@@ -45,7 +45,7 @@ class DriverMissing(AdapterError):
 
 class RoleRefused(AdapterError):
     """The connection's role can write (or its MySQL user can do more than
-    read) and DATA.md doesn't allow it. Stops a run: exit 2. `role` is the
+    read) and the person's own config doesn't allow it. Stops a run: exit 2. `role` is the
     `RoleCheckResult`."""
 
     def __init__(self, message: str, *, role=None) -> None:
@@ -56,6 +56,13 @@ class RoleRefused(AdapterError):
 class ServerUnsupported(AdapterError):
     """The server isn't one TrueQuery supports (MariaDB behind a `kind:
     mysql` connection). Stops a run: exit 2."""
+
+
+class ConfigRefused(AdapterError):
+    """The connection's settings stop it before anything connects:
+    `allow_write_role: true` in DATA.md (no longer read), or an
+    `allow_write_role` in the user's own config that TrueQuery can't read.
+    Like a refused role, it stops the run (exit 2)."""
 
 
 class QueryRefused(AdapterError):

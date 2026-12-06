@@ -1820,12 +1820,14 @@ def error_text(exc: BaseException) -> str:
 
 
 def _stops_the_run(exc: BaseException) -> bool:
-    """A refused role or a missing database driver: the whole run stops
-    (exit 2), rather than one dataset being "not checked"."""
+    """A refused role, a refused connection setting (ConfigRefused) or a
+    missing database driver: the whole run stops (exit 2), rather than one
+    dataset being "not checked"."""
     import sys
     errs = sys.modules.get("truequery.adapters.errors")
     return errs is not None and isinstance(
-        exc, (errs.RoleRefused, errs.DriverMissing, errs.ServerUnsupported))
+        exc, (errs.RoleRefused, errs.DriverMissing, errs.ServerUnsupported,
+              errs.ConfigRefused))
 
 
 def _open_adapter(project_root: str, name: str, connections: dict,
@@ -1838,7 +1840,7 @@ def _open_adapter(project_root: str, name: str, connections: dict,
     try:
         return adapters.connect(project_root, name, connections)
     except (adapter_errors.RoleRefused, adapter_errors.DriverMissing,
-            adapter_errors.ServerUnsupported):
+            adapter_errors.ServerUnsupported, adapter_errors.ConfigRefused):
         raise
     except adapter_errors.AdapterError as exc:
         failed[name] = exc
@@ -1866,8 +1868,11 @@ def verify_project(
     adapter, opened once per run. A Postgres role or MySQL user that can
     write is refused (`adapters.errors.RoleRefused`), and a missing driver
     (`DriverMissing`) stops the run: both propagate to the caller. With
-    `allow_write_role: true`, `write_role` names the connections that went
-    ahead anyway."""
+    `allow_write_role` in the person's own config (never DATA.md),
+    `write_role` names the connections that went ahead anyway. A DATA.md
+    that still says `allow_write_role: true` (`ConfigRefused`) stops the
+    run too on such a connection; on SQLite or DuckDB it changes nothing,
+    and the adapter's notice says so (in `connection_warnings`)."""
     config = P.load_config(project_root) or {}
     bases = config.get("bases") or {}
     connections = config.get("connections") or {}
