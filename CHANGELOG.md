@@ -3,8 +3,8 @@
 ## 0.3.2 (2026-12-06)
 
 TrueQuery now runs the checks your project declares, with no flags. A
-`.sql` file that builds a dataset (named after its contract, or listed
-in the contract's `built_by:`) is held to the contract's key and to the
+`.sql` file that builds a confirmed contract's dataset (named after it,
+or listed in the contract's `built_by:`) is held to the contract's key and to the
 tables the contract says it must agree with (`reconciles_with`), and an
 output column named after a metric in `metrics/` is compared with the
 metric. A finding from a declaration is the owner's: an agent can only
@@ -15,7 +15,7 @@ SQLite.
 In model-free fixture tests, with no flags, `verify --query` and the hook
 caught 4 of 4 planted duplicate-key mistakes, 6 of 7 planted wrong
 totals and 9 of 9 planted mismatches against a declared
-`reconciles_with`, and flagged none of 17 correct versions. See
+`reconciles_with`, and flagged none of 16 correct versions. See
 `docs/evidence.md`.
 
 **Behaviour changes:**
@@ -25,9 +25,15 @@ totals and 9 of 9 planted mismatches against a declared
 - `verify --query` can exit 1 with no flag, on a file held to a
   contract's key or `reconciles_with`, or on a column named after a
   metric.
-- `truequery ignore add` no longer hides a finding from a declaration;
-  with `--declaration <id>` it files a request that leaves the finding
-  open.
+- `truequery ignore add` and `--allow-result` no longer hide a finding
+  from a declaration; `ignore add --declaration <id>` files a request
+  that leaves the finding open.
+- Static findings can change in CI and pre-commit: when `DATA.md` sets
+  no `dialect` but declares a database, the static checks use that
+  database's dialect. With SQLite, files that "could not parse" before
+  are checked, and `sql/group-by-bare-column` fires on a bare column
+  SQLite accepts; with DuckDB, `sql/integer-division-truncation` no
+  longer fires.
 
 - **Behaviour change: waivers are split by who owns the truth.** A result
   finding from TrueQuery's own guesses (`result/join-fanout`,

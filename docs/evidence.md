@@ -176,8 +176,9 @@ at the end of the turn.
 
 Two tests, each pre-registered before it ran, check what the declared
 checks catch when the mistake is there. No model is involved: we
-planted the mistakes in `.sql` files on a generated SQLite shop and ran
-`truequery verify --query` and the hook on each file, with no flags.
+planted the mistakes in queries on a generated SQLite shop and ran
+`truequery verify --query` and the hook on each, with no flags (the
+hook got a dataset file as a file, and a metric query inline).
 
 **Contracts and `metrics/`** (600 orders, 3 statuses; four contracts
 and three metrics):
@@ -191,8 +192,10 @@ and three metrics):
 - Missed: `status <> 'cancelled'`. The metric check compares only a
   slice made of `=`, `IN`, ranges and `BETWEEN`; `<>` and `NOT IN` are
   left out, and the receipt says the comparison wasn't made.
-- 0 of 11 correct versions flagged; the grain and metric links applied
-  and passed in each, `ROUND` and `COALESCE(…, 0)` included.
+- 0 of 10 correct versions flagged: the grain link applied and passed on
+  the 4 dataset files, the metric link on the 5 metric queries (`ROUND`
+  and `COALESCE(…, 0)` included), and a column named `total` linked
+  nothing, as intended.
 
 **`reconciles_with`** (600 orders, 45 customers, a payments table, a
 ledger):

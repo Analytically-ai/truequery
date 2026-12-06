@@ -28,7 +28,7 @@ agent.
 
 **New:**
 - **0.3.2: the checks your project declares run without flags.** A
-  `.sql` file that builds a dataset is held to its contract's key and to
+  `.sql` file that builds a confirmed contract's dataset is held to its key and to
   the tables it must agree with (`reconciles_with`); a column named after
   a metric is compared with `metrics/`. Only the owner can waive a
   declared check, in the contract or metric file. The hook runs the
