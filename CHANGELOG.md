@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased
+
+- **Read-only MySQL (not released yet; ships in a later release).** A
+  `kind: mysql` connection in `DATA.md` (connection string from
+  `dsn_env` only) works everywhere Postgres does: `init --from-db`,
+  `verify`, `verify --schema`, `verify --query` with every result check,
+  `--reconcile`, `--metric`, `reconciles_with`, `context` and the MCP
+  tools. Install with `pip install "truequery[mysql]"` (PyMySQL). On every
+  connect a user check reads the user's grants with no role and with every
+  role it holds (default, inactive, mandatory, roles granted to roles) and
+  refuses any privilege beyond reading: data or schema changes, FILE,
+  CREATE TEMPORARY TABLES, EXECUTE, LOCK TABLES, PROCESS, TRIGGER, EVENT,
+  SUPER and other admin privileges, GRANT OPTION, and SELECT on `*.*` or
+  on the server's own databases (`mysql`, `performance_schema`, `sys`:
+  password hashes and other sessions' statements); the refusal prints the
+  SQL for a read-only user. Each session is read-only, without
+  autocommit, one statement per call and no local files; `verify --query`
+  runs in one `WITH CONSISTENT SNAPSHOT, READ ONLY` transaction; each query
+  has `max_execution_time`, and one still running past its time is stopped
+  with `KILL QUERY` from a second connection; rows are read as they
+  arrive and the rest is stopped at the row cap. The gate reads MySQL's
+  comments as the server does and refuses executable comments and
+  optimizer hints, `INTO OUTFILE`/`DUMPFILE`/`@var`, locking reads,
+  `@x :=`, `SLEEP`, `BENCHMARK`, `GET_LOCK`, `LOAD_FILE` and similar
+  functions, `HANDLER`, `CALL`, `DO`, `SET` and several statements. Errors
+  keep MySQL's error number and drop quoted text and bare numbers, where
+  MySQL puts values. Static checks read a
+  MySQL connection's SQL as MySQL. See
+  [Databases](docs/databases.md#mysql-read-only).
+- **MySQL: only MySQL's built-in functions run (behaviour change for
+  MySQL).** A MySQL query that calls any other function (a loadable
+  function, a stored function, another database's function name, or a
+  built-in's name in backticks or with a space before the parenthesis,
+  which MySQL resolves to a stored function) is refused before it reaches
+  the server, with the function's name. Built-ins follow the server's
+  release series: a name that is a built-in only in another series (the
+  vector functions on 8.x, `MD5` and `SHA1` on 9.7) is refused. To allow a function you trust,
+  list it under `mysql_functions:` in your own
+  `~/.config/truequery/config.yaml`; DATA.md can't set it.
+- **MySQL: a warning when the server's certificate isn't checked.** Every
+  connection to a remote host without `ssl_ca` (or with
+  `ssl_verify_cert=false`, `ssl_verify_identity=false` or `ssl_disabled`)
+  prints one line saying so and how to fix it, on the command line, in
+  the MCP tools and in the evidence record. With `ssl_ca`, the driver now
+  checks the certificate and, for a remote host, the host name it was
+  issued for (PyMySQL checks neither with `ssl_ca` alone); a certificate
+  that names no host or another host fails to connect, and the error says
+  how to connect anyway.
+- **MySQL: MariaDB is refused** on connect, before the user check, with
+  "the server is MariaDB <version>, which TrueQuery doesn't support yet.
+  Supported: MySQL 8.0 and later." (exit 2).
+- **`verify_query.timeout_ms` in `DATA.md` is at most 300000 (five
+  minutes)**, on every database: `DATA.md` is committed, so a cloned
+  repository can't hold a query open on your server for hours. A larger
+  value is an error.
+
 ## 0.3.2 (2026-12-06)
 
 TrueQuery now runs the checks your project declares, with no flags. A

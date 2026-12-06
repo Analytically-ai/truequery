@@ -42,6 +42,7 @@ agent.
   queries or tables.
 - **0.3: read-only Postgres.** `pip install "truequery[postgres]"`. A role
   check on every connect refuses a role that can write; `init --from-db` drafts contracts from the catalog.
+  Read-only MySQL is built too and ships in a later release.
   [Databases →](docs/databases.md)
 - **0.3: TrueQuery in any agent that speaks MCP.** `truequery mcp` gives
   Claude Code, Cursor, VS Code with GitHub Copilot, Codex and Antigravity

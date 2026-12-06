@@ -44,16 +44,9 @@ _NUMBER = ("numeric", "decimal", "real", "double precision", "float4",
            "float8", "money")
 
 
-class DriverMissing(errors.AdapterError):
-    """psycopg isn't installed."""
-
-
-class RoleRefused(errors.AdapterError):
-    """The role can write and the connection doesn't allow it."""
-
-    def __init__(self, message: str, *, role: RoleCheckResult) -> None:
-        super().__init__(message)
-        self.role = role
+# Shared with the MySQL adapter: callers catch them from `errors`.
+DriverMissing = errors.DriverMissing   # psycopg isn't installed
+RoleRefused = errors.RoleRefused       # the role can write; not allowed
 
 
 def _import_psycopg():

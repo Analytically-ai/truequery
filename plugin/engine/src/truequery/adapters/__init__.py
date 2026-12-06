@@ -9,6 +9,7 @@ server never load it (`tests/test_offline_guards.py`).
 - `errors`: driver errors with no data in them;
 - `sqlite`, `duckdb`: local adapters over `verify`'s read-only openers;
 - `postgres`: psycopg 3, with the role check on every connect;
+- `mysql`: PyMySQL, with the user check (grants and roles) on every connect;
 - `dbt_profiles`: a Postgres connection from dbt's profiles.yml, no Jinja.
 """
 
@@ -39,8 +40,9 @@ def resolve_local_path(project_root: str, rel_path: str) -> str:
 def connect(project_root: str, name: str, connections: dict, *,
             timeout_ms: int | None = None) -> DatabaseAdapter:
     """Open the connection `name` from `DATA.md`'s validated `connections:`
-    (`project.load_config`): SQLite, DuckDB or Postgres. `timeout_ms` is
-    the session's statement timeout on Postgres (local files ignore it)."""
+    (`project.load_config`): SQLite, DuckDB, Postgres or MySQL.
+    `timeout_ms` is the session's statement timeout on Postgres and MySQL
+    (local files ignore it)."""
     spec = (connections or {}).get(name)
     if not isinstance(spec, dict):
         raise AdapterError(
@@ -53,6 +55,12 @@ def connect(project_root: str, name: str, connections: dict, *,
         # `timeout_ms` also caps the session's own statements (the role
         # check); each query still sets its own.
         return open_connection(name, spec, **(
+            {"timeout_ms": timeout_ms} if timeout_ms else {}))
+    if kind == "mysql":
+        # Connects, then refuses a user that can write, directly or through
+        # any of its roles (unless `allow_write_role: true`).
+        from truequery.adapters.mysql import open_connection as open_mysql
+        return open_mysql(name, spec, **(
             {"timeout_ms": timeout_ms} if timeout_ms else {}))
     if kind not in LOCAL_KINDS:
         raise AdapterError(

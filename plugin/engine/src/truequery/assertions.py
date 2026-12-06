@@ -26,7 +26,7 @@ from sqlglot import exp
 from truequery import contract_v2
 from truequery import project as P
 
-SUPPORTED_DIALECTS = ("duckdb", "sqlite", "postgres")
+SUPPORTED_DIALECTS = ("duckdb", "sqlite", "postgres", "mysql")
 
 
 @dataclass(frozen=True)

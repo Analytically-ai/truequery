@@ -28,6 +28,7 @@ GOOD = """connections:
   shop_local: {kind: duckdb, path: data/shop.duckdb}
   lite: {kind: sqlite, path: data/shop.sqlite, allow_write_role: true}
   prod_ro:    {kind: postgres, dsn_env: TRUEQUERY_PG_DSN}
+  sales_ro:   {kind: mysql, dsn_env: TRUEQUERY_MYSQL_DSN}
 default_connection: shop_local"""
 
 
@@ -41,6 +42,8 @@ def test_good_config_loads(tmp_path):
                  "allow_write_role": True},
         "prod_ro": {"kind": "postgres", "dsn_env": "TRUEQUERY_PG_DSN",
                     "allow_write_role": False},
+        "sales_ro": {"kind": "mysql", "dsn_env": "TRUEQUERY_MYSQL_DSN",
+                     "allow_write_role": False},
     }
 
 
@@ -87,7 +90,12 @@ def test_inline_secrets_refused_without_echo(tmp_path, config, words):
 @pytest.mark.parametrize("config,words", [
     ("connections: [a]", "connections must be a mapping"),
     ("connections:\n  x: duckdb", "connections.x must be a mapping"),
-    ("connections:\n  x: {kind: mysql, path: a}", "connections.x.kind must be one of"),
+    ("connections:\n  x: {kind: oracle, path: a}", "connections.x.kind must be one of"),
+    ("connections:\n  x: {kind: mysql, path: a}", "doesn't take: path"),
+    ("connections:\n  x: {kind: mysql}", "dsn_env must name the environment variable"),
+    ("connections:\n  x: {kind: mysql, dsn_env: 'not a name'}", "dsn_env must name"),
+    ("connections:\n  x: {kind: mysql, dsn_env: X, dbt_profile: {profile: p}}",
+     "doesn't take: dbt_profile"),
     ("connections:\n  x: {kind: duckdb}", "connections.x.path must be a file path"),
     ("connections:\n  x: {kind: duckdb, path: ../out.duckdb}", "without '..'"),
     ("connections:\n  x: {kind: duckdb, path: /abs/out.duckdb}", "relative to the project"),
@@ -122,6 +130,10 @@ def test_schema_agrees(tmp_path):
         {"connections": {"x": {"kind": "postgres", "dsn_env": "X", "token": "t"}}},
         {"connections": {"x": {"kind": "postgres"}}},
         {"connections": {"x": {"kind": "mysql", "path": "a"}}},
+        {"connections": {"x": {"kind": "mysql"}}},
+        {"connections": {"x": {"kind": "mysql", "dsn_env": "X",
+                               "dbt_profile": {"profile": "p"}}}},
+        {"connections": {"x": {"kind": "oracle", "dsn_env": "X"}}},
     ):
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(bad, schema)
@@ -145,7 +157,7 @@ def test_contract_location_connection(tmp_path, capsys, monkeypatch):
     })
     monkeypatch.chdir(root)
     report = P.validate_contracts_and_metrics(str(root))
-    assert report["connections"] == ["lite", "prod_ro", "shop_local"]
+    assert report["connections"] == ["lite", "prod_ro", "sales_ro", "shop_local"]
     assert [p["message"] for p in report["problems"]] == [
         "location.connection references undeclared connection 'nope' "
         "(declare it under `connections:` in DATA.md tq-config)"]

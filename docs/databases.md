@@ -1,9 +1,13 @@
-# Databases: Postgres, read-only
+# Databases: Postgres and MySQL, read-only
 
 TrueQuery can read a Postgres database to draft contracts from it and to
 check its tables against them. It can't change anything there: it checks
 the role, runs every query in a read-only transaction, and lets only one
 SELECT through.
+
+MySQL works the same way, with the same commands: see
+[MySQL](#mysql-read-only) below. **MySQL is not released yet:** it is on
+the `next` branch and ships in a later release.
 
 ## 1. Install the driver
 
@@ -93,7 +97,8 @@ It runs:
 - with `truequery verify --query`, your query, then the result checks'
   own counting queries, all in one read-only, repeatable-read transaction,
   so they see the same snapshot; together they share the time cap
-  (`verify_query: {timeout_ms}`) and the row cap, and the checks run at
+  (`verify_query: {timeout_ms}`, 15 s by default, at most 300000, five
+  minutes) and the row cap, and the checks run at
   most 40 counting queries of their own per verify (catalog lookups
   for columns and keys aren't counted).
 
@@ -311,6 +316,201 @@ may suggest a pair and ask the owner for the relation.
 `truequery_verify_reconcile` and `truequery_verify` do the same, with the connection string only from the
 MCP server's environment (`dsn_env`): see [MCP](mcp.md).
 
+## MySQL, read-only
+
+**Not released yet:** this section describes the `next` branch.
+
+Every command above works on a `kind: mysql` connection: `init --from-db`,
+`verify`, `verify --schema`, `verify --query` with every result check,
+`--reconcile`, `--metric`, `reconciles_with`, `context`, and the MCP
+tools. In MySQL a schema is a database: `--schema shop` reads the
+database `shop`, and a relation is `shop.orders`.
+
+**Install the driver:**
+
+```
+pip install "truequery[mysql]"
+```
+
+This adds PyMySQL (pure Python). Only the database commands and the MCP
+tools that run them load it; the checker and the hooks never do. Without
+it, a command that needs MySQL prints
+`MySQL needs the driver. Run: pip install "truequery[mysql]"` and exits 2.
+MySQL 8.0 or later; tested on 8.4 (CI also runs the MySQL tests on 8.0
+and 9.1). MariaDB isn't supported yet: on connect TrueQuery reads the
+server's version, and a MariaDB server is refused before anything else
+runs ("the server is MariaDB 10.11.6, which TrueQuery doesn't support
+yet. Supported: MySQL 8.0 and later.", exit 2).
+
+**Make a read-only user.** As an administrator, once per database
+TrueQuery should read:
+
+```sql
+CREATE USER 'truequery_ro'@'%' IDENTIFIED BY '…';
+GRANT SELECT, SHOW VIEW ON `shop`.* TO 'truequery_ro'@'%';
+```
+
+Grant it no roles, and keep writing roles out of the server's
+`mandatory_roles`.
+
+**What the user check reads.** On every connect TrueQuery asks MySQL for
+the user's grants (`SHOW GRANTS`) twice: with no role active
+(`SET ROLE NONE`), and with every role it holds active (`SET ROLE ALL`).
+MySQL expands the second through default roles, roles that aren't active,
+mandatory roles and roles granted to roles. Then the session goes back to
+the user's default roles. Grants count at every level: global (`*.*`),
+database, table, column and routine. Read privileges are accepted:
+`SELECT`, `USAGE`, `SHOW VIEW`, `SHOW DATABASES`, `SHOW_ROUTINE`, and
+`REFERENCES` (it has an effect only with CREATE or ALTER, which are
+refused). Everything else is refused, including privileges TrueQuery
+doesn't know and any grant line it can't read:
+
+| Privilege | Why it's refused |
+|---|---|
+| INSERT, UPDATE, DELETE, ALL | change data |
+| CREATE, DROP, ALTER, INDEX, CREATE VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE TABLESPACE | change tables, views or routines |
+| FILE | read and write files on the server (`INTO OUTFILE`, `LOAD_FILE`) |
+| CREATE TEMPORARY TABLES | a read-only transaction still lets it fill temporary tables |
+| EXECUTE | stored routines can change data with their definer's rights |
+| LOCK TABLES | locks tables for other sessions |
+| PROCESS | sees every session's running statements |
+| TRIGGER, EVENT | statements that run later |
+| SUPER, RELOAD, SHUTDOWN, REPLICATION SLAVE, REPLICATION CLIENT, CREATE USER, CREATE ROLE, dynamic `*_ADMIN` privileges | change or watch the server |
+| WITH GRANT OPTION, roles WITH ADMIN OPTION, PROXY | give privileges away, or act as another user |
+| SELECT on `*.*`, or on `mysql`, `performance_schema` or `sys` (a database pattern such as `m%` counts) | read password hashes and other sessions' statements with their values |
+
+A refusal starts "the user can do more than read its data, so TrueQuery
+won't use it", says what the user can do (such as "it can change data
+(INSERT, UPDATE) on 1 table, through its roles", with no table or role
+names) and prints the SQL above. `allow_write_role: true` works as on Postgres, for a
+local development database only. With it, the read-only transaction still
+refuses data and schema changes, but MySQL treats `SELECT … INTO OUTFILE`
+and `SET GLOBAL` as outside a transaction: for a user with FILE or SUPER,
+only the gate stops those.
+
+**Declare the connection:**
+
+```yaml
+connections:
+  sales_my: {kind: mysql, dsn_env: SALES_MYSQL_DSN}
+```
+
+```
+export SALES_MYSQL_DSN="mysql://truequery_ro:…@db.internal:3306/sales"
+```
+
+The connection string comes from the environment only (no dbt profile for
+MySQL). Options after `?`: `ssl_ca`, `ssl_cert`, `ssl_key`,
+`ssl_verify_cert`, `ssl_verify_identity`, `ssl_disabled`, `unix_socket`,
+`charset`. With no `ssl_*` option the driver (PyMySQL 1.2.4, the version
+tested) uses TLS when the server offers it, but checks the server's
+certificate only against a CA you name: pass `ssl_ca`, and TrueQuery asks
+the driver to check the certificate and, for a remote host, the host name
+it was issued for (`ssl_verify_cert=false` or `ssl_verify_identity=false`
+turn those off). A certificate that names no host, or another one, then
+fails to connect, and the error says so: MySQL's auto-generated
+certificates name no host, and connecting by IP address to a server whose
+certificate names only a host name fails the same way. Connect by the name
+the certificate names, give the server a certificate for its name, or add
+`ssl_verify_identity=false` (then every connection warns). Every connection to a remote host (anything but
+`localhost`, `127.0.0.1`, `::1` or a `unix_socket`) whose certificate isn't
+checked, or whose host name isn't, prints a one-line warning, on the command line, in the MCP tools'
+text and in the evidence record:
+`connection sales_my: the server's certificate isn't checked (no ssl_ca in
+the connection string), so another machine could pose as the server. To
+check it, add the option ssl_ca=<path to the server's CA certificate> to
+the connection string in SALES_MYSQL_DSN`. An unknown option is refused, and no
+error or warning repeats the string.
+
+**The session.** After connecting: `transaction_read_only` on, no
+autocommit, every query in a `READ ONLY` transaction that is rolled back,
+`time_zone` UTC, 2 s lock waits, and `max_execution_time` per query. A
+query still running 2 s past its time is stopped with `KILL QUERY` from a
+second connection as the same user, so nothing is left running on the
+server. The driver runs one statement per call (no multi-statements) and
+never sends a local file (`LOAD DATA LOCAL` is off). The session's
+`sql_mode` drops `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`, so the server
+reads quotes and backslashes the way the gate does. Rows are read as they
+arrive: past the row cap the rest of the query is stopped with
+`KILL QUERY`, so a query with no `LIMIT` is never held in memory whole. `verify --query` runs
+the query and the checks' own queries in one
+`START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`.
+
+**The gate on MySQL.** Before anything reaches the server, TrueQuery reads
+the text as MySQL's lexer does. It refuses executable comments
+(`/*! … */`, `/*!50000 … */`: MySQL runs what's inside) and optimizer
+hints (`/*+ … */`: one can lift the time cap). It drops every other
+comment, reads a `--` without a space as two minus signs, as MySQL does,
+and sends the server that comment-free text. Then only one SELECT passes:
+no `INTO OUTFILE`, `INTO DUMPFILE` or `INTO @var`; no `FOR UPDATE`,
+`FOR SHARE` or `LOCK IN SHARE MODE`; no `@x := …`; no `SLEEP`,
+`BENCHMARK`, `GET_LOCK`, `RELEASE_LOCK`, `LOAD_FILE`, `LAST_INSERT_ID` or
+the replication-wait and locking-service functions; no
+`schema.function()` call; no `HANDLER`, `CALL`, `DO`, `SET`, `LOAD`,
+`LOCK TABLES` or several statements.
+
+**Only MySQL's built-in functions.** MySQL lets any user call a loadable
+function an administrator installed, with no privilege needed, and some
+run shell commands; a stored function can write with its definer's
+rights. A read-only transaction can't stop native code. So every function
+a MySQL query calls must be one of MySQL's documented built-ins for the
+server's release series (the "Built-In Function and Operator Reference"
+of the latest MySQL 8.0, 8.4 and 9.7 manuals, with 8.4's help tables
+filling gaps in its reference; `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`, `INTERVAL`,
+`COUNT(DISTINCT …)`, `GROUP_CONCAT … SEPARATOR`, window functions and
+`JSON_TABLE` included). A name that is a built-in only in another version
+is refused, because on this server it could be a loadable function: the
+vector functions (`DISTANCE`, `VECTOR_DIM`, …) on 8.x, `MD5` and `SHA1`
+on 9.7. A server between two of those versions (8.1 to 8.3, 9.0 to 9.6)
+gets only the names both have, so on 9.1, say, `MD5` and the vector
+functions are refused even if that release has them: list them in your
+own config (below) to allow them. A function the 9.x manual marks as
+introduced in a patch release (`VERSION_WITH_UPDATE`, 9.7.4) is refused
+on older servers; other patch-level additions aren't tracked (the 8.0 and
+8.4 manuals don't say which patch release added a function). Any other name is refused before the
+server sees the query, stored SQL functions too:
+
+```
+truequery: not run: the query calls my_fn(), which isn't one of MySQL's built-in functions, so TrueQuery won't run it. If you trust it, add it to mysql_functions in ~/.config/truequery/config.yaml (your own config, not the project's).
+```
+
+MySQL itself looks up a stored or loadable function instead of the
+built-in when a call has its name in backticks (`` `avg`(x) ``), or a
+space before the parenthesis for the 32 built-ins MySQL parses specially
+(`sum (x)`, `count (*)`): those are refused too, with the fix. A function
+you trust goes in your own config, never in DATA.md (DATA.md is committed,
+so a cloned repo could allow anything; a DATA.md that sets
+`mysql_functions` is refused):
+
+```yaml
+# ~/.config/truequery/config.yaml (or $XDG_CONFIG_HOME/truequery/config.yaml)
+mysql_functions: [my_fn, other_fn]
+```
+
+Names only, any case; `schema.function()` stays refused, and so do the
+functions with side effects listed above.
+
+**Text comparison follows the server.** MySQL compares text without case
+by default (and without accents, with `utf8mb4_0900_ai_ci`), so
+`status = 'Paid'` finds the `paid` rows on MySQL, while the same query
+on SQLite or DuckDB finds none. TrueQuery follows the server: the value,
+empty-result, null-input, metric and reconcile checks all compare inside
+MySQL, so `status = 'Paid'` isn't a finding there, and on a
+case-sensitive column (`utf8mb4_bin`) it is. The grain check counts
+`Paid` and `paid` as one key, as MySQL does.
+
+**Names and types.** A bare table name reads the connection's database
+(the one in the connection string), as MySQL resolves it. `TIMESTAMP` is
+stored as UTC, so `init --from-db` writes `time_zone: UTC` for it;
+`DATETIME` has no zone and gets a question. `tinyint(1)` reads as boolean.
+Errors keep MySQL's error number (`OperationalError [1054]`) and drop
+everything between the first and the last quote, where MySQL puts values,
+every bare number, and the `near '…'` echo of the query. The result rows
+themselves are printed (up to 20, `pii: true` columns as `<pii>`): the
+scrubbing keeps values out of errors, the evidence and logs, not out of
+a query written to show them.
+
 ## 6. Not supported yet
 
 - BigQuery and Snowflake.
+- MySQL through a dbt profile (use `dsn_env`).

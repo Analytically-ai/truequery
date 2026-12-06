@@ -265,7 +265,8 @@ at the end of the turn.
 - **Your warehouse.** The checker (`detect`, `review`) reads files only.
   `truequery verify` reads local data files and SQLite or DuckDB database
   files that a contract points to ([Checking your data](data.md)), and
-  Postgres read-only ([Databases](databases.md)). BigQuery and Snowflake
+  Postgres read-only ([Databases](databases.md)); read-only MySQL is built
+  but not released yet. BigQuery and Snowflake
   aren't supported yet, so on those the receipt says the data wasn't read.
 - **The result checks on real projects.** `verify --query`, `--reconcile`
   and `--metric` (the `result/*` checks) are covered by automated tests and

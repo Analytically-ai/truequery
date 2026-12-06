@@ -322,7 +322,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
 
 # Connection kinds `verify --query` and `context` read.
-QUERY_KINDS = ("sqlite", "duckdb", "postgres")
+QUERY_KINDS = ("sqlite", "duckdb", "postgres", "mysql")
 
 
 def _database_stop(exc: BaseException) -> bool:
@@ -352,6 +352,8 @@ def _open_connection(root: str, name: str):
         print(f"truequery: connection {name}: connected as a role that can "
               "write; reads only, in a read-only transaction "
               "(`allow_write_role: true` in DATA.md)", file=sys.stderr)
+    for notice in getattr(adapter, "notices", ()):
+        print(f"truequery: {notice}", file=sys.stderr)
     return adapter, None
 
 
@@ -437,7 +439,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     if args.json:
         out = DV.public_doc(doc)
-        out["warnings"] = DV.write_role_lines(doc)
+        out["warnings"] = DV.warning_lines(doc)
         out["exit_code"] = DV.exit_code(doc, args.allow_unverified,
                                         require_data)
         print(json.dumps(out, indent=2, sort_keys=True))
@@ -496,21 +498,22 @@ def _query_connection(args, cfg) -> tuple[str, str]:
                          f"{', '.join(sorted(connections)) or 'none'})")
     if spec.get("kind") not in QUERY_KINDS:
         raise ValueError(f"{spec.get('kind')} connections are not read yet "
-                         "(sqlite, duckdb and postgres are)")
+                         "(sqlite, duckdb, postgres and mysql are)")
     return name, spec["kind"]
 
 
 def _connect_for_query(root, name, connections, timeout_ms):
-    """(adapter, warnings, None) or (None, [], exit code). On Postgres,
-    connecting runs the role check first: a role that can write is refused
-    (exit 2) unless DATA.md allows it for this connection."""
+    """(adapter, warnings, None) or (None, [], exit code). On Postgres and
+    MySQL, connecting runs the role check first: a role that can write is
+    refused (exit 2) unless DATA.md allows it for this connection."""
     from truequery import adapters
     from truequery.adapters import errors as AE
     try:
         adapter = adapters.connect(root, name, connections,
                                    timeout_ms=timeout_ms)
     except AE.AdapterError as exc:
-        if type(exc).__name__ in ("RoleRefused", "DriverMissing"):
+        if type(exc).__name__ in ("RoleRefused", "DriverMissing",
+                                  "ServerUnsupported"):
             print(f"truequery: {exc}", file=sys.stderr)
             return None, [], EXIT_ERROR
         print(f"truequery: can't open {name}: {exc}", file=sys.stderr)
@@ -521,6 +524,9 @@ def _connect_for_query(root, name, connections, timeout_ms):
                         "(`allow_write_role: true` in DATA.md); TrueQuery "
                         "read only, in a read-only transaction")
         print(f"truequery: {warnings[-1]}", file=sys.stderr)
+    for notice in getattr(adapter, "notices", ()):
+        warnings.append(notice)
+        print(f"truequery: {notice}", file=sys.stderr)
     return adapter, warnings, None
 
 
@@ -710,14 +716,15 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     # The comparisons declared in reconciles_with (no flag turns them off).
     reconcile_plans = RC.declared_reconciles(root, sql, dialect, rel, contracts)
     # 4. One capped read-only run.
-    # On Postgres, connecting runs the role check first: a role that can
-    # write is refused (exit 2) unless DATA.md allows it for this connection.
+    # On Postgres and MySQL, connecting runs the role check first: a role
+    # that can write is refused (exit 2) unless DATA.md allows it for this
+    # connection.
     adapter, warnings, code = _connect_for_query(root, name, connections,
                                                  timeout_ms)
     if adapter is None:
         return code
-    # Postgres: the query and the checks' own queries share one read-only
-    # snapshot, and the same caps.
+    # Postgres and MySQL: the query and the checks' own queries share one
+    # read-only snapshot, and the same caps.
     txn = getattr(adapter, "transaction", None)
     try:
         with (txn() if txn else contextlib.nullcontext()):
@@ -791,6 +798,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
               "checks": [{"rule": c.rule, "status": c.status,
                           "metrics": c.metrics} for c in checks],
               "overridden": hidden, **waived.evidence_fields()}
+    # Connection warnings (a role that can write, a certificate not
+    # checked) go in the record that is written, as --reconcile's do.
+    record["warnings"] = warnings
     from truequery import verify as V
     try:
         ev_path = V.append_evidence(root, [record])
@@ -798,7 +808,6 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     except OSError as exc:
         evidence = f"not written: {exc}"
     static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
-    record["warnings"] = warnings
     report = RC.QueryCheckReport(
         target=target, connection=name, dialect=dialect, sql_sha256=sha,
         attempt=RC.shown_attempt(entry["attempts"]), retry_cap=RC.RETRY_CAP,
@@ -1054,19 +1063,23 @@ def _context_catalog(root, name, connections, tables) -> str:
     try:
         from truequery import adapters
         adapter = adapters.connect(root, name, connections)
+        for notice in getattr(adapter, "notices", ()):
+            print(f"truequery: {notice}", file=sys.stderr)
         try:
             return RC.catalog_line(adapter, name, kind, tables)
         finally:
             adapter.close()
     except Exception as exc:  # noqa: BLE001 - context must never fail on this
         head = f"TABLES on {name} ({kind}): "
-        if kind != "postgres":
+        if kind not in ("postgres", "mysql"):
             return (head + "the catalog couldn't be read; check the "
                     "connection's path in DATA.md")
         # One line, no values: the adapters' errors are already scrubbed.
         if type(exc).__name__ == "RoleRefused":
-            return (head + "not read: the role can write, so TrueQuery won't "
-                    "use it; run `truequery verify --schema` for the fix")
+            why = ("the user can do more than read its data" if kind == "mysql"
+                   else "the role can write")
+            return (head + f"not read: {why}, so TrueQuery won't use it; run "
+                    "`truequery verify --schema` for the fix")
         if type(exc).__name__ == "DriverMissing":
             return head + "not read: " + str(exc)
         if _database_stop(exc):

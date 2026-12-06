@@ -90,6 +90,7 @@ def run(root: str, datasets: list[str] | None = None,
     return {
         "checked_at": now_dt.isoformat(),
         "write_role": project.get("write_role") or [],
+        "connection_warnings": project.get("connection_warnings") or [],
         "reader": project["reader"],
         "reader_declined": declined,
         "datasets": entries,
@@ -645,11 +646,19 @@ def skipped_lines(doc: dict) -> list[str]:
 def write_role_lines(doc: dict) -> list[str]:
     """One line per connection whose role can write but was allowed
     (`allow_write_role: true`): every run and every receipt says so."""
-    # Same words as adapters.postgres.WRITE_ROLE_NOTE (not imported here:
-    # the MCP server loads this module and must not load the adapters).
+    # Same words as adapters.postgres.WRITE_ROLE_NOTE, for Postgres and
+    # MySQL alike, after the setting's name (not imported here: the MCP
+    # server loads this module and must not load the adapters).
     return [f"connection {name}: connected as a role that can write; reads "
             "only, in a read-only transaction (`allow_write_role: "
             "true` in DATA.md)" for name in doc.get("write_role") or []]
+
+
+def warning_lines(doc: dict) -> list[str]:
+    """Every connection warning of this run: a role that can write
+    (`write_role_lines`), then what the adapters said on connecting (a
+    MySQL server whose certificate isn't checked)."""
+    return write_role_lines(doc) + list(doc.get("connection_warnings") or [])
 
 
 def not_checked_lines(doc: dict, include_invalid: bool = True,
@@ -693,7 +702,7 @@ def not_verified_lines(doc: dict) -> list[str]:
 def render_text(doc: dict, verbose: bool = False) -> str:
     """What `truequery verify` prints."""
     lines = ["TrueQuery data check"]
-    for text in write_role_lines(doc):
+    for text in warning_lines(doc):
         lines.append(f"{'Warning':<{LABEL}}{text}")
     for entry in doc["datasets"]:
         if entry["line"]:
@@ -781,7 +790,7 @@ def receipt_lines(doc: dict) -> dict[str, list[str]]:
         # report.py has no warning label (R1 owns it): a role that can
         # write goes first under "Not verified", since the read-only role
         # is exactly what wasn't verified.
-        "not_verified": write_role_lines(doc) + not_verified_lines(doc),
+        "not_verified": warning_lines(doc) + not_verified_lines(doc),
         "not_checked": not_checked_lines(doc, include_invalid=False),
         "evidence": evidence_note(doc),
     }

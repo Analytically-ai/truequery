@@ -210,6 +210,7 @@ the log never takes more than about 10 MB, even with a daily run.
 
 ## Not yet
 
-- BigQuery and Snowflake (Postgres: see [Databases](databases.md)).
+- BigQuery and Snowflake (Postgres, and MySQL once released: see
+  [Databases](databases.md)).
 - Checking that a pipeline's output kept every input row.
 - Excel files.
