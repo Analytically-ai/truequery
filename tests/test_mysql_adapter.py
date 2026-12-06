@@ -81,6 +81,53 @@ def test_read_only_user_is_accepted(shop):
         a.close()
 
 
+def test_role_check_runs_on_its_own_connection(shop, monkeypatch):
+    """SET ROLE never runs on the connection used for queries. On MySQL 8.0,
+    after SET ROLE NONE a user whose SELECT comes from a plain grant loses
+    it for the rest of that connection (SET ROLE ALL or DEFAULT doesn't
+    restore it), so the check gets a throwaway connection, closed
+    afterwards, and the queries a fresh one."""
+    import pymysql
+    seen = []  # (connection, statement) for every statement sent
+    real_connect = pymysql.connect
+
+    class Spy:
+        def __init__(self, con):
+            self._con = con
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+        def cursor(self, *a, **k):
+            cur = self._con.cursor(*a, **k)
+            real_execute, owner = cur.execute, self
+
+            def execute(sql, args=None):
+                seen.append((owner, str(sql)))
+                return real_execute(sql, args)
+            cur.execute = execute
+            return cur
+
+    def connect(**kw):
+        return Spy(real_connect(**kw))
+    monkeypatch.setattr(pymysql, "connect", connect)
+    a = _open(shop, "ro")
+    try:
+        role_cons = {c for c, sql in seen if sql.upper().startswith("SET ROLE")}
+        assert role_cons and a._con not in role_cons
+        assert all(c._con.open is False for c in role_cons)  # closed
+        # Queries and the catalog work after the check, on the query
+        # connection.
+        assert a.execute_readonly("SELECT COUNT(*) FROM orders").rows == ((6,),)
+        names = {t.relation for t in a.introspect_schema(schema=shop.db)}
+        assert f"{shop.db}.orders" in names
+        assert not any(sql.upper().startswith("SET ROLE")
+                       for c, sql in seen if c is a._con)
+    finally:
+        a.close()
+
+
+
 @pytest.mark.parametrize("who", sorted(REFUSED))
 def test_write_capable_users_are_refused_with_the_fix(shop, who):
     with pytest.raises(errors.RoleRefused) as info:

@@ -1,7 +1,8 @@
 """MySQL, read-only three times over:
 
 1. **The user.** On every connect, `check_role_readonly` reads the user's
-   grants from MySQL itself (`SHOW GRANTS`), once with no role active and
+   grants from MySQL itself (`SHOW GRANTS`) on its own throwaway
+   connection (never the one used for queries), once with no role active and
    once with every role it holds active (`SET ROLE ALL`: default, other
    granted, mandatory, and roles granted to those roles). Anything beyond
    reading is refused unless DATA.md says `allow_write_role: true` for the
@@ -546,13 +547,8 @@ class MySQLAdapter:
         same user: a user may always stop its own statements."""
         if not thread_id:
             return False
-        kwargs = dict(self._params)
-        kwargs.update(autocommit=True, local_infile=False, client_flag=0,
-                      connect_timeout=5, read_timeout=5, write_timeout=5,
-                      program_name="truequery-stop",
-                      charset=self._params.get("charset") or "utf8mb4")
         try:
-            con = self._pymysql.connect(**kwargs)
+            con = self._side_connection("truequery-stop", timeout_s=5)
         except Exception:  # noqa: BLE001 - nothing more we can do
             return False
         try:
@@ -564,6 +560,18 @@ class MySQLAdapter:
         finally:
             with contextlib.suppress(Exception):
                 con.close()
+
+    def _side_connection(self, program: str, *, timeout_s: float):
+        """A second, short-lived connection as the same user (autocommit, no
+        LOCAL INFILE, one statement per query). Never used for the user's
+        queries."""
+        kwargs = dict(self._params)
+        kwargs.update(autocommit=True, local_infile=False, client_flag=0,
+                      connect_timeout=min(CONNECT_TIMEOUT_S, timeout_s),
+                      read_timeout=timeout_s, write_timeout=timeout_s,
+                      program_name=program,
+                      charset=self._params.get("charset") or "utf8mb4")
+        return self._pymysql.connect(**kwargs)
 
     def _catalog(self, sql: str, params: tuple = ()) -> list[tuple]:
         """Our own catalog queries (fixed text, values as parameters), in a
@@ -613,27 +621,54 @@ class MySQLAdapter:
 
     # -- the interface ------------------------------------------------------
 
-    def _grants(self, roles: str) -> list[str]:
-        con = self._conn()
-        with con.cursor() as cur:
-            cur.execute(f"SET ROLE {roles}")
-            cur.execute("SHOW GRANTS")
-            return [str(r[0]) for r in cur.fetchall()]
-
     def check_role_readonly(self) -> RoleCheckResult:
         """What this user can change, as MySQL itself answers it:
         SHOW GRANTS with no role active (its own grants), then with every
         role it holds active (`SET ROLE ALL`), which MySQL expands through
         roles granted to roles. Mandatory roles count: any session could
-        turn them on. Afterwards the session's roles go back to the
-        user's defaults."""
+        turn them on.
+
+        It runs on its own throwaway connection, closed afterwards, never on
+        the connection used for queries: on MySQL 8.0, after `SET ROLE NONE`
+        a user whose SELECT comes from a plain grant can lose it for the
+        rest of that connection (SET ROLE ALL or DEFAULT doesn't bring it
+        back; a new connection does)."""
         try:
-            (current,) = self._catalog("SELECT CURRENT_USER()")[0]
-            applicable = self._catalog(
-                "SELECT IS_DEFAULT, IS_MANDATORY "
-                "FROM information_schema.APPLICABLE_ROLES")
-            own = describe_grants(self._grants("NONE"))
-            every = describe_grants(self._grants("ALL"))
+            con = self._side_connection(
+                "truequery-role-check",
+                timeout_s=min(self._timeout_ms / 1000 + SOCKET_GRACE_S, 60))
+        except Exception as exc:  # noqa: BLE001 - driver errors are scrubbed
+            raise errors.AdapterError(
+                "can't connect to read the user's grants: "
+                + errors.scrub(exc)) from None
+
+        def rows(sql: str) -> list[tuple]:
+            with con.cursor() as cur:
+                cur.execute(sql)
+                return list(cur.fetchall())
+
+        def grants(roles: str) -> list[str]:
+            with con.cursor() as cur:
+                cur.execute(f"SET ROLE {roles}")
+                cur.execute("SHOW GRANTS")
+                return [str(r[0]) for r in cur.fetchall()]
+
+        try:
+            rows("SELECT CURRENT_USER()")  # proves the session works
+            applicable = rows("SELECT IS_DEFAULT, IS_MANDATORY "
+                              "FROM information_schema.APPLICABLE_ROLES")
+            # Read before any SET ROLE: on 8.0 the catalog can go empty
+            # after SET ROLE NONE. Used only for the fix's GRANT lines.
+            dbs = [r[0] for r in rows(
+                "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA "
+                f"WHERE SCHEMA_NAME NOT IN {_SYSTEM_SQL} "
+                "ORDER BY SCHEMA_NAME = DATABASE() DESC, SCHEMA_NAME "
+                "LIMIT 5")]
+            own = describe_grants(grants("NONE"))
+            every = describe_grants(grants("ALL"))
+            problems = write_problems(own)
+            through_roles = [p for p in write_problems(every)
+                             if p not in problems]
         except errors.AdapterError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -642,26 +677,18 @@ class MySQLAdapter:
                 "MySQL 8.0 or later is needed): " + errors.scrub(exc)) from None
         finally:
             with contextlib.suppress(Exception):
-                with self._con.cursor() as cur:
-                    cur.execute("SET ROLE DEFAULT")
-        problems = write_problems(own)
-        through_roles = [p for p in write_problems(every) if p not in problems]
+                con.close()
         if through_roles:
             mandatory = any(str(m).upper() == "YES" for _d, m in applicable)
             how = ("its roles" if not mandatory else
                    "its roles, including the server's mandatory_roles, which "
                    "every user gets")
             problems += [f"{p}, through {how}" for p in through_roles]
-        del current  # read to prove the session works; never shown
         if not problems:
             return RoleCheckResult(
                 read_only=True,
                 how="the user has only read privileges, with or without its "
                     "roles (asked MySQL: SHOW GRANTS, SET ROLE NONE and ALL)")
-        dbs = [r[0] for r in self._catalog(
-            "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE "
-            f"SCHEMA_NAME NOT IN {_SYSTEM_SQL} "
-            "ORDER BY SCHEMA_NAME = DATABASE() DESC, SCHEMA_NAME LIMIT 5")]
         return RoleCheckResult(read_only=False,
                                how="the user can do more than read its data",
                                problems=tuple(problems), fix_sql=fix_sql(dbs))

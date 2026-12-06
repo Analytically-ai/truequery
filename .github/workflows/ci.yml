@@ -127,3 +127,30 @@ jobs:
           $env:PATH = "$PWD\plugin\bin;$env:PATH"
           $v = (truequery --version).Trim()
           if ($v -ne $expected) { throw "PowerShell launcher printed: $v (want $expected)" }
+
+  # The MySQL tests against MySQL 8.0 as Ubuntu ships it (the runner's own
+  # mysql-server, stopped by default; root's password is "root" on GitHub's
+  # Ubuntu images). The main job covers 8.4 in Docker.
+  mysql-80:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the engine with test extras
+        run: python -m pip install -e "plugin/engine[test]"
+      - name: Start the runner's MySQL 8.0
+        run: |
+          sudo systemctl start mysql.service
+          for i in $(seq 1 60); do
+            mysql -h 127.0.0.1 -uroot -proot -e 'SELECT 1' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          v=$(mysql -h 127.0.0.1 -uroot -proot -N -e 'SELECT VERSION()')
+          echo "MySQL $v"
+          case "$v" in 8.0.*) ;; *) echo "expected MySQL 8.0, got $v"; exit 1 ;; esac
+          echo "TRUEQUERY_TEST_MYSQL_DSN=mysql://root:root@127.0.0.1:3306/mysql" >> "$GITHUB_ENV"
+          echo "TRUEQUERY_TEST_MYSQL_GLOBALS=1" >> "$GITHUB_ENV"
+      - name: MySQL tests
+        run: python -m pytest -q tests/test_mysql_offline.py tests/test_mysql_adapter.py tests/test_mysql_cli.py
