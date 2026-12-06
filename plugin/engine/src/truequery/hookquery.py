@@ -394,12 +394,12 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="DuckDB isn't installed")
     from truequery import adapters
     contracts, _ = P.load_contracts_reporting(root)
+    grain, metric, auto = RC.auto_facts(root, sql, kind, rel, contracts)
     try:
         adapter = adapters.connect(root, connection, connections,
                                    timeout_ms=timeout_ms)
     except AE.AdapterError:
         return Outcome("not_run", reason="couldn't open the database")
-    grain, metric, auto = RC.auto_facts(root, sql, kind, rel, contracts)
     try:
         started = time.monotonic()
         try:

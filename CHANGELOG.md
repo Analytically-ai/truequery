@@ -8,9 +8,17 @@
   (`orders_daily.sql`, `dataset: orders_daily`) to that contract's first
   key, and compare an output column named after a metric in `metrics/`
   (`... AS net_revenue`, on a table the metric is declared on) with the
-  metric for the same slice. Only one metric may match; a flag still
-  wins; a file whose result lacks the contract's key isn't checked for
-  grain, and the receipt says where each came from.
+  metric for the same slice. Only one metric may match, and the column
+  must be an aggregate; a flag still wins. No grain is taken from the
+  file name for a file under `tests/`, a file that reads the table it's
+  named after (it queries the dataset, it doesn't build it), or a result
+  without the contract's whole key. The receipt says where each came
+  from. **Behaviour change:** `verify --query` can now exit 1 on such a
+  query with no flag; accept a result with `truequery ignore add
+  result/<rule> <file:line>` (or `--allow-result` for `--sql`).
+- `result/metric-reconciles` (also with `--metric`) is not applicable
+  when the compared column isn't an aggregate: a row-level column isn't
+  a total.
 - `result/value-not-in-column` no longer flags a value in an `IN` list
   when another value in the same list occurs (`gender IN ('F', 'Female')`,
   `SUM(name IN ('', '-'))`): a defensive list, not a wrong filter. It

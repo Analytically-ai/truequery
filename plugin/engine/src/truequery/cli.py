@@ -704,8 +704,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         metric = (str(spec_m.get("metric") or args.metric), spec_m,
                   RC.dataset_contract(contracts, str(spec_m.get("dataset") or "")))
     # What contracts/ and metrics/ declare, where no flag said it.
-    grain, metric, auto = RC.auto_facts(root, sql, dialect, rel, contracts,
-                                        grain=grain, metric=metric)
+    grain, metric, auto = RC.auto_facts(
+        root, sql, dialect, rel, contracts, grain=grain, metric=metric,
+        grain_given=bool(args.grain or args.dataset))
     # 4. One capped read-only run.
     # On Postgres, connecting runs the role check first: a role that can
     # write is refused (exit 2) unless DATA.md allows it for this connection.

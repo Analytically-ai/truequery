@@ -209,6 +209,9 @@ def applicability(sql: str, dialect: str, metric: dict, contract: dict | None):
         return None, (f"no result column is named {metric.get('metric')}, so the "
                       "value to compare isn't known (alias it AS "
                       f"{metric.get('metric')})")
+    if not tree.expressions[value_col].find(exp.AggFunc):
+        return None, (f"the result column {names_out[value_col]} isn't an "
+                      "aggregate, so there is no total to compare")
     grain_cols = []
     for g in grain:
         try:
@@ -266,9 +269,11 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
             return _finding("pass", f"{name} matches metrics/", target,
                             connection, metrics=metrics)
         metrics["groups_differ"] = 1
+        theirs_text = (_text(want) if want is not None else
+                       "nothing (no row in this slice is one it counts)")
         return _finding(
             "fail", f"the query gives {_text(got)}, but {name} as metrics/ "
-            f"defines it gives {_text(want)} for the same slice",
+            f"defines it gives {theirs_text} for the same slice",
             target, connection,
             fix=f"compute {name} as metrics/ defines it (the aggregate and its "
                 "filter), or check the join and filters that change it; ask the "

@@ -860,13 +860,16 @@ def _output_names(sql: str, dialect: str) -> set[str]:
 
 
 def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
-               contracts: dict, *, grain=None, metric=None):
+               contracts: dict, *, grain=None, metric=None,
+               grain_given: bool = False):
     """(grain, metric, notes): what contracts/ and metrics/ declare for this
     query, where no flag gave it.
 
     - Grain: a `.sql` file named after a confirmed contract's dataset
       (`orders_daily.sql` and `dataset: orders_daily`) is held to that
-      contract's first key.
+      contract's first key. Not when a flag gave the grain, not for a
+      file under `tests/` (assertions), and not when the file reads a
+      table of that name: then it queries the dataset, it doesn't build it.
     - Metric: a query that reads a metric's dataset and names an output
       column after the metric (`... AS net_revenue`) is compared with it.
       Only when exactly one metric matches.
@@ -875,15 +878,23 @@ def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
     import os
     from truequery import project as P
     notes: dict = {}
-    if not grain and rel:
-        stem = os.path.splitext(os.path.basename(rel))[0]
+    stem, ext = os.path.splitext(os.path.basename(rel or ""))
+    if (not grain and not grain_given and rel and ext.lower() == ".sql"
+            and not is_assertion_path(rel)):
         contract = dataset_contract(contracts, stem)
-        if contract is not None and not P.is_draft_contract(contract):
+        try:
+            reads = {t.split(".")[-1].strip('"`[]').lower()
+                     for t in P.referenced_tables(sql, dialect)}
+        except Exception:  # noqa: BLE001 - best effort
+            reads = set()
+        if (contract is not None and not P.is_draft_contract(contract)
+                and stem.lower() not in reads):
             keys = contract_keys({stem: contract}).get(stem.lower())
             if keys:
                 grain = list(keys[0])
                 notes["grain"] = str(contract.get("dataset")
                                      or contract.get("table") or stem)
+                notes["grain_cols"] = list(keys[0])
     if metric is None:
         try:
             metrics = P.load_metrics_reporting(root, contracts)[0]
@@ -914,11 +925,16 @@ def note_auto(checks: list, notes: dict) -> list:
             if c.status == "not_verified" and c.why.startswith(
                     "the result has no column"):
                 c = replace(c, status="not_applicable", why=(
-                    f"the {ds} contract's key isn't all in the result, so "
-                    f"its grain wasn't checked ({c.why})"))
+                    f"the result doesn't return the key of the {ds} contract "
+                    f"this file is named after ({', '.join(notes['grain_cols'])}"
+                    "), so its grain wasn't checked"))
             else:
                 c = replace(c, why=f"{c.why} (grain from the {ds} contract: "
                                    "the file is named after it)")
+        elif (c.rule == FANOUT and "grain" in notes
+                and c.why.endswith("pass --grain)")):
+            c = replace(c, why=c.why.replace(
+                "pass --grain)", f"done here from the {notes['grain']} contract)"))
         elif c.rule == METRIC and "metric" in notes:
             c = replace(c, why=f"{c.why} (metric {notes['metric']}: an output "
                                "column has its name)")
