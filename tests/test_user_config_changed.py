@@ -685,3 +685,14 @@ def test_a_shell_write_through_home_counts(shop, monkeypatch):
     assert session(shop)["user_config_base"]["edited"] is True
     assert hook.is_user_config_path(
         "${XDG_CONFIG_HOME}/truequery/config.yaml", str(shop))
+
+
+def test_a_big_setting_leaves_the_others_their_own_hash(monkeypatch):
+    monkeypatch.setattr(S, "_DIGEST_BUDGET", 50)
+    write_config({"junk": list(range(200)), "allow_write_role": {"/a": ["x"]}})
+    one = S.user_config_state()
+    assert one["keys"]["junk"].startswith("opaque:")
+    assert not one["keys"]["allow_write_role"].startswith("opaque:")
+    write_config({"junk": list(range(201)), "allow_write_role": {"/a": ["x"]}})
+    change = S.user_config_changes(one, S.user_config_state())
+    assert change["settings"] == [("junk", "changed")]

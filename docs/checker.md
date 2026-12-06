@@ -356,7 +356,7 @@ event isn't seen, unless that event itself writes the config (an edit
 tool, or a shell `>`/`tee` into it), which is then named as "edited
 before TrueQuery first looked at it". This is a tripwire, not a lock:
 the record sits in the project folder, which the agent can write; a
-damaged record is named, a deleted one isn't. Like the line for
+damaged record is named, a deleted or emptied one isn't. Like the line for
 declarations, it is a notice: exit codes don't change.
 
 ### Run by the hook (`hook_result_checks`)

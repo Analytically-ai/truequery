@@ -211,7 +211,7 @@ def _value_digest(value, memo: dict, budget: list) -> str:
     _TooBig."""
     key = id(value)
     if isinstance(value, (dict, list, tuple, set, frozenset)) and key in memo:
-        return memo[key]
+        return memo[key][1]
     budget[0] -= 1
     if budget[0] < 0:
         raise _TooBig
@@ -230,7 +230,7 @@ def _value_digest(value, memo: dict, budget: list) -> str:
         blob = f"{type(value).__name__}:{value!r}"
     digest = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
     if isinstance(value, (dict, list, tuple, set, frozenset)):
-        memo[key] = digest
+        memo[key] = (value, digest)   # kept alive: its id can't be reused
     return digest
 
 
@@ -335,9 +335,10 @@ def user_config_state(path: str | None = None) -> dict:
         return {**out, "state": "invalid", "sha256": sha}
     keys: dict[str, str] = {}
     memo: dict = {}
-    budget = [_DIGEST_BUDGET]
     for key, value in doc.items():
         name = setting_label(key)
+        # A budget per setting: a big one can't use up another's.
+        budget = [_DIGEST_BUDGET]
         try:
             digest = _value_digest(_normalised(str(key), value), memo, budget)
         except (_TooBig, RecursionError):
