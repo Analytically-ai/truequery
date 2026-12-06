@@ -27,6 +27,12 @@ agent.
 [Read the docs →](https://analytically.ai/truequery/docs)
 
 **New:**
+- **0.3.2: the checks your project declares run without flags.** A
+  `.sql` file that builds a confirmed contract's dataset is held to its key and to
+  the tables it must agree with (`reconciles_with`); a column named after
+  a metric is compared with `metrics/`. Only the owner can waive a
+  declared check, in the contract or metric file. The hook runs the
+  result checks itself on SQLite. [Databases →](docs/databases.md)
 - **0.3: check what a query returns.** `truequery verify --query`
   runs the agent's query read-only and checks the result: a join that
   counts rows twice, duplicate or empty results, all-NULL columns, a
@@ -411,12 +417,12 @@ That installs `truequery` and the short alias `tq`.
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.3.1
+    rev: v0.3.2
     hooks:
       - id: truequery
 ```
 
-**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.3.1` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
+**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.3.2` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
 
 ### Try it on the demo shop
 

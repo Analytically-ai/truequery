@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-06)
+
+TrueQuery now runs the checks your project declares, with no flags. A
+`.sql` file that builds a confirmed contract's dataset (named after it,
+or listed in the contract's `built_by:`) is held to the contract's key and to the
+tables the contract says it must agree with (`reconciles_with`), and an
+output column named after a metric in `metrics/` is compared with the
+metric. A finding from a declaration is the owner's: an agent can only
+request a waiver, and the owner approves an exception in the contract or
+metric file. The hook now runs the result checks itself, by default, on
+SQLite.
+
+**What changed for you:**
+1. **The hook checks query results by default.** On SQLite databases
+   `DATA.md` declares, it runs the result checks of `verify --query`
+   itself, after the agent runs a query and at the end of the turn. To
+   keep the old end-of-turn nudge, set `hook_result_checks: false`.
+2. **Declared checks fail without flags, and only the owner can waive
+   them.** `verify --query` can exit 1 with no flag on a file held to a
+   contract's key or `reconciles_with`, or on a column named after a
+   metric. `truequery ignore add` and `--allow-result` no longer hide
+   such a finding: `ignore add --declaration <id>` files a request that
+   leaves it open, and the owner approves an exception in the contract
+   or metric file.
+3. **Static findings can change in CI and pre-commit.** When `DATA.md`
+   sets no `dialect` but declares a database, the static checks use that
+   database's dialect. With SQLite, files that "could not parse" before
+   are checked, and `sql/group-by-bare-column` fires on a bare column
+   SQLite accepts; with DuckDB, `sql/integer-division-truncation` no
+   longer fires.
 
 - **Behaviour change: waivers are split by who owns the truth.** A result
   finding from TrueQuery's own guesses (`result/join-fanout`,

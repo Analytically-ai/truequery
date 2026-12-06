@@ -271,7 +271,10 @@ at the end of the turn.
   and `--metric` (the `result/*` checks) are covered by automated tests and
   fixture databases with known traps, and their false alarms were measured
   on agent answers to BIRD questions on SQLite (above). They haven't been
-  measured on real projects' databases or on Postgres yet.
+  measured on real projects' databases or on Postgres yet. The checks a
+  project declares (a contract's key, a metric, `reconciles_with`) are
+  covered by automated tests and fixtures with planted mistakes; no
+  recorded agent session wrote a file a contract declares.
 
 ## Help us fill the gaps
 
