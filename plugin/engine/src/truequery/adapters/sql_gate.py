@@ -7,6 +7,12 @@ anything in the tree that changes data, the session or the engine. A short
 list of side-effecting and file-reading functions is refused as a second
 line of defence; the allowlist is the first.
 
+On MySQL every function the query calls must also be one of MySQL's
+documented built-ins (`mysql_builtins.py`) or one the owner names in their
+own config (`mysql_functions`): any user can call a loadable function an
+administrator installed, and native code isn't bound by a read-only
+transaction.
+
 This gate is not the guarantee: every adapter also opens its database
 read-only (a read-only file, a read-only transaction, a read-only role).
 The reason it gives names the statement type or the function, never the
@@ -259,6 +265,190 @@ def _mysql_tree_refusal(root: exp.Expression) -> str | None:
     return None
 
 
+# -- MySQL: only built-in functions ------------------------------------------
+# MySQL lets any user call a loadable function (UDF) an administrator
+# installed, without a privilege, and some run shell commands; a stored
+# function with SQL SECURITY DEFINER can write. The read-only transaction
+# can't stop native code. So on MySQL every function name the query calls
+# must be one of MySQL's documented built-ins (mysql_builtins.py), or one
+# the owner lists in their own config (`mysql_functions`).
+
+_COMPARE = {TokenType.EQ, TokenType.NEQ, TokenType.LT, TokenType.LTE,
+            TokenType.GT, TokenType.GTE, TokenType.NULLSAFE_EQ}
+# MySQL's unquoted identifier characters: ASCII letters, digits, $ and _,
+# and every character from U+0080 to U+FFFF (a no-break space included);
+# its whitespace is ASCII only.
+_NAME_CHARS = re.compile("[0-9A-Za-z$_\u0080-\uffff]")
+_SPACE = " \t\n\r\f\v"
+_NOT_NAMES = {TokenType.NUMBER, *_NOT_WORDS}
+_STRINGS = {t for t in _NOT_WORDS if t != TokenType.IDENTIFIER}
+_COLUMNS_GROUP = "<json_table columns>"
+
+
+def _call_name(sql: str, tokens: list, i: int):
+    """(name, quoted, spaced, start) of what stands right before the `(`
+    at tokens[i], read as MySQL's lexer reads it; None when it's no name
+    (an operator, a comma, a string, a number)."""
+    pos = tokens[i].start
+    j = pos - 1
+    while j >= 0 and sql[j] in _SPACE:
+        j -= 1
+    if j < 0:
+        return None
+    spaced = j < pos - 1
+    prev = tokens[i - 1] if i else None
+    if sql[j] == "`":
+        if prev is None or prev.token_type != TokenType.IDENTIFIER:
+            return None
+        return str(prev.text), True, spaced, prev.start
+    if not _NAME_CHARS.match(sql[j]):
+        return None
+    k = j
+    while k > 0 and _NAME_CHARS.match(sql[k - 1]):
+        k -= 1
+    name = sql[k:j + 1]
+    if name.isdigit() or (prev is not None and prev.token_type in _NOT_NAMES
+                          and prev.start <= k):
+        return None   # a number or a literal, not a name
+    return name, False, spaced, k
+
+
+def _token_before(tokens: list, i: int, start: int):
+    k = i - 1
+    while k >= 0 and tokens[k].start >= start:
+        k -= 1
+    return tokens[k] if k >= 0 else None
+
+
+def _word(token) -> str:
+    return str(token.text).upper() if token is not None else ""
+
+
+def _grammar_context(upper: str, quoted: bool, prev, enclosing, tokens, i,
+                     close_of) -> str | None:
+    """Why a name followed by `(` isn't a function call in MySQL's grammar,
+    or None when it is one. Returns the name of the group it opens."""
+    ptype = prev.token_type if prev is not None else None
+    if ptype == TokenType.DOT:
+        return None                     # db.fn(: after a dot, any word is a name
+    if not quoted and upper in _mysql_lists().RESERVED_WORDS:
+        return upper                    # IN (, OVER (, IF (, CAST's DECIMAL(
+    pword = _word(prev)
+    if enclosing == _COLUMNS_GROUP:
+        return upper                    # JSON_TABLE column types: VARCHAR(40)
+    if pword in ("AS", "RETURNING"):
+        return upper                    # CAST(… AS DATETIME(6)), AS dt (a, b)
+    if ptype == TokenType.R_PAREN:
+        return upper                    # (subquery) dt (a, b); MATCH (…) AGAINST (
+    if pword in ("WITH", "RECURSIVE"):
+        return upper                    # WITH cte (a, b) AS (…)
+    if ptype == TokenType.COMMA:
+        close = close_of.get(i)
+        if close is not None and close + 2 < len(tokens) \
+                and _word(tokens[close + 1]) == "AS" \
+                and tokens[close + 2].token_type == TokenType.L_PAREN:
+            return upper                # WITH a AS (…), b (x) AS (…)
+        if enclosing == "CONVERT":
+            return upper                # CONVERT(x, DATETIME(6))
+    if not quoted and upper == "COLUMNS" and ptype in _STRINGS:
+        return _COLUMNS_GROUP           # JSON_TABLE(j, '$[*]' COLUMNS (
+    if not quoted and upper in ("ANY", "SOME") and ptype in _COMPARE \
+            and i + 1 < len(tokens) and _word(tokens[i + 1]) in ("SELECT", "WITH", "("):
+        return upper                    # x = ANY (SELECT …): a subquery
+    return None
+
+
+def _mysql_lists():
+    from truequery.adapters import mysql_builtins
+    return mysql_builtins
+
+
+def _how_to_allow(extra: str = "") -> str:
+    from truequery import settings
+    return (f"If you trust it, add it to mysql_functions in "
+            f"{settings.user_config_label()} (your own config, not the "
+            f"project's){extra}.")
+
+
+def _mysql_call_refusal(sql: str) -> str | None:
+    """Refuse a call to anything but MySQL's built-in functions (and the
+    owner's `mysql_functions`), reading names the way MySQL resolves them:
+    a name in backticks, or a whitespace-sensitive built-in with a space
+    before `(`, calls a stored or loadable function of that name."""
+    try:
+        tokens = list(sqlglot.tokenize(sql, read="mysql"))
+    except (SqlglotError, ValueError, RecursionError):
+        return "the query couldn't be parsed as mysql SQL"
+    close_of: dict[int, int] = {}
+    stack: list[int] = []
+    for i, tok in enumerate(tokens):
+        if tok.token_type == TokenType.L_PAREN:
+            stack.append(i)
+        elif tok.token_type == TokenType.R_PAREN and stack:
+            close_of[stack.pop()] = i
+    lists = _mysql_lists()
+    extras: frozenset[str] | None = None
+    groups: list[str | None] = []
+    for i, tok in enumerate(tokens):
+        if tok.token_type == TokenType.R_PAREN:
+            if groups:
+                groups.pop()
+            continue
+        if tok.token_type != TokenType.L_PAREN:
+            continue
+        enclosing = groups[-1] if groups else None
+        found = _call_name(sql, tokens, i)
+        if found is None:
+            groups.append(None)
+            continue
+        name, quoted, spaced, start = found
+        upper = name.upper()
+        prev = _token_before(tokens, i, start)
+        group = _grammar_context(upper, quoted, prev, enclosing, tokens, i,
+                                 close_of)
+        groups.append(group if group is not None else
+                      (None if quoted else upper))
+        if group is not None:
+            continue
+        low = name.lower()
+        if _matches(low, _FUNCS_ALL_DIALECTS) or _matches(low, _FUNCS_MYSQL):
+            return (f"the function {low} isn't allowed (it has side effects "
+                    "or reads outside the database)")
+        if prev is not None and prev.token_type == TokenType.DOT:
+            return ("a stored function call (schema.function()) isn't "
+                    "allowed: it can run anything")
+        if not quoted and not spaced and upper in lists.BUILTIN_FUNCTIONS:
+            continue
+        if not quoted and upper in lists.BUILTIN_FUNCTIONS \
+                and upper not in lists.SPACE_SENSITIVE:
+            continue   # a space doesn't matter for this built-in
+        if extras is None:
+            from truequery import project, settings
+            try:
+                extras = settings.mysql_functions()
+            except project.ConfigError as exc:
+                return (f"the query calls {name}(), which isn't one of "
+                        f"MySQL's built-in functions, and the list of "
+                        f"functions you allow can't be read: {exc}")
+        if upper in extras:
+            continue
+        if quoted:
+            return (f"the query calls `{name}`() with its name in backticks, "
+                    "so MySQL would look for a stored or loadable function "
+                    "of that name instead of a built-in; TrueQuery won't run "
+                    "it. Write built-in functions without backticks. "
+                    + _how_to_allow())
+        if upper in lists.BUILTIN_FUNCTIONS:
+            return (f"the query has a space between {name} and its "
+                    f"parenthesis, so MySQL would look for a stored or "
+                    f"loadable function named {name} instead of the built-in; "
+                    f"TrueQuery won't run it. Write {name}( with no space.")
+        return (f"the query calls {name}(), which isn't one of MySQL's "
+                "built-in functions, so TrueQuery won't run it. "
+                + _how_to_allow())
+    return None
+
+
 def _refused(reason: str) -> GateResult:
     return GateResult(False, reason)
 
@@ -391,4 +581,8 @@ def check_readonly(sql: str, dialect: str) -> GateResult:
             return _refused(
                 "a file named as a table isn't allowed (DuckDB would read "
                 "the file); query a table in the database")
+    if d == "mysql":
+        why = _mysql_call_refusal(sql)
+        if why:
+            return _refused(why)
     return GateResult(True, "one read-only SELECT")

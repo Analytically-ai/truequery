@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 
 import yaml
 
@@ -47,6 +48,42 @@ def _load_yaml(path: str) -> dict:
         raise P.ConfigError(f"{path}: not valid YAML: "
                             f"{P._yaml_problem(exc)}") from None
     return data if isinstance(data, dict) else {}
+
+
+MYSQL_FUNCTIONS_KEY = "mysql_functions"
+# A function name as MySQL writes one unquoted: letters, digits, _ and $
+# (not digits only). No schema: `db.fn()` stays refused.
+_FUNCTION_NAME = re.compile(r"[\w$]+")
+
+
+def user_config_label(env: dict | None = None) -> str:
+    """The user config's path as a message shows it (`~` for home)."""
+    path = user_config_path(env)
+    home = os.path.expanduser("~")
+    if home and home != "~" and path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def mysql_functions(path: str | None = None) -> frozenset[str]:
+    """The extra MySQL functions the owner trusts (upper case), from the
+    user's own config only (`mysql_functions: [name, ...]`), never from
+    DATA.md or anything in the repo: a committed list would let a cloned
+    repo allow any function. Missing: none. A list that isn't names is a
+    ConfigError."""
+    shown = path or user_config_label()
+    data = _load_yaml(path or user_config_path())
+    raw = data.get(MYSQL_FUNCTIONS_KEY)
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list) or not all(
+            isinstance(n, str) and _FUNCTION_NAME.fullmatch(n)
+            and not n.isdigit() for n in raw):
+        raise P.ConfigError(
+            f"{shown}: {MYSQL_FUNCTIONS_KEY} must be a list of function names "
+            "(letters, digits, _ and $; no database name), such as "
+            "[my_fn, other_fn]")
+    return frozenset(n.upper() for n in raw)
 
 
 def _clean_entry(raw) -> dict:

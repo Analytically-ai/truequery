@@ -264,6 +264,8 @@ def load_config(root: str) -> dict | None:
             data["setup"] = validate_setup(data.get("setup"))
         if not isinstance(data.get("hook_result_checks", False), bool):
             raise ValueError("hook_result_checks must be true or false")
+        if "mysql_functions" in data:
+            raise ValueError(mysql_functions_refusal("mysql_functions"))
         if "connections" in data or "default_connection" in data:
             data["connections"], data["default_connection"] = (
                 validate_connections(data.get("connections"),
@@ -378,6 +380,14 @@ def _find_secret(node, where: str) -> str | None:
     return None
 
 
+def mysql_functions_refusal(where: str) -> str:
+    """Why DATA.md can't list MySQL functions to allow."""
+    from truequery import settings
+    return (f"{where} can't be set in DATA.md: DATA.md is committed, so a "
+            "cloned repo could let any function run. List the functions you "
+            f"trust in your own config, {settings.user_config_label()}")
+
+
 def validate_connections(block, default=None) -> tuple[dict, str | None]:
     """`connections:` and `default_connection:` in tq-config.
 
@@ -411,6 +421,8 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
         if kind not in CONNECTION_KINDS:
             raise ValueError(f"{where}.kind must be one of "
                              f"{', '.join(CONNECTION_KINDS)}")
+        if "mysql_functions" in spec:
+            raise ValueError(mysql_functions_refusal(f"{where}.mysql_functions"))
         unknown = sorted(_key_label(k) for k in spec
                          if k not in _CONNECTION_KEYS[kind])
         if unknown:
