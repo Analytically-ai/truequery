@@ -36,16 +36,20 @@ release series, into the lists the gate reads.
    answered to `SELECT <NAME>()` (no arguments) for each name, in a
    database with no stored functions: `NAME<TAB>error code`, 0 when it
    ran. 1582 (wrong argument count for a native function) or 0 means the
-   server has NAME as a native function; 1305 (FUNCTION does not exist)
-   means it doesn't; 1064 (syntax error) means MySQL's grammar reads
-   `NAME(` itself, so it never resolves to a loadable or stored function.
-   Lines starting with # are comments.
+   server has NAME as a native function, and so does 3566 (access to a
+   native function rejected: an internal one only system views may call);
+   1305 (FUNCTION does not exist) means it has no such function, and 1123
+   (can't initialize function) means NAME is a loadable function (the
+   server registers some itself): neither is a built-in. 1064 (syntax
+   error) means MySQL's grammar reads `NAME(` itself, so it never
+   resolves to a loadable or stored function. Lines starting with # are
+   comments.
 
 A name is built-in in a series when
 - that series' manual lists it, or its server answered it as native
-  (1582 or 0);
-- and its server didn't answer 1305 (a manual entry the server doesn't
-  have is left out, and reported);
+  (1582, 0 or 3566);
+- and its server didn't answer 1305 or 1123 (a manual entry the server
+  has no native function for is left out, and reported);
 - for a series with no manual of its own (9.1: dev.mysql.com redirects
   the 9.0 to 9.6 manuals to 9.7's), a name its server answered with
   1064 also counts when another series' manual lists it as a function
@@ -68,8 +72,8 @@ OUT = os.path.join(HERE, "..", "plugin", "engine", "src", "truequery",
                    "adapters", "mysql_builtins.py")
 DATA = os.path.join(HERE, "data", "mysql-builtins")
 _WORD = re.compile(r"[A-Z_][A-Z0-9_]*")
-NATIVE = {"0", "1582"}
-ABSENT = "1305"
+NATIVE = {"0", "1582", "3566"}
+ABSENT = {"1305", "1123"}
 KEYWORD = "1064"
 SECTIONS = ("functions", "introduced", "reserved", "space_sensitive")
 PAGES = {"fn": "built-in-function-reference", "kw": "keywords",
@@ -269,7 +273,7 @@ def build(folder: str) -> tuple[str, list[str]]:
         manual = set(manuals[s]["functions"]) if s in manuals else set()
         full, codes = probes.get(s, ("", {}))
         native = {n for n, c in codes.items() if c in NATIVE}
-        absent = {n for n, c in codes.items() if c == ABSENT}
+        absent = {n for n, c in codes.items() if c in ABSENT}
         keyword = {n for n, c in codes.items() if c == KEYWORD}
         names = manual | native
         if s not in manuals:
@@ -281,9 +285,9 @@ def build(folder: str) -> tuple[str, list[str]]:
         report.append(f"MySQL {s} ({source}): {len(names)} built-in names")
         if codes:
             other = {n: c for n, c in codes.items()
-                     if c not in NATIVE and c not in (ABSENT, KEYWORD)}
+                     if c not in NATIVE | ABSENT | {KEYWORD}}
             report.append(f"  probe: {len(codes)} names; native {len(native)}, "
-                          f"not a function {len(absent)}, keyword "
+                          f"no native function {len(absent)}, keyword "
                           f"{len(keyword)}, other {len(other)}"
                           + (" (" + ", ".join(f"{n} {c}" for n, c in
                                               sorted(other.items())) + ")"
@@ -291,15 +295,15 @@ def build(folder: str) -> tuple[str, list[str]]:
         if codes and s in manuals:
             def line(label: str, found: set[str]) -> None:
                 report.append(f"  {label}: " + (" ".join(sorted(found)) or "none"))
-            line("in the manual, server has no such function (left out)",
-                 manual & absent)
+            line("in the manual, server has no native function (1305 or "
+                 "1123; left out)", manual & absent)
             line("native on the server, not in the manual (added)",
                  native - manual)
             line("in the manual, a grammar keyword on the server",
                  manual & keyword)
             line("in the manual, other answer from the server",
                  {n for n in manual & set(codes)
-                  if codes[n] not in NATIVE | {ABSENT, KEYWORD}})
+                  if codes[n] not in NATIVE | ABSENT | {KEYWORD}})
             line("in the manual, not probed", manual - set(codes))
         elif codes:
             report.append("  keyword answers counted (another manual lists "
@@ -325,6 +329,13 @@ def build(folder: str) -> tuple[str, list[str]]:
         report.append(f"not built-in in {s}: " + (" ".join(sorted(lacks[s])) or "none"))
     report.append("introduced in a patch release: "
                   + (" ".join(f"{k} {v}" for k, v in sorted(since.items())) or "none"))
+    for name, version in sorted(since.items()):
+        older = [full for full, codes in probes.values()
+                 if codes.get(name) in NATIVE and _key(full) < _key(version)]
+        if older:
+            report.append(f"  {name}: native on MySQL {', '.join(older)} too, "
+                          f"but refused below {version} on every series "
+                          "(which earlier release added it isn't documented)")
     report.append(f"{len(fns)} functions, {len(reserved)} reserved words, "
                   f"{len(spaced)} whitespace-sensitive names "
                   f"(MySQL {', '.join(series_all)})")
@@ -371,12 +382,13 @@ Sources, per release series ({", ".join(versions)}):
   function" error (1582), or a result, means the server has that native
   function; "FUNCTION does not exist" (1305) means it doesn't (MD5, SHA
   and SHA1 on 9.7: MySQL 9.6 moved them to its classic_hashing
-  component, a loadable function).
+  component), and "can't initialize function" (1123) means the name is a
+  loadable function.
 
 - BUILTIN_FUNCTIONS: every name that is built-in in any of the series:
   in that series' "Built-In Function and Operator Reference"
   (built-in-function-reference.html) or native on its server, and not
-  missing (1305) on its server.
+  missing (1305) or loadable (1123) on its server.
   The gate still refuses the ones on its own list of functions with side
   effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
 - NOT_BUILTIN_IN: for each series, the names of BUILTIN_FUNCTIONS that

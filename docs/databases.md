@@ -486,7 +486,7 @@ that series (8.0.46, 8.4.13, 9.1.0, 9.7.4) asked about every name: a name
 the server runs as a native function counts even when the manual's table
 leaves it out (`INET6_ATON` on 8.4 and 9.7), and a name the server says
 doesn't exist doesn't count even when the manual lists it (`DISTANCE`,
-which only HeatWave has). `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`,
+which only MySQL HeatWave on OCI and MySQL AI have). `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`,
 `INTERVAL`, `COUNT(DISTINCT …)`, `GROUP_CONCAT … SEPARATOR`, window
 functions and `JSON_TABLE` are included. A name that is a built-in only
 in another series is refused, because on this server it could be a

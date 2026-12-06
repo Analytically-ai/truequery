@@ -505,6 +505,9 @@ def test_every_builtin_the_gate_allows_exists_on_this_server(shop):
             cur.execute("SELECT COUNT(*) FROM information_schema.ROUTINES "
                         "WHERE ROUTINE_SCHEMA = DATABASE()")
             assert cur.fetchone() == (0,)
+            # no loadable function could answer for a missing built-in
+            cur.execute("SELECT COUNT(*) FROM mysql.func")
+            assert cur.fetchone() == (0,)
             for name in names:
                 try:
                     cur.execute(f"SELECT {name}()")

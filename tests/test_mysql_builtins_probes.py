@@ -2,8 +2,9 @@
 
 tools/data/mysql-builtins/probe-<version>.tsv holds what MySQL 8.0.46,
 8.4.13, 9.1.0 and 9.7.4 answered to `SELECT <NAME>()` for each name: 1582
-(wrong argument count) or 0 means the server has the native function,
-1305 means it has no such function. The gate must let every native name
+(wrong argument count), 0 or 3566 means the server has the native
+function, 1305 means it has no such function and 1123 that the name is a
+loadable function. The gate must let every native name
 through on that version (side-effect functions aside) and refuse every
 name the server doesn't have."""
 
@@ -89,7 +90,7 @@ def test_every_native_name_passes_on_its_server(version):
     """Regression: every name the server answered as native (1582 or a
     result) passes the gate on that version, unless it has side effects."""
     codes = _probe(version)
-    native = sorted(n for n, c in codes.items() if c in ("0", "1582"))
+    native = sorted(n for n, c in codes.items() if c in ("0", "1582", "3566"))
     assert len(native) > 250
     refused = []
     for name in native:
@@ -105,11 +106,11 @@ def test_every_native_name_passes_on_its_server(version):
 
 @pytest.mark.parametrize("version", SERVERS)
 def test_names_the_server_lacks_are_refused(version):
-    """A name the server says doesn't exist (1305) is no built-in there,
-    whatever a manual says: on that server it could only be a stored or
-    loadable function."""
+    """A name the server says doesn't exist (1305), or answers as a
+    loadable function (1123), is no built-in there, whatever a manual
+    says: on that server it could only be a stored or loadable function."""
     codes = _probe(version)
-    absent = sorted(n for n, c in codes.items() if c == "1305")
+    absent = sorted(n for n, c in codes.items() if c in ("1305", "1123"))
     assert absent
     builtins = mysql_builtins_for(version)
     for name in absent:
@@ -125,9 +126,10 @@ def test_vector_functions_refused_on_8x(version):
 
 
 def test_heatwave_and_plugin_names_are_no_builtins():
-    """DISTANCE is HeatWave's (no MySQL server has it); the
+    """DISTANCE is only in MySQL HeatWave on OCI and MySQL AI (the 9.7
+    manual's vector functions page; not in Community or Commercial); the
     group_replication_* functions come with the group replication plugin.
-    No server answered them as native, so they're refused everywhere,
+    None of the probed servers has them, so they're refused everywhere,
     even before connecting."""
     assert "DISTANCE" not in B.BUILTIN_FUNCTIONS
     for version in (None, "", *SERVERS, "9.4.0", "10.0.0"):

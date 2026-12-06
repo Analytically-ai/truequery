@@ -2,6 +2,7 @@
 # server: MySQL Community Server - GPL, Oracle's mysql-8.0.46-macos15-arm64.tar.gz; no loadable functions in mysql.func, no components in mysql.component
 # names: tools/mysql_builtins.py's lists (8.0, 8.4, 9.7 manuals) plus the function-like names in this server's mysql.help_topic
 # error code per name: 0 = ran, 1582 = native (wrong argument count), 1305 = no such function, 1064 = syntax (grammar keyword)
+# also seen: 3566 = access to a native (internal) function rejected, 1123 = can't initialize a loadable function
 ABS	1582
 ACOS	1582
 ADDDATE	1064
