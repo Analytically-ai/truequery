@@ -348,7 +348,8 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
             f"defines it gives {theirs_text} for the same slice",
             target, connection,
             fix=f"compute {name} as metrics/ defines it (the aggregate and its "
-                "filter), or check the join and filters that change it; ask the "
+                "filter), or check the join and filters that change it, or give "
+                "the column another name if it's a different measure; ask the "
                 "user if the query means something else", metrics=metrics)
     norm = lambda row: tuple(  # noqa: E731
         str(_number(row[i])) for i in gc)
@@ -387,5 +388,6 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
         f"{name} as metrics/ defines it for the same slice{skipped}",
         target, connection,
         fix=f"compute {name} as metrics/ defines it (the aggregate and its "
-            "filter); ask the user if the query means something else",
+            "filter), or give the column another name if it's a different "
+            "measure; ask the user if the query means something else",
         metrics=metrics)

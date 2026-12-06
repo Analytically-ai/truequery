@@ -341,3 +341,10 @@ def test_groups_left_out_are_named(shop, monkeypatch):
     # its total differ (no paid filter): a true finding
     assert m["why"].startswith("1 of 3 groups (user_id) differ")
     assert "; 1 group it counts no row of left out" in m["why"]
+
+
+def test_fix_offers_another_name(shop, monkeypatch):
+    doc = verify_file(shop, monkeypatch, "rev.sql",
+                      "SELECT SUM(amount) AS revenue FROM orders")
+    (m,) = by_rule(doc, RC.METRIC)
+    assert "or give the column another name if it's a different measure" in m["fix"]
