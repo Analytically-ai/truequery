@@ -124,6 +124,9 @@ def test_builtins_and_grammar_pass(sql):
     ("SELECT 0x(1)", "calls 0x()"),
     ("SELECT 0b1evil(1)", "calls 0b1evil()"),
     ("SELECT 12abc(1)", "calls 12abc()"),
+    # digits outside ASCII are name characters to MySQL, not a number
+    ("SELECT \u0661\u0662(1)", "calls \u0661\u0662()"),
+    ("SELECT \uff11\uff12(1)", "isn't plain ASCII"),
     # Python's Unicode case rules aren't MySQL's: these aren't SUM, IFNULL,
     # FIELD or IF
     ("SELECT \u017fum(1)", "calls \u017fum()"),
@@ -201,17 +204,21 @@ def test_data_md_cant_allow_functions(tmp_path):
     # loadable function there could have the name
     ("8.0.40", ["MD5('a')", "INET6_ATON('::1')", "SHA1('a')"],
      ["DISTANCE(a, b)", "VECTOR_DIM(a)", "ETAG(a)", "VERSION_WITH_UPDATE()"]),
-    ("8.4.13", ["MD5('a')", "INET6_ATON('::1')", "IS_IPV4('1.2.3.4')",
-                "VERSION_WITH_UPDATE()"],
-     ["DISTANCE(a, b)", "STRING_TO_VECTOR('[1]')"]),
+    # VERSION_WITH_UPDATE: introduced in 9.7.4 (the 9.7 manual)
+    ("8.4.13", ["MD5('a')", "INET6_ATON('::1')", "IS_IPV4('1.2.3.4')"],
+     ["DISTANCE(a, b)", "STRING_TO_VECTOR('[1]')", "VERSION_WITH_UPDATE()"]),
     # between 8.4 and 9.7: only what both have
-    ("9.1.0", ["VERSION_WITH_UPDATE()"],
-     ["DISTANCE(a, b)", "VECTOR_DIM(a)", "MD5('a')", "INET6_ATON('::1')"]),
+    ("9.1.0", ["UPPER('a')"],
+     ["DISTANCE(a, b)", "VECTOR_DIM(a)", "MD5('a')", "INET6_ATON('::1')",
+      "VERSION_WITH_UPDATE()"]),
     ("9.7.0", ["DISTANCE(a, b)", "VECTOR_DIM(a)", "ETAG(a)"],
-     ["MD5('a')", "SHA1('a')", "GTID_SUBSET('a', 'b')"]),
+     ["MD5('a')", "SHA1('a')", "GTID_SUBSET('a', 'b')", "VERSION_WITH_UPDATE()"]),
+    ("9.7.4", ["VERSION_WITH_UPDATE()", "DISTANCE(a, b)"], ["MD5('a')"]),
+    ("8.0.44-0ubuntu0.24.04.1", ["MD5('a')"], ["DISTANCE(a, b)"]),
     ("9.7.1-commercial", ["DISTANCE(a, b)"], ["MD5('a')"]),
     ("10.0.0", ["DISTANCE(a, b)"], ["MD5('a')"]),         # newest manual's list
     ("garbled", ["UPPER('a')"], ["DISTANCE(a, b)", "MD5('a')"]),  # every version's
+    ("", ["UPPER('a')"], ["DISTANCE(a, b)", "MD5('a')", "VERSION_WITH_UPDATE()"]),
 ])
 def test_builtins_follow_the_server_version(version, ok, refused):
     for call in ok:
@@ -220,7 +227,8 @@ def test_builtins_follow_the_server_version(version, ok, refused):
     for call in refused:
         res = check_readonly(f"SELECT {call} FROM t", "mysql", server_version=version)
         assert not res.ok, (version, call)
-        assert f"isn't a built-in function on this server (MySQL {version})" \
+        shown = f"MySQL {version}" if version else "its version couldn't be read"
+        assert f"isn't a built-in function on this server ({shown})" \
             in res.reason or "isn't one of MySQL's built-in" in res.reason
         assert CONFIG_HINT in res.reason
     # before connecting, the gate doesn't know the version: any version's
@@ -292,6 +300,15 @@ def test_tls_warning_cases():
     assert "ssl_verify_identity" not in tls_params(
         {"ssl_ca": "/ca.pem", "ssl_verify_cert": False})
     assert "ssl_verify_identity" not in tls_params({"host": "h"})
+    # a local host or socket: the certificate, not the host name (MySQL's
+    # auto-generated certificates name no host)
+    for local in ({"host": "127.0.0.1"}, {"host": "localhost"},
+                  {"unix_socket": "/tmp/mysql.sock"}):
+        out = tls_params({"ssl_ca": "/ca.pem", **local})
+        assert out["ssl_verify_cert"] is True and "ssl_verify_identity" not in out
+    # checking the host name makes PyMySQL check the certificate: no warning
+    assert warn("mysql://ro:pw@db.example.com/shop?ssl_ca=/ca.pem"
+                "&ssl_verify_cert=false&ssl_verify_identity=true") is None
     assert "ssl_verify_cert" not in tls_params({"ssl_ca": "/c", "ssl_disabled": True})
     line = warn("mysql://ro:pw@db.example.com/shop?ssl_ca=/ca.pem"
                 "&ssl_verify_identity=false")
@@ -443,6 +460,30 @@ def test_adapter_checks_with_the_server_version():
     with pytest.raises(errors.QueryRefused) as exc:
         adapter.execute_readonly("SELECT DISTANCE(a, b) FROM t")
     assert "isn't a built-in function on this server (MySQL 8.0.40)" in str(exc.value)
+
+
+def test_host_name_mismatch_says_how_to_connect(monkeypatch):
+    pymysql = pytest.importorskip("pymysql")
+    import ssl
+    from truequery.adapters import mysql
+    cause = ssl.SSLCertVerificationError(1, "certificate verify failed: "
+                                         "Hostname mismatch")
+    cause.verify_code = 62
+
+    def connect(**kw):
+        assert kw["ssl_verify_identity"] is True
+        exc = pymysql.err.OperationalError(
+            2003, f"Can't connect to MySQL server on 'db.example.com' ({cause})")
+        exc.original_exception = cause
+        raise exc
+    monkeypatch.setattr(pymysql, "connect", connect)
+    with pytest.raises(errors.AdapterError) as exc:
+        mysql.MySQLAdapter({"host": "db.example.com", "user": "ro",
+                            "ssl_ca": "/ca.pem"}, connection_name="shop_my")
+    text = str(exc.value)
+    assert text.startswith("can't connect: ")
+    assert "isn't issued for the host name" in text
+    assert "ssl_verify_identity=false" in text and "db.example.com" not in text
 
 
 def test_mysql_is_not_mariadb():

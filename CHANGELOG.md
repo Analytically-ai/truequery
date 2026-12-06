@@ -35,8 +35,8 @@
   built-in's name in backticks or with a space before the parenthesis,
   which MySQL resolves to a stored function) is refused before it reaches
   the server, with the function's name. Built-ins follow the server's
-  version: a name that is a built-in only in another version (the vector
-  functions on 8.x, `MD5` and `SHA1` on 9.7) is refused. To allow a function you trust,
+  release series: a name that is a built-in only in another series (the
+  vector functions on 8.x, `MD5` and `SHA1` on 9.7) is refused. To allow a function you trust,
   list it under `mysql_functions:` in your own
   `~/.config/truequery/config.yaml`; DATA.md can't set it.
 - **MySQL: a warning when the server's certificate isn't checked.** Every
@@ -44,8 +44,10 @@
   `ssl_verify_cert=false`, `ssl_verify_identity=false` or `ssl_disabled`)
   prints one line saying so and how to fix it, on the command line, in
   the MCP tools and in the evidence record. With `ssl_ca`, the driver now
-  checks the certificate and the host name it was issued for (PyMySQL
-  checks neither with `ssl_ca` alone).
+  checks the certificate and, for a remote host, the host name it was
+  issued for (PyMySQL checks neither with `ssl_ca` alone); a certificate
+  that names no host or another host fails to connect, and the error says
+  how to connect anyway.
 - **MySQL: MariaDB is refused** on connect, before the user check, with
   "the server is MariaDB <version>, which TrueQuery doesn't support yet.
   Supported: MySQL 8.0 and later." (exit 2).

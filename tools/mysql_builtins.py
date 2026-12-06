@@ -92,6 +92,35 @@ def functions(page: str, reserved: set[str]) -> set[str]:
     return out
 
 
+def introduced(page: str) -> dict[str, str]:
+    """Names the reference table marks with an "Introduced" version (the
+    9.x manuals have that column; 8.0 and 8.4 don't)."""
+    start = page.find('summary="A reference that lists all built-in functions '
+                      'and operators."')
+    table = page[start:page.find("</table>", start)]
+    head = re.search(r"<thead>(.*?)</thead>", table, re.S)
+    columns = [_text(c) for c in re.findall(r"<th[^>]*>(.*?)</th>",
+                                            head.group(1), re.S)] if head else []
+    if "Introduced" not in columns:
+        return {}
+    at = columns.index("Introduced") - 1   # among the <td>s, after the name
+    out = {}
+    for row in re.findall(r"<tr>(.*?)</tr>", table, re.S):
+        name = re.search(r'<th scope="row">(.*?)</th>', row, re.S)
+        cells = re.findall(r"<td>(.*?)</td>", row, re.S)
+        if not name or len(cells) <= at:
+            continue
+        version = _text(cells[at])
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            continue
+        for code in re.findall(r'<code class="literal">(.*?)</code>',
+                               name.group(1), re.S):
+            word = _text(code).upper().removesuffix("()")
+            if _WORD.fullmatch(word):
+                out[word] = version
+    return out
+
+
 def reserved_words(page: str) -> set[str]:
     """Words marked (R) in the page's list for its own version."""
     m = re.search(r'name="keywords-(\d+-\d+)-detailed-A"', page)
@@ -136,7 +165,7 @@ def _wrapped(name: str, words: set[str]) -> list[str]:
 
 def render(fns: set[str], reserved: set[str], spaced: set[str],
            versions: list[str], missing: dict[str, set[str]],
-           helped: dict[str, str]) -> str:
+           helped: dict[str, str], since: dict[str, str]) -> str:
     vs = ", ".join(versions)
     helps = "; ".join(f"{v} with MySQL {full}'s" for v, full in sorted(helped.items()))
     helps = (f"\n  Gaps in a version's reference filled from a server's help tables\n"
@@ -155,6 +184,9 @@ Source: MySQL's reference manuals, versions {vs}
   version's reference doesn't list. On that server the name isn't a
   built-in, so it may be a loadable function an administrator installed:
   the gate refuses it there (sql_gate.py maps a server version to these).
+  The lists are per release series, from each series' latest manual.
+- INTRODUCED: names a manual marks as added in a patch release (only the
+  9.x manuals have that column): refused on any server older than that.
 - RESERVED_WORDS: the words "Keywords and Reserved Words" (keywords.html)
   marks reserved in every one of the versions. MySQL's parser never reads
   an unquoted reserved word as the name of a function to look up.
@@ -170,6 +202,10 @@ Source: MySQL's reference manuals, versions {vs}
     for v in versions:
         body += ["    " + line for line in _wrapped(f'"{v}":', missing[v])]
         body[-1] += ","
+    body += ["}", ""]
+    body.append("INTRODUCED = {")
+    for name in sorted(since):
+        body.append(f'    "{name}": "{since[name]}",')
     body += ["}", ""]
     body += _wrapped("RESERVED_WORDS", reserved) + [""]
     body += _wrapped("SPACE_SENSITIVE", spaced)
@@ -231,6 +267,9 @@ def main() -> int:
         helped[series] = full
     fns = set.union(*by_version.values())
     lacks = {v: fns - by_version[v] for v in versions}
+    since: dict[str, str] = {}
+    for v in versions:
+        since.update(introduced(page("fn", v)))
     spaced: set[str] = set()
     for v in versions:
         spaced |= space_sensitive(page("fnp", v))
@@ -240,7 +279,9 @@ def main() -> int:
                          f"{sorted(missing)}")
     for v in versions:
         print(f"not built-in in {v}:", " ".join(sorted(lacks[v])) or "none")
-    text = render(fns, reserved, spaced, versions, lacks, helped)
+    print("introduced in a patch release:",
+          " ".join(f"{k} {v}" for k, v in sorted(since.items())) or "none")
+    text = render(fns, reserved, spaced, versions, lacks, helped, since)
     print(f"{len(fns)} functions, {len(reserved)} reserved words, "
           f"{len(spaced)} whitespace-sensitive names (MySQL {', '.join(versions)})")
     if args.check:

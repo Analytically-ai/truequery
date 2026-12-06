@@ -14,6 +14,9 @@ Source: MySQL's reference manuals, versions 8.0, 8.4, 9.7
   version's reference doesn't list. On that server the name isn't a
   built-in, so it may be a loadable function an administrator installed:
   the gate refuses it there (sql_gate.py maps a server version to these).
+  The lists are per release series, from each series' latest manual.
+- INTRODUCED: names a manual marks as added in a patch release (only the
+  9.x manuals have that column): refused on any server older than that.
 - RESERVED_WORDS: the words "Keywords and Reserved Words" (keywords.html)
   marks reserved in every one of the versions. MySQL's parser never reads
   an unquoted reserved word as the name of a function to look up.
@@ -151,6 +154,10 @@ NOT_BUILTIN_IN = {
         "IS_IPV4_COMPAT", "IS_IPV4_MAPPED", "IS_IPV6", "MD5", "SHA", "SHA1",
         "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
     }),
+}
+
+INTRODUCED = {
+    "VERSION_WITH_UPDATE": "9.7.4",
 }
 
 RESERVED_WORDS = frozenset({

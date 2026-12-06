@@ -285,7 +285,7 @@ _STRINGS = {t for t in _NOT_WORDS if t != TokenType.IDENTIFIER}
 # What MySQL reads as a number, not a name: 12, 1e5, 0x1F, 0b101. A run
 # that starts with digits but isn't one of these (0xevil, 0b1x, 12abc) is
 # an identifier to MySQL.
-_NUMBER = re.compile(r"\d+(?:[eE]\d+)?|0x[0-9A-Fa-f]+|0b[01]+")
+_NUMBER = re.compile(r"[0-9]+(?:[eE][0-9]+)?|0x[0-9A-Fa-f]+|0b[01]+")
 _COLUMNS_GROUP = "<json_table columns>"
 
 
@@ -367,12 +367,17 @@ def _mysql_lists():
     return mysql_builtins
 
 
-_SERIES = re.compile(r"(\d+)\.(\d+)")
+_VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
+
+
+def _version(text: str) -> tuple[int, int, int] | None:
+    m = _VERSION.match(str(text or ""))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else None
 
 
 def _series(text: str) -> tuple[int, int] | None:
-    m = _SERIES.match(str(text or ""))
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    v = _version(text)
+    return v[:2] if v else None
 
 
 @functools.lru_cache(maxsize=16)
@@ -380,8 +385,10 @@ def mysql_builtins_for(server_version: str | None) -> frozenset[str]:
     """MySQL's built-in function names on a server of this version. A
     version the manuals in mysql_builtins.py cover gets its own list; one
     between two of them gets only the names both have; one older than all
-    of them, or unreadable, only the names every one has; one newer than
-    all of them, the newest's. With no version (the checks made before
+    of them, or unreadable (""), only the names every one has; one newer
+    than all of them, the newest's. The lists are per release series; a
+    name a manual marks as introduced in a patch release is left out below
+    that release. With no version (None: the checks made before
     connecting) every name any of them has: the adapter checks the query
     again with the server's version before it runs it."""
     lists = _mysql_lists()
@@ -390,16 +397,20 @@ def mysql_builtins_for(server_version: str | None) -> frozenset[str]:
         return every
     by = {_series(v): lacks for v, lacks in lists.NOT_BUILTIN_IN.items()}
     have = sorted(by)
-    mine = _series(server_version)
+    full = _version(server_version)
+    mine = full[:2] if full else None
     if mine is None or mine < have[0]:
-        return every.difference(*by.values())
-    if mine in by:
-        return every - by[mine]
-    if mine > have[-1]:
-        return every - by[have[-1]]
-    lower = max(v for v in have if v < mine)
-    higher = min(v for v in have if v > mine)
-    return every - by[lower] - by[higher]
+        out = every.difference(*by.values())
+    elif mine in by:
+        out = every - by[mine]
+    elif mine > have[-1]:
+        out = every - by[have[-1]]
+    else:
+        lower = max(v for v in have if v < mine)
+        higher = min(v for v in have if v > mine)
+        out = every - by[lower] - by[higher]
+    return out - {name for name, since in lists.INTRODUCED.items()
+                  if full is None or full < _version(since)}
 
 
 def _how_to_allow(extra: str = "") -> str:
@@ -495,9 +506,17 @@ def _mysql_call_refusal(sql: str, server_version: str | None = None) -> str | No
                     f"loadable function named {name} instead of the built-in; "
                     f"TrueQuery won't run it. Write {name}( with no space."
                     + unreadable)
+        if not name.isascii():
+            return (f"the query calls {name}(), whose name has a character "
+                    "that isn't plain ASCII (a no-break space or a letter "
+                    "that only looks like a Latin one, for example), so it "
+                    "isn't one of MySQL's built-in functions; TrueQuery won't "
+                    "run it. " + (unreadable.strip() or _how_to_allow()))
         if upper in lists.BUILTIN_FUNCTIONS and server_version is not None:
+            which = (f"MySQL {server_version}" if server_version
+                     else "its version couldn't be read")
             return (f"the query calls {name}(), which isn't a built-in "
-                    f"function on this server (MySQL {server_version}), so "
+                    f"function on this server ({which}), so "
                     "TrueQuery won't run it. "
                     + (unreadable.strip() or _how_to_allow()))
         return (f"the query calls {name}(), which isn't one of MySQL's "

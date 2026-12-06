@@ -405,10 +405,14 @@ MySQL). Options after `?`: `ssl_ca`, `ssl_cert`, `ssl_key`,
 `charset`. With no `ssl_*` option the driver (PyMySQL 1.2.4, the version
 tested) uses TLS when the server offers it, but checks the server's
 certificate only against a CA you name: pass `ssl_ca`, and TrueQuery asks
-the driver to check the certificate and the host name it was issued for
-(`ssl_verify_cert=false` or `ssl_verify_identity=false` turn those off;
-connecting by IP address to a server whose certificate names only a host
-name needs the second). Every connection to a remote host (anything but
+the driver to check the certificate and, for a remote host, the host name
+it was issued for (`ssl_verify_cert=false` or `ssl_verify_identity=false`
+turn those off). A certificate that names no host, or another one, then
+fails to connect, and the error says so: MySQL's auto-generated
+certificates name no host, and connecting by IP address to a server whose
+certificate names only a host name fails the same way. Connect by the name
+the certificate names, give the server a certificate for its name, or add
+`ssl_verify_identity=false` (then every connection warns). Every connection to a remote host (anything but
 `localhost`, `127.0.0.1`, `::1` or a `unix_socket`) whose certificate isn't
 checked, or whose host name isn't, prints a one-line warning, on the command line, in the MCP tools'
 text and in the evidence record:
@@ -449,16 +453,21 @@ the replication-wait and locking-service functions; no
 function an administrator installed, with no privilege needed, and some
 run shell commands; a stored function can write with its definer's
 rights. A read-only transaction can't stop native code. So every function
-a MySQL query calls must be one of MySQL's documented built-ins on the
-server's own version (the "Built-In Function and Operator Reference" of
-MySQL 8.0, 8.4 and 9.7, with 8.4's help tables filling gaps in its
-reference; `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`, `INTERVAL`,
+a MySQL query calls must be one of MySQL's documented built-ins for the
+server's release series (the "Built-In Function and Operator Reference"
+of the latest MySQL 8.0, 8.4 and 9.7 manuals, with 8.4's help tables
+filling gaps in its reference; `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`, `INTERVAL`,
 `COUNT(DISTINCT …)`, `GROUP_CONCAT … SEPARATOR`, window functions and
 `JSON_TABLE` included). A name that is a built-in only in another version
 is refused, because on this server it could be a loadable function: the
 vector functions (`DISTANCE`, `VECTOR_DIM`, …) on 8.x, `MD5` and `SHA1`
 on 9.7. A server between two of those versions (8.1 to 8.3, 9.0 to 9.6)
-gets only the names both have. Any other name is refused before the
+gets only the names both have, so on 9.1, say, `MD5` and the vector
+functions are refused even if that release has them: list them in your
+own config (below) to allow them. A function the 9.x manual marks as
+introduced in a patch release (`VERSION_WITH_UPDATE`, 9.7.4) is refused
+on older servers; other patch-level additions aren't tracked (the 8.0 and
+8.4 manuals don't say which patch release added a function). Any other name is refused before the
 server sees the query, stored SQL functions too:
 
 ```

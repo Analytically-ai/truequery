@@ -117,17 +117,47 @@ def tls_params(params: dict) -> dict:
     out = dict(params)
     if out.get("ssl_ca") and not out.get("ssl_disabled"):
         out.setdefault("ssl_verify_cert", True)
-        if out["ssl_verify_cert"] is not False:
+        # The host name only for a remote host: nothing on a socket or
+        # loopback can pose as the server, and MySQL's auto-generated
+        # certificates name no host.
+        if out["ssl_verify_cert"] is not False and not _is_local(out):
             out.setdefault("ssl_verify_identity", True)
     return out
+
+
+# OpenSSL's X509_V_ERR_HOSTNAME_MISMATCH and X509_V_ERR_IP_ADDRESS_MISMATCH.
+_NAME_MISMATCH = (62, 64)
+
+
+def _host_mismatch_hint(exc: BaseException) -> str:
+    """When the certificate checked out but names another host: say so,
+    and how to connect anyway (PyMySQL wraps the ssl error)."""
+    seen = exc
+    for _ in range(4):
+        if seen is None:
+            break
+        if getattr(seen, "verify_code", None) in _NAME_MISMATCH:
+            return (". The server's certificate isn't issued for the host "
+                    "name in the connection string (MySQL's auto-generated "
+                    "certificates name no host): connect by the name the "
+                    "certificate names, or add the option "
+                    "ssl_verify_identity=false to the connection string "
+                    "(TrueQuery then warns on every connection)")
+        seen = (getattr(seen, "original_exception", None)
+                or seen.__cause__ or seen.__context__)
+    return ""
+
+
+def _is_local(params: dict) -> bool:
+    return bool(params.get("unix_socket")) or \
+        str(params.get("host") or "").lower() in LOCAL_HOSTS
 
 
 def tls_warning(name: str, params: dict, spec: dict) -> str | None:
     """One line when a connection to a remote host doesn't check the
     server's certificate; None for a local host or socket, or a checked
     certificate. Names the environment variable, never its value."""
-    if params.get("unix_socket") or str(params.get("host") or "").lower() \
-            in LOCAL_HOSTS:
+    if _is_local(params):
         return None
     var = spec.get("dsn_env") or "the connection string's variable"
     how = (f"add the option ssl_ca=<path to the server's CA certificate> "
@@ -143,7 +173,9 @@ def tls_warning(name: str, params: dict, spec: dict) -> str | None:
         return (f"connection {name}: the server's certificate isn't checked "
                 "(no ssl_ca in the connection string), so another machine "
                 f"could pose as the server. To check it, {how}")
-    if params.get("ssl_verify_cert") is False:
+    # (ssl_verify_identity=true makes PyMySQL check the certificate too)
+    if params.get("ssl_verify_cert") is False \
+            and params.get("ssl_verify_identity") is not True:
         return (f"connection {name}: the server's certificate isn't checked "
                 "(ssl_verify_cert=false in the connection string), so "
                 "another machine could pose as the server. To check it, "
@@ -548,7 +580,8 @@ class MySQLAdapter:
             self._con = pymysql.connect(**kwargs)
         except Exception as exc:  # noqa: BLE001 - driver errors are scrubbed
             raise errors.AdapterError(
-                "can't connect: " + errors.scrub(exc)) from None
+                "can't connect: " + errors.scrub(exc)
+                + _host_mismatch_hint(exc)) from None
         if self._con.client_flag & CLIENT.MULTI_STATEMENTS:
             self.close()
             raise errors.AdapterError(
@@ -788,8 +821,9 @@ class MySQLAdapter:
         check_limits(max_rows, timeout_ms)
         # With the server's version: a name that's a built-in only in
         # another MySQL version is refused here.
+        # An unreadable version ("") gets the names every version has.
         gate = check_readonly(sql, self.dialect,
-                              server_version=self.server_version or None)
+                              server_version=self.server_version or "")
         if not gate.ok:
             raise errors.QueryRefused(gate.reason)
         text = text_to_run(sql, self.dialect)
