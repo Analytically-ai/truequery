@@ -174,7 +174,7 @@ def test_a_slice_the_metric_never_counts(shop, monkeypatch):
     sql = "SELECT SUM(amount) AS revenue FROM orders WHERE status = 'failed'"
     (m,) = by_rule(verify_file(shop, monkeypatch, "rev.sql", sql), RC.METRIC)
     assert m["status"] == "not_applicable"
-    assert m["why"].startswith("no row in this slice is one revenue counts")
+    assert m["why"].startswith("revenue counts no row in this slice")
     (m,) = by_rule(verify_file(shop, monkeypatch, "rev.sql", sql,
                                "--metric", "revenue"), RC.METRIC)
     assert m["status"] == "fail"
@@ -226,7 +226,7 @@ def test_wrapped_aggregates_are_not_compared_without_the_flag(shop,
                                                               monkeypatch, sql):
     (m,) = by_rule(verify_file(shop, monkeypatch, "q.sql", sql), RC.METRIC)
     assert m["status"] == "not_applicable"
-    assert "isn't a plain aggregate" in m["why"]
+    assert "isn't compared without --metric" in m["why"]
 
 
 def test_round_of_the_metric_matches(shop, monkeypatch):
@@ -305,3 +305,29 @@ def test_hook_is_quiet_on_a_row_level_metric_named_column(shop):
 
 def test_metrics_used_are_the_projects(shop):
     assert set(METRICS) <= set(P.load_metrics(str(shop)))
+
+
+def test_round_inside_coalesce_keeps_its_tolerance(shop, monkeypatch):
+    (shop / "metrics" / "avg_amount.yaml").write_text(
+        "metric: avg_amount\nkind: simple\ndataset: orders\n"
+        "measure: {agg: avg, column: amount}\n", encoding="utf-8")
+    for sql in ("SELECT COALESCE(ROUND(AVG(amount)), 0) AS avg_amount FROM orders",
+                "SELECT IFNULL(ROUND(AVG(amount)), 0) AS avg_amount FROM orders"):
+        (m,) = by_rule(verify_file(shop, monkeypatch, "q.sql", sql), RC.METRIC)
+        assert m["status"] == "pass", sql
+
+
+def test_grouped_slice_the_metric_never_counts(shop, monkeypatch):
+    sql = ("SELECT user_id, SUM(amount) AS revenue_by_user FROM orders "
+           "WHERE status = 'failed' GROUP BY user_id")
+    (m,) = by_rule(verify_file(shop, monkeypatch, "q.sql", sql), RC.METRIC)
+    assert m["status"] == "not_applicable"
+    assert m["why"].startswith("revenue_by_user counts no row in this slice")
+
+
+def test_tolerance_adds_to_the_relative_one():
+    from truequery.resultmetric import _same
+    assert _same(1000000.01, 1000000.005, 0.005)
+    assert _same(1e15 + 0.25, 1e15, 0.005)
+    assert not _same(37.34, 37.2, 0.005)
+    assert _same(0, None) and _same(None, 0) and not _same(5, None)

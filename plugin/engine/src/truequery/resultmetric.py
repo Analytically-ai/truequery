@@ -14,7 +14,10 @@ When it applies, the governed metric is compiled by
 `assertions.compile_metric_sql` (the metrics v1 compiler, which validates
 the metric with `contract_v2`), the query's WHERE is added to it as the
 slice, it runs read-only through the same Runner (gate, caps), and the
-values are compared with `math.isclose(rel_tol=1e-6)`.
+values are compared with `math.isclose(rel_tol=1e-6)`, or within half a
+unit of the last place when the query ROUNDs to n places; a zero against
+the metric's NULL (a total over no rows) is a match. Linked by name only,
+a slice or group the metric counts no row of isn't compared.
 
 What's kept: the finding's metrics hold counts and the largest relative
 difference, never a value. The `why` of an ungrouped total names the two
@@ -69,7 +72,8 @@ def _same(a, b, tol: float | None = None) -> bool:
     if a is None or b is None:
         return (a is None and b is None) or a == 0 or b == 0
     if tol is not None and isinstance(a, float) and isinstance(b, float):
-        return abs(a - b) <= tol + 1e-12
+        return abs(a - b) <= tol * (1 + 1e-9) or math.isclose(
+            a, b, rel_tol=REL_TOL)
     if isinstance(a, float) and isinstance(b, float):
         return math.isclose(a, b, rel_tol=REL_TOL)
     return a == b
@@ -102,10 +106,11 @@ def _is_agg(node) -> bool:
 
 
 def _value_shape(node, kind: str):
-    """(ok, round_places) for the expression holding the value, when the
-    link to the metric was automatic: a plain aggregate, maybe inside
-    ROUND(x, n) and/or COALESCE/IFNULL(x, 0); a ratio metric's value may
-    also be a division of aggregates."""
+    """(plain, round_places) for the expression holding the value. plain:
+    an aggregate, maybe inside ROUND(x, n) and/or COALESCE/IFNULL(x, 0)
+    (a ratio metric's value may also be a division), the shapes a link by
+    name accepts. round_places: the n of a ROUND among those wrappers,
+    for the comparison's tolerance in both modes."""
     if isinstance(node, exp.Alias):
         node = node.this
     places = None
@@ -125,6 +130,7 @@ def _value_shape(node, kind: str):
         elif isinstance(node, exp.Coalesce):
             rest = node.expressions or []
             if len(rest) != 1 or not (isinstance(rest[0], exp.Literal)
+                                      and not rest[0].is_string
                                       and rest[0].this in ("0", "0.0")):
                 return False, None
             node = node.this
@@ -134,22 +140,7 @@ def _value_shape(node, kind: str):
         return True, places
     if kind == "ratio" and isinstance(node, exp.Div):
         return True, places
-    return False, None
-
-
-def _round_places(node) -> int | None:
-    if isinstance(node, exp.Alias):
-        node = node.this
-    if isinstance(node, exp.Round):
-        dec = node.args.get("decimals")
-        if dec is None:
-            return 0
-        if isinstance(dec, exp.Literal) and not dec.is_string:
-            try:
-                return int(dec.this)
-            except ValueError:
-                return None
-    return None
+    return False, places
 
 
 def applicability(sql: str, dialect: str, metric: dict, contract: dict | None,
@@ -280,10 +271,11 @@ def applicability(sql: str, dialect: str, metric: dict, contract: dict | None,
     if not any(_is_agg(n) for n in value_node.walk()):
         return None, (f"the result column {names_out[value_col]} isn't an "
                       "aggregate, so there is no total to compare")
-    if auto and not _value_shape(value_node, str(metric.get("kind") or ""))[0]:
-        return None, (f"the result column {names_out[value_col]} isn't a plain "
-                      "aggregate (a cast, format or arithmetic around it), so it "
-                      "isn't compared without --metric")
+    plain, places = _value_shape(value_node, str(metric.get("kind") or ""))
+    if auto and not plain:
+        return None, (f"the result column {names_out[value_col]} has something "
+                      "other than ROUND(…, n) or COALESCE(…, 0) around its "
+                      "aggregate, so it isn't compared without --metric")
     grain_cols = []
     for g in grain:
         try:
@@ -292,7 +284,7 @@ def applicability(sql: str, dialect: str, metric: dict, contract: dict | None,
             return None, (f"the grain column {g} isn't in the SELECT list")
     return {"relation": relation, "grain": grain, "grain_cols": grain_cols,
             "slice": slice_, "value_col": value_col,
-            "round": _round_places(value_node),
+            "round": places,
             "columns": columns}, None
 
 
@@ -341,9 +333,9 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
         metrics = {"metric": name, "groups": 1, "groups_differ": 0,
                    "max_rel_diff": diff}
         if auto and want is None and got is not None:
-            return _finding("not_applicable", f"no row in this slice is one "
-                            f"{name} counts (its own filter excludes them), so "
-                            "there is nothing to compare", target, connection,
+            return _finding("not_applicable", f"{name} counts no row in this "
+                            "slice (its filter excludes them all), so there is "
+                            "nothing to compare", target, connection,
                             metrics={"metric": name})
         if _same(got, want, tol):
             return _finding("pass", f"{name} matches metrics/", target,
@@ -363,6 +355,16 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
     mine = {norm(r): r[vc] for r in result.rows}
     theirs = {tuple(str(_number(v)) for v in r[:len(gc)]): r[-1] for r in res.rows}
     keys = set(mine) | set(theirs)
+    if auto:
+        # Linked by name only: a group the metric counts no row of isn't
+        # compared (the same rule as for a total).
+        keys = {k for k in keys
+                if not (theirs.get(k) is None and mine.get(k) is not None)}
+        if not keys:
+            return _finding("not_applicable", f"{name} counts no row in this "
+                            "slice (its filter excludes them all), so there is "
+                            "nothing to compare", target, connection,
+                            metrics={"metric": name})
     differ = [k for k in keys if not _same(mine.get(k), theirs.get(k), tol)]
     diffs = [d for k in keys if k in mine and k in theirs
              if (d := _rel_diff(mine[k], theirs[k])) is not None]
