@@ -707,6 +707,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         declared_grains.insert(0, (auto.grain["cols"], auto.grain["decl"]))
     grains = RC.plan_grains(declared_grains, flag_grain)
     metrics_run = RC.plan_metrics(metric, auto.metrics)
+    # The comparisons declared in reconciles_with (no flag turns them off).
+    reconcile_plans = RC.declared_reconciles(root, sql, dialect, rel, contracts)
     # 4. One capped read-only run.
     # On Postgres, connecting runs the role check first: a role that can
     # write is refused (exit 2) unless DATA.md allows it for this connection.
@@ -737,7 +739,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
                 metrics=metrics_run, allow_empty=args.allow_empty,
-                assertion_file=RC.is_assertion_path(rel), contracts=contracts)
+                assertion_file=RC.is_assertion_path(rel), contracts=contracts,
+                reconcile=reconcile_plans)
             checks = RC.note_auto(checks, auto,
                                   flag_metric=metric[0] if metric else None)
     finally:
@@ -767,6 +770,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     summary = getattr(extra, "summary", None) or {}
     if RC.stopped(summary):
         entry["capped"] = True  # some checks didn't run (the receipt says so)
+    if any(c.rule == RC.RECONCILE and c.status == "not_verified"
+           for c in checks):
+        entry["undecided"] = True  # a declared comparison wasn't decided
     entries[target] = entry
     recorded = True
     try:
@@ -1709,7 +1715,9 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
               f"{decl.id} (reason recorded). Not approved: the finding stays "
               "open, counts in the receipt and keeps the exit code. Tell the "
               "user: only the owner can waive it, by adding an exception "
-              f"(reason, expires) under `exceptions:` in {source}.")
+              f"(reason, expires) under `exceptions:` in {source}"
+              + (f" with check: {decl.check}"
+                 if decl.check.startswith("reconciles_with:") else "") + ".")
         if decl.check == "key":
             print(f"If {path} doesn't build {decl.name}, ask the user (the "
                   "data's owner) to declare the files that do with "
@@ -1722,6 +1730,11 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
               "contract (the file's name, built_by or --dataset) is a "
               "declaration: an ignore doesn't cover it (file a request with "
               "--declaration contract:<dataset>:key).")
+    if args.rule == D.RECONCILE:
+        print("It covers verify --reconcile's comparisons only. A comparison "
+              "a contract declares in reconciles_with is a declaration: an "
+              "ignore doesn't cover it (file a request for that one entry "
+              "with --declaration contract:<dataset>:reconciles_with:<against>).")
     return EXIT_CLEAN
 
 
@@ -1759,6 +1772,24 @@ def _waiver_declaration(args):
         contract = RC.dataset_contract(P.load_contracts(root), decl.name)
         if contract is None:
             return None, f"no contract for dataset {decl.name} in contracts/"
+        if decl.check.startswith("reconciles_with:"):
+            # One entry, named as the contract writes it: the request
+            # matches that comparison's finding and no other.
+            from truequery.contract_v2 import reconcile_against_key
+            wanted = reconcile_against_key(decl.check.split(":", 1)[1])
+            entries = [e for e in contract.get("reconciles_with") or []
+                       if isinstance(e, dict)]
+            match = [e for e in entries
+                     if reconcile_against_key(e.get("against")) == wanted]
+            if not match:
+                listed = ", ".join(D.reconciles_id(RC.contract_name(contract),
+                                                   e["against"])
+                                   for e in entries) or "none"
+                return None, (f"the {decl.name} contract has no reconciles_with "
+                              f"entry against {decl.check.split(':', 1)[1]} "
+                              f"(its entries: {listed})")
+            decl = D.parse_id(D.reconciles_id(RC.contract_name(contract),
+                                              match[0]["against"]))
     return decl, None
 
 

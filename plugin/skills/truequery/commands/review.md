@@ -13,7 +13,8 @@ Any mode; any stack.
 3. Fix every error finding, or add the narrowest ignore with a reason
    (`truequery ignore add <rule> <path:line> --reason "..."`). Warnings get
    the same treatment unless you write down why not. A finding from a
-   declaration (`metric:<name>`, `contract:<dataset>:key`) takes no
+   declaration (`metric:<name>`, `contract:<dataset>:key`,
+   `contract:<dataset>:reconciles_with:<against>`) takes no
    ignore: fix it, or file a request with `--declaration <id>` and tell
    the user (only the owner approves, with `exceptions:` in the contract
    or metric file; see `flow.md` §5). Quote the receipt's `Waiver`,

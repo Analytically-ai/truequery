@@ -349,7 +349,24 @@ SKIP_WORDS = {
     "the query couldn't run": "the query couldn't run",
     "a cap stopped a check": ("a time or query limit, or a failed query, "
                               "stopped a check"),
+    "a declared reconcile undecided": ("a comparison declared in "
+                                       "reconciles_with couldn't be decided"),
 }
+
+
+# Skip reasons after which the same text isn't run again by PostToolUse: a
+# limit or an undecided declared comparison would stop it the same way and
+# cost the hook's whole time cap on every run. The file stays unrecorded,
+# so Stop still names it (it tries once per turn chain).
+_STOPPED = ("a cap stopped a check", "a declared reconcile undecided")
+
+
+def _stopped_before(session: dict, rel: str, sql: str) -> bool:
+    from truequery import resultcheck as RC
+    skip = (session.get("result_skipped") or {}).get(rel)
+    return (isinstance(skip, dict)
+            and skip.get("sql_sha256") == RC.sql_sha256(sql)
+            and skip.get("reason") in {SKIP_WORDS[r] for r in _STOPPED})
 
 
 def _note_skip(session: dict, rel: str, sql: str, outcome: Outcome) -> None:
@@ -395,6 +412,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     from truequery import adapters
     contracts, _ = P.load_contracts_reporting(root)
     auto = RC.auto_facts(root, sql, kind, rel, contracts)
+    reconcile_plans = RC.declared_reconciles(root, sql, kind, rel, contracts)
     try:
         adapter = adapters.connect(root, connection, connections,
                                    timeout_ms=timeout_ms)
@@ -415,7 +433,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             dataset=None, expect_rows=False, max_rows=max_rows,
             timeout_ms=timeout_ms, started=started, metrics=auto.metrics,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
-            contracts=contracts)
+            contracts=contracts, reconcile=reconcile_plans)
         checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()
@@ -433,10 +451,14 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     hidden = waived.hidden_slugs
     summary = getattr(extra, "summary", None) or {}
     capped = RC.stopped(summary)
+    # A comparison the owner declared that couldn't be decided is never a
+    # clean pass either.
+    undecided = any(c.rule == RC.RECONCILE and c.status == "not_verified"
+                    for c in checks)
     sha = RC.sql_sha256(sql)
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     entry = None
-    if not open_slugs and capped:
+    if not open_slugs and (capped or undecided):
         # Not every check ran: not a clean pass (Stop keeps its nudge).
         status = "not_run"
     else:
@@ -469,8 +491,9 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     except OSError:
         pass
     if status != "finding":
-        return Outcome(status, entry=entry,
-                       reason="a cap stopped a check" if capped else "")
+        return Outcome(status, entry=entry, reason=(
+            "a cap stopped a check" if capped else
+            "a declared reconcile undecided" if status == "not_run" else ""))
     return Outcome("finding", lines=_finding_lines(
         failing, open_slugs, rel, connection, entry, waived),
         open_slugs=open_slugs, entry=entry)
@@ -695,6 +718,8 @@ def post_tool_use(root: str, cfg: dict, session: dict, command, workdir
             if isinstance(entry, dict) and entry.get(
                     "sql_sha256") == RC.sql_sha256(sql):
                 continue  # this text was checked already
+            if _stopped_before(session, rel, sql):
+                continue  # a cap stopped it last time: it would again
             checked += 1
             outcome = run_check(root, cfg, session, connection=query.connection,
                                 sql=sql, rel=rel, deadline=deadline)

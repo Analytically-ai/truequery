@@ -627,7 +627,10 @@ def test_stop_probe_cap_nudges_when_nothing_found(proj, monkeypatch):
     monkeypatch.setattr(RC, "MAX_PROBES", 0)
     monkeypatch.setattr(RC.Runner.__init__, "__defaults__", (0,))
     doc, text = stop(proj, monkeypatch)
-    assert "wasn't run against the data" in text
+    # It ran: the nudge says a limit stopped some checks, not that it never ran.
+    assert ("q.sql ran against the data, but a time or query limit, or a "
+            "failed query, stopped some of its checks") in text
+    assert "run `truequery verify --query q.sql`" in text
     (rec,) = evidence(proj)  # the partial run is still on record
     assert rec["probes"]["refused_budget"] > 0 and rec["attempt"] is None
 

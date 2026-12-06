@@ -37,8 +37,8 @@ VALUE = "result/value-not-in-column"     # answercheck.py
 NULL_INPUT = "result/null-input-column"  # answercheck.py
 RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL, VALUE, NULL_INPUT)
 METRIC = "result/metric-reconciles"     # --metric, or a column named after one (resultmetric.py)
-RECONCILE = "result/row-reconciliation"  # verify --reconcile (reconcile.py)
-OVERRIDABLE = RULES + (METRIC,)
+RECONCILE = "result/row-reconciliation"  # verify --reconcile, or reconciles_with (reconcile.py)
+OVERRIDABLE = RULES + (METRIC, RECONCILE)
 RETRY_CAP = 3
 IDLE_RESET_MINUTES = 30   # a target's retry count starts again after this idle
 DEFAULT_MAX_ROWS = 10_000
@@ -780,7 +780,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                timeout_ms: int, started: float,
                metrics=None, allow_empty: bool = False,
                assertion_file: bool = False,
-               contracts: dict | None = None) -> tuple[list, list]:
+               contracts: dict | None = None,
+               reconcile: list | None = None) -> tuple[list, list]:
     """(findings, extra query records as a ProbeLog, whose `summary` has the
     probe count and time). `started` is when the original
     query began, so the extra queries use what's left of the time cap.
@@ -789,7 +790,10 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     `--grain` (None) each get their own check. `metrics` is [(name, metric
     or None, its dataset's contract or None, linked by name)]: each runs
     `result/metric-reconciles`, with the id `metric:<name>`. `contracts`
-    tell which columns are pii (their values are never shown)."""
+    tell which columns are pii (their values are never shown). `reconcile`
+    is `declared_reconciles(...)`: each entry runs as
+    `result/row-reconciliation`, with the id
+    `contract:<dataset>:reconciles_with:<against>`."""
     from dataclasses import replace
     from truequery import answercheck as AC
     from truequery import declared as D
@@ -841,6 +845,18 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     findings += AC.check_null_inputs(plan, runner, target, connection,
                                      nothing=nothing)
     findings += metric_findings
+    # What the owner declared in reconciles_with runs last, on what the
+    # checks above left of the budget and the time cap: it can never keep
+    # them from running (each comparison can take several queries).
+    if reconcile:
+        from truequery import reconcile as RN
+        findings += RN.cite_once([
+            replace(f, metrics={**f.metrics, "declaration": D.reconciles_id(
+                plan["dataset"], plan["entry"]["against"])})
+            for plan in reconcile
+            for f in [RN.check_declared(
+                runner, sql, plan, target=target, connection=connection,
+                contracts=contracts or {}, columns=result.columns)]])
     return findings, runner.log()
 
 
@@ -932,6 +948,79 @@ class Facts:
     skip: str | None = None
 
 
+def file_contract(root: str, sql: str, dialect: str, rel: str | None,
+                  contracts: dict) -> tuple[dict | None, str, str | None]:
+    """(contract, link, skip): the confirmed contract a `.sql` file builds,
+    how it is linked ("built_by" or "name"), and, when none, why a file
+    named after a dataset isn't linked (or None). The rules are
+    `auto_facts`' (grain) and `declared_reconciles`' alike."""
+    import os
+    from truequery import project as P
+    stem, ext = os.path.splitext(os.path.basename(rel or ""))
+    skip = None
+    if not rel or ext.lower() != ".sql":
+        return None, "", None
+    contract, link = built_by_contract(contracts, rel), "built_by"
+    if contract is None and not is_assertion_path(rel):
+        link = "name"
+        contract = dataset_contract(contracts, stem)
+        if contract is not None and contract.get("built_by") is not None:
+            skip = (f"built_by in the {contract_name(contract, stem)} contract "
+                    "does not list this file, so no grain was checked against "
+                    "its key" + (" and its reconciles_with comparisons didn't "
+                                 "run" if contract.get("reconciles_with")
+                                 else ""))
+            contract = None  # declared: only the listed files build it
+        if contract is not None:
+            try:
+                reads = {t.split(".")[-1].strip('"`[]').lower()
+                         for t in P.referenced_tables(sql, dialect)}
+            except Exception:  # noqa: BLE001 - best effort
+                reads = set()
+            if stem.lower() in reads:
+                contract = None
+        elif skip is None:
+            skip = _unusable_contract(root, stem)
+    if contract is not None and P.is_draft_contract(contract):
+        return None, link, (
+            f"the {contract_name(contract, stem)} contract is a draft "
+            "(status: draft or an unconfirmed grain), so its key isn't used "
+            "as the grain" + (" and its reconciles_with comparisons don't run"
+                              if contract.get("reconciles_with") else ""))
+    return contract, link, skip
+
+
+def declared_reconciles(root: str, sql: str, dialect: str, rel: str | None,
+                        contracts: dict) -> list[dict]:
+    """The `reconciles_with` entries declared in the contract this file
+    builds (`built_by`, or named after its dataset: `file_contract`), as
+    plans for `reconcile.check_declared`. A flag never turns them off."""
+    from truequery import project as P
+    contract, link, _ = file_contract(root, sql, dialect, rel, contracts)
+    entries = (contract or {}).get("reconciles_with") or []
+    if not entries:
+        return []
+    name = contract_name(contract)
+    try:
+        path = P.declaration_source(root, "contract", name)
+    except Exception:  # noqa: BLE001 - wording only
+        path = None
+    # The same test the waivers use for an exception: the declaring file
+    # differs from git's HEAD or changed during the agent session.
+    try:
+        from truequery import hook
+        uncommitted = bool(path) and path in hook.declared_change_paths(root)
+    except Exception:  # noqa: BLE001 - unknown: not marked
+        uncommitted = False
+    first = (contract.get("keys") or [None])[0]
+    first = [first] if isinstance(first, str) else list(first or [])
+    return [{"root": root, "dataset": name, "contract_path": path or "contracts/",
+             "uncommitted": uncommitted,
+             "link": link, "columns": contract.get("columns") or {},
+             "keys": list(e.get("keys") or first), "entry": e}
+            for e in entries if isinstance(e, dict)]
+
+
 def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
                contracts: dict) -> Facts:
     """What contracts/ and metrics/ declare for this query. Flags never
@@ -952,43 +1041,20 @@ def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
     from truequery import declared as D
     from truequery import project as P
     facts = Facts()
-    stem, ext = os.path.splitext(os.path.basename(rel or ""))
-    if rel and ext.lower() == ".sql":
-        contract, link = built_by_contract(contracts, rel), "built_by"
-        if contract is None and not is_assertion_path(rel):
-            link = "name"
-            contract = dataset_contract(contracts, stem)
-            if contract is not None and contract.get("built_by") is not None:
-                facts.skip = (
-                    f"built_by in the {contract_name(contract, stem)} contract "
-                    "does not list this file, so no grain was checked against "
-                    "its key")
-                contract = None  # declared: only the listed files build it
-            if contract is not None:
-                try:
-                    reads = {t.split(".")[-1].strip('"`[]').lower()
-                             for t in P.referenced_tables(sql, dialect)}
-                except Exception:  # noqa: BLE001 - best effort
-                    reads = set()
-                if stem.lower() in reads:
-                    contract = None
-            elif facts.skip is None:
-                facts.skip = _unusable_contract(root, stem)
-        if contract is not None and P.is_draft_contract(contract):
-            facts.skip = (f"the {contract_name(contract, stem)} contract is a "
-                          "draft (status: draft or an unconfirmed grain), so "
-                          "its key isn't used as the grain")
-        elif contract is not None:
-            name = contract_name(contract, stem)
-            keys = contract_keys({name: contract}).get(name.lower())
-            if keys:
-                try:
-                    source = P.declaration_source(root, "contract", name)
-                except Exception:  # noqa: BLE001 - wording only
-                    source = None
-                facts.grain = {"cols": list(keys[0]), "decl": D.key_id(name),
-                               "dataset": name, "link": link,
-                               "source": source or "contracts/"}
+    contract, link, facts.skip = file_contract(root, sql, dialect, rel,
+                                               contracts)
+    if contract is not None:
+        stem = os.path.splitext(os.path.basename(rel or ""))[0]
+        name = contract_name(contract, stem)
+        keys = contract_keys({name: contract}).get(name.lower())
+        if keys:
+            try:
+                source = P.declaration_source(root, "contract", name)
+            except Exception:  # noqa: BLE001 - wording only
+                source = None
+            facts.grain = {"cols": list(keys[0]), "decl": D.key_id(name),
+                           "dataset": name, "link": link,
+                           "source": source or "contracts/"}
     try:
         metrics = P.load_metrics_reporting(root, contracts)[0]
     except Exception:  # noqa: BLE001 - a broken metrics/ isn't this check's
@@ -1024,8 +1090,21 @@ def _unusable_contract(root: str, stem: str) -> str | None:
             if problem.startswith(rel + ":"):
                 why = problem[len(rel) + 1:].strip()
                 return (f"{rel}, which this file is named after, is not valid "
-                        f"({why}), so its key wasn't used as the grain")
+                        f"({why}), so its key wasn't used as the grain"
+                        + (" and its reconciles_with comparisons didn't run"
+                           if _declares_reconciles(os.path.join(root, rel))
+                           else ""))
     return None
+
+
+def _declares_reconciles(path: str) -> bool:
+    """Whether a contract file that doesn't load still has a top-level
+    `reconciles_with:` (wording only: what didn't run)."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return any(line.startswith("reconciles_with:") for line in handle)
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def built_by_hint(dataset: str, source: str) -> str:
