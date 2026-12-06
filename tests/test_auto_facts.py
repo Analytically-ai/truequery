@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from resultcheck_shop import by_rule, make_shop, run_cli
-from test_result_metric import METRICS, ORDERS, add_metrics
+from test_result_metric import METRICS, add_metrics
 from truequery import hookquery as HQ
 from truequery import project as P
 from truequery import resultcheck as RC
