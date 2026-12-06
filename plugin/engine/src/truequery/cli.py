@@ -703,6 +703,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             return EXIT_ERROR
         metric = (str(spec_m.get("metric") or args.metric), spec_m,
                   RC.dataset_contract(contracts, str(spec_m.get("dataset") or "")))
+    # What contracts/ and metrics/ declare, where no flag said it.
+    grain, metric, auto = RC.auto_facts(root, sql, dialect, rel, contracts,
+                                        grain=grain, metric=metric)
     # 4. One capped read-only run.
     # On Postgres, connecting runs the role check first: a role that can
     # write is refused (exit 2) unless DATA.md allows it for this connection.
@@ -734,6 +737,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
                 metric=metric, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts)
+            checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()
     overridden = set(args.allow_result or []) | _result_ignored(

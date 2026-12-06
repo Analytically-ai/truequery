@@ -168,7 +168,8 @@ checks of its own (all warnings, apart from the 41 static checks):
 `result/join-fanout`, `result/duplicate-output-grain`,
 `result/empty-result`, `result/all-null-column`,
 `result/value-not-in-column`, `result/null-input-column`,
-`result/metric-reconciles` (with `--metric`) and
+`result/metric-reconciles` (with `--metric`, or with no flag when an output
+column is named after a metric in `metrics/` on a table the query reads) and
 `result/row-reconciliation` (`verify --reconcile`).
 
 An agent that runs a query is almost always answering a question, so zero

@@ -295,7 +295,9 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                                "default_connection)."},
                 "grain": {"type": "string", "description":
                           "Columns that should be unique in the result, "
-                          "comma-separated (for example \"user_id, day\")."},
+                          "comma-separated (for example \"user_id, day\"). "
+                          "Not needed for a file named after a dataset with "
+                          "a confirmed contract."},
                 "dataset": {"type": "string", "description":
                             "A dataset whose confirmed contract keys are the "
                             "grain."},
@@ -311,7 +313,8 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                            "count is kept apart (sql only)."},
                 "metric": {"type": "string", "description":
                            "A metric from metrics/ to compare the result "
-                           "with, for the same slice."},
+                           "with, for the same slice. Not needed when a "
+                           "result column is named after the metric."},
             },
         },
     },

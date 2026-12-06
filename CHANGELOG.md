@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The grain and metric checks no longer need a flag when the project
+  declares the facts. `verify --query`, the MCP tool and the hook hold a
+  `.sql` file named after a confirmed contract's dataset
+  (`orders_daily.sql`, `dataset: orders_daily`) to that contract's first
+  key, and compare an output column named after a metric in `metrics/`
+  (`... AS net_revenue`, on a table the metric is declared on) with the
+  metric for the same slice. Only one metric may match; a flag still
+  wins; a file whose result lacks the contract's key isn't checked for
+  grain, and the receipt says where each came from.
 - `result/value-not-in-column` no longer flags a value in an `IN` list
   when another value in the same list occurs (`gender IN ('F', 'Female')`,
   `SUM(name IN ('', '-'))`): a defensive list, not a wrong filter. It
