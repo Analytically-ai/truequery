@@ -106,6 +106,59 @@ SERVER_DATABASES = ("mysql", "performance_schema", "sys")
 _PLAIN_WORD = re.compile(r"[A-Z][A-Z_ ]{0,60}")
 
 
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def tls_params(params: dict) -> dict:
+    """PyMySQL checks the server's certificate only when told to: `ssl_ca`
+    alone sets no check. With `ssl_ca` and no `ssl_verify_cert` in the
+    connection string, ask for the check."""
+    out = dict(params)
+    if out.get("ssl_ca") and "ssl_verify_cert" not in out:
+        out["ssl_verify_cert"] = True
+    return out
+
+
+def tls_warning(name: str, params: dict, spec: dict) -> str | None:
+    """One line when a connection to a remote host doesn't check the
+    server's certificate; None for a local host or socket, or a checked
+    certificate. Names the environment variable, never its value."""
+    if params.get("unix_socket") or str(params.get("host") or "").lower() \
+            in LOCAL_HOSTS:
+        return None
+    var = spec.get("dsn_env") or "the connection string's variable"
+    how = (f"add ?ssl_ca=<path to the server's CA certificate> to the "
+           f"connection string in {var}")
+    if params.get("ssl_disabled"):
+        return (f"connection {name}: TLS is off (ssl_disabled in the "
+                "connection string), so the connection to this remote server "
+                "isn't encrypted and the server's certificate isn't checked. "
+                f"To check it, remove ssl_disabled and {how}")
+    if not params.get("ssl_ca"):
+        return (f"connection {name}: the server's certificate isn't checked "
+                "(no ssl_ca in the connection string), so another machine "
+                f"could pose as the server. To check it, {how}")
+    if params.get("ssl_verify_cert") is False:
+        return (f"connection {name}: the server's certificate isn't checked "
+                "(ssl_verify_cert=false in the connection string). To check "
+                f"it, remove ssl_verify_cert=false from the connection "
+                f"string in {var}")
+    return None
+
+
+_MARIADB_VERSION = re.compile(r"(?:5\.5\.5-)?(\d+(?:\.\d+){1,2})")
+
+
+def mariadb_version(server_version: str) -> str | None:
+    """The MariaDB version from the handshake's server version (`11.4.2-
+    MariaDB-…`, or `5.5.5-10.11.6-MariaDB-…` before 11); None for MySQL."""
+    text = str(server_version or "")
+    if "mariadb" not in text.lower():
+        return None
+    m = _MARIADB_VERSION.match(text)
+    return m.group(1) if m else "(version unknown)"
+
+
 class GrantUnreadable(ValueError):
     """A SHOW GRANTS line the parser doesn't understand: refused."""
 
@@ -466,7 +519,9 @@ class MySQLAdapter:
         self._in_txn = False
         self._broken = False
         # Our own copy, for the watchdog's second connection.
+        params = tls_params(params)
         self._params = dict(params)
+        self.notices: tuple[str, ...] = ()
         kwargs = dict(params)
         kwargs.update(
             autocommit=False, local_infile=False, client_flag=0,
@@ -484,6 +539,14 @@ class MySQLAdapter:
             raise errors.AdapterError(
                 "the driver allows several statements per query; TrueQuery "
                 "won't use it")
+        # Before anything else runs on it, the role check included.
+        maria = mariadb_version(self._server_version())
+        if maria is not None:
+            self.close()
+            raise errors.ServerUnsupported(
+                f"connection {connection_name}: the server is MariaDB {maria}, "
+                "which TrueQuery doesn't support yet. Supported: MySQL 8.0 "
+                "and later.")
         try:
             self._setup_session()
         except errors.AdapterError:
@@ -495,6 +558,13 @@ class MySQLAdapter:
                 "can't set up a read-only session: " + errors.scrub(exc)) from None
 
     # -- plumbing -----------------------------------------------------------
+
+    def _server_version(self) -> str:
+        """The server version from the connection's handshake (no query)."""
+        try:
+            return str(self._con.get_server_info() or "")
+        except Exception:  # noqa: BLE001 - unknown: treated as MySQL
+            return ""
 
     def _conn(self):
         if self._con is None or self._broken:
@@ -911,9 +981,13 @@ def open_connection(name: str, spec: dict, *,
     """Connect, run the user check, and refuse a user that can do more than
     read unless
     the connection allows it (then `adapter.allow_write_role` is True and
-    every caller must say so)."""
+    every caller must say so). MariaDB is refused before the user check.
+    `adapter.notices` holds the TLS warning for a remote host whose
+    certificate isn't checked: every caller shows it."""
     params = dsn_for(spec, environ)
     adapter = MySQLAdapter(params, connection_name=name, timeout_ms=timeout_ms)
+    warning = tls_warning(name, params, spec)
+    adapter.notices = (warning,) if warning else ()
     try:
         role = adapter.check_role_readonly()
     except Exception:

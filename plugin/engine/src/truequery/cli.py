@@ -352,6 +352,8 @@ def _open_connection(root: str, name: str):
         print(f"truequery: connection {name}: connected as a role that can "
               "write; reads only, in a read-only transaction "
               "(`allow_write_role: true` in DATA.md)", file=sys.stderr)
+    for notice in getattr(adapter, "notices", ()):
+        print(f"truequery: {notice}", file=sys.stderr)
     return adapter, None
 
 
@@ -437,7 +439,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     if args.json:
         out = DV.public_doc(doc)
-        out["warnings"] = DV.write_role_lines(doc)
+        out["warnings"] = DV.warning_lines(doc)
         out["exit_code"] = DV.exit_code(doc, args.allow_unverified,
                                         require_data)
         print(json.dumps(out, indent=2, sort_keys=True))
@@ -510,7 +512,8 @@ def _connect_for_query(root, name, connections, timeout_ms):
         adapter = adapters.connect(root, name, connections,
                                    timeout_ms=timeout_ms)
     except AE.AdapterError as exc:
-        if type(exc).__name__ in ("RoleRefused", "DriverMissing"):
+        if type(exc).__name__ in ("RoleRefused", "DriverMissing",
+                                  "ServerUnsupported"):
             print(f"truequery: {exc}", file=sys.stderr)
             return None, [], EXIT_ERROR
         print(f"truequery: can't open {name}: {exc}", file=sys.stderr)
@@ -521,6 +524,9 @@ def _connect_for_query(root, name, connections, timeout_ms):
                         "(`allow_write_role: true` in DATA.md); TrueQuery "
                         "read only, in a read-only transaction")
         print(f"truequery: {warnings[-1]}", file=sys.stderr)
+    for notice in getattr(adapter, "notices", ()):
+        warnings.append(notice)
+        print(f"truequery: {notice}", file=sys.stderr)
     return adapter, warnings, None
 
 
@@ -792,6 +798,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
               "checks": [{"rule": c.rule, "status": c.status,
                           "metrics": c.metrics} for c in checks],
               "overridden": hidden, **waived.evidence_fields()}
+    # Connection warnings (a role that can write, a certificate not
+    # checked) go in the record that is written, as --reconcile's do.
+    record["warnings"] = warnings
     from truequery import verify as V
     try:
         ev_path = V.append_evidence(root, [record])
@@ -799,7 +808,6 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     except OSError as exc:
         evidence = f"not written: {exc}"
     static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
-    record["warnings"] = warnings
     report = RC.QueryCheckReport(
         target=target, connection=name, dialect=dialect, sql_sha256=sha,
         attempt=RC.shown_attempt(entry["attempts"]), retry_cap=RC.RETRY_CAP,
@@ -1055,6 +1063,8 @@ def _context_catalog(root, name, connections, tables) -> str:
     try:
         from truequery import adapters
         adapter = adapters.connect(root, name, connections)
+        for notice in getattr(adapter, "notices", ()):
+            print(f"truequery: {notice}", file=sys.stderr)
         try:
             return RC.catalog_line(adapter, name, kind, tables)
         finally:

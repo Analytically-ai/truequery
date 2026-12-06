@@ -53,6 +53,11 @@ class RoleRefused(AdapterError):
         self.role = role
 
 
+class ServerUnsupported(AdapterError):
+    """The server isn't one TrueQuery supports (MariaDB behind a `kind:
+    mysql` connection). Stops a run: exit 2."""
+
+
 class QueryRefused(AdapterError):
     """The read-only gate refused the query before it reached the database."""
 

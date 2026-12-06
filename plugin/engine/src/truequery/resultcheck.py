@@ -586,7 +586,11 @@ def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding
         return finding("not_verified", f"the result has no column "
                        f"{', '.join(missing)}, so the {label} can't be checked")
     idx = [lower.index(g.lower()) for g in grain]
-    if not result.truncated:
+    # MySQL compares text by the column's collation ('Paid' and 'paid' are
+    # one value by default), so text keys are counted by the server there.
+    by_server = runner.dialect == "mysql" and any(
+        isinstance(row[i], (str, bytes)) for row in result.rows for i in idx)
+    if not result.truncated and not by_server:
         counts: dict = {}
         nulls = 0
         for row in result.rows:

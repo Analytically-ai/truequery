@@ -1825,7 +1825,7 @@ def _stops_the_run(exc: BaseException) -> bool:
     import sys
     errs = sys.modules.get("truequery.adapters.errors")
     return errs is not None and isinstance(
-        exc, (errs.RoleRefused, errs.DriverMissing))
+        exc, (errs.RoleRefused, errs.DriverMissing, errs.ServerUnsupported))
 
 
 def _open_adapter(project_root: str, name: str, connections: dict,
@@ -1837,7 +1837,8 @@ def _open_adapter(project_root: str, name: str, connections: dict,
     from truequery.adapters import errors as adapter_errors
     try:
         return adapters.connect(project_root, name, connections)
-    except (adapter_errors.RoleRefused, adapter_errors.DriverMissing):
+    except (adapter_errors.RoleRefused, adapter_errors.DriverMissing,
+            adapter_errors.ServerUnsupported):
         raise
     except adapter_errors.AdapterError as exc:
         failed[name] = exc
@@ -1873,6 +1874,7 @@ def verify_project(
     adapters_open: dict[str, Any] = {}
     adapter_failed: dict[str, BaseException] = {}
     write_role: list[str] = []
+    connection_warnings: list[str] = []   # e.g. MySQL's TLS warning
     contracts, invalid_contracts = P.load_contracts_reporting(project_root)
     wanted = {d.lower() for d in datasets} if datasets else None
     reader = duckdb_status()
@@ -1929,6 +1931,7 @@ def verify_project(
                     adapters_open[conn_name] = adapter
                     if getattr(adapter, "allow_write_role", False):
                         write_role.append(conn_name)
+                    connection_warnings.extend(getattr(adapter, "notices", ()))
             reports.append(
                 verify_contract(
                     contract,
@@ -1960,6 +1963,7 @@ def verify_project(
     unknown = sorted(wanted - matched) if wanted is not None else []
     return {
         "write_role": write_role,
+        "connection_warnings": connection_warnings,
         "valid": all(r["valid"] for r in reports) and not invalid_contracts,
         "datasets": reports,
         "skipped": skipped,
