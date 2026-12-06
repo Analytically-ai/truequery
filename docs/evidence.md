@@ -64,7 +64,7 @@ queries of its own, and the agent fixes what they find. We measured two
 things: how often the checks are wrong, and what the loop costs.
 
 **False alarms: 0 in 30 live runs and 46 replayed answers.** Claude Code
-(Sonnet) answered 30 BIRD dev questions on SQLite with the plugin's 0.3.1
+(Sonnet) answered 30 dev questions from [BIRD](https://bird-bench.github.io/) (CC BY-SA 4.0) on SQLite with the plugin's 0.3.1
 answer checks. In one run the checks found something, and they were
 right: the query filtered and sorted on a column that is NULL in every
 row, so it returned nothing. Separately, the 46 correct answers from an earlier
