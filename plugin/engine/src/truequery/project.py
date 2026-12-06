@@ -400,7 +400,9 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
     A local path stays inside the project; a Postgres or MySQL connection
     is named only through an environment variable. Inline secrets are refused, and
     the error names the key and the connection, never the value. Returns
-    ({name: {kind, path | dsn_env, allow_write_role}}, default)."""
+    ({name: {kind, path | dsn_env | dbt_profile}}, default); a connection
+    whose DATA.md entry says `allow_write_role: true` also carries
+    `allow_write_role_in_data_md: True`."""
     secret = _find_secret({"connections": block, "default_connection": default}, "")
     if secret:
         raise ValueError(secret.lstrip("."))
@@ -432,7 +434,14 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
         allow = spec.get("allow_write_role", False)
         if not isinstance(allow, bool):
             raise ValueError(f"{where}.allow_write_role must be true or false")
-        entry: dict = {"kind": kind, "allow_write_role": allow}
+        # DATA.md is shared with the project, so it can't let TrueQuery use
+        # a database user that can write: only the person's own config can
+        # (settings.write_role_allowed). `false` changes nothing; `true` is
+        # remembered so that opening this connection is refused with the
+        # fix (adapters.connect), while everything else in DATA.md works.
+        entry: dict = {"kind": kind}
+        if allow:
+            entry["allow_write_role_in_data_md"] = True
         if kind == "postgres":
             env = spec.get("dsn_env")
             prof = spec.get("dbt_profile")

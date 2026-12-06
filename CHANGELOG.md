@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+**What changed for you:**
+1. **`allow_write_role` lives in your own config, not `DATA.md`.**
+   `DATA.md` is shared with the project, so a cloned repository could use
+   it to switch off the read-only check on the Postgres user for whatever
+   connection string your environment holds. Only you can make that
+   choice now. If you used `allow_write_role: true` on a Postgres
+   connection in `DATA.md`, move it to your own config
+   (`~/.config/truequery/config.yaml`, or
+   `$XDG_CONFIG_HOME/truequery/config.yaml`), keyed by the project's
+   folder and the connection's name, then remove the line from `DATA.md`:
+
+   ```yaml
+   allow_write_role:
+     /Users/me/work/shop: [shop_pg]
+   ```
+
+   On a Postgres connection (and on the new MySQL connections below),
+   `allow_write_role: true` in `DATA.md` now stops the connection (exit 2)
+   with the line to add, using your project's real folder; `false` changes
+   nothing. On SQLite and DuckDB, which have no database user and are
+   always opened read-only, the line never changed anything: commands that
+   open the connection now show a one-line warning that it can be removed
+   (on stderr and as the receipt's `Warning` line), and nothing else
+   changes; the hook says nothing. The setting in your own config applies to that folder and
+   connection name only (links resolved; another project, another
+   connection or a linked folder that leads elsewhere doesn't match). It
+   follows the name: if `DATA.md` later points that connection somewhere
+   else, the setting still applies. A malformed entry is an error, not a
+   quiet no. Runs and receipts still say when a user that can write was
+   used.
+
 - **Read-only MySQL (not released yet; ships in a later release).** A
   `kind: mysql` connection in `DATA.md` (connection string from
   `dsn_env` only) works everywhere Postgres does: `init --from-db`,
@@ -55,6 +86,12 @@
   minutes)**, on every database: `DATA.md` is committed, so a cloned
   repository can't hold a query open on your server for hours. A larger
   value is an error.
+- `truequery review --data` stops with exit 2 and the reason when a
+  connection is refused, instead of a Python traceback.
+- A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is
+  nested too deeply is now a clear error on the command line (exit 2),
+  instead of a Python traceback; the hook says so and runs with the
+  shipped defaults, where before it silently checked nothing.
 
 ## 0.3.2 (2026-12-06)
 

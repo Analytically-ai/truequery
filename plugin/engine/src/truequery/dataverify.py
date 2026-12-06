@@ -645,13 +645,15 @@ def skipped_lines(doc: dict) -> list[str]:
 
 def write_role_lines(doc: dict) -> list[str]:
     """One line per connection whose role can write but was allowed
-    (`allow_write_role: true`): every run and every receipt says so."""
+    (`allow_write_role` in the person's own config): every run and every
+    receipt says so."""
     # Same words as adapters.postgres.WRITE_ROLE_NOTE, for Postgres and
     # MySQL alike, after the setting's name (not imported here: the MCP
     # server loads this module and must not load the adapters).
     return [f"connection {name}: connected as a role that can write; reads "
-            "only, in a read-only transaction (`allow_write_role: "
-            "true` in DATA.md)" for name in doc.get("write_role") or []]
+            "only, in a read-only transaction (allowed by "
+            "`allow_write_role` in your own config)"
+            for name in doc.get("write_role") or []]
 
 
 def warning_lines(doc: dict) -> list[str]:
@@ -787,10 +789,13 @@ def receipt_lines(doc: dict) -> dict[str, list[str]]:
         "verified": verified,
         "found": [f"{f['dataset']}: {f['what']}. Fix: {f['fix']}"
                   for f in failures(doc)],
-        # report.py has no warning label (R1 owns it): a role that can
-        # write goes first under "Not verified", since the read-only role
-        # is exactly what wasn't verified.
-        "not_verified": warning_lines(doc) + not_verified_lines(doc),
+        # A role that can write goes first under "Not verified", since the
+        # read-only role is exactly what wasn't verified. The adapters'
+        # notices (MySQL's unchecked certificate, DATA.md's no-op
+        # allow_write_role on SQLite/DuckDB) say nothing about the data:
+        # they go under "Warning".
+        "not_verified": write_role_lines(doc) + not_verified_lines(doc),
+        "warning": list(doc.get("connection_warnings") or []),
         "not_checked": not_checked_lines(doc, include_invalid=False),
         "evidence": evidence_note(doc),
     }

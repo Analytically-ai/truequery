@@ -5,8 +5,10 @@
    connection (never the one used for queries), once with no role active and
    once with every role it holds active (`SET ROLE ALL`: default, other
    granted, mandatory, and roles granted to those roles). Anything beyond
-   reading is refused unless DATA.md says `allow_write_role: true` for the
-   connection; a grant line TrueQuery can't read is refused too.
+   reading is refused unless the person's own config allows it for this
+   project and connection (`allow_write_role` in
+   ~/.config/truequery/config.yaml; DATA.md can't); a grant line TrueQuery
+   can't read is refused too.
 2. **The session.** `transaction_read_only`, no autocommit, every query in
    a read-only transaction that is rolled back, a per-query
    `max_execution_time`, lock timeouts, and the driver without
@@ -1021,10 +1023,8 @@ def refusal_text(name: str, role: RoleCheckResult, spec: dict) -> str:
     lines.append("Grant that user no roles (and keep writing roles out of the "
                  "server's mandatory_roles). Then put its connection string "
                  f"in the environment variable {spec.get('dsn_env')}.")
-    lines.append(f"For a local development database only, add "
-                 f"`allow_write_role: true` to connections.{name} in DATA.md "
-                 "instead: TrueQuery still reads only, in a read-only "
-                 "transaction.")
+    from truequery.adapters import write_role_fix
+    lines.append(write_role_fix(name, spec, who="user"))
     return "\n".join(lines)
 
 
@@ -1032,9 +1032,10 @@ def open_connection(name: str, spec: dict, *,
                     timeout_ms: int = DEFAULT_TIMEOUT_MS,
                     environ: dict | None = None) -> MySQLAdapter:
     """Connect, run the user check, and refuse a user that can do more than
-    read unless
-    the connection allows it (then `adapter.allow_write_role` is True and
-    every caller must say so). MariaDB is refused before the user check.
+    read unless `spec["allow_write_role"]` is true (then
+    `adapter.allow_write_role` is True and every caller must say so).
+    `adapters.connect` sets it from the person's own config only
+    (`adapters.write_role_spec`), never DATA.md. MariaDB is refused before the user check.
     `adapter.notices` holds the TLS warning for a remote host whose
     certificate isn't checked: every caller shows it."""
     params = dsn_for(spec, environ)

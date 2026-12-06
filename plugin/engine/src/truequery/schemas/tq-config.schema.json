@@ -89,7 +89,10 @@
                 "description": "Database file, relative to the project: no absolute path, '~', '..', wildcards or link that leads out.",
                 "not": {"pattern": "(^[/~\\\\])|(^[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)|[*?\\[]"}
               },
-              "allow_write_role": {"type": "boolean"}
+              "allow_write_role": {
+                "const": false,
+                "description": "Changes nothing for a SQLite or DuckDB file, which TrueQuery always opens read-only: true only prints a warning. Remove the line."
+              }
             }
           },
           {
@@ -111,8 +114,8 @@
                 "description": "Environment variable that holds the connection string."
               },
               "allow_write_role": {
-                "type": "boolean",
-                "description": "Allow a role that can write (refused by default). Read-only transactions and the read-only gate still apply."
+                "const": false,
+                "description": "No longer read from DATA.md, which is shared with the project: false changes nothing, and true is refused when the connection is opened. To let TrueQuery use a database user that can write, add the project folder and connection name to allow_write_role in your own config (~/.config/truequery/config.yaml)."
               }
             }
           },
@@ -128,8 +131,8 @@
                 "description": "Environment variable that holds the connection string (mysql://user:password@host:3306/database)."
               },
               "allow_write_role": {
-                "type": "boolean",
-                "description": "Allow a user that can write, directly or through its roles (refused by default). Read-only transactions and the read-only gate still apply."
+                "const": false,
+                "description": "No longer read from DATA.md, which is shared with the project: false changes nothing, and true is refused when the connection is opened. To let TrueQuery use a database user that can write, add the project folder and connection name to allow_write_role in your own config (~/.config/truequery/config.yaml)."
               }
             }
           }

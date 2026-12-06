@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 import mysql_shop
+import userconfig
 from resultcheck_shop import S, by_rule, make_shop, run_cli
 from truequery import cli, settings
 
@@ -167,12 +168,13 @@ def test_cli_refuses_a_write_user_exit_2(capsys, tmp_path, monkeypatch, shop, wh
         assert code == 2, (argv, out, err)
         assert "the user can do more than read its data, so TrueQuery won't use it" in err, argv
         assert "GRANT SELECT, SHOW VIEW ON" in err
-        assert "allow_write_role: true" in err
+        assert settings.write_role_snippet(str(root), "shop_my") in err
+        assert "config.yaml), not DATA.md" in err
 
 
 def test_allow_write_role_warns_in_every_run(capsys, tmp_path, monkeypatch, shop):
-    root = project(tmp_path, monkeypatch, shop, who="defrole",
-                   conn_extra=", allow_write_role: true")
+    root = project(tmp_path, monkeypatch, shop, who="defrole")
+    userconfig.allow_write_role_for(root, "shop_my")
     note = "connected as a role that can write; reads only, in a read-only transaction"
     code, out, err = tq(capsys, root, "init", "--from-db", "shop_my",
                         "--tables", "orders")
@@ -451,7 +453,8 @@ def test_mcp_refuses_a_write_user(tmp_path, monkeypatch, shop):
         assert is_error, tool
         assert text.splitlines()[0] == (
             "not run: the connection's user can do more than read its data, "
-            "so TrueQuery won't use it (the fix is below)"), tool
+            "so TrueQuery won't use it: give the user the fix below; don't "
+            "change DATA.md or their config yourself: tell the user"), tool
         assert "GRANT SELECT, SHOW VIEW ON" in text and "through its roles" in text
 
 
@@ -529,3 +532,21 @@ def test_text_comparison_follows_the_server(tmp_path, monkeypatch, shop):
     finally:
         shop.run_admin([f"DROP TABLE {shop.db}.status_bin",
                         f"DROP TABLE {shop.db}.case_keys"])
+
+
+def test_data_md_allow_write_role_is_refused_before_connecting(
+        capsys, tmp_path, monkeypatch, shop):
+    """`allow_write_role: true` in DATA.md no longer lets a user that can
+    write through; another connection's entry in the user config doesn't
+    either."""
+    root = project(tmp_path, monkeypatch, shop, who="defrole",
+                   conn_extra=", allow_write_role: true")
+    code, out, err = tq(capsys, root, "verify", "--sql", "SELECT 1 AS x")
+    assert code == 2 and out == ""
+    assert ("allow_write_role in DATA.md is no longer read, because DATA.md "
+            "is shared with the project") in err
+    root2 = project(tmp_path / "p2", monkeypatch, shop, who="defrole")
+    userconfig.allow_write_role_for(root2, "other_my")
+    code, out, err = tq(capsys, root2, "verify", "--sql", "SELECT 1 AS x")
+    assert code == 2
+    assert "the user can do more than read its data" in err

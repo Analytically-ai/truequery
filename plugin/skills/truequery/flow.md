@@ -114,7 +114,8 @@ isn't valid: say each one to the user. Our own guesses (fan-out, empty result,
 all-NULL, a value no row holds, a NULL input, a grain you gave with
 `--grain`) take the narrowest ignore with the user's reason, as before.
 If it says the connection's role can write, stop: give the user its fix
-(a read-only role); never add `allow_write_role` yourself.
+(a read-only role); never add `allow_write_role` yourself, in DATA.md or
+in the user's config.
 Take the numbers you report from its `Result:` table (the checked result),
 not from a separate run; a column shown as `<pii>` stays hidden. Write
 queries against the column names in the `TABLES on` line; don't guess.

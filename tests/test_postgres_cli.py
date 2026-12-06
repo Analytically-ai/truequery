@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import pg_shop
+import userconfig
 from truequery import cli
 
 ENV = "TQ_SHOP_DSN"
@@ -137,15 +138,18 @@ def test_cli_refuses_a_write_role_exit_2(capsys, project, shop, monkeypatch, who
         assert code == 2, (argv, out, err)
         assert "the role can write, so TrueQuery won't use it" in err
         assert "GRANT SELECT ON ALL TABLES IN SCHEMA" in err
-        assert "allow_write_role: true" in err
+        # The fix names the person's own config, with this project's folder.
+        from truequery import settings
+        assert settings.write_role_snippet(str(project), "shop_pg") in err
+        assert "config.yaml), not DATA.md" in err
     code, out, err = tq(capsys, project, "verify")
     assert code == 2 and "CREATE ROLE truequery_ro" in err
 
 
 def test_allow_write_role_warns_in_every_run(capsys, tmp_path, shop, monkeypatch):
     monkeypatch.setenv(ENV, shop.dsn("member"))
-    root = pg_shop.write_project(tmp_path / "p", env=ENV,
-                                 extra=", allow_write_role: true")
+    root = pg_shop.write_project(tmp_path / "p", env=ENV)
+    userconfig.allow_write_role_for(root)
     note = "connected as a role that can write; reads only, in a read-only transaction"
     code, out, err = tq(capsys, root, "init", "--from-db", "shop_pg",
                         "--tables", "orders")
@@ -212,3 +216,22 @@ def test_mcp_refuses_dbt_profile_connections(capsys, tmp_path, monkeypatch):
     assert code == 3
     assert "only from an environment variable in the MCP server's environment" in err
     assert PG.DSN_ENV_ONLY is False
+
+
+def test_data_md_allow_write_role_is_refused_before_connecting(
+        capsys, tmp_path, shop, monkeypatch):
+    """`allow_write_role: true` in DATA.md no longer lets a role that can
+    write through, and an entry in the user config for another connection
+    name doesn't either."""
+    monkeypatch.setenv(ENV, shop.dsn("member"))
+    root = pg_shop.write_project(tmp_path / "p", env=ENV,
+                                 extra=", allow_write_role: true")
+    code, out, err = tq(capsys, root, "init", "--from-db", "shop_pg")
+    assert code == 2 and out == ""
+    assert ("allow_write_role in DATA.md is no longer read, because DATA.md "
+            "is shared with the project") in err
+    root2 = pg_shop.write_project(tmp_path / "p2", env=ENV)
+    userconfig.allow_write_role_for(root2, "other_pg")
+    userconfig.allow_write_role_for(root, "shop_pg")  # another project's folder
+    code, out, err = tq(capsys, root2, "init", "--from-db", "shop_pg")
+    assert code == 2 and "the role can write, so TrueQuery won't use it" in err

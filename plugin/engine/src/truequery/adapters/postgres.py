@@ -3,8 +3,9 @@
 1. **The role.** On every connect, `check_role_readonly` asks Postgres what
    the role can do (`has_table_privilege`, which sees grants through role
    membership and `pg_write_all_data`; schema and database CREATE;
-   superuser; BYPASSRLS). A role that can write is refused unless DATA.md
-   says `allow_write_role: true` for that connection.
+   superuser; BYPASSRLS). A role that can write is refused unless the
+   person's own config allows it for this project and connection
+   (`allow_write_role` in ~/.config/truequery/config.yaml; DATA.md can't).
 2. **The session.** `default_transaction_read_only=on`, `read_only = True`,
    no autocommit, a statement and lock timeout, and a rollback after every
    query.
@@ -451,10 +452,8 @@ def refusal_text(name: str, role: RoleCheckResult, spec: dict) -> str:
                  "run:")
     lines += [f"  {s}" for s in role.fix_sql]
     lines.append(f"Then put that role's connection string in {where}.")
-    lines.append(f"For a local development database only, add "
-                 f"`allow_write_role: true` to connections.{name} in DATA.md "
-                 "instead: TrueQuery still reads only, in a read-only "
-                 "transaction.")
+    from truequery.adapters import write_role_fix
+    lines.append(write_role_fix(name, spec))
     return "\n".join(lines)
 
 
@@ -462,8 +461,9 @@ def open_connection(name: str, spec: dict, *,
                     timeout_ms: int = DEFAULT_TIMEOUT_MS,
                     environ: dict | None = None) -> PostgresAdapter:
     """Connect, run the role check, and refuse a role that can write unless
-    the connection allows it (then `adapter.allow_write_role` is True and
-    every caller must say so)."""
+    `spec["allow_write_role"]` is true (then `adapter.allow_write_role` is
+    True and every caller must say so). `adapters.connect` sets it from the
+    person's own config only (`adapters.write_role_spec`), never DATA.md."""
     conninfo, params = dsn_for(spec, environ)
     adapter = PostgresAdapter(conninfo, connection_name=name, params=params,
                               timeout_ms=timeout_ms)
