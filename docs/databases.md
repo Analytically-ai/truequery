@@ -336,7 +336,11 @@ This adds PyMySQL (pure Python). Only the database commands and the MCP
 tools that run them load it; the checker and the hooks never do. Without
 it, a command that needs MySQL prints
 `MySQL needs the driver. Run: pip install "truequery[mysql]"` and exits 2.
-MySQL 8.0 or later; tested on 8.4. MariaDB isn't tested.
+MySQL 8.0 or later; tested on 8.4 (CI also runs the MySQL tests on 8.0
+and 9.1). MariaDB isn't supported yet: on connect TrueQuery reads the
+server's version, and a MariaDB server is refused before anything else
+runs ("the server is MariaDB 10.11.6, which TrueQuery doesn't support
+yet. Supported: MySQL 8.0 and later.", exit 2).
 
 **Make a read-only user.** As an administrator, once per database
 TrueQuery should read:
@@ -398,9 +402,18 @@ export SALES_MYSQL_DSN="mysql://truequery_ro:…@db.internal:3306/sales"
 The connection string comes from the environment only (no dbt profile for
 MySQL). Options after `?`: `ssl_ca`, `ssl_cert`, `ssl_key`,
 `ssl_verify_cert`, `ssl_verify_identity`, `ssl_disabled`, `unix_socket`,
-`charset`. The driver uses TLS when the server offers it; pass `ssl_ca` to
-check the server's certificate. An unknown option is refused, and no
-error repeats the string.
+`charset`. The driver uses TLS when the server offers it, but checks the
+server's certificate only against a CA you name: pass `ssl_ca` (TrueQuery
+then asks the driver to check it; add `ssl_verify_identity=true` to check
+the host name too). Every connection to a remote host (anything but
+`localhost`, `127.0.0.1`, `::1` or a `unix_socket`) whose certificate isn't
+checked prints a one-line warning, on the command line, in the MCP tools'
+text and in the evidence record:
+`connection sales_my: the server's certificate isn't checked (no ssl_ca in
+the connection string), so another machine could pose as the server. To
+check it, add ?ssl_ca=<path to the server's CA certificate> to the
+connection string in SALES_MYSQL_DSN`. An unknown option is refused, and no
+error or warning repeats the string.
 
 **The session.** After connecting: `transaction_read_only` on, no
 autocommit, every query in a `READ ONLY` transaction that is rolled back,
@@ -428,6 +441,46 @@ no `INTO OUTFILE`, `INTO DUMPFILE` or `INTO @var`; no `FOR UPDATE`,
 the replication-wait and locking-service functions; no
 `schema.function()` call; no `HANDLER`, `CALL`, `DO`, `SET`, `LOAD`,
 `LOCK TABLES` or several statements.
+
+**Only MySQL's built-in functions.** MySQL lets any user call a loadable
+function an administrator installed, with no privilege needed, and some
+run shell commands; a stored function can write with its definer's
+rights. A read-only transaction can't stop native code. So every function
+a MySQL query calls must be one of MySQL's documented built-ins (the
+"Built-In Function and Operator Reference" of MySQL 8.0, 8.4 and 9.x;
+`CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`, `INTERVAL`, `COUNT(DISTINCT …)`,
+`GROUP_CONCAT … SEPARATOR`, window functions and `JSON_TABLE` included).
+Any other name is refused before the server sees the query, stored SQL
+functions too:
+
+```
+truequery: not run: the query calls my_fn(), which isn't one of MySQL's built-in functions, so TrueQuery won't run it. If you trust it, add it to mysql_functions in ~/.config/truequery/config.yaml (your own config, not the project's).
+```
+
+MySQL itself looks up a stored or loadable function instead of the
+built-in when a call has its name in backticks (`` `avg`(x) ``), or a
+space before the parenthesis for the 32 built-ins MySQL parses specially
+(`sum (x)`, `count (*)`): those are refused too, with the fix. A function
+you trust goes in your own config, never in DATA.md (DATA.md is committed,
+so a cloned repo could allow anything; a DATA.md that sets
+`mysql_functions` is refused):
+
+```yaml
+# ~/.config/truequery/config.yaml (or $XDG_CONFIG_HOME/truequery/config.yaml)
+mysql_functions: [my_fn, other_fn]
+```
+
+Names only, any case; `schema.function()` stays refused, and so do the
+functions with side effects listed above.
+
+**Text comparison follows the server.** MySQL compares text without case
+by default (and without accents, with `utf8mb4_0900_ai_ci`), so
+`status = 'Paid'` finds the `paid` rows on MySQL, while the same query
+on SQLite or DuckDB finds none. TrueQuery follows the server: the value,
+empty-result, null-input, metric and reconcile checks all compare inside
+MySQL, so `status = 'Paid'` isn't a finding there, and on a
+case-sensitive column (`utf8mb4_bin`) it is. The grain check counts
+`Paid` and `paid` as one key, as MySQL does.
 
 **Names and types.** A bare table name reads the connection's database
 (the one in the connection string), as MySQL resolves it. `TIMESTAMP` is

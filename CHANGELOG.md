@@ -29,6 +29,23 @@
   MySQL puts values. Static checks read a
   MySQL connection's SQL as MySQL. See
   [Databases](docs/databases.md#mysql-read-only).
+- **MySQL: only MySQL's built-in functions run (behaviour change for
+  MySQL).** A MySQL query that calls any other function (a loadable
+  function, a stored function, another database's function name, or a
+  built-in's name in backticks or with a space before the parenthesis,
+  which MySQL resolves to a stored function) is refused before it reaches
+  the server, with the function's name. To allow a function you trust,
+  list it under `mysql_functions:` in your own
+  `~/.config/truequery/config.yaml`; DATA.md can't set it.
+- **MySQL: a warning when the server's certificate isn't checked.** Every
+  connection to a remote host without `ssl_ca` (or with
+  `ssl_verify_cert=false` or `ssl_disabled`) prints one line saying so and
+  how to add `ssl_ca`, on the command line, in the MCP tools and in the
+  evidence record. With `ssl_ca`, the driver now checks the certificate
+  (PyMySQL didn't with `ssl_ca` alone).
+- **MySQL: MariaDB is refused** on connect, before the user check, with
+  "the server is MariaDB <version>, which TrueQuery doesn't support yet.
+  Supported: MySQL 8.0 and later." (exit 2).
 - **`verify_query.timeout_ms` in `DATA.md` is at most 300000 (five
   minutes)**, on every database: `DATA.md` is committed, so a cloned
   repository can't hold a query open on your server for hours. A larger

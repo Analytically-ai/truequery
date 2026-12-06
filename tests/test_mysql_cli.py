@@ -453,3 +453,79 @@ def test_mcp_refuses_a_write_user(tmp_path, monkeypatch, shop):
             "not run: the connection's user can do more than read its data, "
             "so TrueQuery won't use it (the fix is below)"), tool
         assert "GRANT SELECT, SHOW VIEW ON" in text and "through its roles" in text
+
+
+# -- the owner's decisions: built-in functions only, MySQL's comparison ----------
+
+def test_only_builtin_functions_run(tmp_path, monkeypatch, shop, isolated_home):
+    """A stored function named like a built-in doesn't change what an
+    unquoted call runs (the built-in); any other function is refused before
+    the server sees it, unless the owner's own config names it."""
+    shop.run_admin([
+        f"CREATE FUNCTION {shop.db}.`upper`(x VARCHAR(10)) RETURNS VARCHAR(10) "
+        "DETERMINISTIC RETURN 'SHADOW'",
+        f"CREATE FUNCTION {shop.db}.tq_fn(x INT) RETURNS INT DETERMINISTIC RETURN x"])
+    try:
+        root = project(tmp_path, monkeypatch, shop)
+        code, out, err = run_cli(["verify", "--sql", "SELECT UPPER('a') AS u"],
+                                 monkeypatch, root)
+        assert code == 0 and "SHADOW" not in out, (out, err)
+        for sql, words in (
+                ("SELECT tq_fn(1) AS x", "the query calls tq_fn(), which isn't "
+                 "one of MySQL's built-in functions, so TrueQuery won't run it"),
+                ("SELECT `upper`('a') AS u", "in backticks"),
+                ("SELECT upper ('a') AS u, sum (id) AS s FROM orders",
+                 "a space between sum and its parenthesis"),
+                (f"SELECT {shop.db}.tq_fn(1) AS x", "stored function call")):
+            code, out, err = run_cli(["verify", "--sql", sql], monkeypatch, root)
+            assert code == 2 and "not run" in err and words in err, (sql, err)
+        text, is_error = _call(root, "truequery_verify_query",
+                               {"sql": "SELECT tq_fn(1) AS x"})
+        assert is_error and "isn't one of MySQL's built-in functions" in text
+        assert "mysql_functions in ~/.config/truequery/config.yaml" in text
+        # The owner trusts it: the gate lets it through, and the server
+        # decides (this read-only user may not EXECUTE it).
+        cfg = isolated_home / ".config" / "truequery" / "config.yaml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("mysql_functions: [tq_fn]\n", encoding="utf-8")
+        code, out, err = run_cli(["verify", "--sql", "SELECT tq_fn(1) AS x"],
+                                 monkeypatch, root)
+        assert code != 2 and "built-in functions" not in err, (out, err)
+    finally:
+        shop.run_admin([f"DROP FUNCTION {shop.db}.`upper`",
+                        f"DROP FUNCTION {shop.db}.tq_fn"])
+
+
+def test_text_comparison_follows_the_server(tmp_path, monkeypatch, shop):
+    """MySQL compares text without case by default: `status = 'Paid'` finds
+    the 'paid' rows, so it's no finding and the answer isn't empty. On a
+    utf8mb4_bin column 'Paid' really matches nothing: a finding. The grain
+    check counts 'Paid' and 'paid' as one key, as the server does."""
+    root = project(tmp_path, monkeypatch, shop)
+    code, doc, err = q(root, monkeypatch,
+                       "SELECT COUNT(*) AS n FROM orders WHERE status = 'Paid'",
+                       "--rows")
+    (v,) = by_rule(doc, "result/value-not-in-column")
+    assert v["status"] == "pass", (v, err)
+    assert doc["rows"][0][0] > 0
+    assert not [c for c in doc["result_checks"] if c["status"] == "fail"], doc
+    shop.run_admin([
+        f"CREATE TABLE {shop.db}.status_bin (id INT PRIMARY KEY, status "
+        "VARCHAR(20) COLLATE utf8mb4_bin NOT NULL)",
+        f"INSERT INTO {shop.db}.status_bin VALUES (1, 'paid'), (2, 'failed')",
+        f"CREATE TABLE {shop.db}.case_keys (k VARCHAR(10) NOT NULL)",
+        f"INSERT INTO {shop.db}.case_keys VALUES ('Paid'), ('paid'), ('lost')"])
+    try:
+        code, doc, err = q(root, monkeypatch,
+                           "SELECT id FROM status_bin WHERE status = 'Paid'")
+        (v,) = by_rule(doc, "result/value-not-in-column")
+        assert code == 1 and v["status"] == "fail", (v, err)
+        assert v["metrics"]["case_only"] is True
+        code, doc, err = q(root, monkeypatch, "SELECT k FROM case_keys",
+                           "--grain", "k")
+        (g,) = by_rule(doc, "result/duplicate-output-grain")
+        assert code == 1 and g["status"] == "fail", (g, err)
+        assert g["metrics"]["duplicate_tuples"] == 1
+    finally:
+        shop.run_admin([f"DROP TABLE {shop.db}.status_bin",
+                        f"DROP TABLE {shop.db}.case_keys"])
