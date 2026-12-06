@@ -1066,9 +1066,10 @@ def _context_catalog(root, name, connections, tables) -> str:
                     "connection's path in DATA.md")
         # One line, no values: the adapters' errors are already scrubbed.
         if type(exc).__name__ == "RoleRefused":
-            who = "user" if kind == "mysql" else "role"
-            return (head + f"not read: the {who} can write, so TrueQuery "
-                    "won't use it; run `truequery verify --schema` for the fix")
+            why = ("the user can do more than read its data" if kind == "mysql"
+                   else "the role can write")
+            return (head + f"not read: {why}, so TrueQuery won't use it; run "
+                    "`truequery verify --schema` for the fix")
         if type(exc).__name__ == "DriverMissing":
             return head + "not read: " + str(exc)
         if _database_stop(exc):

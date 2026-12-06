@@ -46,6 +46,8 @@ def check_limits(max_rows: int, timeout_ms: int) -> None:
         raise ValueError("max_rows must be a positive whole number")
     if not isinstance(timeout_ms, int) or timeout_ms < 1:
         raise ValueError("timeout_ms must be a positive whole number")
+    if timeout_ms > 300_000:  # resultcheck.MAX_TIMEOUT_MS
+        raise ValueError("timeout_ms is at most 300000 (5 minutes)")
 
 
 class SQLiteAdapter:

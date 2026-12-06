@@ -12,19 +12,27 @@
   role it holds (default, inactive, mandatory, roles granted to roles) and
   refuses any privilege beyond reading: data or schema changes, FILE,
   CREATE TEMPORARY TABLES, EXECUTE, LOCK TABLES, PROCESS, TRIGGER, EVENT,
-  SUPER and other admin privileges, GRANT OPTION; the refusal prints the
+  SUPER and other admin privileges, GRANT OPTION, and SELECT on `*.*` or
+  on the server's own databases (`mysql`, `performance_schema`, `sys`:
+  password hashes and other sessions' statements); the refusal prints the
   SQL for a read-only user. Each session is read-only, without
   autocommit, one statement per call and no local files; `verify --query`
   runs in one `WITH CONSISTENT SNAPSHOT, READ ONLY` transaction; each query
   has `max_execution_time`, and one still running past its time is stopped
-  with `KILL QUERY` from a second connection. The gate reads MySQL's
+  with `KILL QUERY` from a second connection; rows are read as they
+  arrive and the rest is stopped at the row cap. The gate reads MySQL's
   comments as the server does and refuses executable comments and
   optimizer hints, `INTO OUTFILE`/`DUMPFILE`/`@var`, locking reads,
   `@x :=`, `SLEEP`, `BENCHMARK`, `GET_LOCK`, `LOAD_FILE` and similar
   functions, `HANDLER`, `CALL`, `DO`, `SET` and several statements. Errors
-  keep MySQL's error number and drop the values. Static checks read a
+  keep MySQL's error number and drop quoted text and bare numbers, where
+  MySQL puts values. Static checks read a
   MySQL connection's SQL as MySQL. See
   [Databases](docs/databases.md#mysql-read-only).
+- **`verify_query.timeout_ms` in `DATA.md` is at most 300000 (five
+  minutes)**, on every database: `DATA.md` is committed, so a cloned
+  repository can't hold a query open on your server for hours. A larger
+  value is an error.
 
 ## 0.3.2 (2026-12-06)
 

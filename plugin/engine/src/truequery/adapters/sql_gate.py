@@ -127,7 +127,9 @@ _FUNCS_MYSQL = (
     "service_release_locks", "version_tokens_*", "keyring_*", "audit_log_*",
     "group_replication_*", "asynchronous_connection_failover_*",
     "mysql_firewall_*", "firewall_*", "set_firewall_mode",
-    "gen_dictionary_*", "masking_dictionary_*", "sys_exec", "sys_eval",
+    "set_firewall_group_mode", "gen_dictionary_*", "masking_dictionary_*",
+    "audit_api_message_emit_udf", "load_rewrite_rules", "sys_exec",
+    "sys_eval",
 )
 # MySQL keywords that, anywhere outside a string or a quoted name, mean a
 # write, a file or a lock (`SELECT … INTO OUTFILE`, `LOCK IN SHARE MODE`).

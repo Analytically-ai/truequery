@@ -44,8 +44,6 @@ CONNECT_TIMEOUT_S = 10
 # connection; past the socket's, the client gives up on the connection.
 KILL_GRACE_S = 2.0
 SOCKET_GRACE_S = 30.0
-WRITE_ROLE_NOTE = ("connected as a user that can write; reads only, in a "
-                   "read-only transaction")
 
 SYSTEM_SCHEMAS = ("mysql", "information_schema", "performance_schema", "sys")
 _SYSTEM_SQL = "('mysql', 'information_schema', 'performance_schema', 'sys')"
@@ -99,6 +97,10 @@ _SPECIAL = (
      "run statements later"),
     (("SUPER",), "it has the SUPER privilege, so it can change the server"),
 )
+# Reading the server's own databases is more than reading data: password
+# hashes (mysql.user) and other sessions' statements with their values
+# (performance_schema, sys). Refused at global level (*.*) and on them.
+SERVER_DATABASES = ("mysql", "performance_schema", "sys")
 
 _PLAIN_WORD = re.compile(r"[A-Z][A-Z_ ]{0,60}")
 
@@ -332,6 +334,43 @@ def describe_grants(lines: list[str]) -> dict:
     return out
 
 
+def _grant_database(obj: str) -> str:
+    """The database name of a grant's object (`db`.*, `db`.`t`, db.t)."""
+    if obj.startswith("`"):
+        name, i = [], 1
+        while i < len(obj):
+            if obj[i] == "`":
+                if obj[i + 1:i + 2] == "`":
+                    name.append("`")
+                    i += 2
+                    continue
+                break
+            name.append(obj[i])
+            i += 1
+        return "".join(name)
+    return obj.split(".", 1)[0]
+
+
+def _in_server_database(obj: str, level: str) -> bool:
+    """Whether a grant's object can be one of the server's own databases.
+    At database level the name is a LIKE pattern (`%`, `_`, `\\_`), as
+    MySQL reads it, so `m%`.* counts."""
+    db = _grant_database(obj).lower()
+    if level != "database":
+        return db in SERVER_DATABASES
+    pattern, i = [], 0
+    while i < len(db):
+        ch = db[i]
+        if ch == "\\" and i + 1 < len(db):
+            pattern.append(re.escape(db[i + 1]))
+            i += 2
+            continue
+        pattern.append(".*" if ch == "%" else "." if ch == "_" else re.escape(ch))
+        i += 1
+    rx = re.compile("".join(pattern), re.DOTALL)
+    return any(rx.fullmatch(name) for name in SERVER_DATABASES)
+
+
 def write_problems(grants: dict) -> list[str]:
     """Plain words for every privilege beyond reading, no object names."""
     held = grants["held"]
@@ -364,6 +403,14 @@ def write_problems(grants: dict) -> list[str]:
     for names, words in _SPECIAL:
         if any(n in held for n in names):
             problems.append(words)
+    # SELECT only: SHOW_ROUTINE exists only on *.*, and REFERENCES and
+    # SHOW VIEW read no rows.
+    if any(level == "global" or any(_in_server_database(o, level) for o in objs)
+           for level, objs in held.get("SELECT", {}).items()):
+        problems.append(
+            "it can read the server's own databases (SELECT on *.*, or on "
+            "mysql, performance_schema or sys): password hashes and other "
+            "sessions' statements")
     known = set(READ_PRIVILEGES) | {"ALL PRIVILEGES"} | set(_DATA) | \
         set(_STRUCTURE) | {n for names, _ in _SPECIAL for n in names}
     other = sorted(p for p in held if p not in known)
@@ -615,7 +662,8 @@ class MySQLAdapter:
             "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE "
             f"SCHEMA_NAME NOT IN {_SYSTEM_SQL} "
             "ORDER BY SCHEMA_NAME = DATABASE() DESC, SCHEMA_NAME LIMIT 5")]
-        return RoleCheckResult(read_only=False, how="the user can write",
+        return RoleCheckResult(read_only=False,
+                               how="the user can do more than read its data",
                                problems=tuple(problems), fix_sql=fix_sql(dbs))
 
     def dry_run(self, sql: str) -> DryRunEstimate:
@@ -647,14 +695,29 @@ class MySQLAdapter:
                             f"{self._server_cap_ms(timeout_ms)}")
                 if not self._in_txn:
                     cur.execute("START TRANSACTION READ ONLY")
-                watchdog.start()
+            # Unbuffered: rows are read as they come, so a query with no
+            # LIMIT never lands in memory whole; past the row cap the rest
+            # is stopped on the server.
+            cur = con.cursor(self._pymysql.cursors.SSCursor)
+            watchdog.start()
+            try:
+                # No parameters: PyMySQL sends the text as it is.
+                cur.execute(text)
+                columns = tuple(d[0] for d in (cur.description or ()))
+                fetched = cur.fetchmany(max_rows + 1)
+                if len(fetched) > max_rows:
+                    self._kill(thread_id, "QUERY")
+            finally:
                 try:
-                    # No parameters: PyMySQL sends the text as it is.
-                    cur.execute(text)
-                    columns = tuple(d[0] for d in (cur.description or ()))
-                    fetched = cur.fetchmany(max_rows + 1)
-                finally:
-                    watchdog.cancel()
+                    cur.close()  # reads what's left: nothing after a KILL
+                except Exception as exc:  # noqa: BLE001
+                    if errors.error_code(exc) != str(ER_QUERY_INTERRUPTED):
+                        self._broken = True
+                watchdog.cancel()
+                # A stop already under way finishes before the next
+                # statement, so it can't hit that one.
+                if watchdog.is_alive() and watchdog is not threading.current_thread():
+                    watchdog.join(10)
         except Exception as exc:  # noqa: BLE001 - every driver error is scrubbed
             code = errors.error_code(exc)
             if code is not None and int(code) in CR_SERVER_LOST:
@@ -798,9 +861,9 @@ def dsn_for(spec: dict, environ: dict | None = None) -> dict:
 
 
 def refusal_text(name: str, role: RoleCheckResult, spec: dict) -> str:
-    """What `truequery` prints when the user can write (exit 2)."""
-    lines = [f"connection {name}: the user can write, so TrueQuery won't use "
-             "it. What it can do:"]
+    """What `truequery` prints when the user can do more than read (exit 2)."""
+    lines = [f"connection {name}: the user can do more than read its data, so TrueQuery won't use it. "
+             "What it can do:"]
     lines += [f"  - {p}" for p in role.problems]
     lines.append("To fix it, connect as a read-only user. As an "
                  "administrator, run:")
@@ -818,7 +881,8 @@ def refusal_text(name: str, role: RoleCheckResult, spec: dict) -> str:
 def open_connection(name: str, spec: dict, *,
                     timeout_ms: int = DEFAULT_TIMEOUT_MS,
                     environ: dict | None = None) -> MySQLAdapter:
-    """Connect, run the user check, and refuse a user that can write unless
+    """Connect, run the user check, and refuse a user that can do more than
+    read unless
     the connection allows it (then `adapter.allow_write_role` is True and
     every caller must say so)."""
     params = dsn_for(spec, environ)

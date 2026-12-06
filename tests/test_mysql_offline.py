@@ -34,6 +34,9 @@ from truequery.adapters.sql_gate import check_readonly, mysql_text, text_to_run
     ("SELECT LOAD_FILE('/etc/passwd')", "load_file"),
     ("SELECT GET_LOCK('a', 10)", "get_lock"),
     ("SELECT RELEASE_LOCK('a')", "release_lock"),
+    ("SELECT audit_api_message_emit_udf('a', 'b', 'c')", "audit_api_message_emit_udf"),
+    ("SELECT set_firewall_group_mode('g', 'OFF')", "set_firewall_group_mode"),
+    ("SELECT load_rewrite_rules()", "load_rewrite_rules"),
     ("SELECT RELEASE_ALL_LOCKS()", "release_all_locks"),
     ("SELECT SLEEP(5)", "sleep"),
     ("SELECT a FROM t WHERE SLEEP(1) = 0", "sleep"),
@@ -235,6 +238,9 @@ def test_read_only_grants_have_no_problems():
         "GRANT REFERENCES ON `shop`.* TO `ro`@`%`",
         "GRANT `reader`@`%` TO `ro`@`%`",
         "REVOKE INSERT ON `mysql`.* FROM `ro`@`%`",
+        # `\_` is a literal underscore: this can't be `mysql`.
+        "GRANT SELECT ON `my\\_ql`.* TO `ro`@`%`",
+        "GRANT SELECT ON `mysql_shop`.`t` TO `ro`@`%`",
     ]) == []
 
 
@@ -262,6 +268,15 @@ def test_read_only_grants_have_no_problems():
     ("GRANT PROXY ON 'a'@'%' TO 'u'@'%' WITH GRANT OPTION", "(PROXY)"),
     ("GRANT INSERT ON `we``ird db`.`t, ON x` TO `u`@`%`", "(INSERT) on 1 table"),
     ("GRANT SOMETHING_NEW ON *.* TO `u`@`%`", "SOMETHING_NEW"),
+    # Reading the server's own databases: hashes, others' statements.
+    ("GRANT SELECT ON *.* TO `u`@`%`", "read the server's own databases"),
+    ("GRANT SELECT ON `mysql`.* TO `u`@`%`", "read the server's own databases"),
+    ("GRANT SELECT ON `mysql`.`user` TO `u`@`%`", "read the server's own databases"),
+    ("GRANT SELECT (`a`) ON `performance_schema`.`t` TO `u`@`%`",
+     "read the server's own databases"),
+    ("GRANT SELECT ON `SYS`.* TO `u`@`%`", "read the server's own databases"),
+    ("GRANT SELECT ON `m%`.* TO `u`@`%`", "read the server's own databases"),
+    ("GRANT SELECT ON `my_ql`.* TO `u`@`%`", "read the server's own databases"),
     # A line TrueQuery can't read is refused, never skipped.
     ("GRANT INSERT ON shop.t TO", "couldn't read"),
     ("WHATEVER", "couldn't read"),
@@ -312,7 +327,28 @@ def test_mysql_scrub_keeps_what_helps():
     assert errors.scrub(_FakeMySQLError(2003, "Can't connect to MySQL server on "
                                         "'db.internal' ([Errno 61] refused)")) \
         == ("_FakeMySQLError [2003]: Can't connect to MySQL server on (…) "
-            "([Errno 61] refused)")
+            "([Errno …] refused)")
+    # A value MySQL prints as a bare number goes too; contractions stay.
+    assert errors.scrub(_FakeMySQLError(
+        3616, "Longitude 1634627136.000000 is out of range in function "
+              "st_geomfromtext. It must be within (-180.000000, 180.000000].")) \
+        == ("_FakeMySQLError [3616]: Longitude … is out of range in function "
+            "st_geomfromtext. It must be within (…, …]")
+    assert errors.scrub(_FakeMySQLError(
+        3548, "There's no spatial reference system with SRID 4326.")) == \
+        "_FakeMySQLError [3548]: There's no spatial reference system with SRID …"
     # A SIGNAL's message is text someone wrote: never shown.
     assert errors.scrub(_FakeMySQLError(1644, "secret: alice@example.com")) == \
         "_FakeMySQLError [1644]: a routine or trigger raised an error (SIGNAL)"
+
+
+def test_the_timeout_is_capped():
+    """DATA.md is committed: no cloned repo holds a query open for hours."""
+    from truequery import resultcheck as RC
+    from truequery.adapters.sqlite import check_limits
+    assert RC.caps_from_config({"verify_query": {"timeout_ms": 300_000}}) == \
+        (RC.DEFAULT_MAX_ROWS, 300_000)
+    with pytest.raises(ValueError, match="at most 300000"):
+        RC.caps_from_config({"verify_query": {"timeout_ms": 300_001}})
+    with pytest.raises(ValueError, match="at most 300000"):
+        check_limits(1, 86_400_000)

@@ -767,9 +767,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     if "the role can write, so TrueQuery won't use it" in err:
         return ("not run: the connection's role can write, so TrueQuery "
                 "won't use it (the fix is below)"), True
-    if "the user can write, so TrueQuery won't use it" in err:  # MySQL
-        return ("not run: the connection's user can write, so TrueQuery "
-                "won't use it (the fix is below)"), True
+    if "the user can do more than read its data, so TrueQuery won't use it" in err:  # MySQL
+        return ("not run: the connection's user can do more than read its "
+                "data, so TrueQuery won't use it (the fix is below)"), True
     if exit_code == 2:
         return "not run: invalid input, configuration or query (see below)", True
     if exit_code == 3 and tool_name != "truequery_verify_reconcile":

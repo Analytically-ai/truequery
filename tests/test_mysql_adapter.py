@@ -38,6 +38,10 @@ REFUSED = {
     "event": ("(TRIGGER, EVENT)",),
     "trigger": ("(TRIGGER, EVENT)",),
     "admin": ("it has administrative privileges (SYSTEM_VARIABLES_ADMIN)",),
+    "allread": ("it can read the server's own databases (SELECT on *.*, or "
+                "on mysql, performance_schema or sys): password hashes and "
+                "other sessions' statements",),
+    "sysread": ("it can read the server's own databases",),
 }
 
 
@@ -84,7 +88,7 @@ def test_write_capable_users_are_refused_with_the_fix(shop, who):
     text = str(info.value)
     for words in REFUSED[who]:
         assert words in text, (who, text)
-    assert "the user can write, so TrueQuery won't use it" in text
+    assert "the user can do more than read its data, so TrueQuery won't use it" in text
     assert "CREATE USER 'truequery_ro'@'%' IDENTIFIED BY '…';" in text
     assert (f"GRANT SELECT, SHOW VIEW ON `{shop.db}`.* TO "
             "'truequery_ro'@'%';") in text
@@ -338,6 +342,28 @@ def test_errors_keep_the_number_and_drop_values(shop):
             assert info.value.code == code and f"[{code}]" in text
             assert "example.com" not in text and "ann" not in text
             assert "alice" not in text
+    finally:
+        a.close()
+
+
+@pytest.mark.parametrize("in_txn", [False, True])
+def test_a_huge_result_is_streamed_and_stopped_at_the_row_cap(shop, in_txn):
+    """A billion rows and no LIMIT: the rows past the cap are never read
+    into memory, the server stops sending them, and the next query on the
+    same connection (and in the same snapshot) runs normally."""
+    import contextlib
+    a = _open(shop, "ro", timeout_ms=20_000)
+    try:
+        ctx = a.transaction() if in_txn else contextlib.nullcontext()
+        with ctx:
+            start = time.monotonic()
+            res = a.execute_readonly(
+                "SELECT a.n, b.n AS m, c.n AS k, REPEAT('x', 200) AS pad "
+                "FROM numbers a, numbers b, numbers c", max_rows=5)
+            assert res.truncated and res.row_count == 5
+            assert time.monotonic() - start < 5
+            assert _running(shop, shop.user["ro"]) == 0
+            assert a.execute_readonly("SELECT COUNT(*) FROM orders").rows == ((6,),)
     finally:
         a.close()
 

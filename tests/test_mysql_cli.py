@@ -165,7 +165,7 @@ def test_cli_refuses_a_write_user_exit_2(capsys, tmp_path, monkeypatch, shop, wh
                  ["verify", "--reconcile", "orders", "orders"]):
         code, out, err = tq(capsys, root, *argv)
         assert code == 2, (argv, out, err)
-        assert "the user can write, so TrueQuery won't use it" in err, argv
+        assert "the user can do more than read its data, so TrueQuery won't use it" in err, argv
         assert "GRANT SELECT, SHOW VIEW ON" in err
         assert "allow_write_role: true" in err
 
@@ -389,7 +389,7 @@ def test_context_on_mysql(tmp_path, monkeypatch, shop):
 
 
 @pytest.mark.parametrize("who,env,expect", [
-    ("defrole", True, "not read: the user can write, so TrueQuery won't use it"),
+    ("defrole", True, "not read: the user can do more than read its data, so TrueQuery won't use it"),
     ("ro", False, f"not read: the environment variable {ENV} isn't set"),
 ])
 def test_context_never_fails(tmp_path, monkeypatch, shop, who, env, expect):
@@ -450,6 +450,6 @@ def test_mcp_refuses_a_write_user(tmp_path, monkeypatch, shop):
         text, is_error = _call(root, tool, args)
         assert is_error, tool
         assert text.splitlines()[0] == (
-            "not run: the connection's user can write, so TrueQuery won't use "
-            "it (the fix is below)"), tool
+            "not run: the connection's user can do more than read its data, "
+            "so TrueQuery won't use it (the fix is below)"), tool
         assert "GRANT SELECT, SHOW VIEW ON" in text and "through its roles" in text

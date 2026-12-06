@@ -43,6 +43,9 @@ RETRY_CAP = 3
 IDLE_RESET_MINUTES = 30   # a target's retry count starts again after this idle
 DEFAULT_MAX_ROWS = 10_000
 DEFAULT_TIMEOUT_MS = 15_000
+# DATA.md is committed: a cloned repo must not hold a database's session
+# open for hours. Five minutes per query at most.
+MAX_TIMEOUT_MS = 300_000
 CAP_MESSAGE = ("retry cap reached ({cap}/{cap}): stop fixing and report the "
                "open findings in the receipt")
 RESULT_ROWS = 20          # rows of the result shown to the agent
@@ -117,6 +120,9 @@ def caps_from_config(cfg: dict | None) -> tuple[int, int]:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"verify_query.{key} in DATA.md must be a "
                              "positive whole number")
+        if key == "timeout_ms" and value > MAX_TIMEOUT_MS:
+            raise ValueError(f"verify_query.timeout_ms in DATA.md is at most "
+                             f"{MAX_TIMEOUT_MS} (5 minutes)")
         out.append(value)
     return out[0], out[1]
 

@@ -44,8 +44,9 @@ class DriverMissing(AdapterError):
 
 
 class RoleRefused(AdapterError):
-    """The connection's role or user can write and DATA.md doesn't allow
-    it. Stops a run: exit 2. `role` is the `RoleCheckResult`."""
+    """The connection's role can write (or its MySQL user can do more than
+    read) and DATA.md doesn't allow it. Stops a run: exit 2. `role` is the
+    `RoleCheckResult`."""
 
     def __init__(self, message: str, *, role=None) -> None:
         super().__init__(message)
@@ -101,7 +102,10 @@ _MYSQL_NEAR = re.compile(r"\bnear\b.*", re.IGNORECASE | re.DOTALL)
 # where a value ends: everything from the first quote to the last goes.
 # The message's own contractions (`Can't`, `doesn't`) aren't quotes.
 _MYSQL_QUOTED_SPAN = re.compile(r"[\"'`].*[\"'`]", re.DOTALL)
-_CONTRACTION = re.compile(r"(?<=[A-Za-z])n't\b")
+_CONTRACTION = re.compile(r"(?<=[A-Za-z])(n't|'s|'re|'ve|'ll)\b")
+# Some messages carry a value as a bare number (`Longitude 1634627136.000000
+# is out of range`): every number that isn't part of a name goes too.
+_MYSQL_NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
 _APOSTROPHE = "\u2019"
 # Error numbers whose whole message is text someone wrote (SIGNAL in a
 # routine or trigger): never shown.
@@ -111,13 +115,15 @@ _MYSQL_USER_TEXT = {"1644": "a routine or trigger raised an error (SIGNAL)"}
 def scrub_text(message: str, *, mysql: bool = False) -> str:
     """`message` without quoted values, detail sections, query echoes and
     `Key (…)=(…)` fragments, on one line. `mysql=True` applies MySQL's
-    rules first: the `near '…'` echo and everything between the first and
-    the last quote go."""
+    rules first: the `near '…'` echo, everything between the first and the
+    last quote, and every bare number go."""
     text = str(message or "")
     if mysql:
         text = _MYSQL_NEAR.sub("", text)
-        text = _CONTRACTION.sub("n" + _APOSTROPHE + "t", text)
+        text = _CONTRACTION.sub(lambda m: m.group(1).replace("'", _APOSTROPHE),
+                                text)
         text = _MYSQL_QUOTED_SPAN.sub("(…)", text)
+        text = _MYSQL_NUMBER.sub("…", text)
     m = _TAIL_MARKERS.search(text)
     if m:
         text = text[:m.start()]
@@ -128,7 +134,7 @@ def scrub_text(message: str, *, mysql: bool = False) -> str:
     text = _STRAY_QUOTE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip(" :;,.-")
     if mysql:
-        text = text.replace("n" + _APOSTROPHE + "t", "n't")
+        text = text.replace(_APOSTROPHE, "'")
     if len(text) > MAX_SCRUBBED_CHARS:
         text = text[:MAX_SCRUBBED_CHARS].rstrip() + " …"
     return text

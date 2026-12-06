@@ -23,6 +23,8 @@ read as a wildcard), the shop tables, and one user per case, mirroring
     event      EVENT
     trigger    TRIGGER
     admin      SYSTEM_VARIABLES_ADMIN
+    allread    SELECT on *.* (reads mysql.user and performance_schema)
+    sysread    SELECT on mysql.user only
 
 Everything is dropped at the end. Names carry a random suffix, so two runs
 against one server don't collide.
@@ -63,6 +65,8 @@ GRANTS = {
     "event": ["GRANT EVENT ON {db}.* TO {u}"],
     "trigger": ["GRANT TRIGGER ON {db}.* TO {u}"],
     "admin": ["GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO {u}"],
+    "allread": ["GRANT SELECT ON *.* TO {u}"],
+    "sysread": ["GRANT SELECT ON mysql.user TO {u}"],
 }
 USERS = tuple(GRANTS)
 

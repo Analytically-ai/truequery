@@ -97,7 +97,8 @@ It runs:
 - with `truequery verify --query`, your query, then the result checks'
   own counting queries, all in one read-only, repeatable-read transaction,
   so they see the same snapshot; together they share the time cap
-  (`verify_query: {timeout_ms}`) and the row cap, and the checks run at
+  (`verify_query: {timeout_ms}`, 15 s by default, at most 300000, five
+  minutes) and the row cap, and the checks run at
   most 40 counting queries of their own per verify (catalog lookups
   for columns and keys aren't counted).
 
@@ -372,10 +373,12 @@ doesn't know and any grant line it can't read:
 | TRIGGER, EVENT | statements that run later |
 | SUPER, RELOAD, SHUTDOWN, REPLICATION SLAVE, REPLICATION CLIENT, CREATE USER, CREATE ROLE, dynamic `*_ADMIN` privileges | change or watch the server |
 | WITH GRANT OPTION, roles WITH ADMIN OPTION, PROXY | give privileges away, or act as another user |
+| SELECT on `*.*`, or on `mysql`, `performance_schema` or `sys` (a database pattern such as `m%` counts) | read password hashes and other sessions' statements with their values |
 
-A refusal says what the user can do (such as "it can change data (INSERT,
-UPDATE) on 1 table, through its roles", with no table or role names) and
-prints the SQL above. `allow_write_role: true` works as on Postgres, for a
+A refusal starts "the user can do more than read its data, so TrueQuery
+won't use it", says what the user can do (such as "it can change data
+(INSERT, UPDATE) on 1 table, through its roles", with no table or role
+names) and prints the SQL above. `allow_write_role: true` works as on Postgres, for a
 local development database only. With it, the read-only transaction still
 refuses data and schema changes, but MySQL treats `SELECT … INTO OUTFILE`
 and `SET GLOBAL` as outside a transaction: for a user with FILE or SUPER,
@@ -407,7 +410,9 @@ second connection as the same user, so nothing is left running on the
 server. The driver runs one statement per call (no multi-statements) and
 never sends a local file (`LOAD DATA LOCAL` is off). The session's
 `sql_mode` drops `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`, so the server
-reads quotes and backslashes the way the gate does. `verify --query` runs
+reads quotes and backslashes the way the gate does. Rows are read as they
+arrive: past the row cap the rest of the query is stopped with
+`KILL QUERY`, so a query with no `LIMIT` is never held in memory whole. `verify --query` runs
 the query and the checks' own queries in one
 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`.
 
@@ -430,7 +435,10 @@ stored as UTC, so `init --from-db` writes `time_zone: UTC` for it;
 `DATETIME` has no zone and gets a question. `tinyint(1)` reads as boolean.
 Errors keep MySQL's error number (`OperationalError [1054]`) and drop
 everything between the first and the last quote, where MySQL puts values,
-and the `near '…'` echo of the query.
+every bare number, and the `near '…'` echo of the query. The result rows
+themselves are printed (up to 20, `pii: true` columns as `<pii>`): the
+scrubbing keeps values out of errors, the evidence and logs, not out of
+a query written to show them.
 
 ## 6. Not supported yet
 
