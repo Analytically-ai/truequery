@@ -8,7 +8,9 @@ each version, into the lists the gate reads:
 
     built-in-function-reference.html  "Built-In Function and Operator
                                        Reference": BUILTIN_FUNCTIONS (the
-                                       union over the versions)
+                                       union over the versions) and
+                                       NOT_BUILTIN_IN (per version, the
+                                       names it lacks)
     keywords.html                     "Keywords and Reserved Words":
                                        RESERVED_WORDS (reserved in every
                                        version)
@@ -29,17 +31,21 @@ Download each page for each version into one folder, named
 
 Then:
 
-    python tools/mysql_builtins.py DIR [--help-tsv FILE]          # write
-    python tools/mysql_builtins.py DIR [--help-tsv FILE] --check  # compare
+    python tools/mysql_builtins.py DIR            # write
+    python tools/mysql_builtins.py DIR --check    # compare
 
-`--help-tsv` cross-checks the list with a server's help tables, the
-output of
+A server's help tables can fill gaps in a version's reference table: put
+the output of
     SELECT t.name, c.name, IFNULL(p.name, '') FROM mysql.help_topic t
     JOIN mysql.help_category c USING (help_category_id)
     LEFT JOIN mysql.help_category p
       ON c.parent_category_id = p.help_category_id
-(tab-separated, no header). It only prints the differences: the manual
-decides.
+(tab-separated, no header) in the folder as `help-<version>.tsv` (for
+example help-8.4.13.tsv, from a MySQL 8.4.13 server). A function those
+help tables list counts as built-in in that version (8.4) when another
+version's reference lists it too (8.4's reference leaves out INET6_ATON,
+which its help tables and 8.0's reference have). Names only the help
+tables know (enterprise and internal functions) stay out.
 """
 import argparse
 import glob
@@ -115,7 +121,8 @@ def space_sensitive(page: str) -> set[str]:
 
 
 def _wrapped(name: str, words: set[str]) -> list[str]:
-    lines, line = [f"{name} = frozenset({{"], "   "
+    lines, line = [f"{name} = frozenset({{" if not name.endswith(":")
+                   else f"{name} frozenset({{"], "   "
     for w in sorted(words):
         item = f' "{w}",'
         if len(line) + len(item) > 79:
@@ -128,8 +135,12 @@ def _wrapped(name: str, words: set[str]) -> list[str]:
 
 
 def render(fns: set[str], reserved: set[str], spaced: set[str],
-           versions: list[str]) -> str:
+           versions: list[str], missing: dict[str, set[str]],
+           helped: dict[str, str]) -> str:
     vs = ", ".join(versions)
+    helps = "; ".join(f"{v} with MySQL {full}'s" for v, full in sorted(helped.items()))
+    helps = (f"\n  Gaps in a version's reference filled from a server's help tables\n"
+             f"  (mysql.help_topic): {helps}.") if helps else ""
     head = f'''"""MySQL's built-in function names, reserved words and whitespace-sensitive
 function names, for the read-only gate (`sql_gate.py`). Generated: don't
 edit by hand; run tools/mysql_builtins.py.
@@ -137,10 +148,13 @@ edit by hand; run tools/mysql_builtins.py.
 Source: MySQL's reference manuals, versions {vs}
 (https://dev.mysql.com/doc/refman/<version>/en/...):
 - BUILTIN_FUNCTIONS: every function in "Built-In Function and Operator
-  Reference" (built-in-function-reference.html), in any of the versions.
-  Cross-checked with the help tables (mysql.help_topic) of MySQL 8.4.13.
+  Reference" (built-in-function-reference.html), in any of the versions.{helps}
   The gate still refuses the ones on its own list of functions with side
   effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
+- NOT_BUILTIN_IN: for each version, the names of BUILTIN_FUNCTIONS that
+  version's reference doesn't list. On that server the name isn't a
+  built-in, so it may be a loadable function an administrator installed:
+  the gate refuses it there (sql_gate.py maps a server version to these).
 - RESERVED_WORDS: the words "Keywords and Reserved Words" (keywords.html)
   marks reserved in every one of the versions. MySQL's parser never reads
   an unquoted reserved word as the name of a function to look up.
@@ -152,6 +166,11 @@ Source: MySQL's reference manuals, versions {vs}
 '''
     body = [head]
     body += _wrapped("BUILTIN_FUNCTIONS", fns) + [""]
+    body.append("NOT_BUILTIN_IN = {")
+    for v in versions:
+        body += ["    " + line for line in _wrapped(f'"{v}":', missing[v])]
+        body[-1] += ","
+    body += ["}", ""]
     body += _wrapped("RESERVED_WORDS", reserved) + [""]
     body += _wrapped("SPACE_SENSITIVE", spaced)
     return "\n".join(body) + "\n"
@@ -174,7 +193,6 @@ def help_names(path: str) -> set[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("folder")
-    ap.add_argument("--help-tsv")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
     versions = sorted({re.sub(r"^fn-|\.html$", "", os.path.basename(p))
@@ -194,9 +212,25 @@ def main() -> int:
 
     reserved_by = {v: reserved_words(page("kw", v)) for v in versions}
     reserved = set.intersection(*reserved_by.values())
-    fns: set[str] = set()
-    for v in versions:
-        fns |= functions(page("fn", v), reserved_by[v])
+    by_version = {v: functions(page("fn", v), reserved_by[v]) for v in versions}
+    referenced = set.union(*by_version.values())
+    helped: dict[str, str] = {}
+    for path in sorted(glob.glob(os.path.join(args.folder, "help-*.tsv"))):
+        full = re.sub(r"^help-|\.tsv$", "", os.path.basename(path))
+        series = ".".join(full.split(".")[:2])
+        if series not in by_version:
+            raise SystemExit(f"{os.path.basename(path)}: no manual for {series} "
+                             "in the folder")
+        names = help_names(path)
+        added = (names & referenced) - by_version[series]
+        print(f"help tables of MySQL {full}: added to {series}:",
+              " ".join(sorted(added)) or "none")
+        print("  only in the help tables (left out):",
+              " ".join(sorted(names - referenced - reserved)) or "none")
+        by_version[series] |= added
+        helped[series] = full
+    fns = set.union(*by_version.values())
+    lacks = {v: fns - by_version[v] for v in versions}
     spaced: set[str] = set()
     for v in versions:
         spaced |= space_sensitive(page("fnp", v))
@@ -204,13 +238,9 @@ def main() -> int:
     if missing:
         raise SystemExit(f"whitespace-sensitive names not in the reference: "
                          f"{sorted(missing)}")
-    if args.help_tsv:
-        helped = help_names(args.help_tsv)
-        print("in the help tables, not in the manual's reference (left out):",
-              " ".join(sorted(helped - fns - reserved)) or "none")
-        print("in the manual's reference, not in the help tables (kept):",
-              " ".join(sorted(fns - helped)) or "none")
-    text = render(fns, reserved, spaced, versions)
+    for v in versions:
+        print(f"not built-in in {v}:", " ".join(sorted(lacks[v])) or "none")
+    text = render(fns, reserved, spaced, versions, lacks, helped)
     print(f"{len(fns)} functions, {len(reserved)} reserved words, "
           f"{len(spaced)} whitespace-sensitive names (MySQL {', '.join(versions)})")
     if args.check:

@@ -6,9 +6,14 @@ Source: MySQL's reference manuals, versions 8.0, 8.4, 9.7
 (https://dev.mysql.com/doc/refman/<version>/en/...):
 - BUILTIN_FUNCTIONS: every function in "Built-In Function and Operator
   Reference" (built-in-function-reference.html), in any of the versions.
-  Cross-checked with the help tables (mysql.help_topic) of MySQL 8.4.13.
+  Gaps in a version's reference filled from a server's help tables
+  (mysql.help_topic): 8.4 with MySQL 8.4.13's.
   The gate still refuses the ones on its own list of functions with side
   effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
+- NOT_BUILTIN_IN: for each version, the names of BUILTIN_FUNCTIONS that
+  version's reference doesn't list. On that server the name isn't a
+  built-in, so it may be a loadable function an administrator installed:
+  the gate refuses it there (sql_gate.py maps a server version to these).
 - RESERVED_WORDS: the words "Keywords and Reserved Words" (keywords.html)
   marks reserved in every one of the versions. MySQL's parser never reads
   an unquoted reserved word as the name of a function to look up.
@@ -131,6 +136,22 @@ BUILTIN_FUNCTIONS = frozenset({
     "WAIT_FOR_EXECUTED_GTID_SET", "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS", "WEEK",
     "WEEKDAY", "WEEKOFYEAR", "WEIGHT_STRING", "YEAR", "YEARWEEK",
 })
+
+NOT_BUILTIN_IN = {
+    "8.0": frozenset({
+        "DISTANCE", "ETAG", "JSON_DUALITY_OBJECT", "STRING_TO_VECTOR",
+        "VECTOR_DIM", "VECTOR_TO_STRING", "VERSION_WITH_UPDATE",
+    }),
+    "8.4": frozenset({
+        "DISTANCE", "ETAG", "JSON_DUALITY_OBJECT", "STRING_TO_VECTOR",
+        "VECTOR_DIM", "VECTOR_TO_STRING", "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
+    }),
+    "9.7": frozenset({
+        "GTID_SUBSET", "GTID_SUBTRACT", "INET6_ATON", "INET6_NTOA", "IS_IPV4",
+        "IS_IPV4_COMPAT", "IS_IPV4_MAPPED", "IS_IPV6", "MD5", "SHA", "SHA1",
+        "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
+    }),
+}
 
 RESERVED_WORDS = frozenset({
     "ACCESSIBLE", "ADD", "ALL", "ALTER", "ANALYZE", "AND", "AS", "ASC",

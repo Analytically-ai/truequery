@@ -16,7 +16,7 @@ from truequery import mcp_server, project as P
 from truequery.adapters import errors
 from truequery.adapters import mysql_builtins as B
 from truequery.adapters.base import QueryResult, RoleCheckResult
-from truequery.adapters.sql_gate import check_readonly
+from truequery.adapters.sql_gate import check_readonly, mysql_builtins_for
 from truequery.resultmetric import _group_maps
 
 CONFIG_HINT = "add it to mysql_functions in ~/.config/truequery/config.yaml"
@@ -74,6 +74,7 @@ def _user_config(home: Path, text: str) -> None:
     "SELECT 'my_fn(1)' AS s, `my_fn` FROM t",
     "SELECT 1 /* my_fn(1) */ FROM t # my_fn(2)",
     "SELECT 1 FROM t -- my_fn(3)",
+    "SELECT 0x41, 0b101, 1e5, 12 FROM t WHERE a IN (0x1F, 0b1)",
 ])
 def test_builtins_and_grammar_pass(sql):
     res = check_readonly(sql, "mysql")
@@ -118,11 +119,32 @@ def test_builtins_and_grammar_pass(sql):
     # the side-effect list still names the function
     ("SELECT `sleep`(1)", "the function sleep isn't allowed"),
     ("SELECT sys_exec('id')", "the function sys_exec isn't allowed"),
+    # names MySQL reads as identifiers, though they start like a number
+    ("SELECT 0xevil(1)", "calls 0xevil()"),
+    ("SELECT 0x(1)", "calls 0x()"),
+    ("SELECT 0b1evil(1)", "calls 0b1evil()"),
+    ("SELECT 12abc(1)", "calls 12abc()"),
+    # Python's Unicode case rules aren't MySQL's: these aren't SUM, IFNULL,
+    # FIELD or IF
+    ("SELECT \u017fum(1)", "calls \u017fum()"),
+    ("SELECT \u0131fnull(1, 2)", "calls \u0131fnull()"),
+    ("SELECT \ufb01eld(1, 2)", "calls \ufb01eld()"),
+    ("SELECT \u0131f(1, 2, 3)", "calls \u0131f()"),
+    # a backtick inside a quoted name is shown quoted again, as written
+    ("SELECT ```evil`(1)", "calls ```evil`() with its name in backticks"),
 ])
 def test_other_functions_refused(sql, words):
     res = check_readonly(sql, "mysql")
     assert not res.ok, sql
     assert words in res.reason, (sql, res.reason)
+
+
+def test_any_table_is_a_subquery():
+    """`1 = ANY (TABLE u)` is a subquery to the allowlist (sqlglot can't
+    parse it yet, so the gate refuses it as unparseable, as before)."""
+    from truequery.adapters.sql_gate import _mysql_call_refusal
+    assert _mysql_call_refusal("SELECT * FROM t WHERE 1 = ANY (TABLE u) "
+                               "AND 2 = SOME (TABLE u)") is None
 
 
 def test_refusal_says_how_to_allow_it():
@@ -174,15 +196,64 @@ def test_data_md_cant_allow_functions(tmp_path):
     assert "connections.shop_my.mysql_functions can't be set in DATA.md" in str(exc.value)
 
 
+@pytest.mark.parametrize("version,ok,refused", [
+    # 9.x's vector and duality functions aren't built-ins on 8.x, so a
+    # loadable function there could have the name
+    ("8.0.40", ["MD5('a')", "INET6_ATON('::1')", "SHA1('a')"],
+     ["DISTANCE(a, b)", "VECTOR_DIM(a)", "ETAG(a)", "VERSION_WITH_UPDATE()"]),
+    ("8.4.13", ["MD5('a')", "INET6_ATON('::1')", "IS_IPV4('1.2.3.4')",
+                "VERSION_WITH_UPDATE()"],
+     ["DISTANCE(a, b)", "STRING_TO_VECTOR('[1]')"]),
+    # between 8.4 and 9.7: only what both have
+    ("9.1.0", ["VERSION_WITH_UPDATE()"],
+     ["DISTANCE(a, b)", "VECTOR_DIM(a)", "MD5('a')", "INET6_ATON('::1')"]),
+    ("9.7.0", ["DISTANCE(a, b)", "VECTOR_DIM(a)", "ETAG(a)"],
+     ["MD5('a')", "SHA1('a')", "GTID_SUBSET('a', 'b')"]),
+    ("9.7.1-commercial", ["DISTANCE(a, b)"], ["MD5('a')"]),
+    ("10.0.0", ["DISTANCE(a, b)"], ["MD5('a')"]),         # newest manual's list
+    ("garbled", ["UPPER('a')"], ["DISTANCE(a, b)", "MD5('a')"]),  # every version's
+])
+def test_builtins_follow_the_server_version(version, ok, refused):
+    for call in ok:
+        res = check_readonly(f"SELECT {call} FROM t", "mysql", server_version=version)
+        assert res.ok, (version, call, res.reason)
+    for call in refused:
+        res = check_readonly(f"SELECT {call} FROM t", "mysql", server_version=version)
+        assert not res.ok, (version, call)
+        assert f"isn't a built-in function on this server (MySQL {version})" \
+            in res.reason or "isn't one of MySQL's built-in" in res.reason
+        assert CONFIG_HINT in res.reason
+    # before connecting, the gate doesn't know the version: any version's
+    # built-in passes, and the adapter checks again with the version
+    for call in ok + refused:
+        assert check_readonly(f"SELECT {call} FROM t", "mysql").ok, call
+
+
+def test_owner_config_allows_a_version_gap(isolated_home):
+    _user_config(isolated_home, "mysql_functions: [md5]\n")
+    assert check_readonly("SELECT MD5('a')", "mysql", server_version="9.7.0").ok
+
+
+def test_unreadable_config_keeps_the_reason(isolated_home):
+    _user_config(isolated_home, "mysql_functions: my_fn\n")
+    spaced = check_readonly("SELECT sum (1)", "mysql").reason
+    assert "a space between sum and its parenthesis" in spaced
+    assert "mysql_functions must be a list" in spaced
+    quoted = check_readonly("SELECT `avg`(1)", "mysql").reason
+    assert "in backticks" in quoted and "mysql_functions must be a list" in quoted
+
+
 def test_other_dialects_keep_their_gate():
     for d in ("postgres", "sqlite", "duckdb"):
         assert check_readonly("SELECT my_fn(1)", d).ok, d
 
 
 def test_functions_the_checks_use_are_builtins():
-    """Every function the result checks' own queries call on MySQL."""
+    """Every function the result checks' own queries call on MySQL, on
+    every version."""
     used = {"COUNT", "SUM", "MIN", "MAX", "AVG", "LOWER", "COALESCE", "ROUND",
             "CAST", "ABS", "IF", "IFNULL", "LENGTH", "CHAR_LENGTH", "CONCAT"}
+    assert used <= mysql_builtins_for("5.7.0")   # the names every version has
     assert used <= B.BUILTIN_FUNCTIONS
     assert B.SPACE_SENSITIVE <= B.BUILTIN_FUNCTIONS
     assert {"IN", "EXISTS", "OVER", "AS", "SELECT", "INTERVAL"} <= B.RESERVED_WORDS
@@ -214,6 +285,21 @@ def test_tls_warning_cases():
     assert tls_params({"ssl_ca": "/ca.pem", "ssl_verify_cert": False})[
         "ssl_verify_cert"] is False
     assert "ssl_verify_cert" not in tls_params({"host": "h"})
+    # ... and for the host name it was issued for, unless told otherwise
+    assert tls_params({"ssl_ca": "/ca.pem"})["ssl_verify_identity"] is True
+    assert tls_params({"ssl_ca": "/ca.pem", "ssl_verify_identity": False})[
+        "ssl_verify_identity"] is False
+    assert "ssl_verify_identity" not in tls_params(
+        {"ssl_ca": "/ca.pem", "ssl_verify_cert": False})
+    assert "ssl_verify_identity" not in tls_params({"host": "h"})
+    assert "ssl_verify_cert" not in tls_params({"ssl_ca": "/c", "ssl_disabled": True})
+    line = warn("mysql://ro:pw@db.example.com/shop?ssl_ca=/ca.pem"
+                "&ssl_verify_identity=false")
+    assert "not the host name" in line and "ssl_verify_identity=false" in line
+    # TLS off with a CA named: the fix is to turn TLS on, not to add a CA
+    line = warn("mysql://ro:pw@db.example.com/shop?ssl_ca=/ca.pem&ssl_disabled=true")
+    assert line.endswith("To check it, remove ssl_disabled")
+    assert "?ssl_ca" not in warn("mysql://ro:pw@db.example.com/shop?charset=utf8mb4")
 
 
 class _FakeMySQL:
@@ -345,6 +431,18 @@ def test_mariadb_refused_before_the_user_check(tmp_path, monkeypatch, version, s
         assert code == 2, (argv, err)
         assert (f"truequery: connection shop_my: the server is MariaDB {shown}, "
                 "which TrueQuery doesn't support yet") in err
+
+
+def test_adapter_checks_with_the_server_version():
+    """The adapter gives the gate the version from the handshake, so a
+    name that is a built-in only in another version never reaches it."""
+    pytest.importorskip("pymysql")
+    from truequery.adapters import mysql
+    adapter = object.__new__(mysql.MySQLAdapter)
+    adapter.server_version = "8.0.40"
+    with pytest.raises(errors.QueryRefused) as exc:
+        adapter.execute_readonly("SELECT DISTANCE(a, b) FROM t")
+    assert "isn't a built-in function on this server (MySQL 8.0.40)" in str(exc.value)
 
 
 def test_mysql_is_not_mariadb():

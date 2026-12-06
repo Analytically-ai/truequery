@@ -111,11 +111,14 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 def tls_params(params: dict) -> dict:
     """PyMySQL checks the server's certificate only when told to: `ssl_ca`
-    alone sets no check. With `ssl_ca` and no `ssl_verify_cert` in the
-    connection string, ask for the check."""
+    alone sets no check. With `ssl_ca`, ask for the check of the
+    certificate and of the host name it's for, unless the connection
+    string sets them (ssl_verify_cert, ssl_verify_identity)."""
     out = dict(params)
-    if out.get("ssl_ca") and "ssl_verify_cert" not in out:
-        out["ssl_verify_cert"] = True
+    if out.get("ssl_ca") and not out.get("ssl_disabled"):
+        out.setdefault("ssl_verify_cert", True)
+        if out["ssl_verify_cert"] is not False:
+            out.setdefault("ssl_verify_identity", True)
     return out
 
 
@@ -127,22 +130,33 @@ def tls_warning(name: str, params: dict, spec: dict) -> str | None:
             in LOCAL_HOSTS:
         return None
     var = spec.get("dsn_env") or "the connection string's variable"
-    how = (f"add ?ssl_ca=<path to the server's CA certificate> to the "
-           f"connection string in {var}")
+    how = (f"add the option ssl_ca=<path to the server's CA certificate> "
+           f"to the connection string in {var}")
     if params.get("ssl_disabled"):
+        fix = ("remove ssl_disabled" if params.get("ssl_ca") else
+               f"remove ssl_disabled and {how}")
         return (f"connection {name}: TLS is off (ssl_disabled in the "
                 "connection string), so the connection to this remote server "
                 "isn't encrypted and the server's certificate isn't checked. "
-                f"To check it, remove ssl_disabled and {how}")
+                f"To check it, {fix}")
     if not params.get("ssl_ca"):
         return (f"connection {name}: the server's certificate isn't checked "
                 "(no ssl_ca in the connection string), so another machine "
                 f"could pose as the server. To check it, {how}")
     if params.get("ssl_verify_cert") is False:
         return (f"connection {name}: the server's certificate isn't checked "
-                "(ssl_verify_cert=false in the connection string). To check "
-                f"it, remove ssl_verify_cert=false from the connection "
-                f"string in {var}")
+                "(ssl_verify_cert=false in the connection string), so "
+                "another machine could pose as the server. To check it, "
+                f"remove ssl_verify_cert=false from the connection string "
+                f"in {var}")
+    if params.get("ssl_verify_identity") is False:
+        return (f"connection {name}: the server's certificate is checked "
+                "but not the host name it was issued for "
+                "(ssl_verify_identity=false in the connection string), so "
+                "another server with a certificate from the same CA could "
+                "pose as this one. To check it, remove "
+                f"ssl_verify_identity=false from the connection string in "
+                f"{var}")
     return None
 
 
@@ -522,6 +536,7 @@ class MySQLAdapter:
         params = tls_params(params)
         self._params = dict(params)
         self.notices: tuple[str, ...] = ()
+        self.server_version = ""
         kwargs = dict(params)
         kwargs.update(
             autocommit=False, local_infile=False, client_flag=0,
@@ -540,7 +555,8 @@ class MySQLAdapter:
                 "the driver allows several statements per query; TrueQuery "
                 "won't use it")
         # Before anything else runs on it, the role check included.
-        maria = mariadb_version(self._server_version())
+        self.server_version = self._server_version()
+        maria = mariadb_version(self.server_version)
         if maria is not None:
             self.close()
             raise errors.ServerUnsupported(
@@ -770,7 +786,10 @@ class MySQLAdapter:
                          timeout_ms: int = DEFAULT_TIMEOUT_MS,
                          max_bytes: int | None = None) -> QueryResult:
         check_limits(max_rows, timeout_ms)
-        gate = check_readonly(sql, self.dialect)
+        # With the server's version: a name that's a built-in only in
+        # another MySQL version is refused here.
+        gate = check_readonly(sql, self.dialect,
+                              server_version=self.server_version or None)
         if not gate.ok:
             raise errors.QueryRefused(gate.reason)
         text = text_to_run(sql, self.dialect)
