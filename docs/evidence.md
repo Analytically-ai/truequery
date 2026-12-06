@@ -172,51 +172,6 @@ at the end of the turn.
 - We built the harness and labelled the findings ourselves; the
   transcripts aren't published.
 
-## Declared checks: model-free catch tests
-
-Two tests, each pre-registered before it ran, check what the declared
-checks catch when the mistake is there. No model is involved: we
-planted the mistakes in queries on a generated SQLite shop and ran
-`truequery verify --query` and the hook on each, with no flags (the
-hook got a dataset file as a file, and a metric query inline).
-
-**Contracts and `metrics/`** (600 orders, 3 statuses; four contracts
-and three metrics):
-- 4 of 4 duplicate-key mistakes caught by the grain check: a dataset
-  file that joins its items or a status history, or groups by one
-  column too many.
-- 6 of 7 wrong totals in a column named after a metric: 5 by the metric
-  check (no status filter, an extra status, a count with no filter, a
-  grouped total with no filter, a fan-out that the fan-out check also
-  caught), 1 by the value checks (a misspelled status).
-- Missed: `status <> 'cancelled'`. The metric check compares only a
-  slice made of `=`, `IN`, ranges and `BETWEEN`; `<>` and `NOT IN` are
-  left out, and the receipt says the comparison wasn't made.
-- 0 of 10 correct versions flagged: the grain link applied and passed on
-  the 4 dataset files, the metric link on the 5 metric queries (`ROUND`
-  and `COALESCE(…, 0)` included), and a column named `total` linked
-  nothing, as intended.
-
-**`reconciles_with`** (600 orders, 45 customers, a payments table, a
-ledger):
-- 9 of 9 planted mismatches caught, each by the entry it broke: keys
-  missing (`equal`, `superset_of`), extra keys (`equal`, `subset_of`),
-  totals outside a declared tolerance (16.75 and 9,447.25 over an
-  `abs` of 1.0), a total that differs with no tolerance declared, and two
-  correct queries checked against a relation declared in the wrong
-  direction.
-- 0 of 6 correct versions flagged, among them a total 0.50 from the
-  ledger's with an `abs` of 1.0: inside the tolerance, so it passed.
-- Each finding names its entry, the direction and the contract it was
-  declared in.
-
-**Caveats:** planted mistakes on generated data, checked by the checker
-alone. These tests show what the declared checks catch when the owner
-has declared the facts and the mistake is present. They don't show how
-often agents make these mistakes or how often projects declare them.
-Amounts in the second test are multiples of 0.25, so the order of
-summation can't change a total.
-
 ## Earlier results
 
 - **Builds.** In an internal comparison on 8 build tasks, runs with TrueQuery
@@ -317,8 +272,8 @@ summation can't change a total.
   fixture databases with known traps, and their false alarms were measured
   on agent answers to BIRD questions on SQLite (above). They haven't been
   measured on real projects' databases or on Postgres yet. The checks a
-  project declares (a contract's key, a metric, `reconciles_with`) were
-  measured only on generated fixtures with planted mistakes (above): no
+  project declares (a contract's key, a metric, `reconciles_with`) are
+  covered by automated tests and fixtures with planted mistakes; no
   recorded agent session wrote a file a contract declares.
 
 ## Help us fill the gaps

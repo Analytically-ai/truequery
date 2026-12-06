@@ -12,28 +12,24 @@ request a waiver, and the owner approves an exception in the contract or
 metric file. The hook now runs the result checks itself, by default, on
 SQLite.
 
-In model-free fixture tests, with no flags, `verify --query` and the hook
-caught 4 of 4 planted duplicate-key mistakes, 6 of 7 planted wrong
-totals and 9 of 9 planted mismatches against a declared
-`reconciles_with`, and flagged none of 16 correct versions. See
-`docs/evidence.md`.
-
-**Behaviour changes:**
-- The hook runs the result checks of `verify --query` itself on SQLite
-  databases `DATA.md` declares (`hook_result_checks: false` turns it
-  off).
-- `verify --query` can exit 1 with no flag, on a file held to a
-  contract's key or `reconciles_with`, or on a column named after a
-  metric.
-- `truequery ignore add` and `--allow-result` no longer hide a finding
-  from a declaration; `ignore add --declaration <id>` files a request
-  that leaves the finding open.
-- Static findings can change in CI and pre-commit: when `DATA.md` sets
-  no `dialect` but declares a database, the static checks use that
-  database's dialect. With SQLite, files that "could not parse" before
-  are checked, and `sql/group-by-bare-column` fires on a bare column
-  SQLite accepts; with DuckDB, `sql/integer-division-truncation` no
-  longer fires.
+**What changed for you:**
+1. **The hook checks query results by default.** On SQLite databases
+   `DATA.md` declares, it runs the result checks of `verify --query`
+   itself, after the agent runs a query and at the end of the turn. To
+   keep the old end-of-turn nudge, set `hook_result_checks: false`.
+2. **Declared checks fail without flags, and only the owner can waive
+   them.** `verify --query` can exit 1 with no flag on a file held to a
+   contract's key or `reconciles_with`, or on a column named after a
+   metric. `truequery ignore add` and `--allow-result` no longer hide
+   such a finding: `ignore add --declaration <id>` files a request that
+   leaves it open, and the owner approves an exception in the contract
+   or metric file.
+3. **Static findings can change in CI and pre-commit.** When `DATA.md`
+   sets no `dialect` but declares a database, the static checks use that
+   database's dialect. With SQLite, files that "could not parse" before
+   are checked, and `sql/group-by-bare-column` fires on a bare column
+   SQLite accepts; with DuckDB, `sql/integer-division-truncation` no
+   longer fires.
 
 - **Behaviour change: waivers are split by who owns the truth.** A result
   finding from TrueQuery's own guesses (`result/join-fanout`,
