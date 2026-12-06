@@ -44,6 +44,8 @@ Before code, write or extend `contracts/<name>.yaml` (`version: 2`,
 with `type`, `unit`, `currency`, `time_zone`, `relative_to`, `values`
 with `means: present|absent_expected|absent_unexpected`, `pii`,
 `freshness_sla`, `write_mode`) and run `truequery contract validate`.
+`reconciles_with` (which table this one must match) only as the owner
+states it: suggest, ask, never pick the relation yourself.
 A contract written from a step-2 answer cites that answer; an
 unconfirmed contract sets `status: draft` with `inferred_from` and is
 called a draft when cited (`model/grain-preserved-joins`,

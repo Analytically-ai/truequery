@@ -15,12 +15,13 @@
   (`contract:<dataset>:key`), is never hidden by an ignore or
   `--allow-result`: `truequery ignore add … --declaration <id>` (required
   for `result/metric-reconciles`) files a request that changes neither the
-  exit code nor the verdict, and the receipt says "waiver requested by the
-  agent, not approved". An ignore entry names one declaration; an entry
-  without one no longer hides a declared finding, so a project that
-  ignored such a finding sees it again. The owner approves an exception in
-  the contract or metric file: `exceptions:` with `reason` and `expires`
-  (and, in a contract, `check: key`; optional `files:`). An exception that
+  exit code nor the verdict, and the receipt says "waiver requested
+  with truequery ignore add, not approved by the owner". An ignore entry
+  names one declaration; an entry without one no longer hides a declared
+  finding, so a project that ignored such a finding sees it again. The
+  owner approves an exception in the contract or metric file:
+  `exceptions:` with `reason` and `expires` (and, in a contract,
+  `check: key`; optional `files:`). An exception that
   applies makes the finding `excepted` (exit 0 for it); an expired one
   leaves it open and says so. Contracts take `built_by:` (the `.sql`
   files that build the dataset): it replaces the link by file name, and a
@@ -38,6 +39,34 @@
   in an uncommitted change says so. `contract validate` warns about an
   exception that ends more than a year ahead, and refuses wildcards in
   its `files:`.
+- Contracts can declare what a dataset must agree with:
+  `reconciles_with: [{against: raw.orders, relation: subset_of, keys:
+  [order_id], measures: [total_amount], tolerance: {abs: 0.01}}]`.
+  The owner declares it; no `init` command writes it. `relation` is
+  required (`equal`, `subset_of`: every key of this dataset is in
+  `against`, or `superset_of`: every key of `against` is in it); a missing
+  or unknown one is a contract error. `verify --query`, the MCP tool and
+  the hook run each entry as `result/row-reconciliation` (a warning) on
+  the `.sql` files that build the dataset (`built_by`, or a file named
+  after it), with no flag. Keys are compared exactly, and totals too
+  unless the contract gives a `tolerance`; for the subset relations,
+  totals are compared over the keys both sides have. A finding names both
+  sides, the direction and the contract it was declared in (with "in an
+  uncommitted change: confirm with the owner that they wrote it" when
+  that contract isn't committed); a key type
+  mismatch is named as such. Each entry is its own declaration,
+  `contract:<dataset>:reconciles_with:<against>`: `truequery ignore add
+  result/row-reconciliation … --declaration <that id>` files a waiver
+  request for that one entry (the finding stays open), and the owner
+  excepts one entry with `exceptions: [{check: reconciles_with:<against>,
+  reason, expires}]`. It runs after the other result checks, on what they
+  leave of the probe budget and the time cap; a cap or an unreadable side
+  makes it "not verified", never a pass (the review receipt lists the
+  file as not checked). The hook doesn't re-run a file's same text after
+  a cap stopped its checks; Stop still names it. `verify --reconcile`
+  compares as before (its findings are TrueQuery's own guesses, so
+  `ignore add` still hides them); a side whose SQL ends in a `--` comment
+  no longer breaks it.
 - The grain and metric checks no longer need a flag when the project
   declares the facts. `verify --query`, the MCP tool and the hook hold a
   `.sql` file named after a confirmed contract's dataset

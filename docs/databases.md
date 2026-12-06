@@ -211,6 +211,102 @@ summary. It shows at most 5 one-sided keys, none for a key column a
 contract marks `pii`, and the evidence keeps counts only. The same gate,
 caps and one read-only transaction as `--query`.
 
+**Declared in a contract:** the owner of a dataset can say which table or
+query it must agree with, and then no flag is needed:
+
+```yaml
+# contracts/order_summary.yaml
+version: 2
+dataset: order_summary
+grain: one row per paid order
+keys: [order_id]
+reconciles_with:
+  - against: raw.orders        # a table, or a .sql file in the project
+    relation: subset_of        # required: equal, subset_of or superset_of
+    keys: [order_id]           # optional; default: the contract's first key
+    measures: [total_amount]   # optional: totals compared
+    tolerance: {abs: 0.01}     # optional, measures only: abs and/or rel
+```
+
+`relation` has no default: a missing or unknown one makes the contract
+invalid (`truequery contract validate` says so, and the contract isn't
+used). `subset_of` means every key of this dataset is in `against`;
+`superset_of` means every key of `against` is in this dataset; `equal`
+means the same row count, no key on one side only, and the same totals.
+For the two subset relations, totals are compared over the keys both
+sides have. Keys are compared exactly, and totals too unless the owner
+wrote a `tolerance`: a total matches when the difference is at most `abs`,
+or at most `rel` times the larger total. A difference that is only
+floating-point rounding is still a finding, and says so, with the
+digits that differ. (YAML reads
+`1e-9` as text: write `1.0e-9`.) Key and measure names are plain
+column names (letters, digits, `_`); `against` is a table name or a
+relative `.sql` path inside the project, not the dataset's own file, and
+each `against` appears once per contract. When keys that look the same
+don't match because their types differ (an integer `id` against a text
+`id`), the finding says so, and its fix asks the owner which type is right
+(a cast is one option).
+
+It runs where the grain check links a file to a contract: `verify
+--query`, `truequery_verify_query` and the hook's own checks, on the
+`.sql` files the contract lists under `built_by:`, or, when it has none,
+on a file named after its dataset (`order_summary.sql`), not under
+`tests/`, not one that reads a table of its own name; when the result
+doesn't return the key, it isn't applied. `--grain` or `--dataset` doesn't
+turn it off. A contract that isn't valid is named under "Not checked" in
+the `verify --query` receipt and by the hook. Each entry is one
+`result/row-reconciliation` warning, with its own declaration id
+`contract:<dataset>:reconciles_with:<against>`, that names both sides,
+the direction and where it was declared:
+
+```
+models/order_summary.sql [result/row-reconciliation] 2 keys (order_id) of order_summary are not in raw.orders, but the contract says order_summary is a subset of raw.orders: every key of order_summary is in raw.orders (declared in contracts/order_summary.yaml reconciles_with by the owner) (contract:order_summary:reconciles_with:raw.orders) (fix: check which is wrong: if the query drops or adds rows it should not, change its filters and joins; if the query is right, ask the owner whether reconciles_with in contracts/order_summary.yaml holds (its relation, against or keys may be wrong, or the data changed), and do not edit it yourself)
+  keys of order_summary not in raw.orders (order_id; 2 keys): 9001; 9002
+```
+
+When the contract differs from git's `HEAD` or changed during the agent
+session, the citation adds "in an uncommitted change: confirm with the
+owner that they wrote it", as an exception does.
+
+The example keys (at most 5, none for a `pii` key column) and any totals
+that differ are printed on stdout and in the hook's message, and are in
+`--json` only with `--rows` (as `value_hints`); the evidence and
+`session.json` keep counts.
+
+It uses the same read-only gate, and runs after the other result checks,
+on what they left of the probe budget and the time cap, so it never keeps
+them from running. When the budget or the time cap stops it, or a side
+can't be read, it is "not verified" with the reason, never a pass: the
+review receipt lists the file as not checked, and the hook doesn't record
+it, doesn't run the same text again after a shell command (Stop names
+the file and what stopped it). When a comparison can't be decided for
+another reason (an `against` file that isn't there, a key column a side
+lacks), the review receipt says to check `against` and `keys` in the
+contract or ask the owner: running it again won't decide it.
+
+A declared comparison is the owner's, so no ignore hides it (see
+[Who can waive a finding](checker.md#who-can-waive-a-finding)). An agent
+can only ask, for one entry: `truequery ignore add
+result/row-reconciliation <file:line> --reason "..." --declaration
+contract:order_summary:reconciles_with:raw.orders` files a request; the
+finding stays open, the other entries are untouched, and the receipt says
+"waiver requested with truequery ignore add, not approved by the owner".
+The owner excepts one entry in the contract:
+
+```yaml
+exceptions:
+  - check: reconciles_with:raw.orders   # one entry, its against as written
+    files: [models/order_summary.sql]   # optional
+    reason: "Dana: the summary drops test orders until the rebuild"
+    expires: 2027-03-31
+```
+
+An exception whose `check` names no entry makes the contract invalid. A
+plain `ignore add result/row-reconciliation` (no `--declaration`) still
+covers `verify --reconcile`'s own comparisons, which no one declared. No
+`init` command writes `reconciles_with` (it's a business fact): an agent
+may suggest a pair and ask the owner for the relation.
+
 **Over MCP,** `truequery_verify_query`, `truequery_verify_schema`,
 `truequery_verify_reconcile` and `truequery_verify` do the same, with the connection string only from the
 MCP server's environment (`dsn_env`): see [MCP](mcp.md).

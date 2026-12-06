@@ -170,7 +170,10 @@ checks of its own (all warnings, apart from the 41 static checks):
 `result/value-not-in-column`, `result/null-input-column`,
 `result/metric-reconciles` (with `--metric`, or with no flag when an aggregate
 output column is named after a metric in `metrics/` on a table the query reads) and
-`result/row-reconciliation` (`verify --reconcile`).
+`result/row-reconciliation` (`verify --reconcile`, or with no flag when the
+contract a `.sql` file builds, by `built_by:` or by its name, declares
+`reconciles_with`; see
+[Databases](databases.md#5-the-commands)).
 
 An agent that runs a query is almost always answering a question, so zero
 rows is a finding by default. A total without GROUP BY (`SELECT COUNT(*)
@@ -223,17 +226,20 @@ It depends on who owns the truth behind it.
 - **TrueQuery's own guesses**: `result/join-fanout`,
   `result/empty-result`, `result/all-null-column`,
   `result/value-not-in-column`, `result/null-input-column`, a grain the
-  agent gave with `--grain`, and `verify --reconcile`. The user can accept
+  agent gave with `--grain`, and `verify --reconcile`'s flag mode. The
+  user can accept
   one with the narrowest ignore,
   `truequery ignore add result/<rule> <path:line> --reason "..."` (or
   `--allow-result` for `--sql`). It is printed as
   `(ignored: <reason>, added with truequery ignore add)`, and the receipt
   lists it under `Ignored` as an override, not a pass.
 - **Findings from a declaration**: `result/metric-reconciles` (a metric in
-  `metrics/`), and `result/duplicate-output-grain` when the grain is a
-  contract's key (the file's name, `built_by` or `--dataset`). Each
-  carries the id of what it checks against: `metric:<name>` or
-  `contract:<dataset>:key`. No ignore hides one, and `--allow-result`
+  `metrics/`), `result/duplicate-output-grain` when the grain is a
+  contract's key (the file's name, `built_by` or `--dataset`), and
+  `result/row-reconciliation` from a contract's `reconciles_with`. Each
+  carries the id of what it checks against: `metric:<name>`,
+  `contract:<dataset>:key` or, one per entry,
+  `contract:<dataset>:reconciles_with:<against>`. No ignore hides one, and `--allow-result`
   doesn't cover one. `truequery ignore add ... --declaration <id>` (required
   for `result/metric-reconciles`) only files a request: the finding stays
   open, counts under `Found` and keeps the exit code, and the receipt says
@@ -241,12 +247,13 @@ It depends on who owns the truth behind it.
   never matches a declared finding.
 
 ```
-Waiver       result/metric-reconciles on models/q.sql (metric:revenue): waiver requested by the agent, not approved: user: gross for the board pack
+Waiver       result/metric-reconciles on models/q.sql (metric:revenue): waiver requested with truequery ignore add, not approved by the owner: user: gross for the board pack
 ```
 
 The owner approves an exception in the file that declares the fact, with
 a reason and an end date. `check: key` covers the contract's key as the
-grain; `files:` (optional) lists the files it covers, one path each (no
+grain, and `check: reconciles_with:<against>` one `reconciles_with`
+entry (it must name one); `files:` (optional) lists the files it covers, one path each (no
 wildcards); `expires` is a date, read in UTC, after which the exception
 no longer applies (`contract validate` warns when it is more than a year
 ahead):
@@ -284,9 +291,12 @@ ignore: the owner adds `built_by:` to the contract (see
 file under `tests/`, or an output column renamed, isn't compared any
 more; `built_by:` names the files for good. A contract or metric file
 that isn't valid is named under `Not checked` (and by the hook, once a
-session) instead of its checks silently not running. The id `contract:<dataset>:reconciles_with:<other>`
-is reserved for a contract's `reconciles_with`, not checked yet. The
-static contract checks (`contract/…`, `sem/…`, off by default) keep
+session) instead of its checks silently not running. Each entry of a
+contract's `reconciles_with` is its own declaration,
+`contract:<dataset>:reconciles_with:<against>`: a request names one
+entry and leaves the others alone, and an exception with `check:
+reconciles_with:<against>` covers that entry only (see
+[Databases](databases.md#5-the-commands)). The static contract checks (`contract/…`, `sem/…`, off by default) keep
 the plain line ignore.
 
 The receipt (`truequery review` and `verify --query`), the MCP tools'
@@ -386,7 +396,11 @@ checks' own queries, plus the row cap and the budget of 40 extra
 queries. When a cap stops a check, or the hook can't run the query, it
 says nothing after a shell command, and at the end of the turn it asks
 the agent to run `truequery verify --query`, as it does with the setting
-off. Postgres is never read by a hook. The hook's Python has DuckDB only
+off (for a file whose checks a limit stopped, it says so and asks the
+agent to tell the user what wasn't checked; for a `reconciles_with`
+comparison it couldn't decide, it points at the contract instead). After
+a cap (or such a comparison), later shell runs of the same file text
+aren't checked again: they would stop the same way. Postgres is never read by a hook. The hook's Python has DuckDB only
 when you installed the `data` extra into it, so with the plugin's own
 hook a DuckDB connection usually gets no hook check: the end of the turn
 then asks for `verify --query`, which can fetch the reader.
@@ -408,8 +422,9 @@ Not checked  results against the data: draft.sql (changed since its last check);
 ```
 
 - **An override isn't a pass.** A finding hidden by `truequery ignore` or
-  `--allow-result` shows as `overridden, not fixed: <rule>`. A waiver the
-  agent requested shows as `waiver requested by the agent, not approved`
+  `--allow-result` shows as `overridden, not fixed: <rule>`. A waiver
+  requested with `truequery ignore add` shows as
+  `waiver requested with truequery ignore add, not approved by the owner`
   with the finding still open; one the owner approved, as `excepted by the
   owner` with the file and the end date.
 - **A capped check isn't a check.** A check that a time or query limit,

@@ -616,6 +616,14 @@ def load_contracts_reporting(root: str, sources: dict | None = None
     return out, problems
 
 
+def contract_files(root: str) -> dict[str, str]:
+    """{lower(table): contracts/<file>} for the contracts
+    `load_contracts_reporting` keeps, to cite where a fact was declared."""
+    sources: dict = {}
+    load_contracts_reporting(root, sources=sources)
+    return sources
+
+
 def load_metrics(root: str) -> dict[str, dict]:
     """{lower(metric): metric} for every metric in metrics/*.yaml that loads."""
     return load_metrics_reporting(root)[0]

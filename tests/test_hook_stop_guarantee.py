@@ -121,6 +121,7 @@ def named(text: str, rel: str) -> bool:
     the nudge. Static-check lines don't count."""
     heads = (f"[TrueQuery] {rel} [result/",
              f"[TrueQuery] {rel} wasn't run against the data",
+             f"[TrueQuery] {rel} ran against the data, but ",
              f"[TrueQuery] {rel} changed since ",
              f"[TrueQuery] open result finding on {rel} ")
     return any(line.startswith(heads) for line in text.split("\n"))

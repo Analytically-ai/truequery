@@ -8,19 +8,22 @@
 - **Findings from a declaration** (`result/metric-reconciles`: a metric in
   `metrics/`; `result/duplicate-output-grain` when the grain is a
   contract's key, linked by the file's name, `built_by` or `--dataset`;
-  later `result/row-reconciliation` from a contract's `reconciles_with`):
+  `result/row-reconciliation` from a contract's `reconciles_with`, one
+  declaration per entry):
   no ignore hides them. `truequery ignore add ... --declaration <id>`
   files a waiver request: the finding stays open, counts under Found and
-  keeps the exit code, and the receipt says "waiver requested by the
-  agent, not approved". Only the owner waives one, with an `exceptions:`
-  entry (reason, expires) in the contract or metric file.
+  keeps the exit code, and the receipt says "waiver requested with
+  truequery ignore add, not approved by the owner". Only the owner waives
+  one, with an `exceptions:` entry (reason, expires) in the contract or
+  metric file.
 
 An ignore entry names one declaration, never every comparison in a file:
 an entry without `declaration` never matches a declared finding, and an
 entry with one is only ever a request, however it was written.
 
-Declaration ids: `metric:<name>`, `contract:<dataset>:key`, and (reserved
-for `reconciles_with`) `contract:<dataset>:reconciles_with:<against>`.
+Declaration ids: `metric:<name>`, `contract:<dataset>:key`, and
+`contract:<dataset>:reconciles_with:<against>` (one entry of a contract's
+`reconciles_with`).
 
 Imports nothing that reads a database: the hooks load it.
 """
@@ -48,7 +51,8 @@ def key_id(dataset: str) -> str:
 
 
 def reconciles_id(dataset: str, against: str) -> str:
-    """Reserved for a contract's `reconciles_with` (not checked yet)."""
+    """One entry of a contract's `reconciles_with`: `against` as the
+    contract writes it (a table name, or a .sql path with `/`)."""
     return f"contract:{dataset}:reconciles_with:{against}"
 
 
@@ -63,8 +67,10 @@ class Declaration:
 
 def parse_id(text: str) -> Declaration:
     """A declaration id, or ValueError saying what one looks like."""
-    from truequery.contract_v2 import is_valid_dotted_ident, is_valid_ident
-    shape = ("a declaration id is metric:<name> or contract:<dataset>:key")
+    from truequery.contract_v2 import (is_reconcile_against,
+                                       is_valid_dotted_ident, is_valid_ident)
+    shape = ("a declaration id is metric:<name>, contract:<dataset>:key or "
+             "contract:<dataset>:reconciles_with:<against>")
     raw = str(text or "").strip()
     kind, _, rest = raw.partition(":")
     if kind == "metric" and is_valid_ident(rest):
@@ -74,7 +80,7 @@ def parse_id(text: str) -> Declaration:
             return Declaration(raw, "contract", rest[:-4], "key", GRAIN)
         dataset, sep, against = rest.partition(":reconciles_with:")
         if sep and is_valid_dotted_ident(dataset) and \
-                is_valid_dotted_ident(against):
+                is_reconcile_against(against):
             return Declaration(raw, "contract", dataset,
                                f"reconciles_with:{against}", RECONCILE)
     raise ValueError(f"not a declaration id: {raw!r} ({shape})")
@@ -120,7 +126,20 @@ def _exceptions(decl: Declaration, contracts: dict, metrics: dict) -> list:
     from truequery.resultcheck import dataset_contract
     contract = dataset_contract(contracts, decl.name) or {}
     return [e for e in contract.get("exceptions") or []
-            if isinstance(e, dict) and e.get("check") == decl.check]
+            if isinstance(e, dict) and same_check(e.get("check"), decl.check)]
+
+
+def same_check(a, b) -> bool:
+    """An exception's `check` and a declaration's: `reconciles_with:<x>`
+    compares x as reconciles_with does (a table name case-insensitively, a
+    .sql path with `/`), so an exception names exactly one entry."""
+    a, b = str(a or ""), str(b or "")
+    prefix = "reconciles_with:"
+    if a.startswith(prefix) and b.startswith(prefix):
+        from truequery.contract_v2 import reconcile_against_key
+        return (reconcile_against_key(a[len(prefix):])
+                == reconcile_against_key(b[len(prefix):]))
+    return a == b
 
 
 def _covers(exc: dict, rel: str | None) -> bool:
@@ -181,7 +200,8 @@ def invalid_declarations(root: str) -> list[str]:
     except Exception:  # noqa: BLE001 - a broken DATA.md is said elsewhere
         return []
     out = []
-    for problems, tail in ((c_problems, "its key and exceptions weren't used"),
+    for problems, tail in ((c_problems, "its key, reconciles_with and "
+                                         "exceptions weren't used"),
                            (m_problems, "its checks didn't run")):
         for problem in problems:
             path, sep, why = problem.partition(": ")
@@ -385,7 +405,7 @@ def finding_tag(finding, outcome: Outcome) -> str:
         bits = [] if decl in finding.why else [decl]
         if any(r["declaration"] == decl and r["rule"] == finding.rule
                for r in outcome.requested):
-            bits.append("waiver requested by the agent, not approved")
+            bits.append("waiver requested with truequery ignore add, not approved by the owner")
         return f" ({'; '.join(bits)})" if bits else ""
     if id(finding) in outcome.hidden_ids:
         return f" ({'; '.join(outcome.hidden[finding.rule])})"

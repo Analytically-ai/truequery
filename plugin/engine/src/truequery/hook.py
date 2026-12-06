@@ -553,7 +553,14 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
                     "file": rel, "action": True,
                     "reason": "a time or query limit, or a failed query, stopped some checks"})
                 continue
-            checked.append({
+            if entry.get("undecided") and not open_:
+                # Re-running won't decide it: what the contract names
+                # (against, keys) isn't there or can't be read.
+                not_checked.append({
+                    "file": rel, "action": False,
+                    "reason": UNDECIDED_ADVICE})
+                continue
+            item = {
                 "file": rel,
                 "by": "hook" if entry.get("by") == "hook" else "verify",
                 "open_findings": open_,
@@ -563,7 +570,10 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
                 "capped": bool(entry.get("capped")),
                 **{k: [i for i in entry[k] if isinstance(i, dict)]
                    for k in ("requested", "excepted")
-                   if isinstance(entry.get(k), list) and entry[k]}})
+                   if isinstance(entry.get(k), list) and entry[k]}}
+            if entry.get("undecided"):   # only then: the shape stays as it was
+                item["undecided"] = True
+            checked.append(item)
             continue
         skip = skipped.get(rel)
         action = True
@@ -1011,6 +1021,26 @@ def _file_sha(root: str, rel: str) -> str | None:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+UNDECIDED_ADVICE = (
+    "a comparison declared in reconciles_with was not decided: check that its "
+    "against and keys in the contract name a table or file and columns that "
+    "exist, and if they look wrong ask the owner to fix them; running the "
+    "query again will not decide it")
+
+
+def _stopped_skip(session: dict, root: str, rel: str) -> str | None:
+    """The hook's skip reason for this text of `rel` when a limit or an
+    undecided declared comparison stopped its checks (None otherwise)."""
+    from truequery import hookquery as HQ
+    skip = (session.get("result_skipped") or {}).get(rel)
+    if not isinstance(skip, dict) or skip.get("sql_sha256") != _file_sha(
+            root, rel):
+        return None
+    reason = skip.get("reason")
+    return reason if reason in {HQ.SKIP_WORDS[r] for r in HQ._STOPPED} \
+        else None
+
+
 def result_stop_text(root: str, session: dict, config: dict | None,
                      found: dict | None = None) -> tuple[str | None, bool]:
     """(text, block) for the result-check loop, from session.json. This
@@ -1043,6 +1073,23 @@ def result_stop_text(root: str, session: dict, config: dict | None,
             continue
         entry = entries.get(rel)
         if not isinstance(entry, dict):
+            stopped = _stopped_skip(session, root, rel) if has_connection \
+                else None
+            if stopped and once(f"stopped\0{rel}\0{_file_sha(root, rel)}"):
+                from truequery import hookquery as HQ
+                if stopped == HQ.SKIP_WORDS["a declared reconcile undecided"]:
+                    nudges.append(
+                        f"[TrueQuery] {rel} ran against the data, but "
+                        f"{UNDECIDED_ADVICE}. `truequery verify --query {rel}` "
+                        "shows which comparison and why; tell the user.")
+                else:
+                    nudges.append(
+                        f"[TrueQuery] {rel} ran against the data, but a time "
+                        "or query limit, or a failed query, stopped some of "
+                        "its checks: run `truequery verify --query "
+                        f"{rel}` to see which, and tell the user what was not "
+                        "checked.")
+                continue
             if has_connection and once(f"norun\0{rel}"):
                 nudges.append(
                     f"[TrueQuery] {rel} wasn't run against the data this "
@@ -1085,9 +1132,10 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                      if isinstance(r, dict)]
             if asked:
                 blocks.append(
-                    f"[TrueQuery] waiver requested by the agent, not "
-                    f"approved: {', '.join(asked)} on {rel} stays open. Tell "
-                    "the user; only the owner can waive it, with an "
+                    f"[TrueQuery] waiver requested with truequery ignore "
+                    f"add, not approved by the owner: {', '.join(asked)} on "
+                    f"{rel} stays open. Tell the user; only the owner can "
+                    "waive it, with an "
                     "exception (reason, expires) in the contract or metric "
                     "file.")
         hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]
