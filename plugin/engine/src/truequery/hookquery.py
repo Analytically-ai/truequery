@@ -417,6 +417,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         adapter.close()
     if rel is None:
         checks = _inline_all_null(checks, sql, kind, result)
+        checks = _inline_empty(checks)
     overridden = set()
     if rel is not None:
         from truequery.cli import _result_ignored
@@ -581,6 +582,27 @@ def _inline_all_null(checks, sql, dialect, result):
                                          "passed_through": [
                                              n for n in nulls
                                              if n not in kept]})
+        out.append(c)
+    return out
+
+
+def _inline_empty(checks):
+    """On an inline query (often the agent looking at the data), no rows is
+    a finding only when the diagnosis names the cause and it looks like a
+    mistake: one WHERE condition that looks up a value (`=`, `IN`, `LIKE`
+    against a literal) and matches no row of its table. A zero from a NULL
+    test, a range or a join is often the answer the agent was checking
+    for, and nothing points at a fix."""
+    from dataclasses import replace
+    from truequery import resultcheck as RC
+    out = []
+    for c in checks:
+        if (c.rule == RC.EMPTY and c.status == "fail"
+                and not (c.metrics or {}).get("zero_lookup")):
+            c = replace(c, status="not_applicable", fix="",
+                        why="no rows, but no value lookup was found to remove "
+                            "them (an inline query: not reported)",
+                        metrics={**(c.metrics or {}), "no_named_cause": True})
         out.append(c)
     return out
 

@@ -53,6 +53,14 @@
   then `dialect:` in `DATA.md`, then (in a Python file) the database
   driver it imports, then the declared database. `dialect: auto`
   doesn't override a declared database; set a dialect name instead.
+- In the hook's own checks, an inline shell query that returns no rows
+  is a finding only when one `WHERE` condition that looks up a value
+  (`=`, `IN` or `LIKE` against a literal) matches no row of its table. A
+  zero from a `NULL` test, a range, a combination of conditions or a
+  join is often what the agent was checking for, so it isn't reported
+  on an inline query; a wrong join key there now gets no signal. A `.sql`
+  file and `verify --query` still report every empty result. The
+  diagnosis's evidence metrics gain `zero_lookup`.
 - **Behaviour change:** the hook now runs the result checks of
   `truequery verify --query` itself, by default, on SQLite databases
   `DATA.md` declares. To keep the old behaviour (the end of the turn asks

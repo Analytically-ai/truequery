@@ -299,7 +299,10 @@ INLINE_SHAPES = [
 @pytest.mark.parametrize("shape", INLINE_SHAPES)
 def test_inline_shapes(proj, monkeypatch, shape):
     out = bash(proj, monkeypatch, shape.format(sql=NULL_SHAPE))
-    assert out.startswith("[TrueQuery] inline query [result/empty-result]")
+    # The empty result comes from a NULL test, so on an inline query only
+    # the never-filled column is said.
+    assert out.startswith("[TrueQuery] inline query [result/null-input-column]")
+    assert "[result/empty-result]" not in out
     assert "checked the result of this inline query read-only" in out
     assert session(proj)["result_checks"] == {}
     (rec,) = evidence(proj)
@@ -869,3 +872,50 @@ def test_shim_exits_early_without_sql(tmp_path):
 def test_computed_or_sorted_duckdb_shapes(sql, columns, expected):
     from truequery.hookquery import _computed_or_sorted
     assert _computed_or_sorted(sql, "duckdb", columns) == expected
+
+
+# -- an inline empty result needs a named cause ---------------------------------
+BOTH_GENDERS = "SELECT member_id FROM members WHERE gender = 'F' AND gender = 'M'"
+NO_JOIN_MATCH = ("SELECT m.member_id FROM members m JOIN tracks t "
+                 "ON t.track_id = m.member_id + 1000")
+
+
+PROFILES = [
+    "SELECT COUNT(*) FROM members WHERE email IS NULL",
+    "SELECT COUNT(*) FROM visits WHERE amount < 0",
+    "SELECT name FROM tracks WHERE country <> country",
+    "SELECT name FROM tracks WHERE elevation IS NOT NULL",
+]
+
+
+@pytest.mark.parametrize("sql", [BOTH_GENDERS, NO_JOIN_MATCH, *PROFILES])
+def test_inline_empty_without_a_cause_is_quiet(proj, monkeypatch, sql):
+    """Each condition matches rows on its own, a join removes them, or the
+    zero comes from a NULL test or a range: often what the agent was
+    checking for, and nothing names a fix. (A never-filled column is still
+    said by null-input-column where it is computed or sorted.)"""
+    out = bash(proj, monkeypatch, f'sqlite3 data/a.sqlite "{sql}"')
+    assert out is None or "[result/empty-result]" not in out
+    (rec,) = evidence(proj)
+    (empty,) = [c for c in rec["checks"] if c["rule"] == "result/empty-result"]
+    assert empty["status"] == "not_applicable"
+    assert empty["metrics"]["no_named_cause"] is True
+
+
+@pytest.mark.parametrize("cond,shown", [
+    ("country = 'Peru'", "WHERE `country = 'Peru'`"),
+    ("country IN ('Peru', 'Fiji')", "WHERE `country IN ('Peru', 'Fiji')`"),
+    ("country LIKE 'Per%'", "WHERE `country LIKE 'Per%'`"),
+])
+def test_inline_empty_with_a_cause_is_said(proj, monkeypatch, cond, shown):
+    out = bash(proj, monkeypatch,
+               f"sqlite3 data/a.sqlite \"SELECT name FROM tracks WHERE {cond}\"")
+    assert "[result/empty-result]" in out
+    assert f"{shown} matches 0 of 12 rows in tracks" in out
+
+
+@pytest.mark.parametrize("sql", [BOTH_GENDERS, NO_JOIN_MATCH])
+def test_file_empty_without_a_cause_is_still_said(proj, monkeypatch, sql):
+    (proj / "q.sql").write_text(sql + "\n")
+    out = bash(proj, monkeypatch, "sqlite3 data/a.sqlite < q.sql")
+    assert out.startswith("[TrueQuery] q.sql [result/empty-result]")
