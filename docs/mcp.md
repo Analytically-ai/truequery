@@ -190,7 +190,7 @@ Windsurf isn't listed: its documentation now redirects to Devin's, and no curren
   - `DATA.md`, `contracts/*.yaml` and `metrics/*.yaml` that are links out of the root (or inside a `contracts/` or `metrics/` folder that is one);
   - the lookups for contracts, metrics and `DATA.md` in parent folders: they stop at the root.
 - Three things outside the root are read on purpose, as on the CLI:
-  - your user settings (`~/.config/truequery/config.yaml`: rule settings, and `allow_write_role` when a database connection is opened);
+  - your user settings (`~/.config/truequery/config.yaml`: rule settings, and `allow_write_role` when a database connection is opened; `truequery_review` and `truequery_verify_query` also compare it with the fingerprint the hook kept at the session's start, to name the settings that changed);
   - in a dbt project without its own `profiles.yml`, `~/.dbt/profiles.yml` (TrueQuery uses only its adapter type, to pick the SQL dialect);
   - data under a base declared in `DATA.md` (`bases:`) that points outside the root (an absolute path, or the folder its environment variable names): `truequery_verify` and `truequery_review` (`data: true`) read the data files there, because that is where the project says its data lives. Only read, never written.
 - If the root contains no project files (`DATA.md`, `contracts/`, `dbt_project.yml`, `.sql`, or `.py`), the tool says so and explains how to pass `--root`.

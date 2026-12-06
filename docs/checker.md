@@ -321,6 +321,29 @@ the end of a turn) isn't, and with no hook an exception the agent wrote
 gets no "uncommitted" note. A file git ignores (`metrics/` listed in
 `.gitignore`) is never seen as changed.
 
+Your own config (`~/.config/truequery/config.yaml`, or
+`$XDG_CONFIG_HOME/truequery/config.yaml`) holds `allow_write_role`,
+`mysql_functions` and your rule settings, so a change to it during an
+agent session is named in the same places. At the session's first hook
+event the hook keeps a fingerprint of it in `.truequery/session.json`: a
+hash of the file, its top-level setting names and a hash of each one's
+value, never its text or a value. The receipt then names the settings
+that changed since (names only, never values):
+
+```
+Changed      your config (~/.config/truequery/config.yaml) changed since the last agent session started: allow_write_role (added), mysql_functions. Check that you made these changes yourself.
+```
+
+A config that was created, deleted, can't be read or isn't valid YAML any
+more gets its own wording (an invalid config also stops `review` and
+`verify --query` with its own error, as before). Rewriting a setting
+another way (the same `mysql_functions` in another order or case, a
+folder with a trailing `/`) is "edited, but no setting in it changed";
+restoring the exact bytes says nothing. With no hook session (a
+terminal, CI, MCP without hooks) nothing is said: the file has no git
+history to compare with. Like the line for declarations, it is a notice:
+exit codes don't change.
+
 ### Run by the hook (`hook_result_checks`)
 
 On by default, for SQLite databases that `DATA.md` declares. The hook

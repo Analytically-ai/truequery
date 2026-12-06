@@ -175,6 +175,159 @@ def mysql_functions(path: str | None = None) -> frozenset[str]:
     return frozenset(n.upper() for n in raw)
 
 
+# -- the user config changed during an agent session ------------------------------
+# The hook keeps a fingerprint of the user config at a session's first hook
+# event (hook.record_user_config_baseline); the receipt and the end of the
+# turn name the settings that changed since. Only a hash of the bytes, the
+# top-level keys and a hash per key's value are kept (in the project's
+# session.json): never the file's text or a value, since the file is outside
+# the project and may hold anything (other projects' folders, for one).
+USER_CONFIG_MAX_BYTES = 1 << 20  # larger: hashed, its settings not named
+USER_CONFIG_STATES = ("absent", "unreadable", "invalid", "large", "ok")
+
+
+def _digest(value) -> str:
+    try:
+        blob = json.dumps(value, sort_keys=True, default=repr)
+    except (TypeError, ValueError, RecursionError):
+        blob = repr(value)
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+
+
+def _setting_digest(key: str, value) -> str:
+    """A hash of one top-level setting's value. `allow_write_role` and
+    `mysql_functions` are normalised first (folders normalised, names
+    sorted, function names upper case), so writing the same setting another
+    way isn't a change."""
+    if key == "allow_write_role" and isinstance(value, dict):
+        norm: dict[str, list] = {}
+        for folder, names in value.items():
+            where = (os.path.normpath(folder) if isinstance(folder, str)
+                     and folder else repr(folder))
+            if isinstance(names, list) and all(isinstance(n, str)
+                                               for n in names):
+                norm.setdefault(where, []).extend(names)
+            else:
+                norm.setdefault(where, []).append(repr(names))
+        value = {k: sorted(set(v)) for k, v in norm.items()}
+    elif key == MYSQL_FUNCTIONS_KEY and isinstance(value, list) and all(
+            isinstance(n, str) for n in value):
+        value = sorted({n.upper() for n in value})
+    return _digest(value)
+
+
+def user_config_state(path: str | None = None) -> dict:
+    """{"state", "sha256", "keys": {name: hash of its value}} of the user
+    config (`user_config_path()`, links followed, as the settings are
+    read). state: absent, unreadable (not a regular file, or can't be
+    opened), invalid (not UTF-8 YAML key: value settings), large (over
+    USER_CONFIG_MAX_BYTES: hashed, settings not read) or ok. Reads one
+    file; never raises."""
+    import stat as _stat
+    path = path or user_config_path()
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return {"state": "absent", "sha256": None, "keys": {}}
+    except (OSError, ValueError):
+        return {"state": "unreadable", "sha256": None, "keys": {}}
+    if not _stat.S_ISREG(info.st_mode):   # a folder, a pipe: never opened
+        return {"state": "unreadable", "sha256": None, "keys": {}}
+    digest = hashlib.sha256()
+    kept = bytearray()
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1 << 16)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if len(kept) <= USER_CONFIG_MAX_BYTES:
+                    kept.extend(chunk)
+    except OSError:
+        return {"state": "unreadable", "sha256": None, "keys": {}}
+    sha = digest.hexdigest()
+    if len(kept) > USER_CONFIG_MAX_BYTES:
+        return {"state": "large", "sha256": sha, "keys": {}}
+    try:
+        data = yaml.safe_load(bytes(kept).decode("utf-8"))
+    except (yaml.YAMLError, UnicodeDecodeError, RecursionError, ValueError):
+        return {"state": "invalid", "sha256": sha, "keys": {}}
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return {"state": "invalid", "sha256": sha, "keys": {}}
+    keys: dict[str, str] = {}
+    for key, value in data.items():
+        name = str(key)
+        keys[name] = (_setting_digest(name, value) if name not in keys
+                      else _digest([keys[name], _setting_digest(name, value)]))
+    return {"state": "ok", "sha256": sha, "keys": keys}
+
+
+def valid_user_config_state(value) -> bool:
+    """A fingerprint as user_config_state() makes it (session.json is
+    read back from the project, so it is checked, never trusted)."""
+    if not isinstance(value, dict):
+        return False
+    if value.get("state") not in USER_CONFIG_STATES:
+        return False
+    if not isinstance(value.get("sha256"), (str, type(None))):
+        return False
+    keys = value.get("keys")
+    if not isinstance(keys, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in keys.items()):
+        return False
+    return isinstance(value.get("edited", False), bool)
+
+
+def user_config_changes(base, now) -> dict | None:
+    """What changed in the user config between two fingerprints, or None.
+    {"how": ..., "settings": [(name, "changed" | "added" | "removed")],
+    "sets": [names it sets now, or set before it was deleted]}. how:
+    changed (settings named), edited (bytes changed, no setting did),
+    created, deleted, unreadable, invalid, large, unknown_before (it
+    couldn't be read at the baseline and can now), first_edit (the
+    session's first hook event edited it: the earlier version is gone).
+    Names only, never a value."""
+    if not valid_user_config_state(base) or not valid_user_config_state(now):
+        return None
+    out = _compare_user_config(base, now)
+    if base.get("edited") and (out is None
+                               or out["how"] in ("changed", "edited")):
+        return {"how": "first_edit", "settings": [],
+                "sets": sorted(now["keys"]) if now["state"] == "ok" else []}
+    return out
+
+
+def _compare_user_config(base: dict, now: dict) -> dict | None:
+    b, n = base["state"], now["state"]
+    if b == n and base["sha256"] == now["sha256"]:
+        return None   # same bytes (absent and unreadable: nothing to tell)
+    if n == "absent":
+        return {"how": "deleted", "settings": [],
+                "sets": sorted(base["keys"]) if b == "ok" else []}
+    if n == "unreadable":
+        return {"how": "unreadable", "settings": [], "sets": []}
+    if b == "absent":
+        return {"how": "created" if n == "ok" else n, "settings": [],
+                "sets": sorted(now["keys"]) if n == "ok" else [],
+                "created": True}
+    if n in ("invalid", "large"):
+        return {"how": n, "settings": [], "sets": []}
+    if b != "ok":   # couldn't read it then (unreadable, invalid, large)
+        return {"how": "unknown_before", "settings": [],
+                "sets": sorted(now["keys"])}
+    before, after = base["keys"], now["keys"]
+    settings = [(k, "added" if k not in before else
+                 "removed" if k not in after else "changed")
+                for k in sorted(set(before) | set(after))
+                if before.get(k) != after.get(k)]
+    if not settings:
+        return {"how": "edited", "settings": [], "sets": []}
+    return {"how": "changed", "settings": settings, "sets": []}
+
+
 def _clean_entry(raw) -> dict:
     """One rule's settings from a config layer; unknown keys/values
     dropped (typo safety), because a settings file must never crash

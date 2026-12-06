@@ -294,7 +294,9 @@ def cmd_review(args: argparse.Namespace) -> int:
                                    root, [r.rel for r in results
                                           if r.kind == "sql"],
                                    P.load_config(root)),
-                               declared_changed=hook.declared_changes(root))
+                               declared_changed=hook.declared_changes(root),
+                               user_config_changed=(
+                                   hook.session_user_config_change(root)))
     if args.sarif:
         print(RP.render_sarif(results, ENGINE_VERSION))
     elif args.json:
@@ -870,7 +872,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         report, counts, overrides=[(r, target, why)
                                    for r, why in waived.override_lines()],
         cap_line=cap_line, evidence=evidence, warnings=warnings,
-        waivers=waived, changed=changes, invalid=invalid))
+        waivers=waived, changed=changes, invalid=invalid,
+        user_config=hook.session_user_config_change(root)))
 
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "

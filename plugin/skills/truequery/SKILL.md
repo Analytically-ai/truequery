@@ -108,8 +108,9 @@ Never change how you are checked. Human-only: `truequery rules set`;
 the `rules:`, `interrupt_edits`, `hook_result_checks` and
 `tier_overrides` keys in `DATA.md`; the user config; hand edits to `.truequery/ignores.json`; turning hooks
 off. Never edit a contract or metric (`exceptions:`, `built_by:`) to silence a finding. When you
-see "rule settings changed this session" or "contracts/metrics changed
-this session", stop and confirm with the user before relying on it.
+see "rule settings changed this session", "contracts/metrics changed
+this session" or a line about "the user's TrueQuery config", stop and
+confirm with the user before relying on it.
 
 ## Reference
 

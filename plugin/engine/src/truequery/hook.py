@@ -306,7 +306,8 @@ SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
                   "result_checks": dict, "result_said": list,
                   "result_skipped": dict,
                   "declared_base": (dict, type(None)),
-                  "declared_edits": list}
+                  "declared_edits": list,
+                  "user_config_base": (dict, type(None))}
 
 
 def _fresh_session(session_id=None) -> dict:
@@ -316,7 +317,8 @@ def _fresh_session(session_id=None) -> dict:
             "version_noted": None,
             "contracts_fp": None, "contracts_watch": [],
             "contracts_changed": [], "result_checks": {}, "result_said": [],
-            "result_skipped": {}, "declared_base": None, "declared_edits": []}
+            "result_skipped": {}, "declared_base": None, "declared_edits": [],
+            "user_config_base": None}
 
 
 def load_session(root: str, session_id: str | None = None) -> dict:
@@ -365,6 +367,8 @@ def load_session(root: str, session_id: str | None = None) -> dict:
             if isinstance(k, str) and isinstance(v, str)}
     session["declared_edits"] = [p for p in session["declared_edits"]
                                  if isinstance(p, str)]
+    if not S.valid_user_config_state(session["user_config_base"]):
+        session["user_config_base"] = None
     return session
 
 
@@ -398,6 +402,74 @@ def record_declared_baseline(root: str, session: dict, edited=()) -> None:
 
 
 DECLARED_PATHS = ("contracts", "metrics", IGNORES_REL)
+
+
+# -- the user config changed during a session ------------------------------------
+def record_user_config_baseline(session: dict, edited: bool = False) -> None:
+    """At a session's first hook event, keep the user config's fingerprint
+    (S.user_config_state: hashes and top-level key names, never its text)
+    to compare the receipt with; never overwritten during the session. An
+    edit of the config by this very event counts as a change: its state
+    before the edit is gone."""
+    if isinstance(session.get("user_config_base"), dict):
+        return
+    state = S.user_config_state()
+    if edited:
+        state["edited"] = True
+    session["user_config_base"] = state
+
+
+def is_user_config_path(path: str, root: str) -> bool:
+    """`path` (as a tool gave it: absolute, ~ or relative to the root)
+    is the user config, links resolved."""
+    if not isinstance(path, str) or not path or "\0" in path:
+        return False
+    try:
+        full = os.path.expanduser(path)
+        if not os.path.isabs(full):
+            full = os.path.join(root, full)
+        return (os.path.realpath(full)
+                == os.path.realpath(S.user_config_path()))
+    except (OSError, ValueError):
+        return False
+
+
+def user_config_change(session: dict | None) -> dict | None:
+    """S.user_config_changes between the session's baseline and the user
+    config now; None with no baseline (no hook session: nothing to compare
+    with, and the config has no git history to guess from)."""
+    base = (session or {}).get("user_config_base")
+    if not S.valid_user_config_state(base):
+        return None
+    return S.user_config_changes(base, S.user_config_state())
+
+
+def session_user_config_change(root: str) -> dict | None:
+    """user_config_change against the last agent session's baseline, read
+    from session.json (for review, verify --query and MCP)."""
+    try:
+        with open(_session_path(root), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return user_config_change(data if isinstance(data, dict) else None)
+
+
+def user_config_note(session: dict, change: dict | None) -> str | None:
+    """The end-of-turn line on the user config, said once per distinct
+    change; None when nothing changed or it was said."""
+    text = RP.user_config_text(change, whose="the user's TrueQuery config",
+                               since="since this session started")
+    if not text:
+        return None
+    said = session.setdefault("result_said", [])
+    if f"userconfig\0{text}" in said:
+        return None
+    said.append(f"userconfig\0{text}")
+    several = len(change.get("settings") or []) > 1
+    return (f"[TrueQuery] {text} Tell the user and ask them to confirm they "
+            f"made {'these changes' if several else 'this change'}; never "
+            "change their config yourself.")
 
 
 def _declared_path(rel: str) -> bool:
@@ -1444,8 +1516,10 @@ def main(args) -> int:
     paths = []
     contract_edits = []
     ignores_edits = []
+    config_edit = False
     if event != "stop":
         raw_paths = extract_paths(payload)
+        config_edit = any(is_user_config_path(p, root) for p in raw_paths)
         real_root = os.path.realpath(root)
         for p in raw_paths:
             full = os.path.realpath(p if os.path.isabs(p)
@@ -1463,7 +1537,7 @@ def main(args) -> int:
                      or os.path.isfile(p))
                  and is_checked_path(p, root)]
         if not paths and not contract_edits and not ignores_edits \
-                and not _may_run_sql(payload, root):
+                and not config_edit and not _may_run_sql(payload, root):
             # No SQL or contract/metric in the edited files (or no files at
             # all: a reminder, a skill load), and no SQL run through the shell
             # with hook_result_checks on: a silent no-op that never loads or
@@ -1474,6 +1548,10 @@ def main(args) -> int:
     session = load_session(root, session_key(harness, payload))
     try:
         record_declared_baseline(root, session, contract_edits + ignores_edits)
+    except Exception:  # noqa: BLE001 - never break the session
+        pass
+    try:
+        record_user_config_baseline(session, config_edit)
     except Exception:  # noqa: BLE001 - never break the session
         pass
     notice = None
@@ -1561,6 +1639,11 @@ def main(args) -> int:
                 if d_lines:
                     d_text = "\n".join(d_lines)
                     text = d_text if text is None else text + "\n" + d_text
+            # A change to the user's own config (where allow_write_role,
+            # mysql_functions and rule settings live) is always named.
+            u_text = user_config_note(session, user_config_change(session))
+            if u_text:
+                text = u_text if text is None else text + "\n" + u_text
         elif paths:
             rels = [P._rel(p if os.path.isabs(p) else os.path.join(root, p),
                            root) for p in paths]

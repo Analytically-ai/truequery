@@ -33,6 +33,11 @@
    quiet no. Runs and receipts still say when a user that can write was
    used.
 
+- **The receipt names a change to your own config during an agent
+  session:** `review`, `verify --query`, the end of the turn and the MCP
+  tools' first line name the settings (never values) changed in
+  `~/.config/truequery/config.yaml` since the session's first hook event;
+  without a hook session nothing is said; exit codes don't change.
 - **Read-only MySQL (not released yet; ships in a later release).** A
   `kind: mysql` connection in `DATA.md` (connection string from
   `dsn_env` only) works everywhere Postgres does: `init --from-db`,

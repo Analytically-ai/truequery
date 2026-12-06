@@ -708,10 +708,28 @@ def _status_line(
     line, is_error = _plain_status(tool_name, exit_code, real_root, out,
                                    data_requested=data_requested, stats=stats,
                                    scope=scope)
-    if tool_name == "truequery_review" and "\nChanged      " in out:
-        line += ("; contracts, metrics or ignores changed (see Changed "
-                 "below): tell the user")
+    if tool_name == "truequery_review":
+        line += _changed_warning(out)
     return line, is_error
+
+
+# The receipt's Changed line for the user's own config (report.user_config_line).
+_USER_CONFIG_CHANGED = "Changed      your config ("
+
+
+def _changed_warning(out: str) -> str:
+    """The first line's words for the receipt's Changed lines: changed
+    declarations, and the user's own config changed this session."""
+    lines = out.splitlines()
+    warn = ""
+    if any(ln.startswith("Changed      ")
+           and not ln.startswith(_USER_CONFIG_CHANGED) for ln in lines):
+        warn += ("; contracts, metrics or ignores changed (see Changed "
+                 "below): tell the user")
+    if any(ln.startswith(_USER_CONFIG_CHANGED) for ln in lines):
+        warn += ("; the user's TrueQuery config changed (see Changed "
+                 "below): tell the user")
+    return warn
 
 
 def _plain_status(tool_name: str, exit_code: int, real_root: str, out: str,
@@ -832,9 +850,7 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     if any(ln.startswith(("Not checked  contracts/", "Not checked  metrics/"))
            for ln in out.splitlines()):
         warn += "; a contract or metric isn't valid, so its checks didn't run"
-    if "\nChanged      " in out:
-        warn += ("; contracts, metrics or ignores changed (see Changed below): "
-                 "tell the user")
+    warn += _changed_warning(out)
     if exit_code == 1:
         if capped:
             return ("retry cap reached (3/3): stop fixing and tell the user "
