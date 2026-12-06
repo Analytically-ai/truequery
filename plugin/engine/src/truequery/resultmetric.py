@@ -355,11 +355,13 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
     mine = {norm(r): r[vc] for r in result.rows}
     theirs = {tuple(str(_number(v)) for v in r[:len(gc)]): r[-1] for r in res.rows}
     keys = set(mine) | set(theirs)
+    left_out = 0
     if auto:
         # Linked by name only: a group the metric counts no row of isn't
         # compared (the same rule as for a total).
-        keys = {k for k in keys
+        kept = {k for k in keys
                 if not (theirs.get(k) is None and mine.get(k) is not None)}
+        left_out, keys = len(keys) - len(kept), kept
         if not keys:
             return _finding("not_applicable", f"{name} counts no row in this "
                             "slice (its filter excludes them all), so there is "
@@ -373,13 +375,16 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
                "only_in_metric": sum(1 for k in keys if k not in mine),
                "max_rel_diff": max(diffs) if diffs else None}
     per = ", ".join(plan["grain"])
+    metrics["left_out"] = left_out
+    skipped = (f"; {left_out:,} group{'' if left_out == 1 else 's'} it counts "
+               "no row of left out" if left_out else "")
     if not differ:
         return _finding("pass", f"{name} matches metrics/ in all "
-                        f"{len(keys):,} groups ({per})", target, connection,
-                        metrics=metrics)
+                        f"{len(keys):,} groups ({per}){skipped}", target,
+                        connection, metrics=metrics)
     return _finding(
         "fail", f"{len(differ):,} of {len(keys):,} groups ({per}) differ from "
-        f"{name} as metrics/ defines it for the same slice",
+        f"{name} as metrics/ defines it for the same slice{skipped}",
         target, connection,
         fix=f"compute {name} as metrics/ defines it (the aggregate and its "
             "filter); ask the user if the query means something else",

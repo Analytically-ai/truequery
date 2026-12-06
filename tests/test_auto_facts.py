@@ -331,3 +331,13 @@ def test_tolerance_adds_to_the_relative_one():
     assert _same(1e15 + 0.25, 1e15, 0.005)
     assert not _same(37.34, 37.2, 0.005)
     assert _same(0, None) and _same(None, 0) and not _same(5, None)
+
+
+def test_groups_left_out_are_named(shop, monkeypatch):
+    sql = ("SELECT user_id, SUM(amount) AS revenue_by_user FROM orders "
+           "GROUP BY user_id")
+    (m,) = by_rule(verify_file(shop, monkeypatch, "q.sql", sql), RC.METRIC)
+    # user 3 has only a failed order (left out); user 4's lost order makes
+    # its total differ (no paid filter): a true finding
+    assert m["why"].startswith("1 of 3 groups (user_id) differ")
+    assert "; 1 group it counts no row of left out" in m["why"]
