@@ -478,22 +478,30 @@ the replication-wait and locking-service functions; no
 function an administrator installed, with no privilege needed, and some
 run shell commands; a stored function can write with its definer's
 rights. A read-only transaction can't stop native code. So every function
-a MySQL query calls must be one of MySQL's documented built-ins for the
-server's release series (the "Built-In Function and Operator Reference"
-of the latest MySQL 8.0, 8.4 and 9.7 manuals, with 8.4's help tables
-filling gaps in its reference; `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`, `INTERVAL`,
-`COUNT(DISTINCT …)`, `GROUP_CONCAT … SEPARATOR`, window functions and
-`JSON_TABLE` included). A name that is a built-in only in another version
-is refused, because on this server it could be a loadable function: the
-vector functions (`DISTANCE`, `VECTOR_DIM`, …) on 8.x, `MD5` and `SHA1`
-on 9.7. A server between two of those versions (8.1 to 8.3, 9.0 to 9.6)
-gets only the names both have, so on 9.1, say, `MD5` and the vector
-functions are refused even if that release has them: list them in your
-own config (below) to allow them. A function the 9.x manual marks as
-introduced in a patch release (`VERSION_WITH_UPDATE`, 9.7.4) is refused
-on older servers; other patch-level additions aren't tracked (the 8.0 and
-8.4 manuals don't say which patch release added a function). Any other name is refused before the
-server sees the query, stored SQL functions too:
+a MySQL query calls must be one of MySQL's built-ins for the server's
+release series: 8.0, 8.4, 9.1 and 9.7. Each series' list comes from its
+manual's "Built-In Function and Operator Reference" (8.0, 8.4 and 9.7;
+the 9.0 to 9.6 manuals now redirect to 9.7's) and from a real server of
+that series (8.0.46, 8.4.13, 9.1.0, 9.7.4) asked about every name: a name
+the server runs as a native function counts even when the manual's table
+leaves it out (`INET6_ATON` on 8.4 and 9.7), and a name the server says
+doesn't exist, or runs as a loadable function, doesn't count even when
+the manual lists it (`DISTANCE`, which only MySQL HeatWave on OCI and
+MySQL AI have). `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`,
+`INTERVAL`, `COUNT(DISTINCT …)`, `GROUP_CONCAT … SEPARATOR`, window
+functions and `JSON_TABLE` are included. A name that is a built-in only
+in another series is refused, because on this server it could be a
+loadable function: the vector functions (`VECTOR_DIM`, …) on 8.x, and
+`MD5`, `SHA` and `SHA1` on 9.7 (MySQL 9.6 moved them out of the server
+into its `classic_hashing` component, which an administrator installs).
+A server between two of those series (8.1 to 8.3, 9.0, 9.2 to 9.6) gets
+only the names both have, so on 9.4, say, `MD5` is refused even though
+that release has it: list it in your own config (below) to allow it. A
+function the 9.x manual marks as introduced in a patch release
+(`VERSION_WITH_UPDATE`, 9.7.4) is refused on older servers; other
+patch-level additions aren't tracked (the 8.0 and 8.4 manuals don't say
+which patch release added a function). Any other name is refused before
+the server sees the query, stored SQL functions too:
 
 ```
 truequery: not run: the query calls my_fn(), which isn't one of MySQL's built-in functions, so TrueQuery won't run it. If you trust it, add it to mysql_functions in ~/.config/truequery/config.yaml (your own config, not the project's).

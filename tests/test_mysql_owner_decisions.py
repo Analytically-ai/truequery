@@ -205,22 +205,28 @@ def test_data_md_cant_allow_functions(tmp_path):
     # 9.x's vector and duality functions aren't built-ins on 8.x, so a
     # loadable function there could have the name
     ("8.0.40", ["MD5('a')", "INET6_ATON('::1')", "SHA1('a')"],
-     ["DISTANCE(a, b)", "VECTOR_DIM(a)", "ETAG(a)", "VERSION_WITH_UPDATE()"]),
+     ["VECTOR_DIM(a)", "ETAG(a)", "VERSION_WITH_UPDATE()"]),
     # VERSION_WITH_UPDATE: introduced in 9.7.4 (the 9.7 manual)
     ("8.4.13", ["MD5('a')", "INET6_ATON('::1')", "IS_IPV4('1.2.3.4')"],
-     ["DISTANCE(a, b)", "STRING_TO_VECTOR('[1]')", "VERSION_WITH_UPDATE()"]),
-    # between 8.4 and 9.7: only what both have
-    ("9.1.0", ["UPPER('a')"],
-     ["DISTANCE(a, b)", "VECTOR_DIM(a)", "MD5('a')", "INET6_ATON('::1')",
-      "VERSION_WITH_UPDATE()"]),
-    ("9.7.0", ["DISTANCE(a, b)", "VECTOR_DIM(a)", "ETAG(a)"],
-     ["MD5('a')", "SHA1('a')", "GTID_SUBSET('a', 'b')", "VERSION_WITH_UPDATE()"]),
-    ("9.7.4", ["VERSION_WITH_UPDATE()", "DISTANCE(a, b)"], ["MD5('a')"]),
-    ("8.0.44-0ubuntu0.24.04.1", ["MD5('a')"], ["DISTANCE(a, b)"]),
-    ("9.7.1-commercial", ["DISTANCE(a, b)"], ["MD5('a')"]),
-    ("10.0.0", ["DISTANCE(a, b)"], ["MD5('a')"]),         # newest manual's list
-    ("garbled", ["UPPER('a')"], ["DISTANCE(a, b)", "MD5('a')"]),  # every version's
-    ("", ["UPPER('a')"], ["DISTANCE(a, b)", "MD5('a')", "VERSION_WITH_UPDATE()"]),
+     ["STRING_TO_VECTOR('[1]')", "VERSION_WITH_UPDATE()"]),
+    # 9.1: from the 9.1.0 server (no 9.1 manual: it redirects to 9.7's)
+    ("9.1.0", ["UPPER('a')", "MD5('a')", "SHA1('a')", "INET6_ATON('::1')",
+               "VECTOR_DIM(a)", "STRING_TO_VECTOR('[1]')", "GTID_SUBSET('a', 'b')"],
+     ["ETAG(a)", "JSON_DUALITY_OBJECT(a)", "VERSION_WITH_UPDATE()"]),
+    # between 8.4 and 9.1: only what both have
+    ("9.0.1", ["MD5('a')", "INET6_ATON('::1')"], ["VECTOR_DIM(a)", "ETAG(a)"]),
+    # between 9.1 and 9.7: only what both have (MD5 left 9.x in 9.6)
+    ("9.4.0", ["VECTOR_DIM(a)", "INET6_ATON('::1')", "SHA2('a', 256)"],
+     ["MD5('a')", "SHA1('a')", "ETAG(a)"]),
+    ("9.7.0", ["VECTOR_DIM(a)", "ETAG(a)", "INET6_ATON('::1')",
+               "GTID_SUBSET('a', 'b')", "SHA2('a', 256)"],
+     ["MD5('a')", "SHA1('a')", "SHA('a')", "VERSION_WITH_UPDATE()"]),
+    ("9.7.4", ["VERSION_WITH_UPDATE()", "VECTOR_DIM(a)"], ["MD5('a')"]),
+    ("8.0.44-0ubuntu0.24.04.1", ["MD5('a')"], ["VECTOR_DIM(a)"]),
+    ("9.7.1-commercial", ["VECTOR_DIM(a)"], ["MD5('a')"]),
+    ("10.0.0", ["VECTOR_DIM(a)"], ["MD5('a')"]),         # newest series' list
+    ("garbled", ["UPPER('a')"], ["VECTOR_DIM(a)", "MD5('a')"]),  # every version's
+    ("", ["UPPER('a')"], ["VECTOR_DIM(a)", "MD5('a')", "VERSION_WITH_UPDATE()"]),
 ])
 def test_builtins_follow_the_server_version(version, ok, refused):
     for call in ok:
@@ -460,7 +466,7 @@ def test_adapter_checks_with_the_server_version():
     adapter = object.__new__(mysql.MySQLAdapter)
     adapter.server_version = "8.0.40"
     with pytest.raises(errors.QueryRefused) as exc:
-        adapter.execute_readonly("SELECT DISTANCE(a, b) FROM t")
+        adapter.execute_readonly("SELECT VECTOR_DIM(a) FROM t")
     assert "can't confirm is a built-in function on this server (MySQL 8.0.40)" in str(exc.value)
 
 

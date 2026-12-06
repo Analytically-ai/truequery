@@ -383,14 +383,16 @@ def _series(text: str) -> tuple[int, int] | None:
 @functools.lru_cache(maxsize=16)
 def mysql_builtins_for(server_version: str | None) -> frozenset[str]:
     """MySQL's built-in function names on a server of this version. A
-    version the manuals in mysql_builtins.py cover gets its own list; one
-    between two of them gets only the names both have; one older than all
-    of them, or unreadable (""), only the names every one has; one newer
-    than all of them, the newest's. The lists are per release series; a
-    name a manual marks as introduced in a patch release is left out below
-    that release. With no version (None: the checks made before
-    connecting) every name any of them has: the adapter checks the query
-    again with the server's version before it runs it."""
+    version of a release series mysql_builtins.py covers (from MySQL's
+    manuals and probes of real servers) gets its own list; one between two
+    of them (9.2 to 9.6, between 9.1 and 9.7) gets only the names both
+    have; one older than all of them, or unreadable (""), only the names
+    every one has; one newer than all of them, the newest's. The lists
+    are per release series; a name a manual marks as introduced in a
+    patch release is left out below that release. With no version (None:
+    the checks made before connecting) every name any of them has: the
+    adapter checks the query again with the server's version before it
+    runs it."""
     lists = _mysql_lists()
     every = lists.BUILTIN_FUNCTIONS
     if server_version is None:
