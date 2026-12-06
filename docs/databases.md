@@ -491,16 +491,18 @@ MySQL AI have). `CAST`, `CONVERT`, `EXTRACT`, `IF`, `CASE`,
 `INTERVAL`, `COUNT(DISTINCT …)`, `GROUP_CONCAT … SEPARATOR`, window
 functions and `JSON_TABLE` are included. A name that is a built-in only
 in another series is refused, because on this server it could be a
-loadable function: the vector functions (`VECTOR_DIM`, …) on 8.x, and
-`MD5`, `SHA` and `SHA1` on 9.7 (MySQL 9.6 moved them out of the server
-into its `classic_hashing` component, which an administrator installs).
-A server between two of those series (8.1 to 8.3, 9.0, 9.2 to 9.6) gets
-only the names both have, so on 9.4, say, `MD5` is refused even though
-that release has it: list it in your own config (below) to allow it. A
-function the 9.x manual marks as introduced in a patch release
-(`VERSION_WITH_UPDATE`, 9.7.4) is refused on older servers; other
-patch-level additions aren't tracked (the 8.0 and 8.4 manuals don't say
-which patch release added a function). Any other name is refused before
+loadable function: the vector functions (`VECTOR_DIM`, …) on 8.x, for
+one. A server between two of those series (8.1 to 8.3, 9.0, 9.2 to 9.6)
+gets only the names both have: list a function it has in your own config
+(below) to allow it. `MD5`, `SHA` and `SHA1` pass on every version: MySQL
+9.4 deprecated them, and 9.6 moved them out of the server into its Legacy
+Hashing Component (`classic_hashing`). They read only their argument,
+and on a 9.6 or later server without that component MySQL answers with
+its usual "function does not exist" error. A function the 9.x manual
+marks as introduced in a patch release (`VERSION_WITH_UPDATE`, 9.7.4)
+is refused on older servers; other patch-level additions aren't tracked
+(the 8.0 and 8.4 manuals don't say which patch release added a
+function). Any other name is refused before
 the server sees the query, stored SQL functions too:
 
 ```

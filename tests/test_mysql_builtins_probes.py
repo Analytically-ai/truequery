@@ -6,7 +6,9 @@ tools/data/mysql-builtins/probe-<version>.tsv holds what MySQL 8.0.46,
 function, 1305 means it has no such function and 1123 that the name is a
 loadable function. The gate must let every native name
 through on that version (side-effect functions aside) and refuse every
-name the server doesn't have."""
+name the server doesn't have, apart from the functions MySQL moved into
+its own components (COMPONENT_FUNCTIONS: MD5, SHA and SHA1, allowed on
+every version)."""
 
 from __future__ import annotations
 
@@ -65,24 +67,49 @@ def test_hashes_and_inet6_pass_on_8x_and_91(version, call):
     assert res.ok, (version, call, res.reason)
 
 
+HASHING = ("MD5", "SHA", "SHA1")
+
+
+@pytest.mark.parametrize("version", ["8.0.46", "8.4.13", "9.1.0", "9.4.0",
+                                     "9.6.0", "9.7.0", "9.7.4", "9.7.9",
+                                     "10.0.0", "", "garbled", None])
+@pytest.mark.parametrize("name", HASHING)
+def test_legacy_hashing_functions_pass_everywhere(version, name):
+    """MySQL 9.4.0 deprecated MD5() and SHA1(); 9.6.0 moved them (and SHA,
+    SHA1's synonym) out of the server into the classic_hashing component
+    ("Legacy Hashing Component"). They read only their argument, and on a
+    server without the component MySQL answers "FUNCTION does not exist"
+    (the 9.7.4 server answers 1305), so the gate allows them on every
+    version, as component functions rather than probe results."""
+    assert B.COMPONENT_FUNCTIONS[name] == "classic_hashing"
+    assert name in mysql_builtins_for(version)
+    res = check_readonly(f"SELECT {name}('a') AS h FROM t", "mysql",
+                         server_version=version)
+    assert res.ok, (version, name, res.reason)
+    # any case passes; in backticks it is a stored or loadable function's
+    # name, refused as for every other built-in
+    assert check_readonly(f"SELECT {name.lower()}(c) FROM t", "mysql",
+                          server_version=version).ok
+    assert not check_readonly(f"SELECT `{name}`(c) FROM t", "mysql",
+                              server_version=version).ok
+
+
 @pytest.mark.parametrize("version", ["9.7.0", "9.7.4", "9.7.9"])
-def test_97_keeps_sha2_and_inet6_and_not_md5(version):
-    """MySQL 9.6.0 moved MD5() and SHA1() (and SHA, its synonym) out of
-    the server into the classic_hashing component (release notes, "Security
-    Notes"); the 9.7 manual no longer lists them and the 9.7.4 server
-    answers 1305. A function by that name there is a loadable function,
-    so the gate refuses it unless the owner lists it. SHA2 and the INET6
-    functions are still native (the 9.7 reference table leaves INET6_ATON
-    out; its own page and the server have it)."""
+def test_97_keeps_sha2_and_inet6(version):
+    """SHA2 and the INET6 functions are still native on 9.7 (the 9.7
+    reference table leaves INET6_ATON out; its own page and the server
+    have it)."""
     for call in ("SHA2('a', 256)", "INET6_ATON('::1')", "INET6_NTOA(x)",
                  "IS_IPV6(x)", "GTID_SUBTRACT('a', 'b')"):
         res = check_readonly(f"SELECT {call} FROM t", "mysql", server_version=version)
         assert res.ok, (version, call, res.reason)
-    for call in ("MD5('a')", "SHA1('a')", "SHA('a')"):
-        res = check_readonly(f"SELECT {call} FROM t", "mysql", server_version=version)
-        assert not res.ok, (version, call)
-        assert f"can't confirm is a built-in function on this server (MySQL {version})" \
-            in res.reason
+
+
+def test_component_functions_are_only_the_legacy_hashes():
+    """The component list is a decision, kept short: nothing else the
+    9.7.4 server answered 1305 rides along with it."""
+    assert set(B.COMPONENT_FUNCTIONS) == set(HASHING)
+    assert set(B.COMPONENT_FUNCTIONS.values()) == {"classic_hashing"}
 
 
 @pytest.mark.parametrize("version", SERVERS)
@@ -108,9 +135,12 @@ def test_every_native_name_passes_on_its_server(version):
 def test_names_the_server_lacks_are_refused(version):
     """A name the server says doesn't exist (1305), or answers as a
     loadable function (1123), is no built-in there, whatever a manual
-    says: on that server it could only be a stored or loadable function."""
+    says: on that server it could only be a stored or loadable function.
+    The component functions (MD5, SHA, SHA1, 1305 on 9.7.4) are the one
+    exception, by decision."""
     codes = _probe(version)
-    absent = sorted(n for n, c in codes.items() if c in ("1305", "1123"))
+    absent = sorted(n for n, c in codes.items() if c in ("1305", "1123")
+                    and n not in B.COMPONENT_FUNCTIONS)
     assert absent
     builtins = mysql_builtins_for(version)
     for name in absent:
@@ -154,8 +184,9 @@ def test_series_cover_the_servers():
     assert set(B.NOT_BUILTIN_IN) == {"8.0", "8.4", "9.1", "9.7"}
     nine_one = mysql_builtins_for("9.1.0")
     assert {"MD5", "SHA1", "INET6_ATON", "VECTOR_DIM"} <= nine_one
-    # 9.2 to 9.6: what 9.1 and 9.7 both have
+    # 9.2 to 9.6: what 9.1 and 9.7 both have, the legacy hashes included
     assert mysql_builtins_for("9.5.0") == nine_one & mysql_builtins_for("9.7.0")
+    assert {"MD5", "SHA", "SHA1"} <= mysql_builtins_for("9.5.0")
 
 
 def test_generated_list_matches_its_inputs():

@@ -67,11 +67,13 @@
   which MySQL resolves to a stored function) is refused before it reaches
   the server, with the function's name. Built-ins follow the server's
   release series: a name that is a built-in only in another series (the
-  vector functions on 8.x; `MD5`, `SHA` and `SHA1` on 9.7, where MySQL 9.6
-  moved them into a component) is refused. The built-in function list is
+  vector functions on 8.x) is refused. The built-in function list is
   checked against MySQL 8.0, 8.4, 9.1 and 9.7 servers, and 9.1 is its own
-  series: `MD5`, `SHA1`, `INET6_ATON` and the rest pass on 9.1, and
-  `INET6_ATON`, `IS_IPV6` and the GTID functions pass on 9.7. To allow a
+  series: `INET6_ATON`, the GTID and the vector functions pass on 9.1,
+  and `INET6_ATON`, `IS_IPV6` and the GTID functions pass on 9.7. `MD5`, `SHA` and `SHA1`
+  pass on every version, 9.6 and later included, where MySQL moved them
+  into its Legacy Hashing Component (`classic_hashing`): without it, MySQL
+  answers that the function doesn't exist. To allow a
   function you trust, list it under `mysql_functions:` in your own
   `~/.config/truequery/config.yaml`; DATA.md can't set it.
 - **MySQL: a warning when the server's certificate isn't checked.** Every
