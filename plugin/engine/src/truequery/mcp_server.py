@@ -801,8 +801,14 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     not_checked = sum(1 for ln in out.splitlines()
                       if ln.startswith("Not checked  result/"))
     capped = "\nStopped      retry cap reached" in out
-    ran = len(RC.RULES) + (RC.METRIC in out)  # the metric check, with metric
-    nothing = not_checked >= ran
+    # Every check that ran: the six, the metric check when it ran, and one
+    # per reconciles_with comparison (each says it was declared, under
+    # Result, Found or Not checked).
+    declared = sum(1 for ln in out.splitlines()
+                   if ln.startswith("Not checked  " + RC.RECONCILE))
+    ran = len(RC.RULES) + (RC.METRIC in out) + declared
+    passed = "\nResult       " in out   # a check passed: something ran
+    nothing = not_checked >= ran and not passed
     # Changed or broken declarations decide what was checked: always said.
     if any(ln.startswith(("Not checked  contracts/", "Not checked  metrics/"))
            for ln in out.splitlines()):

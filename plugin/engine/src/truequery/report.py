@@ -409,6 +409,8 @@ def _result_item(check: dict) -> str:
         state += "; excepted: " + ", ".join(excepted)
     if check.get("capped"):
         state += "; a limit stopped some checks"
+    if check.get("undecided"):
+        state += "; a reconciles_with comparison wasn't decided"
     return f"{check['file']} ({by}, {state})"
 
 

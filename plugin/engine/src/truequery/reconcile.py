@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from truequery.report import UNCOMMITTED as _UNCOMMITTED
+
 RULE = "result/row-reconciliation"
 EXPECTS = ("equal", "subset", "none")
 EXAMPLE_KEYS = 5
@@ -116,7 +118,8 @@ def read_side(spec: str, root: str, dialect: str) -> Side:
 
 
 def _wrap(side: Side, alias: str) -> str:
-    return f"({side.sql}) AS {alias}"
+    # The newline: a side that ends in a `-- comment` can't hide the `)`.
+    return f"({side.sql}\n) AS {alias}"
 
 
 def _not_null(keys, alias=None) -> str:
@@ -163,25 +166,34 @@ def _plural(n: int, word: str) -> str:
 
 
 def run(runner, left: Side, right: Side, *, keys, measures, expect,
-        pii_keys: bool) -> Reconciliation:
+        pii_keys: bool, only=("left", "right"),
+        distinct: bool = True, left_columns=None) -> Reconciliation:
     """The comparison. `runner` is resultcheck.Runner (gate, caps). Raises
-    RuntimeError(reason) when not even the row counts could be read."""
+    RuntimeError(reason) when not even the row counts could be read.
+    `only`: which sides' one-sided keys to count (a declared subset needs
+    one direction only); `distinct`: whether to count each side's distinct
+    keys (the summary's; a declared subset doesn't need them);
+    `left_columns`: the left side's columns when already known (no query)."""
     rec = Reconciliation(left, right, expect, list(keys), list(measures))
     rec.severity = "info" if expect == "none" else "error"
     m = rec.metrics
     m.update({"expect": expect, "keys": list(keys), "measures": list(measures)})
     # 1. Each side's columns (no rows), so a missing name gets a plain answer.
     for tag, side in (("left", left), ("right", right)):
-        res, why = runner.run(f"SELECT * FROM {_wrap(side, '_tq_s')} LIMIT 0",
-                              f"{RULE}: {tag} columns")
-        if res is None:
-            raise RuntimeError(f"the {tag} side couldn't run: {why}")
-        have = {str(c).lower() for c in res.columns}
+        if tag == "left" and left_columns is not None:
+            names = list(left_columns)
+        else:
+            res, why = runner.run(f"SELECT * FROM {_wrap(side, '_tq_s')} LIMIT 0",
+                                  f"{RULE}: {tag} columns")
+            if res is None:
+                raise RuntimeError(f"the {tag} side couldn't run: {why}")
+            names = list(res.columns)
+        have = {str(c).lower() for c in names}
         missing = [c for c in [*keys, *measures] if c.lower() not in have]
         if missing:
             raise ValueError(f"the {tag} side ({side.label}) has no column "
                              f"{', '.join(missing)} (it has "
-                             f"{', '.join(str(c) for c in res.columns)})")
+                             f"{', '.join(str(c) for c in names)})")
     # 2. Row counts, NULL keys and totals: one query per side.
     for tag, side in (("left", left), ("right", right)):
         cols = ["COUNT(*) AS n"]
@@ -205,7 +217,7 @@ def run(runner, left: Side, right: Side, *, keys, measures, expect,
     key_parts_ok = True
     if keys:
         cols = ", ".join(keys)
-        for tag, side in (("left", left), ("right", right)):
+        for tag, side in (("left", left), ("right", right)) if distinct else ():
             res, why = runner.run(
                 f"SELECT COUNT(*) AS n FROM (SELECT DISTINCT {cols} FROM "
                 f"{_wrap(side, '_tq_s')} WHERE {_not_null(keys)}) AS _tq_d",
@@ -216,6 +228,8 @@ def run(runner, left: Side, right: Side, *, keys, measures, expect,
             else:
                 m[f"{tag}_keys"] = int(res.rows[0][0] or 0)
         for tag, a, b in (("left", left, right), ("right", right, left)):
+            if tag not in only:
+                continue
             res, why = runner.run(_only_sql(a, b, keys, examples=False),
                                   f"{RULE}: {tag}-only keys")
             if res is None:
@@ -336,4 +350,411 @@ def to_dict(rec: Reconciliation, *, with_values: bool = True) -> dict:
         out["totals"] = {c: [None if v is None else str(v) if isinstance(v, Decimal)
                              else v for v in pair] for c, pair in rec.totals.items()}
         out["examples"] = rec.examples
+    return out
+
+
+# -- `reconciles_with` in a contract: owner-declared, no flag -------------------
+# A `.sql` file named after a confirmed contract's dataset is compared with
+# each `reconciles_with` entry of that contract (resultcheck.declared_reconciles).
+# The file is always the left side here, `against` the right:
+# - equal: same row count, no key on one side only, every total the same;
+# - subset_of: no key of the file is missing from `against`;
+# - superset_of: no key of `against` is missing from the file.
+# For the two subset relations, totals are compared over the keys both
+# sides have. Totals are exact unless the owner wrote a `tolerance`.
+RELATIONS = ("equal", "subset_of", "superset_of")
+
+
+def _decimal(value):
+    """An exact Decimal for a number, None for anything else. A float is
+    read as its shortest repr (`0.1`, not its binary expansion)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, float):
+        return Decimal(repr(value)) if math.isfinite(value) else None
+    return None
+
+
+def declared_same(a, b, tolerance: dict | None = None) -> bool:
+    """Two declared totals match: exactly, unless the owner wrote a
+    tolerance (`abs`: the difference is at most that; `rel`: at most that
+    share of the larger total; either one is enough)."""
+    if a is None or b is None:
+        return a is None and b is None
+    da, db = _decimal(a), _decimal(b)
+    if da is None or db is None:   # not both numbers: the same value only
+        return type(a) is type(b) and a == b
+    if da == db:
+        return True
+    if not tolerance:
+        return False
+    diff = abs(da - db)
+    if "abs" in tolerance and diff <= Decimal(repr(tolerance["abs"])):
+        return True
+    return "rel" in tolerance and diff <= (
+        Decimal(repr(tolerance["rel"])) * max(abs(da), abs(db)))
+
+
+def _shared_totals_sql(a: Side, b: Side, keys, measures) -> str:
+    """Each measure's total over the rows of `a` whose key `b` also has
+    (joined to b's distinct keys, so no row of a repeats)."""
+    cols = ", ".join(keys)
+    on = " AND ".join(f"_tq_a.{k} = _tq_k.{k}" for k in keys)
+    sums = ", ".join(f"SUM(_tq_a.{m}) AS _tq_m{i}" for i, m in enumerate(measures))
+    return (f"SELECT COUNT(*) AS n, {sums} FROM {_wrap(a, '_tq_a')} "
+            f"JOIN (SELECT DISTINCT {cols} FROM {_wrap(b, '_tq_b')} "
+            f"WHERE {_not_null(keys)}) AS _tq_k ON {on}")
+
+
+def _tolerance_text(tol: dict | None) -> str:
+    if not tol:
+        return "exactly, no tolerance declared"
+    bits = [f"{k} {tol[k]}" for k in ("abs", "rel") if k in tol]
+    return "within the declared tolerance, " + " or ".join(bits)
+
+
+def _type_name(value) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "floating-point"
+    if isinstance(value, Decimal):
+        return "decimal"
+    if isinstance(value, str):
+        return "text"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "binary"
+    return type(value).__name__
+
+
+_CAST_TO = {"integer": "INTEGER", "text": "TEXT", "decimal": "NUMERIC",
+            "floating-point": "DOUBLE PRECISION", "boolean": "BOOLEAN"}
+
+
+def _first_key_sql(side: Side, keys) -> str:
+    return (f"SELECT {', '.join(keys)} FROM {_wrap(side, '_tq_s')} "
+            f"WHERE {_not_null(keys)} LIMIT 1")
+
+
+def _only_as_text_sql(a: Side, b: Side, keys) -> str:
+    """How many keys of `a` aren't in `b` when every key column is
+    compared as text (a type mismatch shows as a lower count)."""
+    cols = ", ".join(f"CAST({k} AS VARCHAR) AS {k}" for k in keys)
+    return (f"SELECT COUNT(*) AS n FROM (SELECT {cols} FROM {_wrap(a, '_tq_a')} "
+            f"WHERE {_not_null(keys)} EXCEPT SELECT {cols} FROM "
+            f"{_wrap(b, '_tq_b')} WHERE {_not_null(keys)}) AS _tq_x")
+
+
+def _merge_reasons(parts: list[str]) -> str:
+    """`a: why; b: why` -> `a, b: why`: one reason said once."""
+    order: list[str] = []
+    labels: dict[str, list[str]] = {}
+    for part in parts:
+        label, sep, why = part.partition(": ")
+        if not sep:
+            label, why = "", part
+        if why not in labels:
+            order.append(why)
+            labels[why] = []
+        if label:
+            labels[why].append(label)
+    return "; ".join((", ".join(labels[w]) + ": " + w) if labels[w] else w
+                     for w in order)
+
+
+def _diff_text(a, b) -> str:
+    da, db = _decimal(a), _decimal(b)
+    if da is None or db is None:
+        return ""
+    diff = abs(da - db)
+    if not any(isinstance(v, float) for v in (a, b)):
+        return _total_text(int(diff) if diff == diff.to_integral_value()
+                           else diff)
+    return _total_text(float(diff)) if diff >= Decimal("0.000001") \
+        else f"{float(diff):.3g}"
+
+
+def _value_text(a, b):
+    """Both totals as text, with enough digits to see that they differ."""
+    ta, tb = _total_text(a), _total_text(b)
+    if ta == tb and isinstance(a, float) and isinstance(b, float):
+        return repr(a), repr(b)
+    return ta, tb
+
+
+def check_declared(runner, sql: str, plan: dict, *, target: str,
+                   connection: str, contracts: dict, columns=None):
+    """One `reconciles_with` entry, as a ResultFinding of RULE (severity
+    warning). `plan`: {root, dataset, contract_path, uncommitted, keys,
+    entry} (`uncommitted`: the contract differs from git's HEAD or changed
+    in the agent session, so the citation asks to confirm it);
+    `columns`: the file's result columns. Never raises: what can't be
+    decided is `not_verified`, with the reason; a result without the key
+    is `not_applicable` (the file may not build the dataset after all, as
+    for the grain taken from its name)."""
+    from truequery import resultcheck as RC
+    from truequery.adapters import sql_gate
+    entry = plan["entry"]
+    relation, against = entry["relation"], str(entry["against"])
+    keys = list(plan["keys"])
+    measures = list(entry.get("measures") or [])
+    tol = entry.get("tolerance") or None
+    this, path = plan["dataset"], plan["contract_path"]
+    cite = (f"declared in {path}{CITE_TAIL}"
+            + (UNCOMMITTED_NOTE if plan.get("uncommitted") else ""))
+    metrics: dict[str, Any] = {"relation": relation, "against": against,
+                               "contract": path, "keys": keys,
+                               "measures": measures, "tolerance": tol}
+    k = ", ".join(keys)
+    ms = ", ".join(measures)
+    key_claim = {
+        "equal": f"the contract says {this} and {against} are equal",
+        "subset_of": (f"the contract says {this} is a subset of {against}: "
+                      f"every key of {this} is in {against}"),
+        "superset_of": (f"the contract says {this} is a superset of "
+                        f"{against}: every key of {against} is in {this}"),
+    }[relation]
+    plural = "s" if len(measures) > 1 else ""
+    # No apostrophes in why/fix: the hook shortens text between quotes as
+    # SQL literals.
+    fixes = {
+        "default": (f"change the filters and joins of the query so this holds; "
+                    f"if the data really changed, ask the owner whether "
+                    f"reconciles_with in {path} still holds, and do not edit "
+                    "it yourself"),
+        "rounding": (f"a difference this small comes from floating-point "
+                     f"arithmetic, not from missing or extra rows; if it is "
+                     f"expected, ask the owner to declare a tolerance (for "
+                     f"example tolerance: {{rel: 1.0e-9}}) in reconciles_with "
+                     f"in {path}, and do not edit it yourself"),
+    }
+
+    def finding(status, why, display=(), fix=""):
+        return RC.ResultFinding(
+            rule=RULE, severity="warning", status=status, target=target,
+            connection=connection, why=why, fix=fix, metrics=metrics,
+            display=tuple(display))
+
+    def undecided(reason):
+        return finding("not_verified", f"{this} vs {against} not decided: "
+                       f"{reason} ({cite})")
+
+    if columns is not None:
+        have = {str(c).lower() for c in columns}
+        if not all(c.lower() in have for c in keys):
+            return finding("not_applicable", (
+                f"the result doesn't return the key of the {this} contract "
+                f"this file is named after ({k}), so "
+                f"reconciles_with ({against}) wasn't checked"))
+    dialect = runner.dialect
+    root = plan["root"]
+    if against.lower().endswith(".sql") and os.path.realpath(
+            os.path.join(root, against)) == os.path.realpath(
+            os.path.join(root, target)):
+        return undecided(f"{against} is this file itself, so the comparison "
+                         "would always hold")
+    left = Side(target, sql.strip().rstrip(";").strip(), True)
+    try:
+        right = read_side(against, root, dialect)
+    except ValueError as exc:
+        return undecided(str(exc))
+    gate = sql_gate.check_readonly(right.sql, dialect)
+    if not gate.ok:
+        return undecided(f"{against} isn't a read-only query ({gate.reason})")
+    pii_keys = any(RC.masked_columns(side.sql, dialect, keys, contracts)
+                   for side in (left, right)) or any(
+        (plan.get("columns") or {}).get(c, {}).get("pii") for c in keys)
+    only = {"equal": ("left", "right"), "subset_of": ("left",),
+            "superset_of": ("right",)}[relation]
+    try:
+        rec = run(runner, left, right, keys=keys, measures=measures,
+                  expect="none", pii_keys=pii_keys, only=only, distinct=False,
+                  left_columns=columns)
+    except (ValueError, RuntimeError) as exc:
+        text = str(exc).replace(f"the left side ({target})", f"{target}") \
+            .replace(f"the right side ({against})", against) \
+            .replace("the left side", target).replace("the right side", against)
+        return undecided(text)
+    m = rec.metrics
+    m.pop("expect", None)
+    metrics.update(m)
+    lr, rr = m["left_rows"], m["right_rows"]
+    open_parts = list(rec.not_checked)
+    # (kind, text): kind is rows, keys, types, totals or rounding.
+    broken: list[tuple[str, str]] = []
+    display: list[str] = []
+
+    # Keys on one side only, and whether a type mismatch explains them.
+    sides = {"left": (left, right, this, against),
+             "right": (right, left, against, this)}
+    one_sided = {t: m[f"{t}_only"] for t in only if m.get(f"{t}_only")}
+    typed: list[tuple[str, str, str]] = []
+    if one_sided:
+        firsts = []
+        for side in (left, right):
+            res, _ = runner.run(_first_key_sql(side, keys),
+                                f"{RULE}: key types")
+            firsts.append(res.rows[0] if res is not None and res.rows else None)
+        if firsts[0] is not None and firsts[1] is not None:
+            typed = [(c, _type_name(a), _type_name(b))
+                     for c, a, b in zip(keys, firsts[0], firsts[1])
+                     if _type_name(a) != _type_name(b)]
+    type_bits: list[str] = []
+    if relation == "equal" and lr != rr:
+        broken.append(("rows", f"{this} has {_plural(lr, 'row')} and "
+                               f"{against} {rr:,}"))
+    for tag, n in one_sided.items():
+        a, b, a_name, b_name = sides[tag]
+        still = None
+        if typed:
+            res, _ = runner.run(_only_as_text_sql(a, b, keys),
+                                f"{RULE}: keys compared as text")
+            if res is not None and res.rows:
+                still = int(res.rows[0][0] or 0)
+        if still is not None and still < n:
+            matched = ("all match" if still == 0 else
+                       f"{n - still:,} of them match")
+            type_bits.append(f"{_plural(n, 'key')} ({k}) of {a_name} "
+                             f"{'is' if n == 1 else 'are'} not in {b_name} "
+                             f"({matched} when compared as text)")
+            continue
+        broken.append(("keys", f"{_plural(n, 'key')} ({k}) of {a_name} "
+                               f"{'is' if n == 1 else 'are'} not in {b_name}"))
+        rows = rec.examples.get(tag)
+        if rows:
+            shown = "; ".join(", ".join(RC._cell(v) for v in r) for r in rows)
+            more = (f"first {len(rows)} of {n:,}" if n > len(rows)
+                    else _plural(n, "key"))
+            display.append(f"keys of {a_name} not in {b_name} ({k}; {more}): "
+                           f"{shown}")
+        elif rec.examples_hidden and rec.examples_hidden not in display:
+            display.append(rec.examples_hidden)
+
+    if type_bits:
+        col, ta, tb = typed[0]
+        broken.append(("types", (
+            f"the key types differ: {col} is {ta} in {this} and {tb} in "
+            f"{against}, so keys that look the same do not match: "
+            + "; ".join(type_bits))))
+    # Totals: whole totals for equal; over the keys both have for a subset.
+    scope = ""
+    if measures:
+        totals = rec.totals
+        if relation != "equal":
+            scope = " over the keys both have"
+            pair: dict[str, list] | None = {c: [None, None] for c in measures}
+            for at, (a, b) in enumerate(((left, right), (right, left))):
+                res, why = runner.run(_shared_totals_sql(a, b, keys, measures),
+                                      f"{RULE}: shared-key totals")
+                if res is None or not res.rows:
+                    open_parts.append(f"totals over the keys both have: {why}")
+                    pair = None
+                    break
+                for i, c in enumerate(measures):
+                    pair[c][at] = res.rows[0][1 + i]
+            totals = pair
+        if totals is not None:
+            same = {c: declared_same(a, b, tol) for c, (a, b) in totals.items()}
+            metrics["totals_equal"] = same
+            for c in (c for c, ok in same.items() if not ok):
+                a, b = totals[c]
+                ta, tb = _value_text(a, b)
+                diff = _diff_text(a, b)
+                display.append(
+                    f"total of {c}{scope}: {ta} in {this}, {tb} in {against}"
+                    + (f" (difference {diff}" if diff else " (")
+                    + f"{'; ' if diff else ''}compared {_tolerance_text(tol)})")
+                rounding = (not tol and any(isinstance(v, float) for v in (a, b))
+                            and same_total(a, b))
+                if rounding:
+                    broken.append(("rounding", (
+                        f"the total of {c} differs{scope} only by "
+                        "floating-point rounding (under one part in a "
+                        "billion; compared exactly, no tolerance declared)")))
+                else:
+                    broken.append(("totals", (
+                        f"the total of {c} differs{scope} (compared "
+                        f"{_tolerance_text(tol)})")))
+    # Which comparison and which side: several entries can each leave rows
+    # out, and the Result line lists them together.
+    sides = [f"{_plural(n, 'row')} of {name}" for n, name in (
+        (m.get("left_null_keys", 0), this), (m.get("right_null_keys", 0),
+                                              against)) if n]
+    null_note = (f"; {' and '.join(sides)} with a NULL key ({k}) left out of "
+                 f"the comparison of {this} with {against}" if sides else "")
+    metrics["not_checked"] = open_parts
+    if broken:
+        kinds = {kind for kind, _ in broken}
+        if relation == "equal":
+            claim = key_claim
+        elif kinds & {"keys", "types"}:
+            claim = key_claim + (f", with the same total{plural} of {ms} over "
+                                 "the keys both have"
+                                 if kinds & {"totals", "rounding"} else "")
+        else:
+            claim = (f"the contract says the total{plural} of {ms} in {this} "
+                     f"and {against} agree over the keys both have")
+        if kinds == {"rounding"}:
+            fix = fixes["rounding"]
+        elif "types" in kinds:
+            col, ta, tb = typed[0]
+            # Which type is right is the owner's call, not ours: a cast
+            # is one option, never the default fix.
+            fix = (f"ask the owner which type {col} should have ({ta} in "
+                   f"{this}, {tb} in {against}) and do not change it before "
+                   f"they answer; if it is {tb}, one option is a cast in the "
+                   f"query, for example CAST({col} AS "
+                   f"{_CAST_TO.get(tb, 'TEXT')}) AS {col}"
+                   + ("" if kinds == {"types"} else f"; then {fixes['default']}"))
+        else:
+            fix = fixes["default"]
+        return finding("fail", f"{'; '.join(t for _, t in broken)}, but {claim} "
+                       f"({cite}){null_note}", display, fix)
+    if open_parts:
+        return undecided(_merge_reasons(open_parts))
+    short = {"equal": f"{this} and {against} are equal on rows and keys ({k}",
+             "subset_of": f"{this} is a subset of {against} ({k}",
+             "superset_of": f"{this} is a superset of {against} ({k}"}[relation]
+    if measures:
+        bits = [f"{x} {tol[x]}" for x in ("abs", "rel") if x in (tol or {})]
+        short += (f"; the total{plural} of {ms} "
+                  f"{'match' if len(measures) > 1 else 'matches'}"
+                  + (f"{scope}, within the declared tolerance ("
+                     f"{' or '.join(bits)}" + ")" if tol else f" exactly{scope}"))
+    return finding("pass", f"{short}), as {cite}{null_note}")
+
+
+CITE_TAIL = " reconciles_with by the owner"
+# The waivers' words for a declaration nobody committed yet.
+UNCOMMITTED_NOTE = "; " + _UNCOMMITTED
+
+
+def cite_once(findings: list) -> list:
+    """Several declared comparisons that pass name their contract once: the
+    last one says `all as declared in …`, the others drop it (the Result
+    line lists them together)."""
+    from dataclasses import replace
+    passing = [i for i, f in enumerate(findings)
+               if f.rule == RULE and f.status == "pass"
+               and ", as declared in " in f.why]
+    if len(passing) < 2:
+        return findings
+    out = list(findings)
+    for i in passing:
+        f = out[i]
+        head, _, tail = f.why.partition(", as declared in ")
+        path, _, rest = tail.partition(CITE_TAIL)
+        if i == passing[-1]:
+            out[i] = replace(f, why=f"{head}, all as declared in {path}"
+                                    f"{CITE_TAIL}{rest}")
+        else:   # the note, like the citation, is said once (on the last)
+            if rest.startswith(UNCOMMITTED_NOTE):
+                rest = rest[len(UNCOMMITTED_NOTE):]
+            out[i] = replace(f, why=head + rest)
     return out

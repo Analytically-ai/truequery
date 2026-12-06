@@ -402,6 +402,9 @@ def test_a_datetime_expiry_is_refused():
 
 def test_valid_exceptions_and_built_by_are_normalised():
     out = C2.validate_contract_v2({**BASE, "built_by": ["./models\\a.sql"],
+                                   "reconciles_with": [{
+                                       "against": "raw.orders",
+                                       "relation": "subset_of"}],
                                    "exceptions": [{
                                        "check": "reconciles_with:raw.orders",
                                        "reason": " r ",

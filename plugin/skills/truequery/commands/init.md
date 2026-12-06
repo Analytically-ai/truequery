@@ -78,6 +78,12 @@ only (steps 1–5) — for scripts and CI.
    they define a governed metric, then run `truequery contract validate`.
    In a non-interactive session, record the defaults as assumptions
    instead and say so; leave `init --from` drafts as drafts.
+   Reconciliations are the owner's call: no `init` command writes
+   `reconciles_with`. You may suggest a pair ("order_summary and orders
+   share the key order_id: is every order_summary key in orders?"); add
+   the entry only as the owner answers it, relation included (`equal`,
+   `subset_of`, `superset_of`), never with a relation you chose. In a
+   non-interactive session, don't add one.
 
 7. Updates. TrueQuery ships improvements often, and Claude Code doesn't
    auto-update third-party plugins unless asked. Tell the user once, in
