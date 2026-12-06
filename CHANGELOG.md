@@ -15,10 +15,10 @@
   (`contract:<dataset>:key`), is never hidden by an ignore or
   `--allow-result`: `truequery ignore add … --declaration <id>` (required
   for `result/metric-reconciles`) files a request that changes neither the
-  exit code nor the verdict, and the receipt says "waiver requested by the
-  agent, not approved". An ignore entry names one declaration; an entry
-  without one no longer hides a declared finding, so a project that
-  ignored such a finding sees it again. The owner approves an exception in
+  exit code nor the verdict, and the receipt says "waiver requested with
+  truequery ignore add, not approved by the owner". An ignore entry names
+  one declaration; an entry without one no longer hides a declared
+  finding, so a project that ignored such a finding sees it again. The owner approves an exception in
   the contract or metric file: `exceptions:` with `reason` and `expires`
   (and, in a contract, `check: key`; optional `files:`). An exception that
   applies makes the finding `excepted` (exit 0 for it); an expired one

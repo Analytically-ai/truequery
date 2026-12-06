@@ -953,13 +953,13 @@ def test_a_request_for_one_entry_leaves_every_failure_open(shop, monkeypatch):
         "reason": "user: paid orders only"}]
     code, out, _ = plain(shop, monkeypatch)
     assert code == 1
-    assert (f"({ID_ORDERS}; waiver requested by the agent, not approved) "
+    assert (f"({ID_ORDERS}; waiver requested with truequery ignore add, not approved by the owner) "
             "(fix:") in out
     assert f"({ID_MAIN}) (fix:" in out               # the other one: untouched
     assert f"Found        2 warnings ({RC.RECONCILE}" in out
     waivers = [ln for ln in out.splitlines() if ln.startswith("Waiver")]
     assert waivers == [f"Waiver       {RC.RECONCILE} on {REL} ({ID_ORDERS}): "
-                       "waiver requested by the agent, not approved: user: "
+                       "waiver requested with truequery ignore add, not approved by the owner: user: "
                        "paid orders only"]
     assert "Ignored" not in out
 
@@ -995,7 +995,7 @@ def test_the_hook_says_the_request_and_keeps_both_open(shop, monkeypatch):
     assert request(shop, monkeypatch, ID_MAIN)[0] == 0
     session: dict = {}
     out = hook(shop, RUN, session)
-    assert f"({ID_MAIN}; waiver requested by the agent, not approved)" in out
+    assert f"({ID_MAIN}; waiver requested with truequery ignore add, not approved by the owner)" in out
     assert f"({ID_ORDERS})" in out
     assert session["result_checks"][REL]["open_findings"] == [RC.RECONCILE]
     assert session["result_checks"][REL]["requested"] == [
