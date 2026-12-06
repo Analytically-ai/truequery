@@ -12,14 +12,16 @@ from pathlib import Path
 
 import pytest
 
-from truequery import mcp_server, project as P
+from truequery import mcp_server, project as P, settings
 from truequery.adapters import errors
 from truequery.adapters import mysql_builtins as B
 from truequery.adapters.base import QueryResult, RoleCheckResult
 from truequery.adapters.sql_gate import check_readonly, mysql_builtins_for
 from truequery.resultmetric import _group_maps
 
-CONFIG_HINT = "add it to mysql_functions in ~/.config/truequery/config.yaml"
+def config_hint() -> str:
+    """The hint as the product shows it on this OS (a Windows path uses \\)."""
+    return f"add it to mysql_functions in {settings.user_config_label()}"
 
 
 def _user_config(home: Path, text: str) -> None:
@@ -152,7 +154,7 @@ def test_any_table_is_a_subquery():
 
 def test_refusal_says_how_to_allow_it():
     reason = check_readonly("SELECT my_fn(1)", "mysql").reason
-    assert CONFIG_HINT in reason and "your own config, not the project's" in reason
+    assert config_hint() in reason and "your own config, not the project's" in reason
     assert "tq " not in reason
     spaced = check_readonly("SELECT sum (1)", "mysql").reason
     assert "Write sum( with no space" in spaced
@@ -190,7 +192,7 @@ def test_data_md_cant_allow_functions(tmp_path):
     with pytest.raises(P.ConfigError) as exc:
         P.load_config(str(tmp_path))
     assert "mysql_functions can't be set in DATA.md" in str(exc.value)
-    assert "~/.config/truequery/config.yaml" in str(exc.value)
+    assert settings.user_config_label() in str(exc.value)
     (tmp_path / "DATA.md").write_text(
         "```tq-config\nversion: 1\nconnections:\n  shop_my: {kind: mysql, "
         "dsn_env: X, mysql_functions: [my_fn]}\n```\n", encoding="utf-8")
@@ -230,7 +232,7 @@ def test_builtins_follow_the_server_version(version, ok, refused):
         shown = f"MySQL {version}" if version else "its version couldn't be read"
         assert f"can't confirm is a built-in function on this server ({shown})" \
             in res.reason or "isn't one of MySQL's built-in" in res.reason
-        assert CONFIG_HINT in res.reason
+        assert config_hint() in res.reason
     # before connecting, the gate doesn't know the version: any version's
     # built-in passes, and the adapter checks again with the version
     for call in ok + refused:

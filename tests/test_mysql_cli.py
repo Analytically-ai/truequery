@@ -15,7 +15,7 @@ import yaml
 
 import mysql_shop
 from resultcheck_shop import S, by_rule, make_shop, run_cli
-from truequery import cli
+from truequery import cli, settings
 
 ENV = "TQ_SHOP_MYSQL_DSN"
 FANOUT_SQL = ("SELECT SUM(o.amount) AS revenue FROM orders o "
@@ -482,7 +482,7 @@ def test_only_builtin_functions_run(tmp_path, monkeypatch, shop, isolated_home):
         text, is_error = _call(root, "truequery_verify_query",
                                {"sql": "SELECT tq_fn(1) AS x"})
         assert is_error and "isn't one of MySQL's built-in functions" in text
-        assert "mysql_functions in ~/.config/truequery/config.yaml" in text
+        assert f"mysql_functions in {settings.user_config_label()}" in text
         # The owner trusts it: the gate lets it through, and the server
         # decides (this read-only user may not EXECUTE it).
         cfg = isolated_home / ".config" / "truequery" / "config.yaml"
