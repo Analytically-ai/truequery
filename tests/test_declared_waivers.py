@@ -971,3 +971,18 @@ def test_stop_says_a_requested_waiver_is_not_approved(shop, monkeypatch):
             "on models/q.sql stays open. Tell the user; only the owner can "
             "waive it, with an exception (reason, expires) in the contract or "
             "metric file.") in out
+
+
+def test_asking_twice_keeps_one_request_with_the_newer_reason(shop,
+                                                              monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    for reason in ("user: gross", "user: gross, for the board pack"):
+        code, _, err = ignore(shop, monkeypatch, RC.METRIC, "models/q.sql:1",
+                              "--declaration", "metric:revenue", reason=reason)
+        assert code == 0, err
+    requests = [e for e in ignores(shop) if e.get("declaration")]
+    assert len(requests) == 1
+    assert requests[0]["reason"] == "user: gross, for the board pack"
+    code, out, _ = verify(shop, monkeypatch, "models/q.sql")
+    assert code == 1
+    assert out.count("Waiver       result/metric-reconciles") == 1

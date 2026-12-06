@@ -1699,6 +1699,13 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
         # A request, never an ignore: the finding stays open (declared.py).
         entry["declaration"] = decl.id
         entry["kind"] = D.REQUEST_KIND
+    if decl is not None:
+        # One request per declaration and statement: asking again replaces
+        # the earlier reason instead of listing the request twice.
+        same = ("rule", "path", "declaration", "kind", "stmt", "line")
+        entries[:] = [e for e in entries if not (
+            isinstance(e, dict) and e.get("kind") == D.REQUEST_KIND
+            and all(e.get(k) == entry.get(k) for k in same))]
     if entry not in entries:
         entries.append(entry)
     try:
