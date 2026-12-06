@@ -61,9 +61,9 @@ def data_md_write_role_text(project_root: str, name: str, kind) -> str:
 # says what the *user* may do, so say who decides. Only kinds with a
 # database user to check are refused, so "role" is right here.
 AGENT_WRITE_ROLE_NOTE = ("DATA.md says allow_write_role: true, which is no "
-                         "longer read; only the user can allow a role that "
-                         "can write, in their own config, so don't change it "
-                         "yourself: tell the user")
+                         "longer read; only the person on this machine can "
+                         "allow a database user that can write, in their own "
+                         "config, so don't change it yourself: tell the user")
 
 
 def write_role_fix(name: str, spec: dict, *, who: str = "role") -> str:

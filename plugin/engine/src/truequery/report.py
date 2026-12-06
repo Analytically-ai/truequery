@@ -487,6 +487,8 @@ def render_receipt(receipt: dict) -> str:
             f"{'Found':<13}"
             + (" · ".join(parts) or "no findings by the checks that ran")
         )
+    for text in (data_lines or {}).get("warning", []):
+        lines.append(f"{'Warning':<13}{text}")
     for text in (data_lines or {}).get("not_verified", []):
         lines.append(f"{'Not verified':<13}{text}")
     if result.get("not_checked"):

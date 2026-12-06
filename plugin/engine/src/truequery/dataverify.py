@@ -789,10 +789,13 @@ def receipt_lines(doc: dict) -> dict[str, list[str]]:
         "verified": verified,
         "found": [f"{f['dataset']}: {f['what']}. Fix: {f['fix']}"
                   for f in failures(doc)],
-        # report.py has no warning label (R1 owns it): a role that can
-        # write goes first under "Not verified", since the read-only role
-        # is exactly what wasn't verified.
-        "not_verified": warning_lines(doc) + not_verified_lines(doc),
+        # A role that can write goes first under "Not verified", since the
+        # read-only role is exactly what wasn't verified. The adapters'
+        # notices (MySQL's unchecked certificate, DATA.md's no-op
+        # allow_write_role on SQLite/DuckDB) say nothing about the data:
+        # they go under "Warning".
+        "not_verified": write_role_lines(doc) + not_verified_lines(doc),
+        "warning": list(doc.get("connection_warnings") or []),
         "not_checked": not_checked_lines(doc, include_invalid=False),
         "evidence": evidence_note(doc),
     }

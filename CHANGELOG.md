@@ -22,10 +22,10 @@
    `allow_write_role: true` in `DATA.md` now stops the connection (exit 2)
    with the line to add, using your project's real folder; `false` changes
    nothing. On SQLite and DuckDB, which have no database user and are
-   always opened read-only, the line never changed anything: commands now
-   show a one-line warning that it can be removed (on the command line, in
-   the receipt and in the evidence record), and nothing else changes; the
-   hook says nothing. The setting in your own config applies to that folder and
+   always opened read-only, the line never changed anything: commands that
+   open the connection now show a one-line warning that it can be removed
+   (on stderr and as the receipt's `Warning` line), and nothing else
+   changes; the hook says nothing. The setting in your own config applies to that folder and
    connection name only (links resolved; another project, another
    connection or a linked folder that leads elsewhere doesn't match). It
    follows the name: if `DATA.md` later points that connection somewhere
@@ -88,6 +88,10 @@
   value is an error.
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
+- A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is
+  nested too deeply is now a clear error on the command line (exit 2),
+  instead of a Python traceback; the hook says so and runs with the
+  shipped defaults, where before it silently checked nothing.
 
 ## 0.3.2 (2026-12-06)
 

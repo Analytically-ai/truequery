@@ -73,9 +73,9 @@ META_SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 # must not load the adapters; a test keeps the two equal). Only connections
 # with a database user to check (Postgres, MySQL) are refused for it.
 AGENT_WRITE_ROLE_NOTE = ("DATA.md says allow_write_role: true, which is no "
-                         "longer read; only the user can allow a role that "
-                         "can write, in their own config, so don't change it "
-                         "yourself: tell the user")
+                         "longer read; only the person on this machine can "
+                         "allow a database user that can write, in their own "
+                         "config, so don't change it yourself: tell the user")
 _DATA_MD_WRITE_ROLE = "allow_write_role in DATA.md is no longer read"
 
 # JSON-RPC 2.0 / MCP error codes.
@@ -779,10 +779,13 @@ def _database_status(tool_name: str, exit_code: int, out: str,
         return "not run: " + AGENT_WRITE_ROLE_NOTE, True
     if "the role can write, so TrueQuery won't use it" in err:
         return ("not run: the connection's role can write, so TrueQuery "
-                "won't use it (the fix is below)"), True
+                "won't use it: give the user the fix below; don't change "
+                "DATA.md or their config yourself: tell the user"), True
     if "the user can do more than read its data, so TrueQuery won't use it" in err:  # MySQL
         return ("not run: the connection's user can do more than read its "
-                "data, so TrueQuery won't use it (the fix is below)"), True
+                "data, so TrueQuery won't use it: give the user the fix "
+                "below; don't change DATA.md or their config yourself: tell "
+                "the user"), True
     if exit_code == 2:
         return "not run: invalid input, configuration or query (see below)", True
     if exit_code == 3 and tool_name != "truequery_verify_reconcile":

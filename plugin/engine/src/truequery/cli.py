@@ -1095,7 +1095,9 @@ def _context_catalog(root, name, connections, tables) -> str:
             why = ("the user can do more than read its data" if kind == "mysql"
                    else "the role can write")
             return (head + f"not read: {why}, so TrueQuery won't use it; run "
-                    "`truequery verify --schema` for the fix")
+                    "`truequery verify --schema` for the fix and give it to "
+                    "the user (don't change DATA.md or their config "
+                    "yourself)")
         if type(exc).__name__ == "DriverMissing":
             return head + "not read: " + str(exc)
         if _database_stop(exc):

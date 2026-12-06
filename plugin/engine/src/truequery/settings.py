@@ -134,6 +134,8 @@ def _load_yaml(path: str) -> dict:
                             f"{P._yaml_problem(exc)}") from None
     except UnicodeDecodeError:
         raise P.ConfigError(f"{path}: not UTF-8 text") from None
+    except RecursionError:
+        raise P.ConfigError(f"{path}: nested too deeply to read") from None
     return data if isinstance(data, dict) else {}
 
 

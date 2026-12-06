@@ -145,8 +145,8 @@ LITE_WARNING = ("truequery: connection lite: allow_write_role in DATA.md "
                 "changes nothing for a sqlite file (TrueQuery opens it "
                 "read-only), so the line can be removed")
 NOTE = ("DATA.md says allow_write_role: true, which is no longer read; only "
-        "the user can allow a role that can write, in their own config, so "
-        "don't change it yourself: tell the user")
+        "the person on this machine can allow a database user that can write, "
+        "in their own config, so don't change it yourself: tell the user")
 
 
 def _without_warning(err: str) -> list[str]:
@@ -608,3 +608,64 @@ def test_mysql_user_config_entry_allows_it(tmp_path, monkeypatch, fake_mysql):
     code, out, err = run_cli(["verify", "--sql", "SELECT 1 AS x"], monkeypatch,
                              root)
     assert code == 2 and "the user can do more than read its data" in err
+
+
+def _lite_only_project(tmp_path: Path, name: str, extra: str) -> Path:
+    root = _project(tmp_path, name=name)
+    _data_md(root, "  lite: {kind: sqlite, path: data/shop.sqlite"
+             f"{extra}}}\n", default="lite")
+    (root / "contracts").mkdir()
+    (root / "contracts" / "orders.yaml").write_text(
+        "version: 2\ndataset: orders\nkind: table\nlocation: {connection: "
+        "lite, relation: orders}\ngrain: one row per order\nkeys: [id]\n"
+        "columns:\n  id: {type: integer}\n  amount: {type: integer}\n",
+        encoding="utf-8")
+    return root
+
+
+def test_review_data_on_sqlite_only_adds_a_warning(tmp_path, monkeypatch):
+    """The SQLite notice is a Warning, never "Not verified": the review
+    receipt and the MCP verdict are those of a project without the line."""
+    root = _lite_only_project(tmp_path, "with", ", allow_write_role: true")
+    plain = _lite_only_project(tmp_path, "plain", "")
+    note = LITE_WARNING.removeprefix("truequery: ")
+    code, out, err = run_cli(["review", "--data", "."], monkeypatch, root)
+    code0, out0, err0 = run_cli(["review", "--data", "."], monkeypatch, plain)
+    assert code == code0
+    assert f"Warning      {note}" in out
+    assert "Not verified" not in out0 and "Not verified" not in out
+    assert [line for line in out.splitlines() if note not in line] == \
+        out0.splitlines()
+    monkeypatch.chdir(tmp_path)
+    text, _ = _mcp(root, "truequery_review", {"paths": ["."], "data": True})
+    text0, _ = _mcp(plain, "truequery_review", {"paths": ["."], "data": True})
+    assert text.splitlines()[0] == text0.splitlines()[0]
+    assert "(other data was not checked)" not in text.splitlines()[0]
+
+
+def test_refused_role_lines_for_agents_say_tell_the_user(tmp_path,
+                                                          monkeypatch,
+                                                          fake_pg):
+    root = _project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    text, is_error = _mcp(root, "truequery_verify_query", {"sql": "SELECT 1 AS x"})
+    assert is_error
+    assert text.splitlines()[0] == (
+        "not run: the connection's role can write, so TrueQuery won't use "
+        "it: give the user the fix below; don't change DATA.md or their "
+        "config yourself: tell the user")
+    code, out, err = run_cli(["context"], monkeypatch, root)
+    assert ("TABLES on shop_pg (postgres): not read: the role can write, so "
+            "TrueQuery won't use it; run `truequery verify --schema` for the "
+            "fix and give it to the user (don't change DATA.md or their "
+            "config yourself)") in out
+
+
+def test_a_deeply_nested_user_config_is_a_clear_error(tmp_path, monkeypatch,
+                                                      fake_pg):
+    root = _project(tmp_path)
+    _user_config("allow_write_role: " + "[" * 5000 + "]" * 5000 + "\n")
+    with pytest.raises(P.ConfigError) as info:
+        settings.write_role_allowed(str(root), "shop_pg")
+    assert "nested too deeply" in str(info.value) \
+        or "must be a mapping" in str(info.value)

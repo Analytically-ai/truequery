@@ -453,7 +453,8 @@ def test_mcp_refuses_a_write_user(tmp_path, monkeypatch, shop):
         assert is_error, tool
         assert text.splitlines()[0] == (
             "not run: the connection's user can do more than read its data, "
-            "so TrueQuery won't use it (the fix is below)"), tool
+            "so TrueQuery won't use it: give the user the fix below; don't "
+            "change DATA.md or their config yourself: tell the user"), tool
         assert "GRANT SELECT, SHOW VIEW ON" in text and "through its roles" in text
 
 
