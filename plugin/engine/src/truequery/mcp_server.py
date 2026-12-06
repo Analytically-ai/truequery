@@ -1218,10 +1218,13 @@ def _jail(real_root: str):
             raise P.ContractError(f"{path}: {_OUTSIDE_MARK}")
         return orig_load_contract(path)
 
-    def jailed_lcr(root: str) -> tuple[dict, list[str]]:
+    def jailed_lcr(root: str, *args: Any, **kwargs: Any
+                   ) -> tuple[dict, list[str]]:
+        # `sources=` too: the file a declaration came from (its citation,
+        # an exception's file) is named over MCP as on the command line.
         if not inside(root):
             return {}, []
-        out, problems = orig_lcr(root)
+        out, problems = orig_lcr(root, *args, **kwargs)
         return out, [p for p in problems if _OUTSIDE_MARK not in p]
 
     def jailed_load_metric(path: str, *args: Any, **kwargs: Any) -> dict:

@@ -787,6 +787,29 @@ def test_mcp_flags_add_checks(shop):
     assert "[result/metric-reconciles] the query gives" in text
 
 
+def test_mcp_names_the_contract_file_a_declaration_came_from(shop):
+    """Over MCP the loader is jailed to the root: the file a contract's
+    key or exception comes from is still named, not a bare contracts/."""
+    from truequery import mcp_server
+    write(shop, "models/orders_wide.sql", FANNED)
+    (shop / "contracts" / "orders_wide.yaml").write_text(
+        WIDE + "exceptions:\n  - check: key\n    reason: \"Dana: one row per "
+        "item\"\n    expires: 2099-01-01\n", encoding="utf-8")
+    srv = mcp_server.MCPServer(root=str(shop))
+    srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": "2025-11-25",
+                                   "capabilities": {},
+                                   "clientInfo": {"name": "t", "version": "0"}}})
+    resp = srv.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "truequery_verify_query",
+                   "arguments": {"path": "models/orders_wide.sql"}}})
+    text = resp["result"]["content"][0]["text"]
+    assert ("exception in contracts/orders_wide.yaml: Dana: one row per item"
+            in text), text
+    assert "exception in contracts/:" not in text
+
+
 def test_hook_compares_every_metric_named_column(shop):
     write(shop, "models/q.sql", "SELECT SUM(amount) AS revenue, "
                                 "COUNT(*) AS paid_share FROM orders")
