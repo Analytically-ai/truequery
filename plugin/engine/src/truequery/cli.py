@@ -9,6 +9,7 @@ import os
 import re
 import sys
 
+from truequery import declared as D
 from truequery import engine as E
 from truequery import hook
 from truequery import project as P
@@ -286,7 +287,8 @@ def cmd_review(args: argparse.Namespace) -> int:
                                result_checks=hook.result_check_summary(
                                    root, [r.rel for r in results
                                           if r.kind == "sql"],
-                                   P.load_config(root)))
+                                   P.load_config(root)),
+                               declared_changed=hook.declared_changes(root))
     if args.sarif:
         print(RP.render_sarif(results, ENGINE_VERSION))
     elif args.json:
@@ -476,17 +478,6 @@ def _static_findings(root, rel, sql, dialect, settings_map, cfg):
     findings, _, _ = E.check_file("<input>", dialect=dialect,
                                   settings=settings_map, text=sql, root=root)
     return findings
-
-
-def _result_ignored(root, rel, sql, dialect) -> set[str]:
-    """Result slugs a narrow `ignore add result/<slug> <path:line>` covers
-    for this file (the statement's hash must still match)."""
-    if rel is None:
-        return set()
-    hashes = {h for _, _, h in E.statement_spans(rel, sql, dialect)}
-    return {i["rule"] for i in E.load_ignores(root)
-            if str(i.get("rule", "")).startswith("result/")
-            and i.get("path") == rel and i.get("stmt") in hashes}
 
 
 def _query_connection(args, cfg) -> tuple[str, str]:
@@ -682,16 +673,23 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         print(f"truequery: not run: {gate.reason}", file=sys.stderr)
         return EXIT_ERROR
     contracts, _ = P.load_contracts_reporting(root)
-    grain = [g.strip() for g in (args.grain or "").split(",") if g.strip()]
-    if args.dataset and not grain:
-        contract = RC.dataset_contract(contracts, args.dataset)
-        if contract is None or P.is_draft_contract(contract):
+    # A flag adds a check; it never replaces or quiets a declared one.
+    flag_grain = [g.strip() for g in (args.grain or "").split(",")
+                  if g.strip()]
+    declared_grains = []   # (columns, id): a contract's key is a declaration
+    contract = (RC.dataset_contract(contracts, args.dataset)
+                if args.dataset else None)
+    if args.dataset and (contract is None or P.is_draft_contract(contract)):
+        if not flag_grain:  # with --grain, --dataset only names the target
             print(f"truequery: no confirmed contract for dataset "
                   f"{args.dataset}", file=sys.stderr)
             return EXIT_ERROR
+    elif args.dataset:
         keys = RC.contract_keys({args.dataset: contract}).get(
             args.dataset.lower())
-        grain = list(keys[0]) if keys else []
+        if keys:
+            declared_grains.append((list(keys[0]), D.key_id(
+                RC.contract_name(contract, args.dataset))))
     metric = None
     if args.metric:
         metrics = P.load_metrics(root)
@@ -703,10 +701,12 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             return EXIT_ERROR
         metric = (str(spec_m.get("metric") or args.metric), spec_m,
                   RC.dataset_contract(contracts, str(spec_m.get("dataset") or "")))
-    # What contracts/ and metrics/ declare, where no flag said it.
-    grain, metric, auto = RC.auto_facts(
-        root, sql, dialect, rel, contracts, grain=grain, metric=metric,
-        grain_given=bool(args.grain or args.dataset))
+    # What contracts/ and metrics/ declare for this file and query, always.
+    auto = RC.auto_facts(root, sql, dialect, rel, contracts)
+    if auto.grain:
+        declared_grains.insert(0, (auto.grain["cols"], auto.grain["decl"]))
+    grains = RC.plan_grains(declared_grains, flag_grain)
+    metrics_run = RC.plan_metrics(metric, auto.metrics)
     # 4. One capped read-only run.
     # On Postgres, connecting runs the role check first: a role that can
     # write is refused (exit 2) unless DATA.md allows it for this connection.
@@ -733,25 +733,37 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             # 5. The result checks.
             checks, extra = RC.run_checks(
                 adapter, sql, result, target=target, connection=name,
-                contract_keys=RC.contract_keys(contracts), grain=grain or None,
+                contract_keys=RC.contract_keys(contracts), grains=grains,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
-                metric=metric, allow_empty=args.allow_empty,
+                metrics=metrics_run, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts)
-            checks = RC.note_auto(checks, auto)
+            checks = RC.note_auto(checks, auto,
+                                  flag_metric=metric[0] if metric else None)
     finally:
         adapter.close()
-    overridden = set(args.allow_result or []) | _result_ignored(
-        root, rel, sql, dialect)
+    # Ignores hide our own guesses; a declared finding stays open unless
+    # an exception in its contract or metric file covers it.
+    changes = hook.declared_changes(root)
+    waived = D.resolve(checks, root=root, rel=rel, sql=sql, dialect=dialect,
+                       contracts=contracts, allow_result=args.allow_result,
+                       changed={p for p, _ in changes["git"]
+                                + changes["session"]})
+    # Said once: a contract the grain line names already isn't repeated.
+    invalid = [note for note in D.invalid_declarations(root)
+               if not any(note.split(" is not valid", 1)[0] + "," in c.why
+                          for c in checks)]
+    checks = waived.checks
     failing = [c for c in checks if c.status == "fail"]
-    open_slugs = sorted({c.rule for c in failing if c.rule not in overridden})
-    hidden = sorted({c.rule for c in failing if c.rule in overridden})
+    open_slugs = waived.open_slugs
+    hidden = waived.hidden_slugs
     sha = RC.sql_sha256(sql)
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     session = hook.load_session(root, os.environ.get("MUSE_SESSION_ID") or None)
     entries = session.setdefault("result_checks", {})
     entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
     entry["overridden"] = hidden
+    entry.update(waived.session_fields())
     summary = getattr(extra, "summary", None) or {}
     if RC.stopped(summary):
         entry["capped"] = True  # some checks didn't run (the receipt says so)
@@ -772,7 +784,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
               "probes": getattr(extra, "summary", None),
               "checks": [{"rule": c.rule, "status": c.status,
                           "metrics": c.metrics} for c in checks],
-              "overridden": hidden}
+              "overridden": hidden, **waived.evidence_fields()}
     from truequery import verify as V
     try:
         ev_path = V.append_evidence(root, [record])
@@ -792,7 +804,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 if entry["cap_reached"] else None)
     levels = FAIL_LEVELS[:FAIL_LEVELS.index(args.fail_on) + 1]
     code = EXIT_FINDINGS if (
-        any(c.rule in open_slugs and c.severity in levels for c in failing)
+        any(waived.is_open(c) and c.severity in levels for c in failing)
         or any(f.severity in levels for f in static)) else EXIT_CLEAN
     # The result's values: stdout only, never evidence, session or receipt.
     masked = RC.masked_columns(sql, dialect, result.columns, contracts)
@@ -800,6 +812,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         out = report.to_dict()
         out["exit_code"] = code
         out["overridden"] = hidden
+        if waived.requested:
+            out["waiver_requests"] = waived.requested
+        if waived.excepted:
+            out["excepted"] = waived.excepted
         out["session_recorded"] = recorded
         out["warnings"] = warnings
         if args.rows:
@@ -811,7 +827,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     for f in static:
         print(f"{f.file}:{f.line} [{f.rule}] {f.why} (fix: {f.fix})")
     for c in failing:
-        tag = " (ignored at the user's request)" if c.rule in overridden else ""
+        tag = D.finding_tag(c, waived)
         print(f"{target} [{c.rule}] {c.why}{tag}" + (f" (fix: {c.fix})"
                                                     if c.fix else ""))
         for line in c.display:   # values from the data: stdout only
@@ -827,8 +843,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     for f in static:
         counts[f.severity] = counts.get(f.severity, 0) + 1
     print(RP.render_query_receipt(
-        report, counts, overrides=[(r, target) for r in hidden],
-        cap_line=cap_line, evidence=evidence, warnings=warnings))
+        report, counts, overrides=[(r, target, why)
+                                   for r, why in waived.override_lines()],
+        cap_line=cap_line, evidence=evidence, warnings=warnings,
+        waivers=waived, changed=changes, invalid=invalid))
+
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "
               "the retry count wasn't recorded", file=sys.stderr)
@@ -1339,6 +1358,9 @@ def cmd_contract_validate(args: argparse.Namespace) -> int:
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
     problems = report["problems"]
+    warnings = D.exception_warnings(root)
+    if warnings:
+        report["warnings"] = warnings
     nc = len(report["contracts_checked"])
     nm = len(report["metrics_checked"])
     if args.sarif:
@@ -1382,6 +1404,8 @@ def cmd_contract_validate(args: argparse.Namespace) -> int:
     else:
         for p in problems:
             print(f"{p['file']}: [error] {p['kind']}: {p['message']}")
+        for w in warnings:
+            print(f"{w['file']}: [warning] {w['kind']}: {w['message']}")
         checked_parts = []
         if nc or not nm:
             checked_parts.append(RP._plural(nc, "contract"))
@@ -1609,6 +1633,10 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
         print("truequery: --reason is required (who and what evidence)",
               file=sys.stderr)
         return EXIT_ERROR
+    decl, problem = _waiver_declaration(args)
+    if problem:
+        print(f"truequery: {problem}", file=sys.stderr)
+        return EXIT_ERROR
     match = re.match(r"^(.*):(\d+)$", args.target)
     if not match:
         print("truequery: target must be path:line — narrowest scope only; "
@@ -1661,6 +1689,10 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
         # A Python line outside any statement span (an Airflow DAG
         # finding): that one line, matched by rule + file + line.
         del entry["stmt"], entry["offset"]
+    if decl is not None:
+        # A request, never an ignore: the finding stays open (declared.py).
+        entry["declaration"] = decl.id
+        entry["kind"] = D.REQUEST_KIND
     if entry not in entries:
         entries.append(entry)
     try:
@@ -1670,9 +1702,64 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     except safewrite.UnsafePathError as exc:
         print(f"truequery: ignore add: not written: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    if decl is not None:
+        source = P.declaration_source(root, decl.kind, decl.name) or (
+            "metrics/" if decl.kind == "metric" else "contracts/")
+        print(f"waiver requested: {args.rule} on {path}:{line} for "
+              f"{decl.id} (reason recorded). Not approved: the finding stays "
+              "open, counts in the receipt and keeps the exit code. Tell the "
+              "user: only the owner can waive it, by adding an exception "
+              f"(reason, expires) under `exceptions:` in {source}.")
+        if decl.check == "key":
+            print(f"If {path} doesn't build {decl.name}, ask the user (the "
+                  "data's owner) to declare the files that do with "
+                  f"`built_by:` in {source}; a waiver isn't the fix.")
+        return EXIT_CLEAN
     print(f"ignore added: {args.rule} on {path}:{line} "
           f"(reason recorded)")
+    if args.rule == D.GRAIN:
+        print("It covers a grain given with --grain only. A grain from a "
+              "contract (the file's name, built_by or --dataset) is a "
+              "declaration: an ignore doesn't cover it (file a request with "
+              "--declaration contract:<dataset>:key).")
     return EXIT_CLEAN
+
+
+def _waiver_declaration(args):
+    """(Declaration or None, problem or None) for `ignore add`'s
+    --declaration: required for result/metric-reconciles, allowed for a
+    rule a declaration can raise, refused for our own guesses."""
+    raw = getattr(args, "declaration", None)
+    if args.rule == D.METRIC and not raw:
+        return None, (
+            "result/metric-reconciles compares the query with a metric the "
+            "owner declared in metrics/: an ignore can't silence it. To ask "
+            "for a waiver, pass --declaration metric:<name> (a request: the "
+            "finding stays open and the exit code doesn't change); the owner "
+            "approves by adding an exception (reason, expires) under "
+            "`exceptions:` in the metric's file")
+    if not raw:
+        return None, None
+    if args.rule not in D.DECLARABLE:
+        return None, (
+            f"{args.rule} findings come from TrueQuery's own checks, not "
+            "from a declaration: leave out --declaration")
+    try:
+        decl = D.parse_id(raw)
+    except ValueError as exc:
+        return None, str(exc)
+    if decl.rule != args.rule:
+        return None, f"{decl.id} raises {decl.rule} findings, not {args.rule}"
+    root = os.path.abspath(".")
+    if decl.kind == "metric":
+        if decl.name.lower() not in P.load_metrics(root):
+            return None, f"no metric named {decl.name} in metrics/"
+    else:
+        from truequery import resultcheck as RC
+        contract = RC.dataset_contract(P.load_contracts(root), decl.name)
+        if contract is None:
+            return None, f"no contract for dataset {decl.name} in contracts/"
+    return decl, None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1782,7 +1869,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--allow-result", action="append", default=None,
                           metavar="RULE",
                           help="with --sql: a result rule the user asked to "
-                               "ignore (printed as an override)")
+                               "ignore (printed as an override); never a "
+                               "finding from a declaration (a metric, a "
+                               "contract's key)")
     p_verify.add_argument("--fail-on", default="warning", choices=FAIL_LEVELS,
                           help="with --query: lowest severity that fails "
                                "(default warning: the result checks are "
@@ -1949,6 +2038,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("target", help="path:line (line required)")
     p_add.add_argument("--reason", default=None,
                        help="who and what evidence (required)")
+    p_add.add_argument("--declaration", default=None, metavar="ID",
+                       help="for a finding from a declaration "
+                            "(metric:<name>, contract:<dataset>:key): file a "
+                            "waiver request instead; it never hides the "
+                            "finding (the owner approves an exception in the "
+                            "contract or metric file)")
     p_add.set_defaults(func=cmd_ignore_add)
 
     p_contract = sub.add_parser(

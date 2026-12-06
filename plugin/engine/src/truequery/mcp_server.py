@@ -694,6 +694,18 @@ def _status_line(
     stats = stats or {}
     if tool_name in _DATABASE_TOOLS:
         return _database_status(tool_name, exit_code, out, err)
+    line, is_error = _plain_status(tool_name, exit_code, real_root, out,
+                                   data_requested=data_requested, stats=stats,
+                                   scope=scope)
+    if tool_name == "truequery_review" and "\nChanged      " in out:
+        line += ("; contracts, metrics or ignores changed (see Changed "
+                 "below): tell the user")
+    return line, is_error
+
+
+def _plain_status(tool_name: str, exit_code: int, real_root: str, out: str,
+                  *, data_requested: bool, stats: dict, scope: str
+                  ) -> tuple[str, bool]:
     if exit_code == 2:
         return "tool could not run: invalid input or configuration error", True
     if tool_name == "truequery_context":
@@ -791,6 +803,13 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     capped = "\nStopped      retry cap reached" in out
     ran = len(RC.RULES) + (RC.METRIC in out)  # the metric check, with metric
     nothing = not_checked >= ran
+    # Changed or broken declarations decide what was checked: always said.
+    if any(ln.startswith(("Not checked  contracts/", "Not checked  metrics/"))
+           for ln in out.splitlines()):
+        warn += "; a contract or metric isn't valid, so its checks didn't run"
+    if "\nChanged      " in out:
+        warn += ("; contracts, metrics or ignores changed (see Changed below): "
+                 "tell the user")
     if exit_code == 1:
         if capped:
             return ("retry cap reached (3/3): stop fixing and tell the user "
@@ -803,6 +822,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
                     "applied to it (see Not checked below)" + warn), False
         tail = ("; not everything checked: see Not checked below"
                 if not_checked else "")
+        if "\nExcepted     " in out:
+            tail += ("; an exception in a contract or metric file covers a "
+                     "finding (see Excepted below)")
         return "no result findings by the checks that ran" + tail + warn, False
     return "query check finished with an unexpected status", True
 
@@ -1196,10 +1218,13 @@ def _jail(real_root: str):
             raise P.ContractError(f"{path}: {_OUTSIDE_MARK}")
         return orig_load_contract(path)
 
-    def jailed_lcr(root: str) -> tuple[dict, list[str]]:
+    def jailed_lcr(root: str, *args: Any, **kwargs: Any
+                   ) -> tuple[dict, list[str]]:
+        # `sources=` too: the file a declaration came from (its citation,
+        # an exception's file) is named over MCP as on the command line.
         if not inside(root):
             return {}, []
-        out, problems = orig_lcr(root)
+        out, problems = orig_lcr(root, *args, **kwargs)
         return out, [p for p in problems if _OUTSIDE_MARK not in p]
 
     def jailed_load_metric(path: str, *args: Any, **kwargs: Any) -> dict:

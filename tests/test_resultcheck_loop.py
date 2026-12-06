@@ -269,7 +269,11 @@ def test_narrow_ignore_is_an_override_not_a_pass(shop, monkeypatch):
     assert code == 0, err
     code, out, _ = verify(shop, monkeypatch)
     assert code == 0
-    assert "result/join-fanout on models/rev.sql ignored at the user's request" in out
+    assert ("Ignored      result/join-fanout on models/rev.sql (ignored: user: "
+            "per-item, added with truequery ignore add; an override, not a "
+            "pass)") in out
+    assert "(ignored: user: per-item, added with truequery ignore add)" in out
+    assert "user's request" not in out
     entry = session(shop)["result_checks"]["models/rev.sql"]
     assert entry["open_findings"] == [] and entry["overridden"] == ["result/join-fanout"]
     out = stop(shop, monkeypatch)
@@ -281,7 +285,8 @@ def test_allow_result_for_ad_hoc(shop, monkeypatch):
     code, out, _ = run_cli(["verify", "--sql", FAN, "--allow-result",
                             "result/join-fanout"], monkeypatch, shop)
     assert code == 0
-    assert "Ignored      result/join-fanout on ad-hoc ignored at the user's request" in out
+    assert ("Ignored      result/join-fanout on ad-hoc (ignored: --allow-result "
+            "was passed; an override, not a pass)") in out
     code, _, err = run_cli(["verify", "--sql", FAN, "--allow-result", "sql/x"],
                            monkeypatch, shop)
     assert code == 2

@@ -172,13 +172,24 @@ under `tests/`, nor one that reads a table of the same name (it queries
 the dataset rather than building it); when the result doesn't return the
 whole key, that check isn't applied. The file name is matched against
 the contract's `dataset` as written, so `dataset: analytics.daily_sales`
-doesn't link `daily_sales.sql`. It prints up to 20 result
-rows, `pii: true` columns as `<pii>`.
+doesn't link `daily_sales.sql`. A contract can declare the link instead:
+`built_by: [models/build_daily.sql]` holds exactly the listed `.sql` files
+(paths from the project root) to its key, even one that reads a table of
+the same name, and no file by its name; `built_by: []` says no file here
+builds it. When a file is only named like a dataset it doesn't build,
+that's the fix (the owner's), not an ignore. A link by name breaks
+quietly when the file is copied under `tests/` or the metric's column is
+renamed: `built_by:` names the files that build a dataset for good. A grain from a contract or a metric
+comparison is the owner's: an agent can't ignore it, only file a request,
+and the owner waives it with `exceptions:` in the contract or metric (see
+[Who can waive a finding](checker.md#who-can-waive-a-finding)). It prints
+up to 20 result rows, `pii: true` columns as `<pii>`.
 
 With `--metric revenue`, or with no flag when a plain aggregate output
 column is named after a metric declared on a table the query reads
-(`SUM(...) AS revenue`, maybe inside `ROUND` or `COALESCE(…, 0)`; only one
-metric may match), it also compiles `revenue` from `metrics/` for the
+(`SUM(...) AS revenue`, maybe inside `ROUND` or `COALESCE(…, 0)`; each
+such column is compared, and `--metric` adds its metric beside them),
+it also compiles `revenue` from `metrics/` for the
 same slice, runs it read-only, and compares the two
 (`result/metric-reconciles`, a warning when they differ). It runs only
 when the query's GROUP BY is the metric's grain (or both are totals) and

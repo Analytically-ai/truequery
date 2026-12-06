@@ -45,8 +45,9 @@ def test_file_named_after_a_dataset_is_held_to_its_key(shop, monkeypatch):
     (grain,) = by_rule(doc, RC.GRAIN)
     assert grain["status"] == "fail"
     assert grain["why"].startswith("grain (id) isn't unique")
-    assert grain["why"].endswith("(grain from the orders_wide contract: the "
-                                 "file is named after it)")
+    assert grain["why"].endswith("(grain from the orders_wide contract, "
+                                 "contract:orders_wide:key: the file is named "
+                                 "after it)")
     (fan,) = by_rule(doc, RC.FANOUT)
     assert "done here from the orders_wide contract" in fan["why"]
 
@@ -65,7 +66,11 @@ def test_key_not_in_the_result_is_not_applicable(shop, monkeypatch):
     assert grain["status"] == "not_applicable"
     assert grain["why"] == ("the result doesn't return the key of the "
                             "orders_wide contract this file is named after "
-                            "(id), so its grain wasn't checked")
+                            "(id), so its grain wasn't checked; if this file "
+                            "does not build orders_wide, ask the user (the "
+                            "data's owner) to declare the files that do with "
+                            "`built_by:` in "
+                            "contracts/orders_wide.yaml")
 
 
 @pytest.mark.parametrize("name", ["answer.sql", "orders_report.sql"])
@@ -95,14 +100,25 @@ def test_assertion_files_get_no_grain(shop, monkeypatch):
     assert grain["status"] == "not_applicable"
 
 
-def test_dataset_flag_with_no_keys_is_not_overridden(shop, monkeypatch):
+def test_two_metric_named_columns_are_both_compared(shop, monkeypatch):
+    """Adding a second metric-named column never hides the first."""
+    doc = verify_file(shop, monkeypatch, "q.sql",
+                      "SELECT SUM(amount) AS revenue, COUNT(*) AS paid_share "
+                      "FROM orders")
+    assert sorted(m["metrics"]["metric"] for m in by_rule(doc, RC.METRIC)) \
+        == ["paid_share", "revenue"]
+
+
+def test_dataset_flag_with_no_keys_adds_nothing(shop, monkeypatch):
     (shop / "contracts" / "users.yaml").write_text(
         "version: 2\ndataset: users\ntable: users\nkeys: []\n"
         "grain: one row per user\n", encoding="utf-8")
     doc = verify_file(shop, monkeypatch, "orders_wide.sql", FANNED,
                       "--dataset", "users")
+    # users gives no key; the file's own declared grain still runs.
     (grain,) = by_rule(doc, RC.GRAIN)
-    assert grain["status"] == "not_applicable"
+    assert grain["status"] == "fail"
+    assert grain["metrics"]["declaration"] == "contract:orders_wide:key"
 
 
 def test_draft_contract_gives_no_grain(shop, monkeypatch):
@@ -113,12 +129,15 @@ def test_draft_contract_gives_no_grain(shop, monkeypatch):
     assert grain["status"] == "not_applicable"
 
 
-def test_grain_flag_wins(shop, monkeypatch):
+def test_grain_flag_adds_a_check(shop, monkeypatch):
+    """--grain adds its own check; the declared grain still runs."""
     doc = verify_file(shop, monkeypatch, "orders_wide.sql", FANNED,
                       "--grain", "id,sku")
-    (grain,) = by_rule(doc, RC.GRAIN)
-    assert grain["status"] == "pass"
-    assert "contract" not in grain["why"]
+    declared, flag = by_rule(doc, RC.GRAIN)
+    assert declared["status"] == "fail"
+    assert declared["metrics"]["declaration"] == "contract:orders_wide:key"
+    assert flag["status"] == "pass" and "contract" not in flag["why"]
+    assert "declaration" not in flag["metrics"]
 
 
 def test_inline_sql_gets_no_grain(shop, monkeypatch):
@@ -134,7 +153,8 @@ def test_metric_named_column_is_compared(shop, monkeypatch):
                       "SELECT SUM(amount) AS revenue FROM orders")
     (m,) = by_rule(doc, RC.METRIC)
     assert m["status"] == "fail"  # the metric counts paid orders only
-    assert m["why"].endswith("(metric revenue: an output column has its name)")
+    assert m["why"].endswith("(metric:revenue, linked: an output column has "
+                             "its name)")
 
 
 def test_metric_matching_is_a_pass(shop, monkeypatch):
@@ -148,7 +168,6 @@ def test_metric_matching_is_a_pass(shop, monkeypatch):
 @pytest.mark.parametrize("sql", [
     "SELECT SUM(amount) AS total FROM orders",                 # no metric's name
     "SELECT COUNT(*) AS revenue FROM users",                   # not its dataset
-    "SELECT SUM(amount) AS revenue, COUNT(*) AS paid_share FROM orders",  # two
 ])
 def test_no_metric_without_a_clear_match(shop, monkeypatch, sql):
     doc = verify_file(shop, monkeypatch, "q.sql", sql)
@@ -284,7 +303,7 @@ def test_hook_compares_a_metric_named_column(shop):
     out = hook(shop, "sqlite3 data/shop.sqlite \"SELECT SUM(amount) AS revenue "
                      "FROM orders\"")
     assert out and "[result/metric-reconciles]" in out
-    assert "(metric revenue: an output column has its name)" in out
+    assert "(metric:revenue, linked: an output column has its name)" in out
 
 
 def test_hook_holds_a_dataset_file_to_its_key(shop):

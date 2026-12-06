@@ -60,6 +60,7 @@ CONTRACT_V2_TOP_KEYS = frozenset({
     "version", "dataset", "table", "meaning", "kind", "status",
     "inferred_from", "location", "grain", "keys", "partition_key",
     "freshness_sla", "deprecated", "quirks", "write_mode", "columns",
+    "built_by", "exceptions",
 })
 
 COLUMN_V2_KEYS = frozenset({
@@ -70,10 +71,18 @@ COLUMN_V2_KEYS = frozenset({
 
 METRIC_V1_TOP_KEYS = frozenset({
     "version", "metric", "meaning", "kind", "dataset", "numerator",
-    "denominator", "measure", "grain", "unit", "owner",
+    "denominator", "measure", "grain", "unit", "owner", "exceptions",
 })
 
 MEASURE_KEYS = frozenset({"agg", "column", "where"})
+
+# `exceptions:` in a contract or a metric: the owner's approved waivers of a
+# finding the file declares (declared.py). `check` names what a contract's
+# exception covers: `key` (its first key as the grain), or, reserved for
+# `reconciles_with`, `reconciles_with:<dataset>`. A metric's exception covers
+# its one comparison and takes no `check`.
+EXCEPTION_KEYS = frozenset({"check", "files", "reason", "expires"})
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Exact-type allowlist for metric `where` AST nodes (sqlglot 30.22.0).
 # Never use isinstance(..., exp.Func) because exp.And, exp.Is, exp.Like, etc.
@@ -676,14 +685,140 @@ def _validate_contract_v2_inner(raw: dict, path: str) -> dict:
     validate_partition_key_identifiers(
         raw.get("partition_key"), path, columns=columns)
     _validate_freshness_v2(raw.get("freshness_sla"), columns, path)
+    built_by = validate_built_by(raw.get("built_by"), path)
+    exceptions = validate_exceptions(raw.get("exceptions"), path,
+                                     contract=True)
 
     out = dict(raw)
+    if built_by is not None:
+        out["built_by"] = built_by
+    if "exceptions" in raw:
+        out["exceptions"] = exceptions
     out["version"] = 2
     out["dataset"] = name
     out["table"] = name
     out["kind"] = kind
     out["status"] = status
     out["deprecated"] = deprecated
+    return out
+
+
+# -- built_by and exceptions (contracts and metrics) ----------------------------
+
+def _norm_rel(val: str) -> str:
+    norm = val.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def validate_built_by(raw, path: str) -> list[str] | None:
+    """`built_by: [models/orders_daily.sql, ...]`: the files that build the
+    dataset. None when absent; `[]` says no file here builds it. Each is a
+    relative `.sql` path inside the project (no `..`, `~` or absolute
+    path), stored with `/` and without a leading `./`."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: built_by must be a list of .sql paths "
+                         "relative to the project (or [] for none)")
+    out = []
+    for item in raw:
+        if not isinstance(item, str) or not _is_safe_rel_path(item):
+            raise ValueError(
+                f"{path}: built_by entry {item!r} must be a path relative to "
+                "the project, inside it (no '..', '~' or absolute path)")
+        if any(ch in item for ch in "*?["):
+            raise ValueError(f"{path}: built_by entry {item!r} must name one "
+                             "file (no wildcards)")
+        if not item.lower().endswith(".sql"):
+            raise ValueError(f"{path}: built_by entry {item!r} must be a .sql "
+                             "file")
+        out.append(_norm_rel(item))
+    return out
+
+
+def parse_expires(val, where: str) -> str:
+    """`expires` as YYYY-MM-DD (YAML may already have read it as a date)."""
+    import datetime as _dt
+    if isinstance(val, _dt.datetime):
+        raise ValueError(f"{where}: expires must be a date (YYYY-MM-DD), "
+                         "without a time")
+    if isinstance(val, _dt.date):
+        return val.isoformat()
+    if isinstance(val, str) and _DATE_RE.match(val.strip()):
+        try:
+            return _dt.date.fromisoformat(val.strip()).isoformat()
+        except ValueError:
+            pass
+        raise ValueError(f"{where}: expires {val!r} is not a real date")
+    if val is None:
+        raise ValueError(f"{where}: expires is required (YYYY-MM-DD): an "
+                         "exception always ends")
+    raise ValueError(f"{where}: expires must be a date (YYYY-MM-DD)")
+
+
+def is_exception_check(val) -> bool:
+    """`key`, or `reconciles_with:<dataset>` (reserved for reconciles_with)."""
+    if val == "key":
+        return True
+    if isinstance(val, str) and val.startswith("reconciles_with:"):
+        return is_valid_dotted_ident(val.split(":", 1)[1])
+    return False
+
+
+def validate_exceptions(raw, path: str, contract: bool) -> list[dict]:
+    """`exceptions:` items, each {check (contracts only), files (optional),
+    reason, expires}. Returns them normalized (expires as YYYY-MM-DD,
+    files with `/`)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: exceptions must be a list of mappings "
+                         "(check, files, reason, expires)")
+    out = []
+    for i, item in enumerate(raw):
+        where = f"{path}: exceptions[{i}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where} must be a mapping (check, files, "
+                             "reason, expires)")
+        unknown = set(item) - EXCEPTION_KEYS
+        if unknown:
+            raise ValueError(f"{where} has unknown keys {sorted(unknown)}")
+        check = item.get("check")
+        if contract:
+            if check is None:
+                raise ValueError(f"{where}: check is required (key: the "
+                                 "contract's key as the grain)")
+            if not is_exception_check(check):
+                raise ValueError(f"{where}: unknown check {check!r} (a "
+                                 "contract's exception covers key)")
+        elif check is not None:
+            raise ValueError(f"{where}: a metric's exception takes no check "
+                             "(it covers the metric's comparison)")
+        reason = item.get("reason")
+        if not _non_empty_str(reason):
+            raise ValueError(f"{where}: reason is required (who approved it "
+                             "and why)")
+        entry = {"reason": reason.strip(),
+                 "expires": parse_expires(item.get("expires"), where)}
+        if contract:
+            entry["check"] = check
+        files = item.get("files")
+        if files is not None:
+            if not isinstance(files, list) or not files:
+                raise ValueError(f"{where}: files must be a non-empty list of "
+                                 "paths (leave it out to cover every file)")
+            for f in files:
+                if not isinstance(f, str) or not _is_safe_rel_path(f):
+                    raise ValueError(
+                        f"{where}: files entry {f!r} must be a path relative "
+                        "to the project, inside it")
+                if any(ch in f for ch in "*?["):
+                    raise ValueError(f"{where}: files entry {f!r} must name "
+                                     "one file (no wildcards)")
+            entry["files"] = [_norm_rel(f) for f in files]
+        out.append(entry)
     return out
 
 
@@ -981,9 +1116,13 @@ def validate_metric(raw: dict, path: str,
             raise ValueError(f"{path}: kind 'simple' requires measure")
         _validate_measure_block(
             raw["measure"], "measure", allowed_columns, path)
+    exceptions = validate_exceptions(raw.get("exceptions"), path,
+                                     contract=False)
 
     out = dict(raw)
     out["version"] = 1
+    if "exceptions" in raw:
+        out["exceptions"] = exceptions
     return out
 
 
@@ -1045,10 +1184,12 @@ def load_metrics_reporting(
     root: str,
     contracts: dict[str, dict] | None = None,
     match_fn=None,
+    sources: dict | None = None,
 ) -> tuple[dict[str, dict], list[str]]:
-    """({lower(metric): metric_dict}, [problem, ...]) for metrics/*.yaml."""
+    """({lower(metric): metric_dict}, [problem, ...]) for metrics/*.yaml.
+    `sources`, when given, is filled with {lower(metric): "metrics/<file>"}."""
     out: dict[str, dict] = {}
-    seen_files: dict[str, str] = {}
+    seen_files: dict[str, str] = {} if sources is None else sources
     problems: list[str] = []
     mdir = os.path.join(root, "metrics")
     if not os.path.isdir(mdir):

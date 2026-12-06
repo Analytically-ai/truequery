@@ -567,13 +567,15 @@ def is_draft_contract(contract: dict) -> bool:
     return contract_v2.is_unconfirmed_grain(contract.get("grain"))
 
 
-def load_contracts_reporting(root: str) -> tuple[dict[str, dict], list[str]]:
+def load_contracts_reporting(root: str, sources: dict | None = None
+                             ) -> tuple[dict[str, dict], list[str]]:
     """({lower(table): contract}, [problem, ...]). The first valid contract
     for a table (sorted by file name) is the contract; any invalid file or
     later duplicate for the same table is left out and named in problems,
-    which the receipt prints under "not checked"."""
+    which the receipt prints under "not checked". `sources`, when given,
+    is filled with {lower(table): "contracts/<file>"}."""
     out: dict[str, dict] = {}
-    seen_files: dict[str, str] = {}
+    seen_files: dict[str, str] = {} if sources is None else sources
     problems: list[str] = []
     cdir = os.path.join(root, "contracts")
     if not os.path.isdir(cdir):
@@ -622,12 +624,27 @@ def load_metrics(root: str) -> dict[str, dict]:
 def load_metrics_reporting(
     root: str,
     contracts: dict[str, dict] | None = None,
+    sources: dict | None = None,
 ) -> tuple[dict[str, dict], list[str]]:
-    """({lower(metric): metric}, [problem, ...]) for metrics/*.yaml."""
+    """({lower(metric): metric}, [problem, ...]) for metrics/*.yaml.
+    `sources`, when given, is filled with {lower(metric): "metrics/<file>"}."""
     if contracts is None:
         contracts, _ = load_contracts_reporting(root)
     return contract_v2.load_metrics_reporting(
-        root, contracts=contracts, match_fn=match_contract)
+        root, contracts=contracts, match_fn=match_contract, sources=sources)
+
+
+def declaration_source(root: str, kind: str, name: str) -> str | None:
+    """The file that declares a contract (`kind` "contract", by dataset or
+    table name) or a metric (`kind` "metric"), relative to the root, e.g.
+    `contracts/orders.yaml`; None when none loads."""
+    sources: dict = {}
+    if kind == "metric":
+        load_metrics_reporting(root, sources=sources)
+        return sources.get(str(name).lower())
+    contracts, _ = load_contracts_reporting(root, sources=sources)
+    key = match_contract(str(name), contracts)
+    return sources.get(key) if key is not None else None
 
 
 def metrics_for_tables(tables: list[str], contracts: dict[str, dict],

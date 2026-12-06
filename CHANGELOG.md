@@ -2,23 +2,61 @@
 
 ## Unreleased
 
+- **Behaviour change: waivers are split by who owns the truth.** A result
+  finding from TrueQuery's own guesses (`result/join-fanout`,
+  `result/empty-result`, `result/all-null-column`,
+  `result/value-not-in-column`, `result/null-input-column`, a grain given
+  with `--grain`) still takes `truequery ignore add`, now printed as
+  `(ignored: <reason>, added with truequery ignore add)` instead of
+  `(ignored at the user's request)`; `--allow-result` prints
+  `(ignored: --allow-result was passed)`. A finding from a declaration,
+  `result/metric-reconciles` (`metric:<name>`) and
+  `result/duplicate-output-grain` when the grain is a contract's key
+  (`contract:<dataset>:key`), is never hidden by an ignore or
+  `--allow-result`: `truequery ignore add … --declaration <id>` (required
+  for `result/metric-reconciles`) files a request that changes neither the
+  exit code nor the verdict, and the receipt says "waiver requested by the
+  agent, not approved". An ignore entry names one declaration; an entry
+  without one no longer hides a declared finding, so a project that
+  ignored such a finding sees it again. The owner approves an exception in
+  the contract or metric file: `exceptions:` with `reason` and `expires`
+  (and, in a contract, `check: key`; optional `files:`). An exception that
+  applies makes the finding `excepted` (exit 0 for it); an expired one
+  leaves it open and says so. Contracts take `built_by:` (the `.sql`
+  files that build the dataset): it replaces the link by file name, and a
+  file only named like a dataset is fixed there, not ignored; the grain
+  finding's fix says so. The receipt (`truequery review`, `verify --query`)
+  names files under `contracts/`, `metrics/` and `.truequery/ignores.json`
+  added, changed or removed since the agent session's first hook event.
+  The hook applies the same rules. The JSON schemas for contracts and
+  metrics have the new fields. Flags add checks: `--grain`, `--dataset`
+  and `--metric` never replace or quiet a grain or metric the project
+  declares. The receipt, the MCP tools' first line and the hook's
+  end-of-turn message name contracts, metrics and ignores that differ
+  from git's `HEAD` (local `git status`, read-only) or changed in the
+  session, and a contract or metric file that isn't valid; an exception
+  in an uncommitted change says so. `contract validate` warns about an
+  exception that ends more than a year ahead, and refuses wildcards in
+  its `files:`.
 - The grain and metric checks no longer need a flag when the project
   declares the facts. `verify --query`, the MCP tool and the hook hold a
   `.sql` file named after a confirmed contract's dataset
   (`orders_daily.sql`, `dataset: orders_daily`) to that contract's first
-  key, and compare an output column named after a metric in `metrics/`
+  key, and compare each output column named after a metric in `metrics/`
   (`... AS net_revenue`, on a table the metric is declared on) with the
-  metric for the same slice. Only one metric may match, and the column
+  metric for the same slice. The column
   must be a plain aggregate (`ROUND` and `COALESCE(…, 0)` around it are
   fine; a cast or arithmetic isn't compared without `--metric`); a slice
-  the metric never counts isn't compared; a flag still wins. No grain is taken from the
+  the metric never counts isn't compared; every metric matched is
+  compared, and a flag adds a check beside them. No grain is taken from the
   file name for a file under `tests/`, a file that reads the table it's
   named after (it queries the dataset, it doesn't build it), or a result
   without the contract's whole key. The receipt says where each came
   from. **Behaviour change:** `verify --query` can now exit 1 on such a
-  query with no flag; accept a result with `truequery ignore add
-  result/<rule> <file:line> --reason "..."` (or `--allow-result` for
-  `--sql`).
+  query with no flag; fix the query, have the owner declare which files
+  build a dataset with `built_by:`, or have the owner add an exception (see the entry
+  above: these findings come from a declaration, so an ignore no longer
+  hides them).
 - `result/metric-reconciles` (also with `--metric`): a column that isn't
   an aggregate isn't compared (a row-level column isn't a total); a zero
   where the metric gives NULL (a total over no rows) is a match; a

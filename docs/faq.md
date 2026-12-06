@@ -42,7 +42,11 @@ checked, never as clean.
 **What do I do about a false alarm?**
 1. [Report it](https://github.com/Analytically-ai/truequery/issues/new?template=false_alarm.yml). It's the most useful feedback we get.
 2. Ignore one line, with a reason:
-   `truequery ignore add <rule> <path:line> --reason "..."`
+   `truequery ignore add <rule> <path:line> --reason "..."`. A result
+   finding from your own contract or metric (`metric:<name>`,
+   `contract:<dataset>:key`) isn't hidden by an ignore: add an exception,
+   with a reason and an end date, to that contract or metric file (see
+   [Who can waive a finding](checker.md#who-can-waive-a-finding)).
 3. Or switch the rule off for the project:
    `truequery rules set <rule> --enabled off` (add `--scope user` to
    switch it off just for you).

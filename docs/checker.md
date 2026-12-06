@@ -216,6 +216,101 @@ per verify for all the result checks together; whatever a cap cut is
 listed under "Not checked", with the reason. The evidence record says
 how many extra queries ran and how long they took (`probes`).
 
+### Who can waive a finding
+
+It depends on who owns the truth behind it.
+
+- **TrueQuery's own guesses**: `result/join-fanout`,
+  `result/empty-result`, `result/all-null-column`,
+  `result/value-not-in-column`, `result/null-input-column`, a grain the
+  agent gave with `--grain`, and `verify --reconcile`. The user can accept
+  one with the narrowest ignore,
+  `truequery ignore add result/<rule> <path:line> --reason "..."` (or
+  `--allow-result` for `--sql`). It is printed as
+  `(ignored: <reason>, added with truequery ignore add)`, and the receipt
+  lists it under `Ignored` as an override, not a pass.
+- **Findings from a declaration**: `result/metric-reconciles` (a metric in
+  `metrics/`), and `result/duplicate-output-grain` when the grain is a
+  contract's key (the file's name, `built_by` or `--dataset`). Each
+  carries the id of what it checks against: `metric:<name>` or
+  `contract:<dataset>:key`. No ignore hides one, and `--allow-result`
+  doesn't cover one. `truequery ignore add ... --declaration <id>` (required
+  for `result/metric-reconciles`) only files a request: the finding stays
+  open, counts under `Found` and keeps the exit code, and the receipt says
+  so. An ignore entry names one declaration; one without a declaration
+  never matches a declared finding.
+
+```
+Waiver       result/metric-reconciles on models/q.sql (metric:revenue): waiver requested by the agent, not approved: user: gross for the board pack
+```
+
+The owner approves an exception in the file that declares the fact, with
+a reason and an end date. `check: key` covers the contract's key as the
+grain; `files:` (optional) lists the files it covers, one path each (no
+wildcards); `expires` is a date, read in UTC, after which the exception
+no longer applies (`contract validate` warns when it is more than a year
+ahead):
+
+```yaml
+# contracts/orders_wide.yaml
+exceptions:
+  - check: key
+    files: [models/orders_wide.sql]
+    reason: "Dana (data lead): one row per item until the rebuild"
+    expires: 2027-03-31
+# metrics/revenue.yaml (a metric's exception takes no check)
+exceptions:
+  - reason: "Finance: gross revenue for the board pack"
+    expires: 2027-01-31
+```
+
+A finding an exception covers is `excepted`, not a failure (exit 0 for
+it); an expired one stays open and says so. The receipt never says who
+wrote an exception: when the file that declares it differs from git's
+`HEAD` or isn't tracked yet, the line adds "in an uncommitted change:
+confirm with the owner that they wrote it" (the exception still applies):
+
+```
+Excepted     result/metric-reconciles on models/q.sql (metric:revenue): exception in metrics/revenue.yaml: Finance: gross revenue for the board pack, expires 2027-01-31
+models/q.sql [result/metric-reconciles] the query gives 25,599, but revenue as metrics/ defines it gives 23,800 for the same slice (metric:revenue, linked: an output column has its name); the exception in metrics/revenue.yaml expired on 2027-01-31 (fix: …)
+```
+
+A flag adds a check and never replaces a declared one: with `--grain`,
+the contract's grain is still checked, and `--metric` runs beside every
+metric an output column is named after. When a file is only named like a
+dataset it doesn't build, the fix is declaring which files do, not an
+ignore: the owner adds `built_by:` to the contract (see
+[Databases](databases.md)). A link by name is easy to lose: a copy of the
+file under `tests/`, or an output column renamed, isn't compared any
+more; `built_by:` names the files for good. A contract or metric file
+that isn't valid is named under `Not checked` (and by the hook, once a
+session) instead of its checks silently not running. The id `contract:<dataset>:reconciles_with:<other>`
+is reserved for a contract's `reconciles_with`, not checked yet. The
+static contract checks (`contract/…`, `sem/…`, off by default) keep
+the plain line ignore.
+
+The receipt (`truequery review` and `verify --query`), the MCP tools'
+first line and the hook's end-of-turn message also name every file under
+`contracts/`, `metrics/` and `.truequery/ignores.json` that differs from
+git's `HEAD` (changed, deleted, renamed or not tracked; read with local
+`git status`, nothing outside the project) or changed since the agent
+session's first hook event:
+
+```
+Changed      not committed: metrics/revenue.yaml (deleted); during the last agent session: .truequery/ignores.json (new) (declarations and waivers: confirm with the owner)
+```
+
+Outside a git work tree only the session's changes are named; with no
+hook session either, there is nothing to compare with, and no line.
+Inside a git work tree, changes are also found by comparing these files
+with the last commit (`git status`, read-only and local), so an edit
+made before the session's first hook event, or with no hook at all, is
+seen. Outside git, only the session's changes are seen: a change made
+before the session's first hook event (an edit, a `sqlite3` command, or
+the end of a turn) isn't, and with no hook an exception the agent wrote
+gets no "uncommitted" note. A file git ignores (`metrics/` listed in
+`.gitignore`) is never seen as changed.
+
 ### Run by the hook (`hook_result_checks`)
 
 On by default, for SQLite databases that `DATA.md` declares. The hook
@@ -313,7 +408,10 @@ Not checked  results against the data: draft.sql (changed since its last check);
 ```
 
 - **An override isn't a pass.** A finding hidden by `truequery ignore` or
-  `--allow-result` shows as `overridden, not fixed: <rule>`.
+  `--allow-result` shows as `overridden, not fixed: <rule>`. A waiver the
+  agent requested shows as `waiver requested by the agent, not approved`
+  with the finding still open; one the owner approved, as `excepted by the
+  owner` with the file and the end date.
 - **A capped check isn't a check.** A check that a time or query limit,
   or a failed query, stopped before every check ran is listed under
   `Not checked`.
@@ -357,7 +455,9 @@ per-edit findings for the end of the turn, and `hook_result_checks: false`
 stops the hook from checking query results itself (see above). Agents never change rule settings: the skill forbids it, and if settings
 change during a session, the agent is told to check with you. An agent may
 only ignore a single line, and must give a reason
-(`truequery ignore add <rule> <path:line> --reason "..."`). Every rule
+(`truequery ignore add <rule> <path:line> --reason "..."`); a result
+finding from a contract or a metric takes no ignore at all (see
+[Who can waive a finding](#who-can-waive-a-finding)). Every rule
 earns its place on precision: one that misfires gets fixed or switched off
 by default.
 

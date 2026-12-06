@@ -104,7 +104,8 @@ def unchecked_reasons(result: "FileResult") -> list[str]:
 
 
 def load_ignores(root: str) -> list[dict]:
-    """Entries from .truequery/ignores.json: {rule, path, line?, reason?}.
+    """Entries from .truequery/ignores.json: {rule, path, line?, reason?,
+    declaration?, kind?}.
 
     Corrupt or absent files mean no ignores (the `ignore add` verb
     validates on write; the hook never breaks on a bad file).
@@ -132,7 +133,14 @@ def load_ignores(root: str) -> list[dict]:
                     "offset": offset if isinstance(offset, int) else None,
                     "reason": entry.get("reason") or "",
                     "broad": not isinstance(line, int) and not isinstance(
-                        stmt, str)})
+                        stmt, str),
+                    # A waiver request for a declared finding (declared.py):
+                    # it never hides anything.
+                    "declaration": (entry.get("declaration")
+                                    if isinstance(entry.get("declaration"), str)
+                                    else None),
+                    "kind": (entry.get("kind")
+                             if isinstance(entry.get("kind"), str) else None)})
     return out
 
 
@@ -143,6 +151,8 @@ def _suppressed_by(finding, rel: str, ignores: list[dict],
     drift onto another statement when lines shift. Entries without a
     hash fall back to rule + file + line."""
     for entry in ignores:
+        if entry.get("declaration") or entry.get("kind") == "waiver_request":
+            continue  # a waiver request never hides a finding
         if not fnmatch.fnmatchcase(finding.rule, entry["rule"]):
             continue
         if not fnmatch.fnmatchcase(rel, entry["path"]):
