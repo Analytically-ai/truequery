@@ -12,9 +12,10 @@
   declaration per entry):
   no ignore hides them. `truequery ignore add ... --declaration <id>`
   files a waiver request: the finding stays open, counts under Found and
-  keeps the exit code, and the receipt says "waiver requested by the
-  agent, not approved". Only the owner waives one, with an `exceptions:`
-  entry (reason, expires) in the contract or metric file.
+  keeps the exit code, and the receipt says "waiver requested with
+  truequery ignore add, not approved by the owner". Only the owner waives
+  one, with an `exceptions:` entry (reason, expires) in the contract or
+  metric file.
 
 An ignore entry names one declaration, never every comparison in a file:
 an entry without `declaration` never matches a declared finding, and an
@@ -404,7 +405,7 @@ def finding_tag(finding, outcome: Outcome) -> str:
         bits = [] if decl in finding.why else [decl]
         if any(r["declaration"] == decl and r["rule"] == finding.rule
                for r in outcome.requested):
-            bits.append("waiver requested by the agent, not approved")
+            bits.append("waiver requested with truequery ignore add, not approved by the owner")
         return f" ({'; '.join(bits)})" if bits else ""
     if id(finding) in outcome.hidden_ids:
         return f" ({'; '.join(outcome.hidden[finding.rule])})"

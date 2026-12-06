@@ -1699,6 +1699,13 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
         # A request, never an ignore: the finding stays open (declared.py).
         entry["declaration"] = decl.id
         entry["kind"] = D.REQUEST_KIND
+    if decl is not None:
+        # One request per declaration and statement: asking again replaces
+        # the earlier reason instead of listing the request twice.
+        same = ("rule", "path", "declaration", "kind", "stmt", "line")
+        entries[:] = [e for e in entries if not (
+            isinstance(e, dict) and e.get("kind") == D.REQUEST_KIND
+            and all(e.get(k) == entry.get(k) for k in same))]
     if entry not in entries:
         entries.append(entry)
     try:
@@ -1711,9 +1718,10 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     if decl is not None:
         source = P.declaration_source(root, decl.kind, decl.name) or (
             "metrics/" if decl.kind == "metric" else "contracts/")
-        print(f"waiver requested: {args.rule} on {path}:{line} for "
-              f"{decl.id} (reason recorded). Not approved: the finding stays "
-              "open, counts in the receipt and keeps the exit code. Tell the "
+        print(f"waiver requested with truequery ignore add: {args.rule} on "
+              f"{path}:{line} for {decl.id} (reason recorded), not approved by "
+              "the owner: the finding stays open, counts in the receipt and "
+              "keeps the exit code. Tell the "
               "user: only the owner can waive it, by adding an exception "
               f"(reason, expires) under `exceptions:` in {source}"
               + (f" with check: {decl.check}"

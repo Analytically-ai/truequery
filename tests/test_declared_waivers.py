@@ -86,9 +86,10 @@ def test_agent_request_leaves_the_metric_failure_open(shop, monkeypatch):
     code, out, err = ignore(shop, monkeypatch, RC.METRIC, "models/q.sql:1",
                             "--declaration", "metric:revenue")
     assert code == 0, err
-    assert out.startswith("waiver requested: result/metric-reconciles on "
-                          "models/q.sql:1 for metric:revenue")
-    assert "Not approved: the finding stays open" in out
+    assert out.startswith("waiver requested with truequery ignore add: "
+                          "result/metric-reconciles on models/q.sql:1 for "
+                          "metric:revenue (reason recorded), not approved by "
+                          "the owner: the finding stays open")
     assert "under `exceptions:` in metrics/revenue.yaml" in out
     (entry,) = ignores(shop)
     assert entry["declaration"] == "metric:revenue"
@@ -99,9 +100,9 @@ def test_agent_request_leaves_the_metric_failure_open(shop, monkeypatch):
     assert ("models/q.sql [result/metric-reconciles] the query gives "
             in out)
     assert ("(metric:revenue, linked: an output column has its name) "
-            "(waiver requested by the agent, not approved)") in out
+            "(waiver requested with truequery ignore add, not approved by the owner)") in out
     assert ("Waiver       result/metric-reconciles on models/q.sql "
-            "(metric:revenue): waiver requested by the agent, not approved: "
+            "(metric:revenue): waiver requested with truequery ignore add, not approved by the owner: "
             "user: gross") in out
     found = [ln for ln in out.splitlines() if ln.startswith("Found")]
     assert found and found[0].startswith("Found        1 warning "
@@ -139,7 +140,8 @@ def test_agent_request_leaves_a_contract_key_failure_open(shop, monkeypatch):
     assert code == 1
     assert ("Waiver       result/duplicate-output-grain on "
             "models/orders_wide.sql (contract:orders_wide:key): waiver "
-            "requested by the agent, not approved: per item") in out
+            "requested with truequery ignore add, not approved by the owner: "
+            "per item") in out
     # The fix text sends a wrong link to built_by, not to an ignore.
     assert ("if this file does not build orders_wide, ask the user (the "
             "data's owner) to declare the files that do with `built_by:` in "
@@ -147,8 +149,9 @@ def test_agent_request_leaves_a_contract_key_failure_open(shop, monkeypatch):
     # review's receipt shows the request with the open finding.
     code, out, _ = run_cli(["review", "models/orders_wide.sql"], monkeypatch,
                            shop)
-    assert ("open: result/duplicate-output-grain; waiver requested by the "
-            "agent, not approved: result/duplicate-output-grain "
+    assert ("open: result/duplicate-output-grain; waiver requested with "
+            "truequery ignore add, not approved by the owner: "
+            "result/duplicate-output-grain "
             "(contract:orders_wide:key)") in out
     assert "1 open result finding" in out
 
@@ -182,7 +185,7 @@ def test_a_hand_written_entry_without_a_declaration_hides_no_metric(
     code, out, _ = verify(shop, monkeypatch, "models/q.sql")
     assert code == 1
     assert "Ignored      result/metric-reconciles" not in out
-    assert "waiver requested by the agent, not approved" in out
+    assert "waiver requested with truequery ignore add, not approved by the owner" in out
 
 
 def test_declaration_is_required_for_a_metric(shop, monkeypatch):
@@ -533,7 +536,7 @@ def test_hook_says_a_request_and_keeps_the_finding_open(shop, monkeypatch):
     out = hook_run(shop, "sqlite3 data/shop.sqlite < models/q.sql", sess)
     assert out and "[TrueQuery] models/q.sql [result/metric-reconciles]" in out
     assert ("(metric:revenue, linked: an output column has its name) "
-            "(waiver requested by the agent, not approved)") in out
+            "(waiver requested with truequery ignore add, not approved by the owner)") in out
     entry = sess["result_checks"]["models/q.sql"]
     assert entry["open_findings"] == [RC.METRIC]
     assert entry["requested"] == [{"rule": RC.METRIC,
@@ -950,3 +953,36 @@ def test_far_expiry_is_a_warning(shop, monkeypatch):
     set_metric(shop, "exceptions:\n  - reason: x\n    expires: 2027-06-01\n")
     code, out, _ = run_cli(["contract", "validate"], monkeypatch, shop)
     assert "[warning]" not in out
+
+
+def test_stop_says_a_requested_waiver_is_not_approved(shop, monkeypatch):
+    """Stop names the open finding the agent asked to waive, with the
+    request's wording, and leaves it to the owner."""
+    write(shop, "models/q.sql", GROSS)
+    code, _, err = ignore(shop, monkeypatch, RC.METRIC, "models/q.sql:1",
+                          "--declaration", "metric:revenue")
+    assert code == 0, err
+    edit_event(shop, monkeypatch, "models/q.sql")    # the agent wrote it
+    out = hook_event(shop, monkeypatch, {"hook_event_name": "Stop",
+                                         "stop_hook_active": False})
+    assert "[TrueQuery] open result finding on models/q.sql" in out
+    assert ("[TrueQuery] waiver requested with truequery ignore add, not "
+            "approved by the owner: result/metric-reconciles (metric:revenue) "
+            "on models/q.sql stays open. Tell the user; only the owner can "
+            "waive it, with an exception (reason, expires) in the contract or "
+            "metric file.") in out
+
+
+def test_asking_twice_keeps_one_request_with_the_newer_reason(shop,
+                                                              monkeypatch):
+    write(shop, "models/q.sql", GROSS)
+    for reason in ("user: gross", "user: gross, for the board pack"):
+        code, _, err = ignore(shop, monkeypatch, RC.METRIC, "models/q.sql:1",
+                              "--declaration", "metric:revenue", reason=reason)
+        assert code == 0, err
+    requests = [e for e in ignores(shop) if e.get("declaration")]
+    assert len(requests) == 1
+    assert requests[0]["reason"] == "user: gross, for the board pack"
+    code, out, _ = verify(shop, monkeypatch, "models/q.sql")
+    assert code == 1
+    assert out.count("Waiver       result/metric-reconciles") == 1

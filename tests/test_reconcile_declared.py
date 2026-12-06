@@ -173,6 +173,59 @@ def test_measures_exact_unless_tolerance(shop, monkeypatch, tolerance, status):
         assert "the total of amount differs over the keys both have" in rec["why"]
         assert ("compared exactly, no tolerance declared" in rec["why"]) \
             == (tolerance == "")
+        # Outside a declared tolerance says so; never "within".
+        assert ("more than the declared tolerance, " in rec["why"]) \
+            == (tolerance != "")
+        assert "within" not in rec["why"]
+
+
+def test_outside_the_tolerance_detail_line(shop, monkeypatch):
+    declare(shop, "  - {against: orders, relation: subset_of, measures: "
+                  "[amount], tolerance: {abs: 3}}\n")
+    (shop / "models" / "order_summary.sql").write_text(PLUS_ONE + "\n",
+                                                       encoding="utf-8")
+    code, out, _ = run_cli(["verify", "--query", "models/order_summary.sql"],
+                           monkeypatch, shop)
+    assert code == 1
+    assert ("the total of amount differs over the keys both have (more than "
+            "the declared tolerance, abs 3)") in out
+    assert "(difference 4; more than the declared tolerance, abs 3)" in out
+
+
+def test_a_null_total_is_not_said_to_be_over_the_tolerance(shop, monkeypatch):
+    declare(shop, "  - {against: orders, relation: subset_of, measures: "
+                  "[amount], tolerance: {abs: 3}}\n")
+    (shop / "models" / "order_summary.sql").write_text(
+        "SELECT id, NULL AS amount FROM orders WHERE status = 'paid'\n",
+        encoding="utf-8")
+    code, out, _ = run_cli(["verify", "--query", "models/order_summary.sql"],
+                           monkeypatch, shop)
+    assert code == 1
+    assert ("the total of amount differs over the keys both have (one total "
+            "is NULL or not a number)") in out
+    assert "more than the declared tolerance" not in out
+
+
+def test_both_bounds_failed_say_and(shop, monkeypatch):
+    code, rec = one(shop, monkeypatch, PLUS_ONE,
+                    "  - {against: orders, relation: subset_of, measures: "
+                    "[amount], tolerance: {abs: 3, rel: 0.0001}}\n")
+    assert rec["status"] == "fail"
+    assert "(more than the declared tolerance, abs 3 and rel 0.0001)" in rec["why"]
+
+
+def test_a_relation_declared_the_wrong_way_gets_a_fix_that_doubts_it(
+        shop, monkeypatch):
+    """A correct query against a relation declared in the wrong direction:
+    the fix must not tell the agent to bend the query to it."""
+    code, rec = one(shop, monkeypatch, PAID, SUPERSET)   # PAID is a subset
+    assert rec["status"] == "fail"
+    assert rec["fix"] == (
+        "check which is wrong: if the query drops or adds rows it should not, "
+        "change its filters and joins; if the query is right, ask the owner "
+        "whether reconciles_with in contracts/order_summary.yaml holds (its "
+        "relation, against or keys may be wrong, or the data changed), and do "
+        "not edit it yourself")
 
 
 def test_subset_totals_are_over_the_keys_both_have(shop, monkeypatch):
@@ -941,8 +994,9 @@ def test_a_request_for_one_entry_leaves_every_failure_open(shop, monkeypatch):
     verify(shop, monkeypatch, PAID)
     code, out, err = request(shop, monkeypatch, ID_ORDERS)
     assert code == 0, err
-    assert out.startswith(f"waiver requested: {RC.RECONCILE} on {REL}:1 for "
-                          f"{ID_ORDERS} (reason recorded). Not approved")
+    assert out.startswith(f"waiver requested with truequery ignore add: "
+                          f"{RC.RECONCILE} on {REL}:1 for {ID_ORDERS} (reason "
+                          "recorded), not approved by the owner")
     assert ("under `exceptions:` in contracts/order_summary.yaml with check: "
             "reconciles_with:orders.") in out
     code, recs, doc = verify(shop, monkeypatch, PAID)
@@ -953,13 +1007,13 @@ def test_a_request_for_one_entry_leaves_every_failure_open(shop, monkeypatch):
         "reason": "user: paid orders only"}]
     code, out, _ = plain(shop, monkeypatch)
     assert code == 1
-    assert (f"({ID_ORDERS}; waiver requested by the agent, not approved) "
+    assert (f"({ID_ORDERS}; waiver requested with truequery ignore add, not approved by the owner) "
             "(fix:") in out
     assert f"({ID_MAIN}) (fix:" in out               # the other one: untouched
     assert f"Found        2 warnings ({RC.RECONCILE}" in out
     waivers = [ln for ln in out.splitlines() if ln.startswith("Waiver")]
     assert waivers == [f"Waiver       {RC.RECONCILE} on {REL} ({ID_ORDERS}): "
-                       "waiver requested by the agent, not approved: user: "
+                       "waiver requested with truequery ignore add, not approved by the owner: user: "
                        "paid orders only"]
     assert "Ignored" not in out
 
@@ -995,7 +1049,7 @@ def test_the_hook_says_the_request_and_keeps_both_open(shop, monkeypatch):
     assert request(shop, monkeypatch, ID_MAIN)[0] == 0
     session: dict = {}
     out = hook(shop, RUN, session)
-    assert f"({ID_MAIN}; waiver requested by the agent, not approved)" in out
+    assert f"({ID_MAIN}; waiver requested with truequery ignore add, not approved by the owner)" in out
     assert f"({ID_ORDERS})" in out
     assert session["result_checks"][REL]["open_findings"] == [RC.RECONCILE]
     assert session["result_checks"][REL]["requested"] == [

@@ -410,11 +410,16 @@ def _shared_totals_sql(a: Side, b: Side, keys, measures) -> str:
             f"WHERE {_not_null(keys)}) AS _tq_k ON {on}")
 
 
-def _tolerance_text(tol: dict | None) -> str:
+def _tolerance_text(tol: dict | None, comparable: bool = True) -> str:
+    """How a total that differs was compared (said only on a failure).
+    `comparable`: both totals are numbers. A NULL total isn't "more than"
+    anything. With both bounds, a failure is over both: "and"."""
+    if not comparable:
+        return "one total is NULL or not a number"
     if not tol:
-        return "exactly, no tolerance declared"
+        return "compared exactly, no tolerance declared"
     bits = [f"{k} {tol[k]}" for k in ("abs", "rel") if k in tol]
-    return "within the declared tolerance, " + " or ".join(bits)
+    return "more than the declared tolerance, " + " and ".join(bits)
 
 
 def _type_name(value) -> str:
@@ -524,10 +529,14 @@ def check_declared(runner, sql: str, plan: dict, *, target: str,
     # No apostrophes in why/fix: the hook shortens text between quotes as
     # SQL literals.
     fixes = {
-        "default": (f"change the filters and joins of the query so this holds; "
-                    f"if the data really changed, ask the owner whether "
-                    f"reconciles_with in {path} still holds, and do not edit "
-                    "it yourself"),
+        # Neutral on which is wrong: the query, or the declaration (a
+        # relation in the wrong direction, a wrong against or keys).
+        "default": (f"check which is wrong: if the query drops or adds rows "
+                    f"it should not, change its filters and joins; if the "
+                    f"query is right, ask the owner whether reconciles_with "
+                    f"in {path} holds (its relation, against or keys may be "
+                    f"wrong, or the data changed), and do not edit it "
+                    "yourself"),
         "rounding": (f"a difference this small comes from floating-point "
                      f"arithmetic, not from missing or extra rows; if it is "
                      f"expected, ask the owner to declare a tolerance (for "
@@ -669,7 +678,7 @@ def check_declared(runner, sql: str, plan: dict, *, target: str,
                 display.append(
                     f"total of {c}{scope}: {ta} in {this}, {tb} in {against}"
                     + (f" (difference {diff}" if diff else " (")
-                    + f"{'; ' if diff else ''}compared {_tolerance_text(tol)})")
+                    + f"{'; ' if diff else ''}{_tolerance_text(tol, bool(diff))})")
                 rounding = (not tol and any(isinstance(v, float) for v in (a, b))
                             and same_total(a, b))
                 if rounding:
@@ -679,8 +688,8 @@ def check_declared(runner, sql: str, plan: dict, *, target: str,
                         "billion; compared exactly, no tolerance declared)")))
                 else:
                     broken.append(("totals", (
-                        f"the total of {c} differs{scope} (compared "
-                        f"{_tolerance_text(tol)})")))
+                        f"the total of {c} differs{scope} ("
+                        f"{_tolerance_text(tol, bool(diff))})")))
     # Which comparison and which side: several entries can each leave rows
     # out, and the Result line lists them together.
     sides = [f"{_plural(n, 'row')} of {name}" for n, name in (

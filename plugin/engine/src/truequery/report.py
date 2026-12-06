@@ -398,7 +398,7 @@ def _result_item(check: dict) -> str:
     requested = [f"{r.get('rule')} ({r.get('declaration')})"
                  for r in check.get("requested") or [] if isinstance(r, dict)]
     if requested:
-        state += ("; waiver requested by the agent, not approved: "
+        state += ("; waiver requested with truequery ignore add, not approved by the owner: "
                   + ", ".join(requested))
     excepted = [f"{e.get('rule')} ({e.get('declaration')}; exception in "
                 f"{e.get('source')}, expires {e.get('expires')}"
@@ -656,7 +656,7 @@ def waiver_lines(waivers, target: str) -> list[str]:
     if waivers is None:
         return []
     lines = [f"{'Waiver':<13}{r['rule']} on {target} ({r['declaration']}): "
-             f"waiver requested by the agent, not approved: {r['reason']}"
+             f"waiver requested with truequery ignore add, not approved by the owner: {r['reason']}"
              for r in waivers.requested]
     lines += [f"{'Excepted':<13}{e['rule']} on {target} ({e['declaration']}): "
               f"exception in {e['source']}: {e['reason']}, expires "

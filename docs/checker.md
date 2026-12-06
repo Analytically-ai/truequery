@@ -247,7 +247,7 @@ It depends on who owns the truth behind it.
   never matches a declared finding.
 
 ```
-Waiver       result/metric-reconciles on models/q.sql (metric:revenue): waiver requested by the agent, not approved: user: gross for the board pack
+Waiver       result/metric-reconciles on models/q.sql (metric:revenue): waiver requested with truequery ignore add, not approved by the owner: user: gross for the board pack
 ```
 
 The owner approves an exception in the file that declares the fact, with
@@ -422,8 +422,9 @@ Not checked  results against the data: draft.sql (changed since its last check);
 ```
 
 - **An override isn't a pass.** A finding hidden by `truequery ignore` or
-  `--allow-result` shows as `overridden, not fixed: <rule>`. A waiver the
-  agent requested shows as `waiver requested by the agent, not approved`
+  `--allow-result` shows as `overridden, not fixed: <rule>`. A waiver
+  requested with `truequery ignore add` shows as
+  `waiver requested with truequery ignore add, not approved by the owner`
   with the finding still open; one the owner approved, as `excepted by the
   owner` with the file and the end date.
 - **A capped check isn't a check.** A check that a time or query limit,
