@@ -317,7 +317,8 @@ with the last commit (`git status`, read-only and local), so an edit
 made before the session's first hook event, or with no hook at all, is
 seen. Outside git, only the session's changes are seen: a change made
 before the session's first hook event (in Claude Code with the plugin,
-the session's start; otherwise an edit, a `sqlite3` command, or the end
+the session's start, in a folder with a `DATA.md`; otherwise an edit, a
+`sqlite3` command, or the end
 of a turn) isn't, and with no hook an exception the agent wrote
 gets no "uncommitted" note. A file git ignores (`metrics/` listed in
 `.gitignore`) is never seen as changed.
@@ -327,7 +328,7 @@ Your own config (`~/.config/truequery/config.yaml`, or
 `mysql_functions` and your rule settings, so a change to it during an
 agent session is named in the same places. At the session's first hook
 event (in Claude Code with the plugin, when the session starts, before
-the agent does anything) the hook keeps a fingerprint of it in
+the agent does anything, in a folder with a `DATA.md`) the hook keeps a fingerprint of it in
 `.truequery/session.json`: a hash of the file, its top-level setting
 names and a hash of each one's value, never its text or a value. The
 receipt then names the settings that changed since (names only, never
@@ -355,8 +356,21 @@ install` doesn't add one), a change made before the session's first hook
 event isn't seen, unless that event itself writes the config (an edit
 tool, or a shell `>`/`tee` into it), which is then named as "edited
 before TrueQuery first looked at it". This is a tripwire, not a lock:
-the record sits in the project folder, which the agent can write; a
-damaged record is named, a deleted or emptied one isn't. Like the line for
+the record sits in the project folder, which the agent can write. So
+when a session takes it, the hook also writes a small marker outside the
+project, in your cache folder (`$XDG_CACHE_HOME/truequery/sessions/`, else
+`~/.cache/truequery/sessions/`): the session id, a hash of the project's
+path and the time, never config text or values (never through a link;
+markers older than 7 days are removed). If the record is then deleted,
+emptied or damaged, the hook doesn't take it again in silence, and the
+receipt, the end of the turn and the MCP first line say so instead:
+
+```
+Changed      the session record for this project (.truequery/session.json) is missing or emptied (it was written when the agent session started), so changes to your config and to contracts, metrics and ignores since then can't be checked. Check that you made any such changes yourself.
+```
+
+With no marker (no hook session, a marker older than 7 days, or one
+removed from the cache too) nothing is said, as before. Like the line for
 declarations, it is a notice: exit codes don't change.
 
 ### Run by the hook (`hook_result_checks`)

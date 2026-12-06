@@ -25,6 +25,25 @@ export PYTHONPYCACHEPREFIX
 # Read the hook event once, so a failed attempt can't swallow it.
 PAYLOAD=$(cat)
 
+# SessionStart takes the session's baselines (contracts, metrics, ignores,
+# the user's config) before the agent does anything. Only a project with a
+# DATA.md in the payload's cwd (the folder the checker reads it from) gets
+# them then; anywhere else stop here, before the uv start-up, and the first
+# later hook event takes them. When the cwd can't be read, it goes on.
+case "$PAYLOAD" in
+  *SessionStart*)
+    if printf '%s' "$PAYLOAD" | grep -qE \
+        '"(hook_event_name|hookEventName)"[[:space:]]*:[[:space:]]*"SessionStart"'
+    then
+      CWD=$(printf '%s' "$PAYLOAD" | sed -n \
+        's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+      case "$CWD" in
+        ''|*'\'*) ;;
+        *) [ -f "$CWD/DATA.md" ] || exit 0 ;;
+      esac
+    fi ;;
+esac
+
 # Shell commands (Claude Code's Bash, Muse's bash) fire this hook too, and
 # most write no file. The checker reads only `>`/`>>` redirects and `tee`
 # from them, so a command with neither can't write anything it checks:

@@ -25,7 +25,14 @@ from truequery import report as RP
 from truequery import settings as S
 
 SQL = "SELECT id, amount FROM orders"
-LABEL = "~/.config/truequery/config.yaml"
+
+
+def label() -> str:
+    """The config's path as messages show it (`~` for home; the OS's own
+    separators), computed as the code does, with the test's HOME/XDG."""
+    return S.user_config_label()
+
+
 TAIL = "Check that you made this change yourself."
 TAILS = "Check that you made these changes yourself."
 SINCE = "since the last agent session started"
@@ -110,7 +117,7 @@ def test_allow_write_role_added_is_named(shop, monkeypatch):
     base = baseline(shop, monkeypatch)
     assert base["state"] == "ok" and set(base["keys"]) == {"rules"}
     write_config({"rules": {}, "allow_write_role": {str(shop): ["lite"]}})
-    want = (f"Changed      your config ({LABEL}) changed {SINCE}: "
+    want = (f"Changed      your config ({label()}) changed {SINCE}: "
             f"allow_write_role (added). {TAIL}")
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [want]
@@ -124,7 +131,7 @@ def test_mysql_functions_changed_is_named(shop, monkeypatch):
     write_config({"mysql_functions": ["my_fn", "other_fn"], "rules": {}})
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) changed {SINCE}: "
+        f"Changed      your config ({label()}) changed {SINCE}: "
         f"mysql_functions. {TAIL}"]
 
 
@@ -136,7 +143,7 @@ def test_rules_changed_and_several_settings(shop, monkeypatch):
                   "mysql_functions": ["x"]})
     _, out, _ = verify(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) changed {SINCE}: "
+        f"Changed      your config ({label()}) changed {SINCE}: "
         f"interrupt_edits (removed), mysql_functions (added), rules. {TAILS}"]
 
 
@@ -149,7 +156,7 @@ def test_the_same_setting_written_another_way_is_not_a_setting_change(
                   "allow_write_role": {str(shop) + "/": ["y", "x"]}})
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) was edited {SINCE}, but no "
+        f"Changed      your config ({label()}) was edited {SINCE}, but no "
         f"setting in it changed. {TAIL}"]
 
 
@@ -159,7 +166,7 @@ def test_created(shop, monkeypatch):
     write_config({"allow_write_role": {str(shop): ["lite"]}})
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) was created {SINCE}; it sets: "
+        f"Changed      your config ({label()}) was created {SINCE}; it sets: "
         f"allow_write_role. {TAIL}"]
 
 
@@ -169,7 +176,7 @@ def test_deleted(shop, monkeypatch):
     config_path().unlink()
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) was deleted {SINCE} (it set: "
+        f"Changed      your config ({label()}) was deleted {SINCE} (it set: "
         f"hook_result_checks, rules). {TAIL}"]
 
 
@@ -180,7 +187,7 @@ def test_replaced_by_a_folder_is_unreadable(shop, monkeypatch):
     config_path().mkdir()
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) changed {SINCE} and can't be "
+        f"Changed      your config ({label()}) changed {SINCE} and can't be "
         f"read now. {TAIL}"]
 
 
@@ -212,12 +219,12 @@ def test_invalid_yaml(shop, monkeypatch):
     # ... and the end of the turn says both.
     out = stop(shop, monkeypatch)
     assert "not valid YAML" in out
-    assert (f"the user's TrueQuery config ({LABEL}) changed since this session "
+    assert (f"the user's TrueQuery config ({label()}) changed since this session "
             "started and isn't a valid config now, so its settings can't be "
             "named.") in out
     change = hook.session_user_config_change(str(shop))
     assert RP.user_config_line(change) == (
-        f"Changed      your config ({LABEL}) changed {SINCE} and isn't a "
+        f"Changed      your config ({label()}) changed {SINCE} and isn't a "
         f"valid config now, so its settings can't be named. {TAIL}")
 
 
@@ -235,12 +242,12 @@ def test_created_invalid_and_large(shop, monkeypatch):
     write_config("{{{")
     change = hook.session_user_config_change(str(shop))
     assert RP.user_config_text(change) == (
-        f"your config ({LABEL}) was created {SINCE} and isn't a valid config "
+        f"your config ({label()}) was created {SINCE} and isn't a valid config "
         "now, so its settings can't be named.")
     config_path().write_bytes(b"# x\n" * (S.USER_CONFIG_MAX_BYTES // 4 + 1))
     change = hook.session_user_config_change(str(shop))
     assert RP.user_config_text(change) == (
-        f"your config ({LABEL}) was created {SINCE}; it's over 1 MiB, so its "
+        f"your config ({label()}) was created {SINCE}; it's over 1 MiB, so its "
         "settings aren't named.")
 
 
@@ -250,7 +257,7 @@ def test_readable_again_names_what_it_sets(shop, monkeypatch):
     write_config({"allow_write_role": {}, "rules": {}})
     change = hook.session_user_config_change(str(shop))
     assert RP.user_config_text(change) == (
-        f"your config ({LABEL}) changed {SINCE}; it couldn't be read before, "
+        f"your config ({label()}) changed {SINCE}; it couldn't be read before, "
         "and now sets: allow_write_role, rules.")
 
 
@@ -299,7 +306,7 @@ def test_a_damaged_record_is_said_not_dropped(shop, monkeypatch):
     data = session(shop)
     data["user_config_base"] = {"state": "ok", "sha256": 7, "keys": []}
     (shop / ".truequery" / "session.json").write_text(json.dumps(data))
-    want = (f"Changed      your config ({LABEL}) can't be compared: the record "
+    want = (f"Changed      your config ({label()}) can't be compared: the record "
             "of it kept when the agent session started (in "
             ".truequery/session.json) was changed or is damaged. Check that "
             "it holds only settings you made.")
@@ -330,10 +337,9 @@ def test_xdg_config_home_is_respected(shop, monkeypatch, tmp_path):
     assert "your config" not in review(shop, monkeypatch)[1]
     write_config({"rules": {}})          # under $XDG_CONFIG_HOME
     _, out, _ = review(shop, monkeypatch)
-    label = S.user_config_label()
-    assert label == str(xdg / "truequery" / "config.yaml")
+    assert label() == str(xdg / "truequery" / "config.yaml")
     assert changed_lines(out) == [
-        f"Changed      your config ({label}) was created {SINCE}; it sets: "
+        f"Changed      your config ({label()}) was created {SINCE}; it sets: "
         f"rules. {TAIL}"]
 
 
@@ -362,7 +368,7 @@ def test_odd_setting_names_are_counted_not_shown(shop, monkeypatch):
     write_config({"rules": {}, "a\nChanged      fake": 1, "x" * 200: 2})
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) changed {SINCE}: 2 other "
+        f"Changed      your config ({label()}) changed {SINCE}: 2 other "
         f"settings. {TAILS}"]
     assert "fake" not in out and "x" * 65 not in out
 
@@ -385,7 +391,7 @@ def test_stop_names_it_once(shop, monkeypatch):
     write_config({"rules": {}, "allow_write_role": {str(shop): ["lite"]}})
     out = stop(shop, monkeypatch)
     text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-    assert (f"[TrueQuery] the user's TrueQuery config ({LABEL}) changed since "
+    assert (f"[TrueQuery] the user's TrueQuery config ({label()}) changed since "
             "this session started: allow_write_role (added). Tell the user and "
             "ask them to confirm they made this change; never change their "
             "config yourself.") in text
@@ -414,7 +420,7 @@ def test_an_edit_of_the_config_at_the_first_event_counts(shop, monkeypatch):
     assert session(shop)["user_config_base"]["edited"] is True
     _, out, _ = review(shop, monkeypatch)
     assert changed_lines(out) == [
-        f"Changed      your config ({LABEL}) was edited {SINCE}, before "
+        f"Changed      your config ({label()}) was edited {SINCE}, before "
         "TrueQuery first looked at it, so which settings changed isn't "
         f"known; it sets: allow_write_role. {TAIL}"]
 

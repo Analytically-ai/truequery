@@ -715,19 +715,29 @@ def _status_line(
 
 # The receipt's Changed line for the user's own config (report.user_config_line).
 _USER_CONFIG_CHANGED = "Changed      your config ("
+# ... and for a session record gone missing (report.RECORD_MISSING_LINE).
+_RECORD_MISSING = "Changed      the session record for this project"
 
 
 def _changed_warning(out: str) -> str:
     """The first line's words for the receipt's Changed lines: changed
-    declarations, and the user's own config changed this session."""
+    declarations, the user's own config changed this session, and the
+    session record gone missing."""
     lines = out.splitlines()
-    declared = any(ln.startswith("Changed      ")
-                   and not ln.startswith(_USER_CONFIG_CHANGED) for ln in lines)
     user = any(ln.startswith(_USER_CONFIG_CHANGED) for ln in lines)
+    missing = any(ln.startswith(_RECORD_MISSING) for ln in lines)
+    declared = any(ln.startswith("Changed      ")
+                   and not ln.startswith((_USER_CONFIG_CHANGED,
+                                          _RECORD_MISSING)) for ln in lines)
     what = " and ".join(
         (["contracts, metrics or ignores"] if declared else [])
         + (["the user's TrueQuery config"] if user else []))
-    return f"; {what} changed (see Changed below): tell the user" if what else ""
+    clauses = ([f"{what} changed"] if what else []) + (
+        ["the session record is missing, so changes can't be checked"]
+        if missing else [])
+    if not clauses:
+        return ""
+    return "; " + "; ".join(clauses) + " (see Changed below): tell the user"
 
 
 def _plain_status(tool_name: str, exit_code: int, real_root: str, out: str,

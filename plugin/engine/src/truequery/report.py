@@ -252,7 +252,8 @@ def build_receipt(results, modes: list[str], contracts: dict,
                   local_data: list[str] | None = None,
                   result_checks: dict | None = None,
                   declared_changed: dict | None = None,
-                  user_config_changed: dict | None = None) -> dict:
+                  user_config_changed: dict | None = None,
+                  session_record_missing: bool = False) -> dict:
     """`data` is this run's `review --data` result (None: data not read);
     `local_data` names the contracts whose data could be read here;
     `result_checks` is hook.result_check_summary (None: no database)."""
@@ -375,6 +376,8 @@ def build_receipt(results, modes: list[str], contracts: dict,
             **({"created": True} if user_config_changed.get("created")
                else {})}}
            if user_config_changed else {}),
+        **({"session_record_missing": True} if session_record_missing
+           else {}),
     }
 
 
@@ -580,6 +583,8 @@ def render_receipt(receipt: dict) -> str:
     uc_line = user_config_line(receipt.get("user_config_changed"))
     if uc_line:
         lines.append(uc_line)
+    if receipt.get("session_record_missing"):
+        lines.append(RECORD_MISSING_LINE)
     if receipt.get("contracts_changed") and not (
             receipt.get("declared_changed") or {}).get("session"):
         changed = ", ".join(receipt["contracts_changed"])
@@ -783,6 +788,16 @@ def user_config_text(change, whose: str = "your config",
     return None
 
 
+# The project's session record went missing after an agent session took it
+# (hook.session_record_missing): what changed since can't be checked.
+RECORD_MISSING_LINE = (
+    f"{'Changed':<13}the session record for this project "
+    "(.truequery/session.json) is missing or emptied (it was written when "
+    "the agent session started), so changes to your config and to "
+    "contracts, metrics and ignores since then can't be checked. Check that "
+    "you made any such changes yourself.")
+
+
 def user_config_line(change) -> str | None:
     """`Changed      your config (~/.config/truequery/config.yaml) changed
     since the last agent session started: allow_write_role (added). Check
@@ -811,7 +826,8 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
                          cap_line: str | None = None,
                          evidence: str | None = None,
                          warnings=(), waivers=None, changed=None,
-                         invalid=(), user_config=None) -> str:
+                         invalid=(), user_config=None,
+                         record_missing: bool = False) -> str:
     """The receipt for one `verify --query` run."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
@@ -837,6 +853,8 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     uc_line = user_config_line(user_config)
     if uc_line:
         lines.append(uc_line)
+    if record_missing:
+        lines.append(RECORD_MISSING_LINE)
     if evidence:
         lines.append(f"{'Evidence':<13}{evidence}")
     if cap_line:
