@@ -302,8 +302,14 @@ Changed      not committed: metrics/revenue.yaml (deleted); during the last agen
 
 Outside a git work tree only the session's changes are named; with no
 hook session either, there is nothing to compare with, and no line.
-One gap: a change made before the session's first hook event (an edit,
-a `sqlite3` command, or the end of a turn) isn't seen.
+Inside a git work tree, changes are also found by comparing these files
+with the last commit (`git status`, read-only and local), so an edit
+made before the session's first hook event, or with no hook at all, is
+seen. Outside git, only the session's changes are seen: a change made
+before the session's first hook event (an edit, a `sqlite3` command, or
+the end of a turn) isn't, and with no hook an exception the agent wrote
+gets no "uncommitted" note. A file git ignores (`metrics/` listed in
+`.gitignore`) is never seen as changed.
 
 ### Run by the hook (`hook_result_checks`)
 
