@@ -1,5 +1,219 @@
 # Changelog
 
+## 0.3.2 (2026-12-06)
+
+TrueQuery now runs the checks your project declares, with no flags. A
+`.sql` file that builds a confirmed contract's dataset (named after it,
+or listed in the contract's `built_by:`) is held to the contract's key and to the
+tables the contract says it must agree with (`reconciles_with`), and an
+output column named after a metric in `metrics/` is compared with the
+metric. A finding from a declaration is the owner's: an agent can only
+request a waiver, and the owner approves an exception in the contract or
+metric file. The hook now runs the result checks itself, by default, on
+SQLite.
+
+**What changed for you:**
+1. **The hook checks query results by default.** On SQLite databases
+   `DATA.md` declares, it runs the result checks of `verify --query`
+   itself, after the agent runs a query and at the end of the turn. To
+   keep the old end-of-turn nudge, set `hook_result_checks: false`.
+2. **Declared checks fail without flags, and only the owner can waive
+   them.** `verify --query` can exit 1 with no flag on a file held to a
+   contract's key or `reconciles_with`, or on a column named after a
+   metric. `truequery ignore add` and `--allow-result` no longer hide
+   such a finding: `ignore add --declaration <id>` files a request that
+   leaves it open, and the owner approves an exception in the contract
+   or metric file.
+3. **Static findings can change in CI and pre-commit.** When `DATA.md`
+   sets no `dialect` but declares a database, the static checks use that
+   database's dialect. With SQLite, files that "could not parse" before
+   are checked, and `sql/group-by-bare-column` fires on a bare column
+   SQLite accepts; with DuckDB, `sql/integer-division-truncation` no
+   longer fires.
+
+- **Behaviour change: waivers are split by who owns the truth.** A result
+  finding from TrueQuery's own guesses (`result/join-fanout`,
+  `result/empty-result`, `result/all-null-column`,
+  `result/value-not-in-column`, `result/null-input-column`, a grain given
+  with `--grain`) still takes `truequery ignore add`, now printed as
+  `(ignored: <reason>, added with truequery ignore add)` instead of
+  `(ignored at the user's request)`; `--allow-result` prints
+  `(ignored: --allow-result was passed)`. A finding from a declaration,
+  `result/metric-reconciles` (`metric:<name>`) and
+  `result/duplicate-output-grain` when the grain is a contract's key
+  (`contract:<dataset>:key`), is never hidden by an ignore or
+  `--allow-result`: `truequery ignore add … --declaration <id>` (required
+  for `result/metric-reconciles`) files a request that changes neither the
+  exit code nor the verdict, and the receipt says "waiver requested
+  with truequery ignore add, not approved by the owner". An ignore entry
+  names one declaration; an entry without one no longer hides a declared
+  finding, so a project that ignored such a finding sees it again. The
+  owner approves an exception in the contract or metric file:
+  `exceptions:` with `reason` and `expires` (and, in a contract,
+  `check: key`; optional `files:`). An exception that
+  applies makes the finding `excepted` (exit 0 for it); an expired one
+  leaves it open and says so. Contracts take `built_by:` (the `.sql`
+  files that build the dataset): it replaces the link by file name, and a
+  file only named like a dataset is fixed there, not ignored; the grain
+  finding's fix says so. The receipt (`truequery review`, `verify --query`)
+  names files under `contracts/`, `metrics/` and `.truequery/ignores.json`
+  added, changed or removed since the agent session's first hook event.
+  The hook applies the same rules. The JSON schemas for contracts and
+  metrics have the new fields. Flags add checks: `--grain`, `--dataset`
+  and `--metric` never replace or quiet a grain or metric the project
+  declares. The receipt, the MCP tools' first line and the hook's
+  end-of-turn message name contracts, metrics and ignores that differ
+  from git's `HEAD` (local `git status`, read-only) or changed in the
+  session, and a contract or metric file that isn't valid; an exception
+  in an uncommitted change says so. `contract validate` warns about an
+  exception that ends more than a year ahead, and refuses wildcards in
+  its `files:`.
+- Contracts can declare what a dataset must agree with:
+  `reconciles_with: [{against: raw.orders, relation: subset_of, keys:
+  [order_id], measures: [total_amount], tolerance: {abs: 0.01}}]`.
+  The owner declares it; no `init` command writes it. `relation` is
+  required (`equal`, `subset_of`: every key of this dataset is in
+  `against`, or `superset_of`: every key of `against` is in it); a missing
+  or unknown one is a contract error. `verify --query`, the MCP tool and
+  the hook run each entry as `result/row-reconciliation` (a warning) on
+  the `.sql` files that build the dataset (`built_by`, or a file named
+  after it), with no flag. Keys are compared exactly, and totals too
+  unless the contract gives a `tolerance`; for the subset relations,
+  totals are compared over the keys both sides have. A finding names both
+  sides, the direction and the contract it was declared in (with "in an
+  uncommitted change: confirm with the owner that they wrote it" when
+  that contract isn't committed); a key type
+  mismatch is named as such. Each entry is its own declaration,
+  `contract:<dataset>:reconciles_with:<against>`: `truequery ignore add
+  result/row-reconciliation … --declaration <that id>` files a waiver
+  request for that one entry (the finding stays open), and the owner
+  excepts one entry with `exceptions: [{check: reconciles_with:<against>,
+  reason, expires}]`. It runs after the other result checks, on what they
+  leave of the probe budget and the time cap; a cap or an unreadable side
+  makes it "not verified", never a pass (the review receipt lists the
+  file as not checked). The hook doesn't re-run a file's same text after
+  a cap stopped its checks; Stop still names it. `verify --reconcile`
+  compares as before (its findings are TrueQuery's own guesses, so
+  `ignore add` still hides them); a side whose SQL ends in a `--` comment
+  no longer breaks it.
+- The grain and metric checks no longer need a flag when the project
+  declares the facts. `verify --query`, the MCP tool and the hook hold a
+  `.sql` file named after a confirmed contract's dataset
+  (`orders_daily.sql`, `dataset: orders_daily`) to that contract's first
+  key, and compare each output column named after a metric in `metrics/`
+  (`... AS net_revenue`, on a table the metric is declared on) with the
+  metric for the same slice. The column
+  must be a plain aggregate (`ROUND` and `COALESCE(…, 0)` around it are
+  fine; a cast or arithmetic isn't compared without `--metric`); a slice
+  the metric never counts isn't compared; every metric matched is
+  compared, and a flag adds a check beside them. No grain is taken from the
+  file name for a file under `tests/`, a file that reads the table it's
+  named after (it queries the dataset, it doesn't build it), or a result
+  without the contract's whole key. The receipt says where each came
+  from. **Behaviour change:** `verify --query` can now exit 1 on such a
+  query with no flag; fix the query, have the owner declare which files
+  build a dataset with `built_by:`, or have the owner add an exception (see the entry
+  above: these findings come from a declaration, so an ignore no longer
+  hides them).
+- `result/metric-reconciles` (also with `--metric`): a column that isn't
+  an aggregate isn't compared (a row-level column isn't a total); a zero
+  where the metric gives NULL (a total over no rows) is a match; a
+  `ROUND(…, n)` value is compared at n places.
+- `result/value-not-in-column` no longer flags a value in an `IN` list
+  when another value in the same list occurs (`gender IN ('F', 'Female')`,
+  `SUM(name IN ('', '-'))`): a defensive list, not a wrong filter. It
+  still flags the value when the column holds it in a different case the
+  list doesn't name, when it's also compared on its own, when no value in
+  the list occurs, and when the query returned no rows. The trade-off: a
+  typo or wrong code next to a value that does occur (`country IN ('US',
+  'UK')` over `GB`) is no longer a finding; `verify --query` names it on
+  screen as a note.
+- In the hook's own checks, `result/all-null-column` on an inline
+  shell query no longer counts a table's columns as computed just because
+  the query also joins a subquery: `SELECT c.*, t.v FROM (SELECT …) t
+  JOIN customers c …` stays quiet on a never-filled column of `customers`
+  it only passes through. A subquery's own columns still count, as before,
+  and so does any subquery it can't read for sure (an unnamed expression
+  or a `*` inside it, `LATERAL`, DuckDB `* REPLACE`).
+- In the hook's own checks, an unaliased computed column of an inline
+  query (`SELECT AVG(elevation) FROM …`, `MAX(x)` beside a `GROUP BY`
+  key) is now reported when it is all NULL. Before, only an aliased one
+  was: the check matched the result column by its alias.
+- `result/null-input-column`, on a column that is NULL in every row:
+  when a top-level `AND` condition of the outer `WHERE` can't be true for
+  NULL (`IS NOT NULL`, `=`, `<>`, `<`, `IN`, `BETWEEN`, `LIKE`) and the
+  query returned no rows, it says that condition drops every row and
+  nothing more. Before, it also said "ORDER BY … picks an arbitrary row",
+  which can't happen when no row is left. Elsewhere it no longer claims
+  rows were dropped: inside an `OR` it says `… IS NOT NULL` is never
+  true, and other filters on the column "see only NULLs". `IS NOT TRUE`,
+  `IS NOT FALSE` and `IS <value>` are no longer read as `IS NOT NULL`.
+- A result check whose own query failed (a locked database, say) now
+  counts as stopped, like one a time or query limit stopped. Before,
+  `verify --query` recorded such a run as a clean pass, and when the hook
+  ran the check, the end-of-turn nudge for that file went away.
+  Now the nudge stays and the receipt lists the file under "Not
+  checked". The evidence record's `probes` gains a `failed` count. The
+  receipt also names the real reason the hook couldn't check a file: no
+  query in it, more than one statement, or the query doesn't parse.
+  Before, all three read "not a read-only query".
+- When `DATA.md` sets no `dialect` but declares a database
+  (`connections:`), the static checks now use that database's kind
+  (the default connection's, or the one kind all connections share;
+  with mixed kinds and no default, auto as before). Before, a project
+  that declared only a SQLite database parsed its SQL with no dialect,
+  so a backtick-quoted name made the file "could not parse (not
+  checked)". Findings that depend on the engine follow it too: with a
+  SQLite database, `sql/group-by-bare-column` now fires on a bare
+  column SQLite accepts; with DuckDB, `sql/integer-division-truncation`
+  doesn't, because DuckDB's `/` doesn't truncate. Order: `--dialect`,
+  then `dialect:` in `DATA.md`, then (in a Python file) the database
+  driver it imports, then the declared database. `dialect: auto`
+  doesn't override a declared database; set a dialect name instead.
+- In the hook's own checks, an inline shell query that returns no rows
+  is a finding only when one `WHERE` condition that looks up a value
+  (`=`, `IN` or `LIKE` against a literal) matches no row of its table. A
+  zero from a `NULL` test, a range, a combination of conditions or a
+  join is often what the agent was checking for, so it isn't reported
+  on an inline query; a wrong join key there now gets no signal. A `.sql`
+  file and `verify --query` still report every empty result. The
+  diagnosis's evidence metrics gain `zero_lookup`.
+- **Behaviour change:** the hook now runs the result checks of
+  `truequery verify --query` itself, by default, on SQLite databases
+  `DATA.md` declares. To keep the old behaviour (the end of the turn asks
+  the agent to run `verify --query`), set `hook_result_checks: false` in
+  the `DATA.md` tq-config or in `~/.config/truequery/config.yaml`.
+  Postgres never. DuckDB too where DuckDB is installed with the
+  checker (`truequery[data]`). The plugin's own hook doesn't install it,
+  so there a DuckDB query is usually still left to `truequery verify
+  --query`. It checks a query the agent runs with
+  `sqlite3` or `duckdb` (a `.sql` file or inline SQL), and, at the end of
+  the turn, a `.sql` file that was never checked or changed since. It
+  speaks only on a finding; a clean query gets no message and no nudge.
+  One 5-second time cap per hook event, the row cap and the 40-query
+  budget apply; when a cap stops it, the end of the turn asks for
+  `verify --query` as before. At most 5 queries are checked per shell
+  command, and a command over 64 KB isn't read. Not checked yet: a shell
+  string or `.sql` file with more than one statement, and dot-commands
+  other than `.read`. Silence means no finding was reported, not that
+  the query was checked. With the setting off,
+  the end of the turn asks for `verify --query` as before, and the
+  receipt's settings line says `hook_result_checks: off`. In the plugin, a
+  shell command running `sqlite3` now starts the checker in a project
+  whose `DATA.md` declares a SQLite database (about 0.8 s each);
+  elsewhere it still stops early. Measured in `docs/evidence.md`. See `docs/checker.md`.
+- The receipt (`truequery review`) says which `.sql` files were checked
+  against the data this session, by the hook or by `truequery verify
+  --query`, with their open result findings and overrides, and which
+  weren't, with why: no check recorded, changed since the last check,
+  stopped by a limit, a Jinja template, not a read-only query, or the
+  reason the hook couldn't check it. Also how many inline queries the
+  hook checked. Open result findings are counted on the `Found` line,
+  and the MCP `truequery_review` first line no longer says "no findings"
+  when there are any. File
+  and rule names only, never a value from the data; in `--json` under
+  `receipt.result_checks`. Shown when `DATA.md` declares a database.
+
 ## 0.3.1 (2026-12-03)
 
 `truequery verify --query` now catches a query that answers from

@@ -12,7 +12,13 @@ Any mode; any stack.
    pass with unverified files or data is not a pass — say which, and why.
 3. Fix every error finding, or add the narrowest ignore with a reason
    (`truequery ignore add <rule> <path:line> --reason "..."`). Warnings get
-   the same treatment unless you write down why not.
+   the same treatment unless you write down why not. A finding from a
+   declaration (`metric:<name>`, `contract:<dataset>:key`,
+   `contract:<dataset>:reconciles_with:<against>`) takes no
+   ignore: fix it, or file a request with `--declaration <id>` and tell
+   the user (only the owner approves, with `exceptions:` in the contract
+   or metric file; see `flow.md` §5). Quote the receipt's `Waiver`,
+   `Excepted` and `Changed` lines to the user.
 4. Then review what the checks can't see. Most real bugs live here, so
    do all of it, not only the items the receipt names:
    - **Read the whole path**: the files in scope and everything they

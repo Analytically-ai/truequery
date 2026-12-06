@@ -45,6 +45,11 @@
       "type": "boolean",
       "description": "Whether per-edit findings go back to the agent. Human-only."
     },
+    "hook_result_checks": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether the hook runs the result checks itself on declared SQLite and DuckDB connections (DuckDB only where it is installed with the checker), speaking only on a finding. Human-only."
+    },
     "tier_overrides": {
       "type": "object",
       "description": "Testing only: move a rule between the per-edit and end-of-turn checks. Human-only.",

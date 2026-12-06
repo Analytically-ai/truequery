@@ -168,8 +168,12 @@ checks of its own (all warnings, apart from the 41 static checks):
 `result/join-fanout`, `result/duplicate-output-grain`,
 `result/empty-result`, `result/all-null-column`,
 `result/value-not-in-column`, `result/null-input-column`,
-`result/metric-reconciles` (with `--metric`) and
-`result/row-reconciliation` (`verify --reconcile`).
+`result/metric-reconciles` (with `--metric`, or with no flag when an aggregate
+output column is named after a metric in `metrics/` on a table the query reads) and
+`result/row-reconciliation` (`verify --reconcile`, or with no flag when the
+contract a `.sql` file builds, by `built_by:` or by its name, declares
+`reconciles_with`; see
+[Databases](databases.md#5-the-commands)).
 
 An agent that runs a query is almost always answering a question, so zero
 rows is a finding by default. A total without GROUP BY (`SELECT COUNT(*)
@@ -183,14 +187,22 @@ named:
 
 ```
 top [result/empty-result] the query returned 0 rows, though tracks has rows: a filter or join removes everything; WHERE `elevation IS NOT NULL` matches 0 of 12 rows in tracks (fix: check each WHERE value and join condition against the data (a misspelled status, a wrong join key, a column that is never filled, a time zone); if no rows is the right answer, say so to the user)
-top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row; ORDER BY elevation picks an arbitrary row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
+top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
 ```
 
 `result/value-not-in-column` looks at every comparison of a table's column
 with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a
 FILTER clause), even when the query returned rows. If no row holds the
 value, it says so, and prints (on screen only) up to 10 of the column's
-most common values, so the agent can fix the literal. A `pii: true`
+most common values, so the agent can fix the literal. A value in an `IN`
+list with more than one value isn't flagged when another value in the
+same list occurs (`gender IN ('F', 'Female')` is a defensive list), unless
+the column holds that value in a different case the list doesn't name
+(`status IN ('Refunded', 'cancelled')` over `refunded` is still flagged),
+or the query returned no rows. The trade-off: a typo or wrong code next
+to a value that does occur (`country IN ('US', 'UK')` over `GB`) is no
+longer a finding; `verify --query` names it on screen as a note. Only
+`IN` lists count: `status = 'a' OR status = 'b'` is two comparisons. A `pii: true`
 column's values are never shown, and none goes into the evidence log, the
 session, the receipt or `--json` (unless `--rows`):
 
@@ -206,6 +218,225 @@ columns per query, within the time cap and a budget of 40 extra queries
 per verify for all the result checks together; whatever a cap cut is
 listed under "Not checked", with the reason. The evidence record says
 how many extra queries ran and how long they took (`probes`).
+
+### Who can waive a finding
+
+It depends on who owns the truth behind it.
+
+- **TrueQuery's own guesses**: `result/join-fanout`,
+  `result/empty-result`, `result/all-null-column`,
+  `result/value-not-in-column`, `result/null-input-column`, a grain the
+  agent gave with `--grain`, and `verify --reconcile`'s flag mode. The
+  user can accept
+  one with the narrowest ignore,
+  `truequery ignore add result/<rule> <path:line> --reason "..."` (or
+  `--allow-result` for `--sql`). It is printed as
+  `(ignored: <reason>, added with truequery ignore add)`, and the receipt
+  lists it under `Ignored` as an override, not a pass.
+- **Findings from a declaration**: `result/metric-reconciles` (a metric in
+  `metrics/`), `result/duplicate-output-grain` when the grain is a
+  contract's key (the file's name, `built_by` or `--dataset`), and
+  `result/row-reconciliation` from a contract's `reconciles_with`. Each
+  carries the id of what it checks against: `metric:<name>`,
+  `contract:<dataset>:key` or, one per entry,
+  `contract:<dataset>:reconciles_with:<against>`. No ignore hides one, and `--allow-result`
+  doesn't cover one. `truequery ignore add ... --declaration <id>` (required
+  for `result/metric-reconciles`) only files a request: the finding stays
+  open, counts under `Found` and keeps the exit code, and the receipt says
+  so. An ignore entry names one declaration; one without a declaration
+  never matches a declared finding.
+
+```
+Waiver       result/metric-reconciles on models/q.sql (metric:revenue): waiver requested with truequery ignore add, not approved by the owner: user: gross for the board pack
+```
+
+The owner approves an exception in the file that declares the fact, with
+a reason and an end date. `check: key` covers the contract's key as the
+grain, and `check: reconciles_with:<against>` one `reconciles_with`
+entry (it must name one); `files:` (optional) lists the files it covers, one path each (no
+wildcards); `expires` is a date, read in UTC, after which the exception
+no longer applies (`contract validate` warns when it is more than a year
+ahead):
+
+```yaml
+# contracts/orders_wide.yaml
+exceptions:
+  - check: key
+    files: [models/orders_wide.sql]
+    reason: "Dana (data lead): one row per item until the rebuild"
+    expires: 2027-03-31
+# metrics/revenue.yaml (a metric's exception takes no check)
+exceptions:
+  - reason: "Finance: gross revenue for the board pack"
+    expires: 2027-01-31
+```
+
+A finding an exception covers is `excepted`, not a failure (exit 0 for
+it); an expired one stays open and says so. The receipt never says who
+wrote an exception: when the file that declares it differs from git's
+`HEAD` or isn't tracked yet, the line adds "in an uncommitted change:
+confirm with the owner that they wrote it" (the exception still applies):
+
+```
+Excepted     result/metric-reconciles on models/q.sql (metric:revenue): exception in metrics/revenue.yaml: Finance: gross revenue for the board pack, expires 2027-01-31
+models/q.sql [result/metric-reconciles] the query gives 25,599, but revenue as metrics/ defines it gives 23,800 for the same slice (metric:revenue, linked: an output column has its name); the exception in metrics/revenue.yaml expired on 2027-01-31 (fix: …)
+```
+
+A flag adds a check and never replaces a declared one: with `--grain`,
+the contract's grain is still checked, and `--metric` runs beside every
+metric an output column is named after. When a file is only named like a
+dataset it doesn't build, the fix is declaring which files do, not an
+ignore: the owner adds `built_by:` to the contract (see
+[Databases](databases.md)). A link by name is easy to lose: a copy of the
+file under `tests/`, or an output column renamed, isn't compared any
+more; `built_by:` names the files for good. A contract or metric file
+that isn't valid is named under `Not checked` (and by the hook, once a
+session) instead of its checks silently not running. Each entry of a
+contract's `reconciles_with` is its own declaration,
+`contract:<dataset>:reconciles_with:<against>`: a request names one
+entry and leaves the others alone, and an exception with `check:
+reconciles_with:<against>` covers that entry only (see
+[Databases](databases.md#5-the-commands)). The static contract checks (`contract/…`, `sem/…`, off by default) keep
+the plain line ignore.
+
+The receipt (`truequery review` and `verify --query`), the MCP tools'
+first line and the hook's end-of-turn message also name every file under
+`contracts/`, `metrics/` and `.truequery/ignores.json` that differs from
+git's `HEAD` (changed, deleted, renamed or not tracked; read with local
+`git status`, nothing outside the project) or changed since the agent
+session's first hook event:
+
+```
+Changed      not committed: metrics/revenue.yaml (deleted); during the last agent session: .truequery/ignores.json (new) (declarations and waivers: confirm with the owner)
+```
+
+Outside a git work tree only the session's changes are named; with no
+hook session either, there is nothing to compare with, and no line.
+Inside a git work tree, changes are also found by comparing these files
+with the last commit (`git status`, read-only and local), so an edit
+made before the session's first hook event, or with no hook at all, is
+seen. Outside git, only the session's changes are seen: a change made
+before the session's first hook event (an edit, a `sqlite3` command, or
+the end of a turn) isn't, and with no hook an exception the agent wrote
+gets no "uncommitted" note. A file git ignores (`metrics/` listed in
+`.gitignore`) is never seen as changed.
+
+### Run by the hook (`hook_result_checks`)
+
+On by default, for SQLite databases that `DATA.md` declares. The hook
+runs the same result checks itself, so the agent doesn't have to run
+`truequery verify --query`. `hook_result_checks: false` in the `DATA.md`
+tq-config (or in `~/.config/truequery/config.yaml`) turns it off; then
+the end of the turn asks the agent to run `verify --query` instead, as
+before. It never runs against Postgres, and nothing changes for a
+project whose `DATA.md` declares no SQLite or DuckDB database.
+
+DuckDB is checked the same way where DuckDB is installed with the
+checker (`truequery[data]`). The plugin's own hook doesn't install it:
+unless the Python it runs on already has DuckDB, a DuckDB query is left
+to `truequery verify --query`, and the end of the turn still asks for
+it. The plugin's shell hook also lets a `duckdb` command through only
+when `hook_result_checks: true` is set, so it costs nothing by default.
+The shell hook reads the setting from the first tq-config block of
+`DATA.md`, as the checker does, and only from a line that starts with
+the key.
+
+- **After a shell command** that runs a query with `sqlite3` or `duckdb`
+  against a database `DATA.md` declares under `connections:`: a `.sql`
+  file (`sqlite3 db.sqlite < q.sql`, `sqlite3 db.sqlite ".read q.sql"`,
+  `cat q.sql | sqlite3 db.sqlite`, `duckdb shop.duckdb -f q.sql`,
+  `duckdb shop.duckdb -c ".read q.sql"`), or inline SQL
+  (`sqlite3 db.sqlite "SELECT …"`, `duckdb shop.duckdb -c "SELECT …"`, a
+  heredoc). The database path must lead to the declared file; any other
+  database, a `psql` command, a dot-command, a `PRAGMA` or anything the
+  read-only gate refuses is left alone.
+- **At the end of the turn**, for a `.sql` file the agent wrote that was
+  never checked, or changed since its last check, when the default
+  connection is SQLite or DuckDB: the hook checks it instead of asking
+  the agent to run `verify --query`.
+
+**Not checked yet:** a shell string or a `.sql` file that holds more
+than one statement (`sqlite3 db.sqlite "SELECT …; SELECT …"`, which is
+how agents often look at data), and dot-commands other than `.read`
+(`.schema`, `.tables`, `.mode`, …). The end of the turn still asks for
+`verify --query` on a `.sql` file the hook couldn't check.
+
+It speaks only when a check finds something: the same finding lines
+`verify --query` prints, the `values in …` hints (never for a `pii`
+column), and one line saying what to do. It never shows the result
+rows. A clean query gets no message. A file's check is recorded in the
+session like a `verify --query` run (the same attempt count and retry
+cap), and the evidence log gets the same record, with `"by": "hook"`;
+an inline query is recorded in the evidence log by a hash of its text
+only, and what the hook says about an inline text is said once per
+session (per connection). One shell command gets at most 5 queries
+checked; when there are more and something was said, one line says how
+many weren't checked. A command longer than 64 KB isn't read at all. A
+quoted value in a message is cut to 80 characters. After an inline
+query, an all-NULL column is a finding only when the query computes it
+(an aggregate or any expression) or sorts by it: a bare column the
+query passes through is already in the agent's own output. An inline
+query that returns no rows is a finding only when one `WHERE` condition
+that looks up a value (`=`, `IN` or `LIKE` against a literal) matches no
+row of its table: a misspelled value is the likely cause. A zero from a
+`NULL` test, a range, `<>`, a combination of conditions or a join isn't
+reported on an inline query, because an agent looking at the data often
+expects it. The trade-off: a wrong join key on an inline query gets no
+signal. A `.sql` file with no rows is still a finding in every case. At the retry
+cap, a finding from the hook's own check is still said, once, with the
+cap message, without blocking.
+
+Silence from the hook means no finding was reported. It does not mean
+the query was checked: a cap, the read-only gate, a missing DuckDB, a
+command it can't read, an undeclared database or a text it already
+checked all leave it silent too. The receipt says which: see below.
+
+Each hook event has one time cap of 5 seconds for the query and all the
+checks' own queries, plus the row cap and the budget of 40 extra
+queries. When a cap stops a check, or the hook can't run the query, it
+says nothing after a shell command, and at the end of the turn it asks
+the agent to run `truequery verify --query`, as it does with the setting
+off (for a file whose checks a limit stopped, it says so and asks the
+agent to tell the user what wasn't checked; for a `reconciles_with`
+comparison it couldn't decide, it points at the contract instead). After
+a cap (or such a comparison), later shell runs of the same file text
+aren't checked again: they would stop the same way. Postgres is never read by a hook. The hook's Python has DuckDB only
+when you installed the `data` extra into it, so with the plugin's own
+hook a DuckDB connection usually gets no hook check: the end of the turn
+then asks for `verify --query`, which can fetch the reader.
+
+### In the receipt
+
+When `DATA.md` declares a database, `truequery review`'s receipt covers
+each `.sql` file it reviews that the agent touched this session or that
+was checked against the data. It says whether the file's current text
+was checked, and by what (the hook or `verify --query`), with its open
+result findings and any override. Files that weren't checked are listed
+with the reason:
+
+```
+Result       checked against the data: answer.sql (by the hook, no findings); totals.sql (by verify --query, open: result/join-fanout)
+Result       the hook also checked 2 queries run inline with sqlite3 or duckdb
+Found        no static findings · 1 open result finding (see Result)
+Not checked  results against the data: draft.sql (changed since its last check); q3.sql (the hook couldn't check it: the query couldn't run); run `truequery verify --query <file>` on each read-only query before giving a number from it
+```
+
+- **An override isn't a pass.** A finding hidden by `truequery ignore` or
+  `--allow-result` shows as `overridden, not fixed: <rule>`. A waiver
+  requested with `truequery ignore add` shows as
+  `waiver requested with truequery ignore add, not approved by the owner`
+  with the finding still open; one the owner approved, as `excepted by the
+  owner` with the file and the end date.
+- **A capped check isn't a check.** A check that a time or query limit,
+  or a failed query, stopped before every check ran is listed under
+  `Not checked`.
+- **No `verify --query` advice where it can't run.** A Jinja template
+  (`dbt compile` first) and a statement that isn't a read-only query get
+  their own reason instead.
+
+These lines come from `.truequery/session.json` (the last agent
+session). They hold file and rule names only, never a value from the
+data. `--json` has them under `receipt.result_checks`.
 
 ## Install it on its own
 
@@ -234,10 +465,14 @@ truequery rules sql/accidental-cross-join   # one rule: what it means, with a pr
 truequery rules set sql/between-date-on-timestamp --enabled off
 ```
 
-Agents never change rule settings: the skill forbids it, and if settings
+Two more settings sit next to `rules:`: `interrupt_edits: false` keeps
+per-edit findings for the end of the turn, and `hook_result_checks: false`
+stops the hook from checking query results itself (see above). Agents never change rule settings: the skill forbids it, and if settings
 change during a session, the agent is told to check with you. An agent may
 only ignore a single line, and must give a reason
-(`truequery ignore add <rule> <path:line> --reason "..."`). Every rule
+(`truequery ignore add <rule> <path:line> --reason "..."`); a result
+finding from a contract or a metric takes no ignore at all (see
+[Who can waive a finding](#who-can-waive-a-finding)). Every rule
 earns its place on precision: one that misfires gets fixed or switched off
 by default.
 

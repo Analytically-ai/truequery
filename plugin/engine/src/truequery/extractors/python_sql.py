@@ -482,6 +482,9 @@ class Fragment:
     # "__tq_p1" -> the source text it stands for ("{table}").
     placeholders: dict = field(default_factory=dict)
     source: _Source | None = field(default=None, repr=False, compare=False)
+    # The dialect the checks parsed it with (engine.python_dialect; None
+    # is auto), so the receipt reads its tables the same way.
+    dialect: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def checked(self) -> bool:

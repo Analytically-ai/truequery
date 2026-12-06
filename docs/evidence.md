@@ -89,12 +89,86 @@ asks the agent to run `verify --query`, and the agent runs it itself. In
 the 29 live runs where nothing was found, that cost about 22% more per
 run than plain Claude Code on the same questions ($0.079 against
 $0.065), 1.6 more turns, and about 1.8 times the tokens (mostly cached
-input).
+input). On SQLite and DuckDB the hook now runs the checks itself instead
+(see "Result checks run by the hook" below).
 
 **Caveats:**
 - One run per question, one model (Sonnet), one database engine (SQLite).
 - BIRD's questions come with hints that give the definitions, and its data
   is mostly clean, so the checks rarely have anything to find there.
+- We built the harness and labelled the findings ourselves; the
+  transcripts aren't published.
+
+## Result checks run by the hook (on by default)
+
+The hook runs the result checks itself (setting `hook_result_checks`):
+after the agent runs a query with `sqlite3` or `duckdb`, and at the end
+of the turn on a `.sql` file that wasn't checked. It speaks only when a
+check finds something. We measured three things before making it the
+default: false alarms, cost, and whether anything the old end-of-turn
+nudge covered could slip through.
+
+**False alarms: 0 in 90 live sessions.** Claude Code (Sonnet) answered
+30 BIRD dev questions on SQLite, 3 runs each, with the setting on. The
+hook reported 8 findings that claim a query is wrong, in 4 sessions.
+Two labellers, one of them blind, checked each against the data: all 8
+are true. Seven are on one question whose column is NULL in all 72
+rows. One is a cross-check total that covered no rows; there zero was
+the right answer, and the agent checked why and said so. Separately, it
+reported 3 advisories in 2 sessions (`sql/case-without-else-in-aggregate`),
+which ask for a practice rather than claim the query is wrong.
+
+**Replayed: 0 false alarms in 390 earlier sessions, after fixing two.**
+We also replayed every query and file from 390 earlier sessions through
+the hook with the setting on: the same 30 questions with and without
+TrueQuery, and 120 runs on tasks of our own (72 with a planted mistake,
+48 without). Replay means no new model calls. These sessions aren't
+independent of the build: an earlier build raised two false alarms in
+them (a value in an `IN` list, and a never-filled column the query only
+passed through), and we fixed both before this replay. The hook
+reported 27 findings, and both labellers found all 27 true. It also
+reported 16 advisories.
+
+**It costs less than asking the agent to run the checks.** A paired
+test on 2026-12-04, on an earlier build of the same feature (`40d518d`):
+Claude Code (Sonnet), the same 30 questions on SQLite, three ways, 3
+runs each, 270 sessions in one random order on one day. Plain Claude
+Code cost $0.0649 per question. TrueQuery with the end-of-turn nudge
+cost 19.3% more ($0.0775). With the hook running the checks it cost
+7.1% more ($0.0695). The hook's saving over the nudge, by a paired
+bootstrap over the 30 questions: $0.0079 per question, 95% interval
+$0.0059 to $0.0100. With the hook, the agent ran `verify --query`
+itself in 3 of 90 runs; with the nudge, in 90 of 90.
+
+**Nothing the nudge covered goes unchecked.** A test
+(`tests/test_hook_stop_guarantee.py`) runs 25 situations with the
+setting off and on: clean files, findings, write queries, several
+statements, parse errors, empty and Jinja files, the time cap, the
+query budget, a failed check query, a missing DuckDB, a Postgres default
+connection, and files changed after a check. In each, every `.sql` file
+the old nudge named is either fully checked by the hook or still named
+at the end of the turn.
+
+**Caveats:**
+- One model (Sonnet), one engine (SQLite), BIRD dev questions. Their
+  hints give the definitions and the data is mostly clean, so the checks
+  rarely have anything to find. These runs show the setting is quiet
+  when it should be; they don't measure how often it catches a wrong
+  answer.
+- In two tests where we planted mistakes in drafts and in the data, the
+  agent found almost every one itself before any check ran. Only one
+  planted mistake reached a check (a column NULL in every row), and both
+  ways of running the checks caught it every time. So these tests say
+  little about catches.
+- The hook doesn't check yet a shell string that holds several
+  statements (`sqlite3 db "SELECT …; SELECT …"`), which is how agents
+  often look at data, or dot-commands other than `.read`. It checks a `.sql` file or a single inline statement, within
+  the time and query caps; at the end of the turn it checks touched
+  `.sql` files against the default connection, and asks for `verify
+  --query` on any it couldn't check.
+- SQLite only. DuckDB is checked the same way where DuckDB is installed
+  with the checker, but we didn't measure it; the plugin's own hook
+  doesn't install DuckDB.
 - We built the harness and labelled the findings ourselves; the
   transcripts aren't published.
 
@@ -197,7 +271,10 @@ input).
   and `--metric` (the `result/*` checks) are covered by automated tests and
   fixture databases with known traps, and their false alarms were measured
   on agent answers to BIRD questions on SQLite (above). They haven't been
-  measured on real projects' databases or on Postgres yet.
+  measured on real projects' databases or on Postgres yet. The checks a
+  project declares (a contract's key, a metric, `reconciles_with`) are
+  covered by automated tests and fixtures with planted mistakes; no
+  recorded agent session wrote a file a contract declares.
 
 ## Help us fill the gaps
 

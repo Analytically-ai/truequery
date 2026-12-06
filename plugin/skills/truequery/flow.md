@@ -44,6 +44,8 @@ Before code, write or extend `contracts/<name>.yaml` (`version: 2`,
 with `type`, `unit`, `currency`, `time_zone`, `relative_to`, `values`
 with `means: present|absent_expected|absent_unexpected`, `pii`,
 `freshness_sla`, `write_mode`) and run `truequery contract validate`.
+`reconciles_with` (which table this one must match) only as the owner
+states it: suggest, ask, never pick the relation yourself.
 A contract written from a step-2 answer cites that answer; an
 unconfirmed contract sets `status: draft` with `inferred_from` and is
 called a draft when cited (`model/grain-preserved-joins`,
@@ -77,16 +79,40 @@ one it did.
 
 When `context` prints `EVIDENCE_AVAILABLE: file, data` and a `CONNECTION:`
 line, run `truequery verify --query <file.sql>` (or `--sql "..."`, with
-`--grain` or `--dataset` when the grain is known) on each query **before
+`--grain` when the grain is known and no contract names the file; alias a
+metric's value `AS <metric name>` so it is compared with `metrics/`) on each query **before
 giving any number to the user**. It runs the query read-only and checks
 what came back. Fix mechanical failures (a fan-out under an aggregate, a
 duplicate grain, a literal no row holds: use the values it prints) and run
 it again. Ask about intent-dependent ones (an empty result, an all-NULL
 column, a column NULL in every row, a fan-out where row-level counts may
 be wanted) under the conflict rule; if zero is the right answer, say so.
-Pass `--allow-empty` only for a query whose right answer is no rows. At "retry cap reached (3/3)", stop fixing
+Pass `--allow-empty` only for a query whose right answer is no rows.
+On SQLite (unless the project turned it off), TrueQuery also checks a
+query you run with `sqlite3` itself, and a `.sql` file at the end of the
+turn, and speaks only on a finding: silence there means
+no finding was reported, not that the query was checked; the receipt
+(`truequery review`) names the files checked against the data and those not. At "retry cap reached (3/3)", stop fixing
 and quote its receipt. The count starts again in a new agent session, or
 when the target's last check is more than 30 minutes old. Never pass `--allow-result` unless the user said so.
+**Who owns a finding.** A finding marked with a declaration
+(`metric:<name>`, `contract:<dataset>:key`) compares the result with what
+the owner declared. You may not waive it: an ignore doesn't hide it,
+`--allow-result` doesn't cover it. Fix the query; if you believe the
+declaration doesn't fit, you may file a request, `truequery ignore add
+<rule> <path:line> --reason "..." --declaration <id>`, which changes
+neither the exit code nor the verdict, and you must tell the user. Only
+the owner approves, with an `exceptions:` entry (reason, expires) in the
+contract or metric file. If the file doesn't build that dataset (it is
+only named like it), ask the user (the data's owner) to declare
+`built_by:` in the contract; never add it, an exception or an ignore
+yourself. A `--grain`, `--dataset` or `--metric` flag adds a check, it
+never replaces a declared one. The receipt's `Changed` line names
+contracts, metrics and `.truequery/ignores.json` that differ from git or
+changed this session, and `Not checked` names a contract or metric that
+isn't valid: say each one to the user. Our own guesses (fan-out, empty result,
+all-NULL, a value no row holds, a NULL input, a grain you gave with
+`--grain`) take the narrowest ignore with the user's reason, as before.
 If it says the connection's role can write, stop: give the user its fix
 (a read-only role); never add `allow_write_role` yourself.
 Take the numbers you report from its `Result:` table (the checked result),

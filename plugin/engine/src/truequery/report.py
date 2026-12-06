@@ -32,6 +32,11 @@ PROJECT_LIMIT = ("dbt, incremental-model and Airflow rules beyond the 4 "
 DATA_LIMIT = ("your data: no contract points at a local data file or a "
               "database table, so none was read (BigQuery and Snowflake: "
               "not yet)")
+# The same, when result checks read the declared database this session:
+# only the contracts weren't checked against it.
+DATA_LIMIT_RESULTS = ("contracts against your data: no contract points at a "
+                      "local data file or a database table (BigQuery and "
+                      "Snowflake: not yet)")
 DATA_NOT_READ = ("your data: not read in this run. Run `truequery review "
                  "--data` to check {names} against the contracts")
 PANDAS_LIMIT = ("pandas: only DataFrames a file builds or annotates "
@@ -244,9 +249,12 @@ def build_receipt(results, modes: list[str], contracts: dict,
                   invalid_metrics: list[str] | None = None,
                   contracts_changed: list[str] | None = None,
                   data: dict | None = None,
-                  local_data: list[str] | None = None) -> dict:
+                  local_data: list[str] | None = None,
+                  result_checks: dict | None = None,
+                  declared_changed: dict | None = None) -> dict:
     """`data` is this run's `review --data` result (None: data not read);
-    `local_data` names the contracts whose data could be read here."""
+    `local_data` names the contracts whose data could be read here;
+    `result_checks` is hook.result_check_summary (None: no database)."""
     findings = all_findings(results)
     counts = {"error": 0, "warning": 0, "advisory": 0, "info": 0}
     attributed: dict[str, dict[str, int]] = {}
@@ -351,6 +359,12 @@ def build_receipt(results, modes: list[str], contracts: dict,
         "attribution": attributed,
         "tier_overrides": tier_overrides or {},
         "rule_settings": rule_settings,
+        "result_checks": result_checks,
+        # Only when a hook session recorded a baseline and something under
+        # contracts/, metrics/ or .truequery/ignores.json changed since.
+        **({"declared_changed": {k: [list(c) for c in v]
+                                 for k, v in declared_changed.items()}}
+           if declared_changed and any(declared_changed.values()) else {}),
     }
 
 
@@ -359,6 +373,45 @@ def _listed(names: list[str]) -> str:
     if len(names) > MAX_LISTED:
         shown += f" and {len(names) - MAX_LISTED} more (--json lists all)"
     return shown
+
+
+def _listed_items(items: list[str]) -> str:
+    shown = "; ".join(items[:MAX_LISTED])
+    if len(items) > MAX_LISTED:
+        shown += f"; and {len(items) - MAX_LISTED} more (--json lists all)"
+    return shown
+
+
+def _result_item(check: dict) -> str:
+    by = "by the hook" if check.get("by") == "hook" else "by verify --query"
+    open_ = check.get("open_findings") or []
+    hidden = check.get("overridden") or []
+    if open_:
+        state = (f"open: {', '.join(open_)}"
+                 + (", retry cap reached" if check.get("cap_reached") else ""))
+    elif hidden or check.get("excepted"):
+        state = "no open findings"
+    else:
+        state = "no findings"
+    if hidden:
+        state += f"; overridden, not fixed: {', '.join(hidden)}"
+    requested = [f"{r.get('rule')} ({r.get('declaration')})"
+                 for r in check.get("requested") or [] if isinstance(r, dict)]
+    if requested:
+        state += ("; waiver requested with truequery ignore add, not approved by the owner: "
+                  + ", ".join(requested))
+    excepted = [f"{e.get('rule')} ({e.get('declaration')}; exception in "
+                f"{e.get('source')}, expires {e.get('expires')}"
+                + ("; in an uncommitted change: confirm with the owner that "
+                   "they wrote it" if e.get("uncommitted") else "") + ")"
+                for e in check.get("excepted") or [] if isinstance(e, dict)]
+    if excepted:
+        state += "; excepted: " + ", ".join(excepted)
+    if check.get("capped"):
+        state += "; a limit stopped some checks"
+    if check.get("undecided"):
+        state += "; a reconciles_with comparison wasn't decided"
+    return f"{check['file']} ({by}, {state})"
 
 
 def render_receipt(receipt: dict) -> str:
@@ -396,6 +449,16 @@ def render_receipt(receipt: dict) -> str:
     for i, text in enumerate((data_lines or {}).get("verified", [])):
         lines.append(f"{'Verified':<13}against the data: {text}" if i == 0
                      else f"{'':<13}{text}")
+    result = receipt.get("result_checks") or {}
+    if result.get("checked"):
+        lines.append(f"{'Result':<13}checked against the data: "
+                     + _listed_items([_result_item(c)
+                                      for c in result["checked"]]))
+    if result.get("inline_by_hook"):
+        n = result["inline_by_hook"]
+        lines.append(f"{'Result':<13}the hook also checked "
+                     f"{_plural(n, 'query')} run inline with "
+                     "sqlite3 or duckdb")
     counts = receipt["findings"]
     attributed = receipt.get("attribution", {})
     parts = []
@@ -407,6 +470,13 @@ def render_receipt(receipt: dict) -> str:
                 if attributed.get(tag, {}).get(severity)]
         parts.append(_plural(counts[severity], severity)
                      + (f" ({'; '.join(bits)})" if bits else ""))
+    open_results = sum(len(c.get("open_findings") or [])
+                       for c in result.get("checked") or [])
+    if open_results:
+        if not parts:
+            parts.append("no static findings")
+        parts.append(_plural(open_results, "open result finding")
+                     + " (see Result)")
     data_found = (data_lines or {}).get("found", [])
     if data_found:
         parts.append(_plural(len(data_found), "data failure"))
@@ -419,6 +489,14 @@ def render_receipt(receipt: dict) -> str:
         )
     for text in (data_lines or {}).get("not_verified", []):
         lines.append(f"{'Not verified':<13}{text}")
+    if result.get("not_checked"):
+        todo = result["not_checked"]
+        lines.append(f"{'Not checked':<13}results against the data: "
+                     + _listed_items([f"{c['file']} ({c['reason']})"
+                                      for c in todo])
+                     + ("; run `truequery verify --query <file>` on each "
+                        "read-only query before giving a number from it"
+                        if any(c.get("action", True) for c in todo) else ""))
     unverified = nc.get("unparsed_files", nc["unverified_files"])
     if unverified:
         lines.append(f"{'Not checked':<13}{_plural(len(unverified), 'file')} "
@@ -472,7 +550,9 @@ def render_receipt(receipt: dict) -> str:
         lines.append(f"{'Not checked':<13}"
                      + DATA_NOT_READ.format(names=shown))
     else:
-        lines.append(f"{'Not checked':<13}{DATA_LIMIT}")
+        ran = result.get("database_read")
+        lines.append(f"{'Not checked':<13}"
+                     f"{DATA_LIMIT_RESULTS if ran else DATA_LIMIT}")
     for limit in nc["recall_limits"]:
         lines.append(f"{'Not checked':<13}{limit}")
     ignores = receipt.get("ignores", {})
@@ -483,7 +563,10 @@ def render_receipt(receipt: dict) -> str:
     if receipt["contracts_missing"]:
         lines.append(f"{'No contract':<13}"
                      + ", ".join(receipt["contracts_missing"]))
-    if receipt.get("contracts_changed"):
+    if receipt.get("declared_changed"):
+        lines.append(changed_line(receipt["declared_changed"]))
+    if receipt.get("contracts_changed") and not (
+            receipt.get("declared_changed") or {}).get("session"):
         changed = ", ".join(receipt["contracts_changed"])
         lines.append(f"{'Session':<13}Contracts changed in the last agent "
                      f"session: {changed} (confirm with the user)")
@@ -526,8 +609,17 @@ def result_found_line(findings) -> str | None:
     for f in failed:
         by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
     counts = " · ".join(_plural(n, sev) for sev, n in sorted(by_sev.items()))
-    detail = "; ".join(f"{f.rule} on {f.target}: {f.why}" for f in failed)
+    detail = "; ".join(f"{f.rule} on {f.target}{_declared(f)}: {f.why}"
+                       for f in failed)
     return f"{'Found':<13}{counts} ({detail})"
+
+
+def _declared(finding) -> str:
+    decl = (getattr(finding, "metrics", None) or {}).get("declaration")
+    if not isinstance(decl, str) or decl in (getattr(finding, "why", "")
+                                             or ""):
+        return ""   # the why names it already
+    return f" ({decl})"
 
 
 def result_not_checked_lines(findings) -> list[str]:
@@ -535,16 +627,78 @@ def result_not_checked_lines(findings) -> list[str]:
             for f in findings if f.status in ("not_applicable", "not_verified")]
 
 
-def result_override_lines(overrides: list[tuple[str, str]]) -> list[str]:
-    """(rule, target) pairs a --allow-result flag or a narrow ignore hid."""
-    return [f"{'Ignored':<13}{rule} on {target} ignored at the user's request "
-            "(an override, not a pass)" for rule, target in overrides]
+def result_override_lines(overrides) -> list[str]:
+    """(rule, target, why) triples a --allow-result flag or a narrow ignore
+    hid; `why` is e.g. "ignored: <reason>, added with truequery ignore
+    add". (rule, target) pairs from older callers get a plain "ignored"."""
+    out = []
+    for item in overrides:
+        rule, target = item[0], item[1]
+        why = item[2] if len(item) > 2 and item[2] else "ignored"
+        out.append(f"{'Ignored':<13}{rule} on {target} ({why}; an override, "
+                   "not a pass)")
+    return out
+
+
+UNCOMMITTED = ("in an uncommitted change: confirm with the owner that "
+               "they wrote it")
+
+
+def _excepted_notes(e: dict) -> str:
+    notes = (["more than a year ahead"] if e.get("far") else []) + (
+        [UNCOMMITTED] if e.get("uncommitted") else [])
+    return f" ({'; '.join(notes)})" if notes else ""
+
+
+def waiver_lines(waivers, target: str) -> list[str]:
+    """Waiver requests (still open), the owner's exceptions that apply, and
+    --allow-result passed on a declared finding (declared.Outcome)."""
+    if waivers is None:
+        return []
+    lines = [f"{'Waiver':<13}{r['rule']} on {target} ({r['declaration']}): "
+             f"waiver requested with truequery ignore add, not approved by the owner: {r['reason']}"
+             for r in waivers.requested]
+    lines += [f"{'Excepted':<13}{e['rule']} on {target} ({e['declaration']}): "
+              f"exception in {e['source']}: {e['reason']}, expires "
+              f"{e['expires']}" + _excepted_notes(e)
+              for e in waivers.excepted]
+    lines += [f"{'Not ignored':<13}{n['rule']} on {target} "
+              f"({n['declaration']}): --allow-result doesn't cover a finding "
+              f"from a declaration; only the owner can waive it, with an "
+              f"exception in {n['source']}" for n in waivers.not_waivable]
+    return lines
+
+
+def changed_text(changes) -> str | None:
+    """`not committed: a (deleted), b; during the last agent session: c`
+    from hook.declared_changes, or None when nothing changed."""
+    if not changes:
+        return None
+
+    def names(items):
+        return ", ".join(path if how == "changed" else f"{path} ({how})"
+                         for path, how in items)
+    parts = []
+    if changes.get("git"):
+        parts.append("not committed: " + names(changes["git"]))
+    if changes.get("session"):
+        parts.append("during the last agent session: "
+                     + names(changes["session"]))
+    return "; ".join(parts) or None
+
+
+def changed_line(changes) -> str:
+    """Contracts, metrics and ignores.json that differ from git's HEAD or
+    changed during the last agent session."""
+    return (f"{'Changed':<13}{changed_text(changes)} (declarations and "
+            "waivers: confirm with the owner)")
 
 
 def render_query_receipt(report, static_counts: dict, overrides=(),
                          cap_line: str | None = None,
                          evidence: str | None = None,
-                         warnings=()) -> str:
+                         warnings=(), waivers=None, changed=None,
+                         invalid=()) -> str:
     """The receipt for one `verify --query` run."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
@@ -562,7 +716,11 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     lines.append(found or f"{'Found':<13}no result findings by the checks "
                  "that ran")
     lines.extend(result_not_checked_lines(checks))
+    lines.extend(f"{'Not checked':<13}{text}" for text in invalid)
     lines.extend(result_override_lines(list(overrides)))
+    lines.extend(waiver_lines(waivers, report.target))
+    if changed and changed_text(changed):
+        lines.append(changed_line(changed))
     if evidence:
         lines.append(f"{'Evidence':<13}{evidence}")
     if cap_line:

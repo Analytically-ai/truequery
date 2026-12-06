@@ -104,7 +104,8 @@ def unchecked_reasons(result: "FileResult") -> list[str]:
 
 
 def load_ignores(root: str) -> list[dict]:
-    """Entries from .truequery/ignores.json: {rule, path, line?, reason?}.
+    """Entries from .truequery/ignores.json: {rule, path, line?, reason?,
+    declaration?, kind?}.
 
     Corrupt or absent files mean no ignores (the `ignore add` verb
     validates on write; the hook never breaks on a bad file).
@@ -132,7 +133,14 @@ def load_ignores(root: str) -> list[dict]:
                     "offset": offset if isinstance(offset, int) else None,
                     "reason": entry.get("reason") or "",
                     "broad": not isinstance(line, int) and not isinstance(
-                        stmt, str)})
+                        stmt, str),
+                    # A waiver request for a declared finding (declared.py):
+                    # it never hides anything.
+                    "declaration": (entry.get("declaration")
+                                    if isinstance(entry.get("declaration"), str)
+                                    else None),
+                    "kind": (entry.get("kind")
+                             if isinstance(entry.get("kind"), str) else None)})
     return out
 
 
@@ -143,6 +151,8 @@ def _suppressed_by(finding, rel: str, ignores: list[dict],
     drift onto another statement when lines shift. Entries without a
     hash fall back to rule + file + line."""
     for entry in ignores:
+        if entry.get("declaration") or entry.get("kind") == "waiver_request":
+            continue  # a waiver request never hides a finding
         if not fnmatch.fnmatchcase(finding.rule, entry["rule"]):
             continue
         if not fnmatch.fnmatchcase(rel, entry["path"]):
@@ -241,10 +251,13 @@ def _aux_findings(text, path, mode, tiers, settings):
     return kept
 
 
-def python_dialect(dialect: str | None, extraction) -> str | None:
-    """--dialect, then DATA.md (both already in `dialect`), then the
-    file's imports, then auto."""
-    return dialect or extraction.dialect
+def python_dialect(dialect: str | None, extraction,
+                   fallback: str | None = None) -> str | None:
+    """--dialect, then DATA.md's `dialect` (both already in `dialect`),
+    then the file's imports, then the kind of the database DATA.md
+    declares (`fallback`), then auto. A driver import says more about the
+    SQL in that file than a database declared for the whole project."""
+    return dialect or extraction.dialect or fallback
 
 
 _FROM = re.compile(r"\bfrom\b", re.IGNORECASE)
@@ -383,7 +396,8 @@ def _original_offset(sql: str, cleaned: str, offset: int) -> int:
 @analyzer.quiet_sqlglot()
 def check_python_source(text: str, path: str, dialect: str | None = None,
                         mode: str = "build", tiers=None, settings=None,
-                        extraction=None, root: str | None = None):
+                        extraction=None, root: str | None = None,
+                        fallback: str | None = None):
     """(findings, fragments, spans) for the SQL inside one .py file.
 
     Each static/templated fragment goes through the same SQL checks as a
@@ -395,8 +409,10 @@ def check_python_source(text: str, path: str, dialect: str | None = None,
     """
     if extraction is None:
         extraction = python_sql.extract(text)
-    dialect = python_dialect(dialect, extraction)
+    dialect = python_dialect(dialect, extraction, fallback)
     findings, spans = [], []
+    for frag in extraction.fragments:
+        frag.dialect = dialect
     for frag in extraction.fragments:
         if not frag.checked:
             continue
@@ -487,14 +503,15 @@ def check_pandas_source(text: str, path: str, mode: str = "build",
 
 def check_python_file(text: str, path: str, dialect: str | None = None,
                       mode: str = "build", tiers=None, settings=None,
-                      root: str | None = None):
+                      root: str | None = None, fallback: str | None = None):
     """(findings, fragments, spans, pandas_ran) for one .py file: the SQL
     inside it and its pandas code. Spans are the SQL statements first,
     then the file's Python statements when it imports pandas; a pandas
     finding is keyed to the first span holding its line, the same lookup
     `ignore add` and git baselines use."""
     findings, fragments, spans = check_python_source(
-        text, path, dialect, mode, tiers, settings, root=root)
+        text, path, dialect, mode, tiers, settings, root=root,
+        fallback=fallback)
     spans = spans + pandas_checks.statement_spans(text)
     ran, pandas = check_pandas_source(text, path, mode, tiers, settings,
                                       root=root)
@@ -505,14 +522,17 @@ def check_python_file(text: str, path: str, dialect: str | None = None,
 
 
 @analyzer.quiet_sqlglot()
-def statement_spans(path: str, text: str, dialect: str | None) -> list:
+def statement_spans(path: str, text: str, dialect: str | None,
+                    fallback: str | None = None) -> list:
     """Statement spans for ignores and baselines: per SQL statement in a
     SQL file; in a .py file, per statement of each SQL fragment, then per
-    Python statement when the file imports pandas."""
+    Python statement when the file imports pandas. `fallback` is the
+    declared database's kind (see python_dialect)."""
     if path.endswith(".py"):
-        return (check_python_source(text, path, dialect)[2]
+        return (check_python_source(text, path, dialect,
+                                    fallback=fallback)[2]
                 + pandas_checks.statement_spans(text))
-    return _chunk_hashes(text, dialect)
+    return _chunk_hashes(text, dialect or fallback)
 
 
 @analyzer.quiet_sqlglot()
@@ -628,7 +648,9 @@ def run(paths: list[str], root: str, dialect: str | None = None,
     sql_files = P.discover(paths)
     if config is None:
         config = P.load_config(root)
-    base_dialect = dialect or (config or {}).get("dialect")
+    explicit = dialect or (config or {}).get("dialect")
+    declared = P.connection_dialect(config)
+    base_dialect = explicit or declared  # .sql files
     if settings is None:
         settings = S.effective(project=config).check_map()
     ignores = load_ignores(root)
@@ -672,8 +694,8 @@ def run(paths: list[str], root: str, dialect: str | None = None,
         findings, fragments, spans, pandas = [], [], [], False
         if path.endswith(".py"):
             findings, fragments, spans, pandas = check_python_file(
-                text, path, base_dialect, file_mode, tiers, settings,
-                root=root)
+                text, path, explicit, file_mode, tiers, settings,
+                root=root, fallback=declared)
         unchecked = any(not f.checked for f in fragments)
         if project_checks.applies_to_file(path, text):
             # A DAG stays a project file (the project check really ran

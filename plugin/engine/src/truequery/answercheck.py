@@ -56,6 +56,11 @@ class Plan:
     ok: bool = True
     why: str = ""
     literals: list = field(default_factory=list)  # (ColRef, op, exp.Literal)
+    # Where each literal (ref.key, op, value) occurs: the IN lists it is one
+    # of the alternatives in (a frozenset of the list's literal keys each),
+    # and whether it also occurs on its own (=, LIKE, or a one-value IN).
+    in_lists: dict = field(default_factory=dict)  # key -> [frozenset(keys)]
+    alone: set = field(default_factory=set)       # keys compared on their own
     unresolved_literals: int = 0
     inputs: dict = field(default_factory=dict)    # key -> (ColRef, set(roles))
     root_scope: object = None
@@ -173,12 +178,20 @@ def plan_query(sql: str, dialect: str, catalog: dict) -> Plan:
                     and isinstance(n.this, exp.Column) and _string(n.expression):
                 pairs.append((n.this, "ILIKE" if isinstance(n, exp.ILike)
                               else "LIKE", n.expression))
+            resolved = []
             for col, op, lit in pairs:
                 ref = resolve(col, scope, catalog)
                 if ref is None:
                     plan.unresolved_literals += 1
                 else:
                     plan.literals.append((ref, op, lit))
+                    resolved.append((ref.key, op, lit.this))
+            group = frozenset(resolved)
+            if isinstance(n, exp.In) and len(group) > 1:
+                for key in resolved:
+                    plan.in_lists.setdefault(key, []).append(group)
+            else:
+                plan.alone.update(resolved)
             if isinstance(n, exp.AggFunc):
                 for col in n.find_all(exp.Column):
                     add_input(col, scope, "aggregate")
@@ -187,12 +200,19 @@ def plan_query(sql: str, dialect: str, catalog: dict) -> Plan:
         where = node.args.get("where")
         for n in _in_scope(where):
             if isinstance(n, exp.Column):
-                role = "filter"
-                parent = n.parent
-                if isinstance(parent, exp.Is):
-                    role = ("filter_not_null" if isinstance(parent.parent, exp.Not)
-                            else "filter_null")
-                add_input(n, scope, role)
+                add_input(n, scope, _where_role(n))
+        if scope is plan.root_scope:
+            # A top-level AND condition on the column that is never true
+            # when it is NULL: then no row survives, whatever else applies.
+            for cond in _conjuncts(where):
+                negated = isinstance(cond, exp.Not)
+                inner = _unparen(cond.this) if negated else cond
+                if negated and _is_null_test(inner):
+                    add_input(_unparen(inner.this), scope, "drops_not_null")
+                    add_input(_unparen(inner.this), scope, "drops_all")
+                elif not negated and isinstance(cond, _DROPS_NULL) \
+                        and isinstance(_unparen(cond.this), exp.Column):
+                    add_input(_unparen(cond.this), scope, "drops_all")
         for n in _in_scope(node.args.get("having")):
             if isinstance(n, exp.Column):
                 add_input(n, scope, "filter")
@@ -278,9 +298,12 @@ def _lit_text(lit: exp.Literal) -> str:
 
 
 # -- the checks ---------------------------------------------------------------------
-def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
+def check_values(plan: Plan, runner, pii, target, connection, catalog,
+                 quiet_alternatives: bool = True) -> list:
     """`result/value-not-in-column`. `pii(label)` gives the lowercase pii
-    column names for a table."""
+    column names for a table. With `quiet_alternatives` (the query returned
+    rows), a value no row holds that is one of several in an IN list where
+    another value occurs isn't a finding; it is named on screen only."""
     from truequery.resultcheck import ResultFinding, _n
 
     def finding(status, why, fix="", metrics=None, display=()):
@@ -306,6 +329,8 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
         return [finding("not_applicable", why)]
     out, checked, skipped, reason = [], 0, max(0, len(todo) - MAX_LITERALS), None
     shown_cols: set = set()
+    found: dict = {}   # (ref.key, op, value) -> True (a row holds it) / False
+    missing = []
     for ref, op, lit in todo[:MAX_LITERALS]:
         res, reason_now = runner.run(
             _exists_sql(ref, _compare(ref, op, lit, False), runner.dialect),
@@ -315,7 +340,24 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
             skipped += 1
             continue
         checked += 1
-        if res.row_count:
+        found[(ref.key, op, lit.this)] = bool(res.row_count)
+        if not res.row_count:
+            missing.append((ref, op, lit))
+    listed: list[str] = []   # on screen only (never a pii column's value)
+    for ref, op, lit in missing:
+        key = (ref.key, op, lit.this)
+        if quiet_alternatives \
+                and _another_listed_value_matches(plan, key, found) \
+                and not _case_variant_outside_lists(plan, ref, op, lit, key,
+                                                    runner):
+            # One of several alternatives in an IN list: not a wrong filter.
+            col = ref.ident.name
+            listed.append(
+                f"{ref.label}.{col}: {_lit_text(lit)} isn't in any row; "
+                "another value in its IN list is"
+                if col.lower() not in pii(ref.label) else
+                f"{ref.label}.{col}: one IN-list value isn't in any row; "
+                "another value in its list is (a contract marks it pii)")
             continue
         col = ref.ident.name
         is_pii = col.lower() in pii(ref.label)
@@ -374,25 +416,59 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog) -> list:
         out.append(finding("not_verified", why,
                            metrics={"checked": checked, "not_checked": skipped}))
     if not any(f.status == "fail" for f in out) and checked:
-        out.append(finding("pass", f"every string literal found in its column "
-                           f"({_n(checked)} checked)",
-                           metrics={"checked": checked}))
+        why = f"every string literal found in its column ({_n(checked)} checked)"
+        if listed:
+            why = (f"every string literal found in its column, or listed in "
+                   f"an IN list beside one that was ({_n(checked)} checked)")
+        out.append(finding("pass", why,
+                           metrics={"checked": checked,
+                                    "in_list_alternatives": len(listed)},
+                           display=listed))
     return out
+
+
+def _case_variant_outside_lists(plan: Plan, ref, op, lit, key, runner) -> bool:
+    """True when the column holds `lit` in another case that none of its IN
+    lists names (`IN ('Refunded', 'cancelled')` over 'refunded': the
+    refunded rows are silently left out). Unknown (a cap) counts as True:
+    then the literal is reported as before."""
+    values = sorted({k[2] for group in plan.in_lists.get(key, ())
+                     for k in group})
+    cond = exp.and_(_compare(ref, op, lit, True), exp.Not(this=exp.In(
+        this=_col(ref), expressions=[exp.Literal.string(v) for v in values])))
+    res, _ = runner.run(_exists_sql(ref, cond, runner.dialect),
+                        f"{VALUE} on {ref.label}")
+    return res is None or bool(res.row_count)
+
+
+def _another_listed_value_matches(plan: Plan, key, found: dict) -> bool:
+    """True when `key` (a literal no row holds) appears only as one of the
+    alternatives of IN lists, and in each of them another value does
+    occur: `status IN ('paid', 'Paid')` is a defensive list, not a wrong
+    filter. A literal also compared on its own, or in a list where no
+    other value was found (or checked), still counts."""
+    lists = plan.in_lists.get(key)
+    if not lists or key in plan.alone:
+        return False
+    return all(any(found.get(other) for other in group if other != key)
+               for group in lists)
 
 
 _EFFECTS = {
     "sort": "ORDER BY {c} picks an arbitrary row",
-    "filter_not_null": "WHERE {c} IS NOT NULL drops every row",
-    "filter_null": "WHERE {c} IS NULL keeps every row",
-    "filter": "a filter on {c} matches no row",
+    "filter_not_null": "{c} IS NOT NULL is never true",
+    "filter_null": "{c} IS NULL is true for every row",
+    "filter": "a filter on {c} sees only NULLs",
     "join": "a join on {c} matches no row",
     "group": "GROUP BY {c} puts every row in one NULL group",
     "aggregate": "aggregates over {c} are NULL (COUNT({c}) is 0)",
 }
 
 
-def check_null_inputs(plan: Plan, runner, target, connection) -> list:
-    """`result/null-input-column`."""
+def check_null_inputs(plan: Plan, runner, target, connection,
+                      nothing: bool | None = None) -> list:
+    """`result/null-input-column`. `nothing`: whether the query returned
+    no rows (or a total over none); "drops every row" is said only then."""
     from truequery.resultcheck import ResultFinding, _n, _rows
 
     def finding(status, why, fix="", metrics=None):
@@ -432,7 +508,14 @@ def check_null_inputs(plan: Plan, runner, target, connection) -> list:
         col = ref.ident.name
         order = ["filter_not_null", "sort", "filter_null", "filter", "join",
                  "group", "aggregate"]
-        effects = [_EFFECTS[r].format(c=col) for r in order if r in roles]
+        if "drops_all" in roles and nothing is not False:
+            # The WHERE leaves no row: sorting, grouping or adding up
+            # what's left doesn't arise.
+            effects = [("WHERE {c} IS NOT NULL drops every row"
+                        if "drops_not_null" in roles else
+                        "a WHERE condition on {c} drops every row").format(c=col)]
+        else:
+            effects = [_EFFECTS[r].format(c=col) for r in order if r in roles]
         rows = f"all {_rows(n)}"
         out.append(finding(
             "fail", f"{ref.label}.{col} is NULL in {rows}: " + "; ".join(effects),
@@ -452,6 +535,36 @@ def check_null_inputs(plan: Plan, runner, target, connection) -> list:
                            metrics={"checked": checked}))
     return out
 
+
+def _unparen(node):
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
+def _is_null_test(node) -> bool:
+    """`<column> IS NULL` (not IS TRUE, IS FALSE or IS <value>)."""
+    return (isinstance(node, exp.Is) and isinstance(node.expression, exp.Null)
+            and isinstance(_unparen(node.this), exp.Column))
+
+
+def _where_role(col) -> str:
+    """The column's role in a WHERE: an IS NULL / IS NOT NULL test on it,
+    or any other filter."""
+    up = col.parent
+    while isinstance(up, exp.Paren):
+        up = up.parent
+    if _is_null_test(up) and _unparen(up.this) is col:
+        outer = up.parent
+        while isinstance(outer, exp.Paren):
+            outer = outer.parent
+        return "filter_not_null" if isinstance(outer, exp.Not) else "filter_null"
+    return "filter"
+
+
+# Comparisons that are never true when their left side is NULL.
+_DROPS_NULL = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In,
+               exp.Like, exp.ILike, exp.Between)
 
 _SIMPLE = (exp.EQ, exp.NEQ, exp.In, exp.Like, exp.ILike, exp.GT, exp.GTE,
            exp.LT, exp.LTE, exp.Is, exp.Between)
@@ -485,6 +598,20 @@ def cond_sql(cond: exp.Expression, dialect: str) -> str:
         items = ", ".join(e.sql(dialect=dialect) for e in inner.expressions)
         return f"{inner.this.sql(dialect=dialect)} NOT IN ({items})"
     return cond.sql(dialect=dialect)
+
+
+def _is_value_lookup(cond) -> bool:
+    """`col = 'x'`, `col IN ('x', 'y')`, `col LIKE 'x%'`: a condition that
+    looks up a value, where no match usually means a wrong value. Not a
+    NULL test, a range, `<>` or a NOT: there, zero is often the answer."""
+    if isinstance(cond, (exp.EQ, exp.Like, exp.ILike)):
+        sides = (cond.this, cond.expression)
+        return (any(isinstance(s, exp.Literal) for s in sides)
+                and any(isinstance(s, exp.Column) for s in sides))
+    if isinstance(cond, exp.In) and not cond.args.get("query"):
+        values = cond.expressions or []
+        return bool(values) and all(isinstance(v, exp.Literal) for v in values)
+    return False
 
 
 def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
@@ -531,7 +658,8 @@ def filter_diagnosis(plan: Plan, runner, pii) -> tuple[str, dict]:
                     else f"WHERE `{cond_sql(cond, runner.dialect)}`")
             return (f"{text} matches 0 of {_rows(total)} in {ref.label}",
                     {"conditions": len(conds), "conditions_checked": checked,
-                     "zero_condition": checked + not_checked})
+                     "zero_condition": checked + not_checked,
+                     "zero_lookup": _is_value_lookup(cond)})
     not_checked += max(0, len(conds) - MAX_CONDITIONS)
     metrics = {"conditions": len(conds), "conditions_checked": checked}
     if not checked:

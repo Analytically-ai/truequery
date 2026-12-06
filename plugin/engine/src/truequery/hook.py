@@ -17,6 +17,7 @@ deduplicated, with baseline attribution. Session state lives in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -222,6 +223,44 @@ def _paths_from_shell(command, workdir=None) -> list[str]:
 is_sql_path = P.is_sql_path
 
 
+def _shell_command(payload: dict) -> tuple[str, str | None] | None:
+    """(command, workdir) of a shell tool's payload, else None."""
+    if payload.get("tool_name", payload.get("toolName", "")) not in SHELL_TOOLS:
+        return None
+    tool_input = payload.get("tool_input", payload.get("toolArgs", {}))
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except ValueError:
+            return None
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if isinstance(command, list):
+        command = " ".join(str(part) for part in command)
+    if not isinstance(command, str):
+        return None
+    workdir = tool_input.get("workdir")
+    return command, workdir if isinstance(workdir, str) else None
+
+
+_RUNS_SQL = re.compile(r"(?<![\w.-])(sqlite3|duckdb)(?![\w-])")
+
+
+def _may_run_sql(payload: dict, root: str) -> bool:
+    """A shell command naming sqlite3 or duckdb, with hook_result_checks
+    on (DATA.md or the user config). A broken config counts as off here.
+    Never loads the session."""
+    shell = _shell_command(payload)
+    if shell is None or not _RUNS_SQL.search(shell[0]):
+        return False
+    try:
+        cfg = P.load_config(root)
+        return bool(cfg) and S.effective(project=cfg).hook_result_checks
+    except P.ConfigError:
+        return False
+
+
 def _has_python_sql(path: str) -> bool:
     """A .py file holding SQL fragments or importing pandas (checked
     like a SQL edit)."""
@@ -264,7 +303,10 @@ SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
                   "contracts_fp": (dict, type(None)),
                   "contracts_watch": list,
                   "contracts_changed": list,
-                  "result_checks": dict, "result_said": list}
+                  "result_checks": dict, "result_said": list,
+                  "result_skipped": dict,
+                  "declared_base": (dict, type(None)),
+                  "declared_edits": list}
 
 
 def _fresh_session(session_id=None) -> dict:
@@ -273,7 +315,8 @@ def _fresh_session(session_id=None) -> dict:
             "config_fp": None, "config_version": None, "config_error": None,
             "version_noted": None,
             "contracts_fp": None, "contracts_watch": [],
-            "contracts_changed": [], "result_checks": {}, "result_said": []}
+            "contracts_changed": [], "result_checks": {}, "result_said": [],
+            "result_skipped": {}, "declared_base": None, "declared_edits": []}
 
 
 def load_session(root: str, session_id: str | None = None) -> dict:
@@ -308,12 +351,300 @@ def load_session(root: str, session_id: str | None = None) -> dict:
         if isinstance(k, str) and isinstance(v, dict)}
     session["result_said"] = [s for s in session["result_said"]
                               if isinstance(s, str)]
+    session["result_skipped"] = {
+        k: v for k, v in session["result_skipped"].items()
+        if isinstance(k, str) and isinstance(v, dict)}
     if isinstance(session["contracts_fp"], dict):
         session["contracts_fp"] = {
             str(k): str(v) for k, v in session["contracts_fp"].items()
             if isinstance(k, str) and isinstance(v, str)
         }
+    if isinstance(session["declared_base"], dict):
+        session["declared_base"] = {
+            k: v for k, v in session["declared_base"].items()
+            if isinstance(k, str) and isinstance(v, str)}
+    session["declared_edits"] = [p for p in session["declared_edits"]
+                                 if isinstance(p, str)]
     return session
+
+
+# -- declarations and waivers changed during a session --------------------------
+IGNORES_REL = ".truequery/ignores.json"
+
+
+def declared_state(root: str) -> dict[str, str]:
+    """{path: sha256} of the files that declare or waive findings: the
+    root's contracts/*.yaml and metrics/*.yaml (what the result checks
+    read) and .truequery/ignores.json."""
+    state = P.contracts_fingerprint(root, ("contracts", "metrics"))
+    try:
+        with open(os.path.join(root, ".truequery", "ignores.json"),
+                  "rb") as handle:
+            state[IGNORES_REL] = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        pass
+    return state
+
+
+def record_declared_baseline(root: str, session: dict, edited=()) -> None:
+    """At a session's first hook event, keep the state of contracts/,
+    metrics/ and ignores.json to compare the receipt with (never
+    overwritten during the session). Files this very event edited count
+    as changed: their state before the edit is gone."""
+    if isinstance(session.get("declared_base"), dict):
+        return
+    session["declared_base"] = declared_state(root)
+    session["declared_edits"] = sorted(set(edited))
+
+
+DECLARED_PATHS = ("contracts", "metrics", IGNORES_REL)
+
+
+def _declared_path(rel: str) -> bool:
+    if rel == IGNORES_REL:
+        return True
+    top = rel.split("/", 1)[0]
+    return (top in ("contracts", "metrics") and rel.count("/") == 1
+            and rel.lower().endswith((".yaml", ".yml")))
+
+
+def git_declared_changes(root: str) -> list[tuple[str, str]]:
+    """[(path, "changed" | "deleted" | "new" | "renamed from <old>")] for
+    the root's contracts/*.yaml, metrics/*.yaml and .truequery/ignores.json
+    that differ from git's HEAD (staged or not) or aren't tracked yet.
+    Local git only, read-only, short timeout; [] outside a git work tree
+    or without git."""
+    prefix = _git(root, "rev-parse", "--show-prefix", timeout=5)
+    if prefix is None:
+        return []
+    prefix = prefix.strip()
+    raw = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+               "--", *DECLARED_PATHS, timeout=5)
+    if raw is None:
+        return []
+    out: dict[str, str] = {}
+    items = raw.split("\0")
+    i = 0
+    while i < len(items):
+        item = items[i]
+        i += 1
+        if len(item) < 4:
+            continue
+        code, path = item[:2], item[3:]
+        old = None
+        if "R" in code or "C" in code:
+            old = items[i] if i < len(items) else None
+            i += 1
+        if not path.startswith(prefix):
+            continue
+        rel = path[len(prefix):]
+        if not _declared_path(rel):
+            continue
+        if code == "??" or "A" in code:
+            how = "new"
+        elif "D" in code:
+            how = "deleted"
+        elif old is not None and old.startswith(prefix):
+            how = f"renamed from {old[len(prefix):]}"
+        else:
+            how = "changed"
+        out[rel] = how
+    return sorted(out.items())
+
+
+def declared_changes(root: str) -> dict:
+    """{"git": [...], "session": [...]}: what changed in the files that
+    declare or waive findings, against git's HEAD and since the agent
+    session's first hook event. A file in both is listed once, under
+    session."""
+    session = session_declared_changes(root)
+    in_session = {p for p, _ in session}
+    git = [(p, how) for p, how in git_declared_changes(root)
+           if p not in in_session]
+    return {"git": git, "session": session}
+
+
+def declared_change_paths(root: str) -> set[str]:
+    changes = declared_changes(root)
+    return {p for p, _ in changes["git"] + changes["session"]}
+
+
+def declared_notes(root: str, session: dict, changed: bool = True
+                   ) -> list[str]:
+    """`[TrueQuery]` lines about declarations: contracts, metrics or
+    ignores.json that differ from git's HEAD or changed this session
+    (with `changed`), and contract or metric files that don't load. Each
+    is said once per session (and again when it changes)."""
+    from truequery import declared as D
+    said = session.setdefault("result_said", [])
+    lines = []
+    text = RP.changed_text(declared_changes(root)) if changed else None
+    if text and f"changed\0{text}" not in said:
+        said.append(f"changed\0{text}")
+        lines.append(f"[TrueQuery] declarations and waivers changed ({text}): "
+                     "tell the user, and confirm them with the owner before "
+                     "relying on a result they decide.")
+    for note in D.invalid_declarations(root):
+        if f"invalid\0{note}" not in said:
+            said.append(f"invalid\0{note}")
+            lines.append(f"[TrueQuery] {note}. Tell the user.")
+    return lines
+
+
+def session_declared_changes(root: str) -> list[tuple[str, str]]:
+    """[(path, "changed" | "added" | "removed")] for contracts/, metrics/
+    and .truequery/ignores.json since the last agent session's first hook
+    event, plus contract or metric files the hook saw edited (also in a
+    nested contracts/ folder). Empty when no hook session recorded a
+    baseline. Reads files and session.json only."""
+    try:
+        with open(_session_path(root), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    base = data.get("declared_base") if isinstance(data, dict) else None
+    if not isinstance(base, dict):
+        return []
+    now = declared_state(root)
+    out: dict[str, str] = {}
+    for rel in set(base) | set(now):
+        if base.get(rel) != now.get(rel):
+            out[rel] = ("new" if rel not in base else
+                        "deleted" if rel not in now else "changed")
+    for key in ("declared_edits", "contracts_changed"):
+        for rel in data.get(key) or []:
+            if isinstance(rel, str) and rel not in out:
+                out[rel] = "changed" if os.path.exists(
+                    os.path.join(root, rel)) else "deleted"
+    return sorted(out.items())
+
+
+def result_check_summary(root: str, rels: list[str], config: dict | None
+                         ) -> dict | None:
+    """For the receipt: which of the SQL files `rels` (those touched this
+    agent session or checked against the data; others are left out) had
+    their current text checked against the data, by the hook or by
+    `truequery verify --query`, and which didn't, with why. Reads
+    session.json and the files only, never a database; holds file names,
+    rule names and fixed reasons, never a value from the data. None when
+    DATA.md declares no database (result checks can't run)."""
+    if not isinstance(config, dict) or not config.get("connections"):
+        return None
+    from truequery.resultcheck import has_jinja
+    session = load_session(root)
+    entries = session.get("result_checks") or {}
+    skipped = session.get("result_skipped") or {}
+    touched = set(session.get("touched") or [])
+    kinds = _query_kinds(config)
+    checked, not_checked = [], []
+    for rel in rels:
+        if not is_sql_path(rel) or (rel not in touched and rel not in entries):
+            continue
+        text = _file_text(root, rel)
+        sha = None if text is None else hashlib.sha256(
+            text.encode("utf-8")).hexdigest()
+        entry = entries.get(rel)
+        if isinstance(entry, dict) and sha is not None \
+                and entry.get("sql_sha256") == sha:
+            open_ = [s for s in entry.get("open_findings") or []
+                     if isinstance(s, str)]
+            if entry.get("capped") and not open_:
+                not_checked.append({
+                    "file": rel, "action": True,
+                    "reason": "a time or query limit, or a failed query, stopped some checks"})
+                continue
+            if entry.get("undecided") and not open_:
+                # Re-running won't decide it: what the contract names
+                # (against, keys) isn't there or can't be read.
+                not_checked.append({
+                    "file": rel, "action": False,
+                    "reason": UNDECIDED_ADVICE})
+                continue
+            item = {
+                "file": rel,
+                "by": "hook" if entry.get("by") == "hook" else "verify",
+                "open_findings": open_,
+                "overridden": [s for s in entry.get("overridden") or []
+                               if isinstance(s, str)],
+                "cap_reached": bool(entry.get("cap_reached")),
+                "capped": bool(entry.get("capped")),
+                **{k: [i for i in entry[k] if isinstance(i, dict)]
+                   for k in ("requested", "excepted")
+                   if isinstance(entry.get(k), list) and entry[k]}}
+            if entry.get("undecided"):   # only then: the shape stays as it was
+                item["undecided"] = True
+            checked.append(item)
+            continue
+        skip = skipped.get(rel)
+        action = True
+        if text is not None and has_jinja(text):
+            reason, action = ("a Jinja template: check the compiled SQL "
+                              "(dbt compile)"), False
+        elif text is not None and kinds and _not_runnable(text, kinds):
+            reason, action = _not_runnable(text, kinds), False
+        elif isinstance(skip, dict) and sha is not None \
+                and skip.get("sql_sha256") == sha \
+                and isinstance(skip.get("reason"), str):
+            reason = f"the hook couldn't check it: {skip['reason']}"
+        elif isinstance(entry, dict):
+            reason = "changed since its last check"
+        else:
+            reason = "no check recorded yet"
+        not_checked.append({"file": rel, "reason": reason, "action": action})
+    inline = sum(1 for k in session.get("result_said") or []
+                 if isinstance(k, str) and k.startswith("inline\0"))
+    return {"checked": checked, "not_checked": not_checked,
+            "inline_by_hook": inline,
+            # Whether anything this session read the database (any file,
+            # in scope or not, or an inline query).
+            "database_read": bool(entries) or inline > 0}
+
+
+def _query_kinds(config: dict) -> list[str]:
+    """The kind of the default connection, else every declared kind."""
+    connections = config.get("connections") or {}
+    if not isinstance(connections, dict):
+        return []
+    name = config.get("default_connection")
+    names = [name] if name in connections else list(connections)
+    kinds = []
+    for n in names:
+        spec = connections.get(n)
+        kind = spec.get("kind") if isinstance(spec, dict) else None
+        if isinstance(kind, str) and kind not in kinds:
+            kinds.append(kind)
+    return kinds
+
+
+def _not_runnable(sql: str, kinds: list[str]) -> str | None:
+    """Why `verify --query` can't run this text on any of `kinds`, in the
+    receipt's words, or None when it can (or when that can't be told)."""
+    try:
+        from truequery.adapters import sql_gate  # only for the receipt
+        reasons = []
+        for kind in kinds:
+            gate = sql_gate.check_readonly(sql, kind)
+            if gate.ok:
+                return None
+            reasons.append(str(gate.reason or ""))
+    except Exception:  # noqa: BLE001 - unknown: don't claim it can't run
+        return None
+    first = reasons[0] if reasons else ""
+    if "no query to run" in first:
+        return "no query in it"
+    if "statements found" in first:
+        return "more than one statement: check each on its own"
+    if "couldn't be parsed" in first:
+        return "the query doesn't parse"
+    return "not a read-only query"
+
+
+def _file_text(root: str, rel: str) -> str | None:
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def session_contracts_changed(root: str) -> list[str]:
@@ -427,12 +758,12 @@ def unverified_block(diagnostics) -> str:
     return "\n".join(lines)
 
 
-def _git(root: str, *argv: str) -> str | None:
+def _git(root: str, *argv: str, timeout: float = 30) -> str | None:
     """stdout of a read-only, local git command; None on any failure."""
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     try:
         proc = subprocess.run(["git", "-C", root, *argv], capture_output=True,
-                              text=True, timeout=30, env=env)
+                              text=True, timeout=timeout, env=env)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if proc.returncode == 0 else None
@@ -443,7 +774,8 @@ def _in_git(root: str) -> bool:
         == "true"
 
 
-def _head_signatures(root: str, rel: str, dialect, mode) -> set | None:
+def _head_signatures(root: str, rel: str, dialect, mode,
+                     fallback=None) -> set | None:
     """{(rule, stmt-hash)} for the file's git HEAD version, or None when
     there is no baseline (no git, untracked file, unreadable HEAD)."""
     if _git(root, "ls-files", "--error-unmatch", "--", rel) is None:
@@ -453,10 +785,12 @@ def _head_signatures(root: str, rel: str, dialect, mode) -> set | None:
         return None
     if rel.endswith(".py"):
         try:
-            findings = E.check_python_file(head, rel, dialect, mode)[0]
+            findings = E.check_python_file(head, rel, dialect, mode,
+                                           fallback=fallback)[0]
         except Exception:
             return None
         return {(f.rule, getattr(f, "_stmt", None)) for f in findings}
+    dialect = dialect or fallback
     try:
         res = analyzer.check_text(head, dialect=dialect, path=rel, mode=mode)
     except Exception:
@@ -466,7 +800,7 @@ def _head_signatures(root: str, rel: str, dialect, mode) -> set | None:
             for finding in res["findings"]}
 
 
-def attribute_findings(root: str, results, dialect) -> None:
+def attribute_findings(root: str, results, dialect, fallback=None) -> None:
     """Tag every finding against the git baseline: new (not in HEAD),
     existing (in HEAD), or attribution unknown (no baseline). HEAD
     content is read with `git show` — local and offline."""
@@ -477,7 +811,7 @@ def attribute_findings(root: str, results, dialect) -> None:
             cache[result.rel] = None
         elif result.rel not in cache:
             cache[result.rel] = _head_signatures(
-                root, result.rel, dialect, result.mode)
+                root, result.rel, dialect, result.mode, fallback)
         baseline = cache[result.rel]
         for finding in result.findings:
             if baseline is None:
@@ -587,7 +921,7 @@ def stop_pass(root: str, session: dict, dialect, continued: bool,
         session["chain"] = 0
     results = run([os.path.join(root, p) for p in touched], root,
                   dialect=dialect, settings=settings, config=config)
-    attribute_findings(root, results, dialect)
+    attribute_findings(root, results, dialect, P.connection_dialect(config))
     known = _reported_keys(session)
     for result in results:
         for finding in result.findings:
@@ -687,15 +1021,41 @@ def _file_sha(root: str, rel: str) -> str | None:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def result_stop_text(root: str, session: dict, config: dict | None
-                     ) -> tuple[str | None, bool]:
-    """(text, block) for the result-check loop, from session.json only
-    (a disk read: never a database). Each message is said once:
+UNDECIDED_ADVICE = (
+    "a comparison declared in reconciles_with was not decided: check that its "
+    "against and keys in the contract name a table or file and columns that "
+    "exist, and if they look wrong ask the owner to fix them; running the "
+    "query again will not decide it")
+
+
+def _stopped_skip(session: dict, root: str, rel: str) -> str | None:
+    """The hook's skip reason for this text of `rel` when a limit or an
+    undecided declared comparison stopped its checks (None otherwise)."""
+    from truequery import hookquery as HQ
+    skip = (session.get("result_skipped") or {}).get(rel)
+    if not isinstance(skip, dict) or skip.get("sql_sha256") != _file_sha(
+            root, rel):
+        return None
+    reason = skip.get("reason")
+    return reason if reason in {HQ.SKIP_WORDS[r] for r in HQ._STOPPED} \
+        else None
+
+
+def result_stop_text(root: str, session: dict, config: dict | None,
+                     found: dict | None = None) -> tuple[str | None, bool]:
+    """(text, block) for the result-check loop, from session.json. This
+    function itself never touches a database; with `hook_result_checks` on,
+    the hook first runs the checks (hookquery.stop_checks) and passes the
+    finding lines it got as `found` ({rel: lines}), shown above that file's
+    block. With the setting off (or a default connection the hook can't
+    read), `found` is None and nothing reads a database at Stop. Each
+    message is said once:
     - open result findings, cap not reached: block;
     - the file changed since its last `verify --query`: nudge;
     - a connection is declared and the file never ran: nudge;
     - an override hid a finding: a note (an override is never a pass);
-    - cap reached: silent."""
+    - cap reached: silent, unless the hook's own check at this Stop found
+      something: then its lines and the cap message, without blocking."""
     from truequery.resultcheck import RETRY_CAP, shown_attempt
     entries = session.get("result_checks") or {}
     has_connection = bool((config or {}).get("connections"))
@@ -713,6 +1073,23 @@ def result_stop_text(root: str, session: dict, config: dict | None
             continue
         entry = entries.get(rel)
         if not isinstance(entry, dict):
+            stopped = _stopped_skip(session, root, rel) if has_connection \
+                else None
+            if stopped and once(f"stopped\0{rel}\0{_file_sha(root, rel)}"):
+                from truequery import hookquery as HQ
+                if stopped == HQ.SKIP_WORDS["a declared reconcile undecided"]:
+                    nudges.append(
+                        f"[TrueQuery] {rel} ran against the data, but "
+                        f"{UNDECIDED_ADVICE}. `truequery verify --query {rel}` "
+                        "shows which comparison and why; tell the user.")
+                else:
+                    nudges.append(
+                        f"[TrueQuery] {rel} ran against the data, but a time "
+                        "or query limit, or a failed query, stopped some of "
+                        "its checks: run `truequery verify --query "
+                        f"{rel}` to see which, and tell the user what was not "
+                        "checked.")
+                continue
             if has_connection and once(f"norun\0{rel}"):
                 nudges.append(
                     f"[TrueQuery] {rel} wasn't run against the data this "
@@ -722,21 +1099,45 @@ def result_stop_text(root: str, session: dict, config: dict | None
         sha = _file_sha(root, rel)
         if sha is not None and sha != entry.get("sql_sha256"):
             if once(f"stale\0{rel}\0{sha}"):
+                last = ("TrueQuery last checked it against the data"
+                        if entry.get("by") == "hook" else
+                        "its last `truequery verify --query`")
                 nudges.append(
-                    f"[TrueQuery] {rel} changed since its last `truequery "
-                    f"verify --query`: re-run `truequery verify --query {rel}`.")
+                    f"[TrueQuery] {rel} changed since {last}: run `truequery "
+                    f"verify --query {rel}`.")
             continue
         if entry.get("cap_reached"):
+            lines = (found or {}).get(rel)
+            if lines and once(f"cap\0{rel}\0{sha}"):
+                nudges.extend(lines)
             continue
         open_ = [s for s in entry.get("open_findings") or []
                  if isinstance(s, str)]
         attempt = shown_attempt(entry.get("attempts"))
         if open_ and once(f"block\0{rel}\0{sha}"):
+            blocks.extend((found or {}).get(rel, []))
+            if found is not None:  # the hook re-checks it at the end
+                todo = (f"fix the query (TrueQuery re-checks it at the end "
+                        f"of the turn; run `truequery verify --query {rel}` "
+                        "to see the rows)")
+            else:
+                todo = f"fix and re-run `truequery verify --query {rel}`"
             blocks.append(
                 f"[TrueQuery] open result finding on {rel} (attempt "
-                f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — fix and re-run "
-                f"`truequery verify --query {rel}`, or ask the user if it is "
-                "intended (row duplication, no rows, an empty column).")
+                f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — {todo}, or "
+                "ask the user if it is intended (row duplication, no rows, "
+                "an empty column).")
+            asked = [f"{r.get('rule')} ({r.get('declaration')})"
+                     for r in entry.get("requested") or []
+                     if isinstance(r, dict)]
+            if asked:
+                blocks.append(
+                    f"[TrueQuery] waiver requested with truequery ignore "
+                    f"add, not approved by the owner: {', '.join(asked)} on "
+                    f"{rel} stays open. Tell the user; only the owner can "
+                    "waive it, with an "
+                    "exception (reason, expires) in the contract or metric "
+                    "file.")
         hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]
         if hidden and once(f"override\0{rel}\0{sha}"):
             nudges.append(
@@ -1042,6 +1443,7 @@ def main(args) -> int:
             and os.path.isdir(claimed) else os.path.abspath("."))
     paths = []
     contract_edits = []
+    ignores_edits = []
     if event != "stop":
         raw_paths = extract_paths(payload)
         real_root = os.path.realpath(root)
@@ -1051,20 +1453,29 @@ def main(args) -> int:
             if os.path.isfile(full) and P.is_contract_or_metric_path(full, root):
                 contract_edits.append(
                     os.path.relpath(full, real_root).replace(os.sep, "/"))
+            elif os.path.relpath(full, real_root).replace(
+                    os.sep, "/") == IGNORES_REL:
+                ignores_edits.append(IGNORES_REL)
         paths = [p for p in raw_paths
                  if is_sql_path(p) or p.lower().endswith(".py")]
         paths = [p for p in paths
                  if (os.path.isfile(os.path.join(root, p))
                      or os.path.isfile(p))
                  and is_checked_path(p, root)]
-        if not paths and not contract_edits:
+        if not paths and not contract_edits and not ignores_edits \
+                and not _may_run_sql(payload, root):
             # No SQL or contract/metric in the edited files (or no files at
-            # all: a reminder, a skill load): a silent no-op that never loads
-            # or saves the session.
+            # all: a reminder, a skill load), and no SQL run through the shell
+            # with hook_result_checks on: a silent no-op that never loads or
+            # saves the session.
             return 0
     # A continued turn extends the chain (bounded); a new turn resets it.
     continued = payload.get("stop_hook_active") is True
     session = load_session(root, session_key(harness, payload))
+    try:
+        record_declared_baseline(root, session, contract_edits + ignores_edits)
+    except Exception:  # noqa: BLE001 - never break the session
+        pass
     notice = None
     updated = None  # rule-settings baseline result, see _settings_baseline
     block = False  # only result-check nudges alone stay non-blocking
@@ -1088,7 +1499,8 @@ def main(args) -> int:
             session["config_error"] = str(problem)
             notice = (f"[TrueQuery] {problem}. Checks ran on shipped "
                       "defaults until it is fixed.")
-        dialect = (cfg or {}).get("dialect")
+        dialect = (cfg or {}).get("dialect")  # the engine adds the
+        # declared database's kind itself (P.connection_dialect)
         fp = eff.fingerprint()
         updated = _settings_baseline(session, fp)
         if updated == "changed":
@@ -1133,10 +1545,22 @@ def main(args) -> int:
             text = _stop_text(root, session, dialect, continued,
                               hook_settings, cfg or {}, harness)
             block = text is not None
-            r_text, r_block = result_stop_text(root, session, cfg)
+            found = None
+            if eff.hook_result_checks and cfg:
+                from truequery import hookquery  # only with the setting on
+                found = hookquery.stop_checks(root, cfg, session, continued)
+            r_text, r_block = result_stop_text(root, session, cfg, found)
             if r_text:
                 block = r_block or text is not None
                 text = r_text if text is None else text + "\n" + r_text
+            # After data work, the end of the turn names changed or broken
+            # declarations, so the agent tells the user (a nudge).
+            if (session.get("touched") or session.get("result_checks")
+                    or session_declared_changes(root)):
+                d_lines = declared_notes(root, session)
+                if d_lines:
+                    d_text = "\n".join(d_lines)
+                    text = d_text if text is None else text + "\n" + d_text
         elif paths:
             rels = [P._rel(p if os.path.isabs(p) else os.path.join(root, p),
                            root) for p in paths]
@@ -1146,6 +1570,13 @@ def main(args) -> int:
             if eff.interrupt_edits:
                 text = immediate_pass(root, rels, session, dialect,
                                       settings=hook_settings, config=cfg or {})
+        if event != "stop" and eff.hook_result_checks and cfg:
+            shell = _shell_command(payload)
+            if shell is not None:
+                from truequery import hookquery  # only with the setting on
+                q_text = hookquery.post_tool_use(root, cfg, session, *shell)
+                if q_text:
+                    text = q_text if text is None else text + "\n" + q_text
         mismatch = _version_notice(session)
         if mismatch:
             notice = mismatch if notice is None else mismatch + "\n" + notice

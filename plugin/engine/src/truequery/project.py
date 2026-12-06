@@ -262,6 +262,8 @@ def load_config(root: str) -> dict | None:
             data["bases"] = contract_v2.validate_bases(data.get("bases"))
         if "setup" in data:
             data["setup"] = validate_setup(data.get("setup"))
+        if not isinstance(data.get("hook_result_checks", False), bool):
+            raise ValueError("hook_result_checks must be true or false")
         if "connections" in data or "default_connection" in data:
             data["connections"], data["default_connection"] = (
                 validate_connections(data.get("connections"),
@@ -269,6 +271,40 @@ def load_config(root: str) -> dict | None:
     except ValueError as exc:
         raise ConfigError(f"DATA.md tq-config: {exc}") from None
     return data
+
+
+def dialect_for(config) -> str | None:
+    """The dialect a SQL file is parsed and checked with: tq-config's
+    `dialect`, else the kind of the database DATA.md declares
+    (connection_dialect), else None (auto). Python files put their own
+    driver imports between the two: see engine.python_dialect."""
+    if not isinstance(config, dict):
+        return None
+    return config.get("dialect") or connection_dialect(config)
+
+
+def connection_dialect(config) -> str | None:
+    """The kind of the database DATA.md declares: the default
+    connection's, or the one kind every connection shares (each kind is
+    also a sqlglot dialect name); None with no connections or mixed kinds
+    and no default. Without it, a project that declares only a SQLite
+    database parses its SQL with no dialect, and backtick-quoted names
+    read as "could not parse"."""
+    if not isinstance(config, dict):
+        return None
+    conns = config.get("connections")
+    if not isinstance(conns, dict) or not conns:
+        return None
+    default = config.get("default_connection")
+    spec = conns.get(default) if isinstance(default, str) else None
+    if isinstance(spec, dict) and spec.get("kind") in CONNECTION_KINDS:
+        return spec["kind"]
+    kinds = {s.get("kind") for s in conns.values() if isinstance(s, dict)}
+    if len(kinds) == 1:
+        kind = kinds.pop()
+        if kind in CONNECTION_KINDS:
+            return kind
+    return None
 
 
 SETUP_CAPABILITIES = ("data",)
@@ -531,13 +567,15 @@ def is_draft_contract(contract: dict) -> bool:
     return contract_v2.is_unconfirmed_grain(contract.get("grain"))
 
 
-def load_contracts_reporting(root: str) -> tuple[dict[str, dict], list[str]]:
+def load_contracts_reporting(root: str, sources: dict | None = None
+                             ) -> tuple[dict[str, dict], list[str]]:
     """({lower(table): contract}, [problem, ...]). The first valid contract
     for a table (sorted by file name) is the contract; any invalid file or
     later duplicate for the same table is left out and named in problems,
-    which the receipt prints under "not checked"."""
+    which the receipt prints under "not checked". `sources`, when given,
+    is filled with {lower(table): "contracts/<file>"}."""
     out: dict[str, dict] = {}
-    seen_files: dict[str, str] = {}
+    seen_files: dict[str, str] = {} if sources is None else sources
     problems: list[str] = []
     cdir = os.path.join(root, "contracts")
     if not os.path.isdir(cdir):
@@ -578,6 +616,14 @@ def load_contracts_reporting(root: str) -> tuple[dict[str, dict], list[str]]:
     return out, problems
 
 
+def contract_files(root: str) -> dict[str, str]:
+    """{lower(table): contracts/<file>} for the contracts
+    `load_contracts_reporting` keeps, to cite where a fact was declared."""
+    sources: dict = {}
+    load_contracts_reporting(root, sources=sources)
+    return sources
+
+
 def load_metrics(root: str) -> dict[str, dict]:
     """{lower(metric): metric} for every metric in metrics/*.yaml that loads."""
     return load_metrics_reporting(root)[0]
@@ -586,12 +632,27 @@ def load_metrics(root: str) -> dict[str, dict]:
 def load_metrics_reporting(
     root: str,
     contracts: dict[str, dict] | None = None,
+    sources: dict | None = None,
 ) -> tuple[dict[str, dict], list[str]]:
-    """({lower(metric): metric}, [problem, ...]) for metrics/*.yaml."""
+    """({lower(metric): metric}, [problem, ...]) for metrics/*.yaml.
+    `sources`, when given, is filled with {lower(metric): "metrics/<file>"}."""
     if contracts is None:
         contracts, _ = load_contracts_reporting(root)
     return contract_v2.load_metrics_reporting(
-        root, contracts=contracts, match_fn=match_contract)
+        root, contracts=contracts, match_fn=match_contract, sources=sources)
+
+
+def declaration_source(root: str, kind: str, name: str) -> str | None:
+    """The file that declares a contract (`kind` "contract", by dataset or
+    table name) or a metric (`kind` "metric"), relative to the root, e.g.
+    `contracts/orders.yaml`; None when none loads."""
+    sources: dict = {}
+    if kind == "metric":
+        load_metrics_reporting(root, sources=sources)
+        return sources.get(str(name).lower())
+    contracts, _ = load_contracts_reporting(root, sources=sources)
+    key = match_contract(str(name), contracts)
+    return sources.get(key) if key is not None else None
 
 
 def metrics_for_tables(tables: list[str], contracts: dict[str, dict],

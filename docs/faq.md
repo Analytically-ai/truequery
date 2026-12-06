@@ -29,13 +29,24 @@ Snowflake, Redshift and SQLite. Databricks and Spark, T-SQL, MySQL, Trino
 and sqlglot's other dialects are parsed too, with less test coverage, so
 false alarms there are especially welcome. `/truequery init` detects the
 dialect from your dbt or SQLMesh config. You can also set it in `DATA.md`
-or with `--dialect`. A file that doesn't parse is reported as not
+or with `--dialect`. When neither is set but `DATA.md` declares a
+database (`connections:`), the checks use its kind (SQLite, DuckDB or
+Postgres): the default connection's, or the one kind all connections
+share; with mixed kinds and no default, auto. In a Python file, the
+database driver it imports comes before the declared database. Findings
+that depend on the engine follow it (SQLite accepts a bare column that
+isn't grouped; DuckDB's `/` doesn't truncate), and `dialect: auto`
+doesn't override a declared database: set a dialect name instead. A file that doesn't parse is reported as not
 checked, never as clean.
 
 **What do I do about a false alarm?**
 1. [Report it](https://github.com/Analytically-ai/truequery/issues/new?template=false_alarm.yml). It's the most useful feedback we get.
 2. Ignore one line, with a reason:
-   `truequery ignore add <rule> <path:line> --reason "..."`
+   `truequery ignore add <rule> <path:line> --reason "..."`. A result
+   finding from your own contract or metric (`metric:<name>`,
+   `contract:<dataset>:key`) isn't hidden by an ignore: add an exception,
+   with a reason and an end date, to that contract or metric file (see
+   [Who can waive a finding](checker.md#who-can-waive-a-finding)).
 3. Or switch the rule off for the project:
    `truequery rules set <rule> --enabled off` (add `--scope user` to
    switch it off just for you).
