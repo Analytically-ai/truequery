@@ -243,7 +243,7 @@ def test_driver_refuses_several_statements(shop, monkeypatch):
     a = _open(shop, "super", allow=True)
     try:
         monkeypatch.setattr(MY, "check_readonly",
-                            lambda sql, d: sql_gate.GateResult(True, "test"))
+                            lambda sql, d, **kw: sql_gate.GateResult(True, "test"))
         monkeypatch.setattr(MY, "text_to_run", lambda sql, d: sql)
         with pytest.raises(errors.QueryFailed) as info:
             a.execute_readonly(f"SELECT 1; DELETE FROM {shop.db}.orders")
@@ -363,7 +363,7 @@ def test_interrupted_sleep_is_not_an_answer(shop, monkeypatch):
     error: past the cap, the adapter doesn't trust the answer."""
     import truequery.adapters.mysql as MY
     monkeypatch.setattr(MY, "check_readonly",
-                        lambda sql, d: sql_gate.GateResult(True, "test"))
+                        lambda sql, d, **kw: sql_gate.GateResult(True, "test"))
     a = _open(shop, "ro")
     try:
         with pytest.raises(errors.QueryTimeout):
