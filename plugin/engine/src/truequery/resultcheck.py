@@ -614,7 +614,7 @@ def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding
         bits = []
         if dups:
             bits.append(f"{_n(dups)} {label} value"
-                        f"{'' if dups == 1 else 's'} appear more than once")
+                        f"{' appears' if dups == 1 else 's appear'} more than once")
         if nulls:
             bits.append(f"{_rows(nulls)} have a NULL in the grain")
         return finding("fail", f"{label} isn't unique {scope}: "
@@ -806,10 +806,11 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     metric_finding = None
     if metric is not None:
         from truequery import resultmetric
-        name, spec, contract = metric
+        name, spec, contract = metric[:3]
         metric_finding = resultmetric.check_metric(
             runner, sql, result, name=name, metric=spec, contract=contract,
-            target=target, connection=connection)
+            target=target, connection=connection,
+            auto=len(metric) > 3 and bool(metric[3]))
     findings = check_fanout(shape, runner, contract_keys, target, connection)
     findings.append(check_grain(result, runner, sql, grain, target, connection))
     empty = check_empty(result, runner, shape,
@@ -908,7 +909,7 @@ def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
             if len(found) == 1:
                 spec = found[0]
                 metric = (str(spec.get("metric")), spec, dataset_contract(
-                    contracts, str(spec.get("dataset") or "")))
+                    contracts, str(spec.get("dataset") or "")), True)
                 notes["metric"] = str(spec.get("metric"))
     return grain or None, metric, notes
 

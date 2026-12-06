@@ -170,12 +170,15 @@ confirmed contract's dataset (`orders_daily.sql` and `dataset:
 orders_daily`) is held to that contract's first key with no `--grain`. Not for a file
 under `tests/`, nor one that reads a table of the same name (it queries
 the dataset rather than building it); when the result doesn't return the
-whole key, that check isn't applied. It prints up to 20 result
+whole key, that check isn't applied. The file name is matched against
+the contract's `dataset` as written, so `dataset: analytics.daily_sales`
+doesn't link `daily_sales.sql`. It prints up to 20 result
 rows, `pii: true` columns as `<pii>`.
 
-With `--metric revenue`, or with no flag when an aggregate output column
-is named after a metric declared on a table the query reads (`SUM(...) AS
-revenue`, and only one metric matches), it also compiles `revenue` from `metrics/` for the
+With `--metric revenue`, or with no flag when a plain aggregate output
+column is named after a metric declared on a table the query reads
+(`SUM(...) AS revenue`, maybe inside `ROUND` or `COALESCE(…, 0)`; only one
+metric may match), it also compiles `revenue` from `metrics/` for the
 same slice, runs it read-only, and compares the two
 (`result/metric-reconciles`, a warning when they differ). It runs only
 when the query's GROUP BY is the metric's grain (or both are totals) and

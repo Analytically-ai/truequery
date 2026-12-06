@@ -1,7 +1,9 @@
-"""`result/metric-reconciles` for `truequery verify --query … --metric <name>`.
+"""`result/metric-reconciles` for `truequery verify --query`: with
+`--metric <name>`, or with no flag when an aggregate output column is named
+after a metric declared on a table the query reads (`resultcheck.auto_facts`).
 
-Runs only when all three hold, otherwise `not_applicable` with the reason:
-1. `--metric <name>` names a metric in `metrics/*.yaml`;
+Runs only when all of these hold, otherwise `not_applicable` with the reason:
+1. `--metric <name>` names a metric in `metrics/*.yaml` (or the link above);
 2. the query's GROUP BY is the metric's grain (the same columns), or both
    are ungrouped totals;
 3. the query's WHERE is absent, or an AND of `=`, `IN`, `<`, `<=`, `>`,
@@ -59,10 +61,15 @@ def _number(value):
     return value  # not a number: compared as is
 
 
-def _same(a, b) -> bool:
+def _same(a, b, tol: float | None = None) -> bool:
+    """Equal; a zero against NULL (a total over no rows, which COALESCE or
+    a CASE ... ELSE 0 turns into 0) is equal too. `tol`: the absolute
+    tolerance of a query that ROUNDs to n places."""
     a, b = _number(a), _number(b)
     if a is None or b is None:
-        return a is None and b is None
+        return (a is None and b is None) or a == 0 or b == 0
+    if tol is not None and isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) <= tol + 1e-12
     if isinstance(a, float) and isinstance(b, float):
         return math.isclose(a, b, rel_tol=REL_TOL)
     return a == b
@@ -86,7 +93,67 @@ def _text(value) -> str:
     return str(value)
 
 
-def applicability(sql: str, dialect: str, metric: dict, contract: dict | None):
+_AGG_NAMES = {"TOTAL"}  # SQLite's TOTAL(), which sqlglot leaves unparsed
+
+
+def _is_agg(node) -> bool:
+    return isinstance(node, exp.AggFunc) or (
+        isinstance(node, exp.Anonymous) and str(node.name).upper() in _AGG_NAMES)
+
+
+def _value_shape(node, kind: str):
+    """(ok, round_places) for the expression holding the value, when the
+    link to the metric was automatic: a plain aggregate, maybe inside
+    ROUND(x, n) and/or COALESCE/IFNULL(x, 0); a ratio metric's value may
+    also be a division of aggregates."""
+    if isinstance(node, exp.Alias):
+        node = node.this
+    places = None
+    for _ in range(3):
+        if isinstance(node, exp.Round):
+            dec = node.args.get("decimals")
+            if dec is None:
+                places = 0
+            elif isinstance(dec, exp.Literal) and not dec.is_string:
+                try:
+                    places = int(dec.this)
+                except ValueError:
+                    return False, None
+            else:
+                return False, None
+            node = node.this
+        elif isinstance(node, exp.Coalesce):
+            rest = node.expressions or []
+            if len(rest) != 1 or not (isinstance(rest[0], exp.Literal)
+                                      and rest[0].this in ("0", "0.0")):
+                return False, None
+            node = node.this
+        else:
+            break
+    if _is_agg(node):
+        return True, places
+    if kind == "ratio" and isinstance(node, exp.Div):
+        return True, places
+    return False, None
+
+
+def _round_places(node) -> int | None:
+    if isinstance(node, exp.Alias):
+        node = node.this
+    if isinstance(node, exp.Round):
+        dec = node.args.get("decimals")
+        if dec is None:
+            return 0
+        if isinstance(dec, exp.Literal) and not dec.is_string:
+            try:
+                return int(dec.this)
+            except ValueError:
+                return None
+    return None
+
+
+def applicability(sql: str, dialect: str, metric: dict, contract: dict | None,
+                  auto: bool = False):
     """(plan, None) when the check applies, else (None, reason).
     plan: {relation, alias, grain, slice: [conditions], value_col}."""
     from truequery import assertions as A
@@ -209,9 +276,14 @@ def applicability(sql: str, dialect: str, metric: dict, contract: dict | None):
         return None, (f"no result column is named {metric.get('metric')}, so the "
                       "value to compare isn't known (alias it AS "
                       f"{metric.get('metric')})")
-    if not tree.expressions[value_col].find(exp.AggFunc):
+    value_node = tree.expressions[value_col]
+    if not any(_is_agg(n) for n in value_node.walk()):
         return None, (f"the result column {names_out[value_col]} isn't an "
                       "aggregate, so there is no total to compare")
+    if auto and not _value_shape(value_node, str(metric.get("kind") or ""))[0]:
+        return None, (f"the result column {names_out[value_col]} isn't a plain "
+                      "aggregate (a cast, format or arithmetic around it), so it "
+                      "isn't compared without --metric")
     grain_cols = []
     for g in grain:
         try:
@@ -220,6 +292,7 @@ def applicability(sql: str, dialect: str, metric: dict, contract: dict | None):
             return None, (f"the grain column {g} isn't in the SELECT list")
     return {"relation": relation, "grain": grain, "grain_cols": grain_cols,
             "slice": slice_, "value_col": value_col,
+            "round": _round_places(value_node),
             "columns": columns}, None
 
 
@@ -237,11 +310,12 @@ def compile_sliced(metric: dict, plan: dict, dialect: str) -> str:
 
 
 def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
-                 contract: dict | None, target: str, connection: str):
+                 contract: dict | None, target: str, connection: str,
+                 auto: bool = False):
     if metric is None:
         return _finding("not_applicable", f"no metric named {name} in metrics/",
                         target, connection)
-    plan, why = applicability(sql, runner.dialect, metric, contract)
+    plan, why = applicability(sql, runner.dialect, metric, contract, auto=auto)
     if plan is None:
         return _finding("not_applicable", why, target, connection,
                         metrics={"metric": name})
@@ -259,13 +333,19 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
         return _finding("not_verified", why, target, connection,
                         metrics={"metric": name})
     vc, gc = plan["value_col"], plan["grain_cols"]
+    tol = None if plan.get("round") is None else 0.5 * 10 ** -plan["round"]
     if not gc:
         got = result.rows[0][vc] if result.rows else None
         want = res.rows[0][-1] if res.rows else None
         diff = _rel_diff(got, want)
         metrics = {"metric": name, "groups": 1, "groups_differ": 0,
                    "max_rel_diff": diff}
-        if _same(got, want):
+        if auto and want is None and got is not None:
+            return _finding("not_applicable", f"no row in this slice is one "
+                            f"{name} counts (its own filter excludes them), so "
+                            "there is nothing to compare", target, connection,
+                            metrics={"metric": name})
+        if _same(got, want, tol):
             return _finding("pass", f"{name} matches metrics/", target,
                             connection, metrics=metrics)
         metrics["groups_differ"] = 1
@@ -283,8 +363,7 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
     mine = {norm(r): r[vc] for r in result.rows}
     theirs = {tuple(str(_number(v)) for v in r[:len(gc)]): r[-1] for r in res.rows}
     keys = set(mine) | set(theirs)
-    differ = [k for k in keys if k not in mine or k not in theirs
-              or not _same(mine[k], theirs[k])]
+    differ = [k for k in keys if not _same(mine.get(k), theirs.get(k), tol)]
     diffs = [d for k in keys if k in mine and k in theirs
              if (d := _rel_diff(mine[k], theirs[k])) is not None]
     metrics = {"metric": name, "groups": len(keys), "groups_differ": len(differ),

@@ -168,12 +168,86 @@ def test_row_level_column_named_after_a_metric_is_not_compared(shop,
     assert m["why"].startswith("the result column amount isn't an aggregate")
 
 
-def test_a_slice_the_metric_never_counts_says_so(shop, monkeypatch):
-    doc = verify_file(shop, monkeypatch, "rev.sql",
-                      "SELECT SUM(amount) AS revenue FROM orders "
-                      "WHERE status = 'failed'")
-    (m,) = by_rule(doc, RC.METRIC)
+def test_a_slice_the_metric_never_counts(shop, monkeypatch):
+    """Linked by name only, it's exploration: nothing to compare. Asked for
+    with --metric, it's a finding that says why."""
+    sql = "SELECT SUM(amount) AS revenue FROM orders WHERE status = 'failed'"
+    (m,) = by_rule(verify_file(shop, monkeypatch, "rev.sql", sql), RC.METRIC)
+    assert m["status"] == "not_applicable"
+    assert m["why"].startswith("no row in this slice is one revenue counts")
+    (m,) = by_rule(verify_file(shop, monkeypatch, "rev.sql", sql,
+                               "--metric", "revenue"), RC.METRIC)
+    assert m["status"] == "fail"
     assert "gives nothing (no row in this slice is one it counts)" in m["why"]
+
+
+@pytest.mark.parametrize("sql", [
+    # a correct zero: the metric's total over no rows is NULL
+    "SELECT COALESCE(SUM(amount), 0) AS revenue FROM orders "
+    "WHERE status = 'paid' AND user_id = 99",
+    "SELECT IFNULL(SUM(amount), 0) AS revenue FROM orders "
+    "WHERE status = 'paid' AND user_id = 99",
+    # a group with no paid orders: 0 against a group the metric doesn't have
+    "SELECT user_id, SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) "
+    "AS revenue_by_user FROM orders GROUP BY user_id",
+])
+def test_correct_queries_are_not_flagged(shop, monkeypatch, sql):
+    doc = verify_file(shop, monkeypatch, "q.sql", sql)
+    assert [m["status"] for m in by_rule(doc, RC.METRIC)
+            if m["status"] == "fail"] == []
+
+
+def test_round_is_compared_at_its_places(shop, monkeypatch):
+    (shop / "metrics" / "avg_amount.yaml").write_text(
+        "metric: avg_amount\nkind: simple\ndataset: orders\n"
+        "measure: {agg: avg, column: amount}\n", encoding="utf-8")
+    # AVG(amount) is 4,266.5; rounded to 0 places it's 4,267 (or 4,266)
+    doc = verify_file(shop, monkeypatch, "q.sql",
+                      "SELECT ROUND(AVG(amount)) AS avg_amount FROM orders")
+    (m,) = by_rule(doc, RC.METRIC)
+    assert m["status"] == "pass"
+    doc = verify_file(shop, monkeypatch, "q.sql",
+                      "SELECT ROUND(AVG(amount) + 2) AS avg_amount FROM orders")
+    (m,) = by_rule(doc, RC.METRIC)
+    assert m["status"] == "not_applicable"  # arithmetic: not compared
+    doc = verify_file(shop, monkeypatch, "q.sql",
+                      "SELECT ROUND(AVG(amount) + 2) AS avg_amount FROM orders",
+                      "--metric", "avg_amount")
+    (m,) = by_rule(doc, RC.METRIC)
+    assert m["status"] == "fail"  # 4,269 is off by more than half a unit
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT CAST(SUM(amount) AS INTEGER) AS revenue FROM orders "
+    "WHERE status = 'paid'",
+    "SELECT SUM(amount) / 100.0 AS revenue FROM orders WHERE status = 'paid'",
+])
+def test_wrapped_aggregates_are_not_compared_without_the_flag(shop,
+                                                              monkeypatch, sql):
+    (m,) = by_rule(verify_file(shop, monkeypatch, "q.sql", sql), RC.METRIC)
+    assert m["status"] == "not_applicable"
+    assert "isn't a plain aggregate" in m["why"]
+
+
+def test_round_of_the_metric_matches(shop, monkeypatch):
+    doc = verify_file(shop, monkeypatch, "q.sql",
+                      "SELECT ROUND(SUM(amount) / 1.0, 0) AS revenue FROM orders "
+                      "WHERE status = 'paid'")
+    (m,) = by_rule(doc, RC.METRIC)
+    assert m["status"] == "not_applicable"  # arithmetic inside: not plain
+    doc = verify_file(shop, monkeypatch, "q.sql",
+                      "SELECT ROUND(SUM(amount), 0) AS revenue FROM orders "
+                      "WHERE status = 'paid'")
+    (m,) = by_rule(doc, RC.METRIC)
+    assert m["status"] == "pass"
+
+
+def test_sqlite_total_is_an_aggregate(shop, monkeypatch):
+    doc = verify_file(shop, monkeypatch, "q.sql",
+                      "SELECT TOTAL(amount) AS revenue FROM orders "
+                      "WHERE status = 'paid'", "--connection", "lite")
+    (m,) = by_rule(doc, RC.METRIC)
+    assert m["status"] == "pass"
 
 
 def test_metric_flag_wins(shop, monkeypatch):

@@ -31,7 +31,7 @@ agent.
   runs the agent's query read-only and checks the result: a join that
   counts rows twice, duplicate or empty results, all-NULL columns, a
   filter value no row holds, a column that's never filled, and
-  the number your `metrics/` defines, when a column is named after it. The agent fixes
+  (with `--metric`) the number your `metrics/` defines. The agent fixes
   what it finds, up to three tries. `verify --reconcile` compares two
   queries or tables.
 - **0.3: read-only Postgres.** `pip install "truequery[postgres]"`. A role
