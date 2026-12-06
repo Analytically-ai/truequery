@@ -11,7 +11,8 @@
 5. The SQL path check is quiet on an absolute literal against a relative
    base, as the pandas one is.
 
-Many shapes come from the gold queries of the public BIRD dev set."""
+Many shapes come from the gold queries of the public BIRD dev set
+(https://bird-bench.github.io/, CC BY-SA 4.0)."""
 import os
 import sys
 
