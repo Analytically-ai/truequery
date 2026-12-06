@@ -250,7 +250,8 @@ def build_receipt(results, modes: list[str], contracts: dict,
                   contracts_changed: list[str] | None = None,
                   data: dict | None = None,
                   local_data: list[str] | None = None,
-                  result_checks: dict | None = None) -> dict:
+                  result_checks: dict | None = None,
+                  declared_changed: list | None = None) -> dict:
     """`data` is this run's `review --data` result (None: data not read);
     `local_data` names the contracts whose data could be read here;
     `result_checks` is hook.result_check_summary (None: no database)."""
@@ -359,6 +360,10 @@ def build_receipt(results, modes: list[str], contracts: dict,
         "tier_overrides": tier_overrides or {},
         "rule_settings": rule_settings,
         "result_checks": result_checks,
+        # Only when a hook session recorded a baseline and something under
+        # contracts/, metrics/ or .truequery/ignores.json changed since.
+        **({"declared_changed": [list(c) for c in declared_changed]}
+           if declared_changed else {}),
     }
 
 
@@ -383,12 +388,22 @@ def _result_item(check: dict) -> str:
     if open_:
         state = (f"open: {', '.join(open_)}"
                  + (", retry cap reached" if check.get("cap_reached") else ""))
-    elif hidden:
+    elif hidden or check.get("excepted"):
         state = "no open findings"
     else:
         state = "no findings"
     if hidden:
         state += f"; overridden, not fixed: {', '.join(hidden)}"
+    requested = [f"{r.get('rule')} ({r.get('declaration')})"
+                 for r in check.get("requested") or [] if isinstance(r, dict)]
+    if requested:
+        state += ("; waiver requested by the agent, not approved: "
+                  + ", ".join(requested))
+    excepted = [f"{e.get('rule')} ({e.get('declaration')}; exception in "
+                f"{e.get('source')}, expires {e.get('expires')})"
+                for e in check.get("excepted") or [] if isinstance(e, dict)]
+    if excepted:
+        state += "; excepted by the owner: " + ", ".join(excepted)
     if check.get("capped"):
         state += "; a limit stopped some checks"
     return f"{check['file']} ({by}, {state})"
@@ -543,7 +558,9 @@ def render_receipt(receipt: dict) -> str:
     if receipt["contracts_missing"]:
         lines.append(f"{'No contract':<13}"
                      + ", ".join(receipt["contracts_missing"]))
-    if receipt.get("contracts_changed"):
+    if receipt.get("declared_changed"):
+        lines.append(changed_line(receipt["declared_changed"]))
+    elif receipt.get("contracts_changed"):
         changed = ", ".join(receipt["contracts_changed"])
         lines.append(f"{'Session':<13}Contracts changed in the last agent "
                      f"session: {changed} (confirm with the user)")
@@ -586,8 +603,14 @@ def result_found_line(findings) -> str | None:
     for f in failed:
         by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
     counts = " · ".join(_plural(n, sev) for sev, n in sorted(by_sev.items()))
-    detail = "; ".join(f"{f.rule} on {f.target}: {f.why}" for f in failed)
+    detail = "; ".join(f"{f.rule} on {f.target}{_declared(f)}: {f.why}"
+                       for f in failed)
     return f"{'Found':<13}{counts} ({detail})"
+
+
+def _declared(finding) -> str:
+    decl = (getattr(finding, "metrics", None) or {}).get("declaration")
+    return f" ({decl})" if isinstance(decl, str) else ""
 
 
 def result_not_checked_lines(findings) -> list[str]:
@@ -595,16 +618,50 @@ def result_not_checked_lines(findings) -> list[str]:
             for f in findings if f.status in ("not_applicable", "not_verified")]
 
 
-def result_override_lines(overrides: list[tuple[str, str]]) -> list[str]:
-    """(rule, target) pairs a --allow-result flag or a narrow ignore hid."""
-    return [f"{'Ignored':<13}{rule} on {target} ignored at the user's request "
-            "(an override, not a pass)" for rule, target in overrides]
+def result_override_lines(overrides) -> list[str]:
+    """(rule, target, why) triples a --allow-result flag or a narrow ignore
+    hid; `why` is e.g. "ignored: <reason>, added with truequery ignore
+    add". (rule, target) pairs from older callers get a plain "ignored"."""
+    out = []
+    for item in overrides:
+        rule, target = item[0], item[1]
+        why = item[2] if len(item) > 2 and item[2] else "ignored"
+        out.append(f"{'Ignored':<13}{rule} on {target} ({why}; an override, "
+                   "not a pass)")
+    return out
+
+
+def waiver_lines(waivers, target: str) -> list[str]:
+    """Waiver requests (still open), the owner's exceptions that apply, and
+    --allow-result passed on a declared finding (declared.Outcome)."""
+    if waivers is None:
+        return []
+    lines = [f"{'Waiver':<13}{r['rule']} on {target} ({r['declaration']}): "
+             f"waiver requested by the agent, not approved: {r['reason']}"
+             for r in waivers.requested]
+    lines += [f"{'Excepted':<13}{e['rule']} on {target} ({e['declaration']}): "
+              f"exception in {e['source']}: {e['reason']}, expires "
+              f"{e['expires']}" for e in waivers.excepted]
+    lines += [f"{'Not ignored':<13}{n['rule']} on {target} "
+              f"({n['declaration']}): --allow-result doesn't cover a finding "
+              f"from a declaration; only the owner can waive it, with an "
+              f"exception in {n['source']}" for n in waivers.not_waivable]
+    return lines
+
+
+def changed_line(changed) -> str:
+    """Contracts, metrics and ignores.json changed during the last agent
+    session: [(path, "changed" | "added" | "removed"), ...]."""
+    names = ", ".join(path if how == "changed" else f"{path} ({how})"
+                      for path, how in changed)
+    return (f"{'Changed':<13}during the last agent session: {names} "
+            "(declarations and waivers: confirm with the owner)")
 
 
 def render_query_receipt(report, static_counts: dict, overrides=(),
                          cap_line: str | None = None,
                          evidence: str | None = None,
-                         warnings=()) -> str:
+                         warnings=(), waivers=None, changed=()) -> str:
     """The receipt for one `verify --query` run."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
@@ -623,6 +680,9 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
                  "that ran")
     lines.extend(result_not_checked_lines(checks))
     lines.extend(result_override_lines(list(overrides)))
+    lines.extend(waiver_lines(waivers, report.target))
+    if changed:
+        lines.append(changed_line(changed))
     if evidence:
         lines.append(f"{'Evidence':<13}{evidence}")
     if cap_line:

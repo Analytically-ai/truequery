@@ -172,8 +172,16 @@ under `tests/`, nor one that reads a table of the same name (it queries
 the dataset rather than building it); when the result doesn't return the
 whole key, that check isn't applied. The file name is matched against
 the contract's `dataset` as written, so `dataset: analytics.daily_sales`
-doesn't link `daily_sales.sql`. It prints up to 20 result
-rows, `pii: true` columns as `<pii>`.
+doesn't link `daily_sales.sql`. A contract can declare the link instead:
+`built_by: [models/build_daily.sql]` holds exactly the listed `.sql` files
+(paths from the project root) to its key, even one that reads a table of
+the same name, and no file by its name; `built_by: []` says no file here
+builds it. When a file is only named like a dataset it doesn't build,
+that's the fix, not an ignore. A grain from a contract or a metric
+comparison is the owner's: an agent can't ignore it, only file a request,
+and the owner waives it with `exceptions:` in the contract or metric (see
+[Who can waive a finding](checker.md#who-can-waive-a-finding)). It prints
+up to 20 result rows, `pii: true` columns as `<pii>`.
 
 With `--metric revenue`, or with no flag when a plain aggregate output
 column is named after a metric declared on a table the query reads

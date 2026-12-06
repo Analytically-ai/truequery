@@ -803,6 +803,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
                     "applied to it (see Not checked below)" + warn), False
         tail = ("; not everything checked: see Not checked below"
                 if not_checked else "")
+        if "\nExcepted     " in out:
+            tail += ("; an owner's exception covers a finding (see Excepted "
+                     "below)")
         return "no result findings by the checks that ran" + tail + warn, False
     return "query check finished with an unexpected status", True
 

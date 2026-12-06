@@ -272,7 +272,10 @@ truequery rules set sql/between-date-on-timestamp --enabled off
 Agents never change rule settings: the skill forbids it, and if settings
 change during a session, the agent is told to check with you. An agent may
 only ignore a single line, and must give a reason
-(`truequery ignore add <rule> <path:line> --reason "..."`). Every rule
+(`truequery ignore add <rule> <path:line> --reason "..."`). A result
+finding from your own contract or metric can't be ignored by an agent: it
+can only ask, and you approve an exception, with a reason and an end
+date, in that file. Every rule
 earns its place on precision: one that misfires gets fixed or switched off
 by default.
 

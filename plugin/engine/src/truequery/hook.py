@@ -304,7 +304,9 @@ SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
                   "contracts_watch": list,
                   "contracts_changed": list,
                   "result_checks": dict, "result_said": list,
-                  "result_skipped": dict}
+                  "result_skipped": dict,
+                  "declared_base": (dict, type(None)),
+                  "declared_edits": list}
 
 
 def _fresh_session(session_id=None) -> dict:
@@ -314,7 +316,7 @@ def _fresh_session(session_id=None) -> dict:
             "version_noted": None,
             "contracts_fp": None, "contracts_watch": [],
             "contracts_changed": [], "result_checks": {}, "result_said": [],
-            "result_skipped": {}}
+            "result_skipped": {}, "declared_base": None, "declared_edits": []}
 
 
 def load_session(root: str, session_id: str | None = None) -> dict:
@@ -357,7 +359,70 @@ def load_session(root: str, session_id: str | None = None) -> dict:
             str(k): str(v) for k, v in session["contracts_fp"].items()
             if isinstance(k, str) and isinstance(v, str)
         }
+    if isinstance(session["declared_base"], dict):
+        session["declared_base"] = {
+            k: v for k, v in session["declared_base"].items()
+            if isinstance(k, str) and isinstance(v, str)}
+    session["declared_edits"] = [p for p in session["declared_edits"]
+                                 if isinstance(p, str)]
     return session
+
+
+# -- declarations and waivers changed during a session --------------------------
+IGNORES_REL = ".truequery/ignores.json"
+
+
+def declared_state(root: str) -> dict[str, str]:
+    """{path: sha256} of the files that declare or waive findings: the
+    root's contracts/*.yaml and metrics/*.yaml (what the result checks
+    read) and .truequery/ignores.json."""
+    state = P.contracts_fingerprint(root, ("contracts", "metrics"))
+    try:
+        with open(os.path.join(root, ".truequery", "ignores.json"),
+                  "rb") as handle:
+            state[IGNORES_REL] = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        pass
+    return state
+
+
+def record_declared_baseline(root: str, session: dict, edited=()) -> None:
+    """At a session's first hook event, keep the state of contracts/,
+    metrics/ and ignores.json to compare the receipt with (never
+    overwritten during the session). Files this very event edited count
+    as changed: their state before the edit is gone."""
+    if isinstance(session.get("declared_base"), dict):
+        return
+    session["declared_base"] = declared_state(root)
+    session["declared_edits"] = sorted(set(edited))
+
+
+def session_declared_changes(root: str) -> list[tuple[str, str]]:
+    """[(path, "changed" | "added" | "removed")] for contracts/, metrics/
+    and .truequery/ignores.json since the last agent session's first hook
+    event, plus contract or metric files the hook saw edited (also in a
+    nested contracts/ folder). Empty when no hook session recorded a
+    baseline. Reads files and session.json only."""
+    try:
+        with open(_session_path(root), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    base = data.get("declared_base") if isinstance(data, dict) else None
+    if not isinstance(base, dict):
+        return []
+    now = declared_state(root)
+    out: dict[str, str] = {}
+    for rel in set(base) | set(now):
+        if base.get(rel) != now.get(rel):
+            out[rel] = ("added" if rel not in base else
+                        "removed" if rel not in now else "changed")
+    for key in ("declared_edits", "contracts_changed"):
+        for rel in data.get(key) or []:
+            if isinstance(rel, str) and rel not in out:
+                out[rel] = "changed" if os.path.exists(
+                    os.path.join(root, rel)) else "removed"
+    return sorted(out.items())
 
 
 def result_check_summary(root: str, rels: list[str], config: dict | None
@@ -401,7 +466,10 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
                 "overridden": [s for s in entry.get("overridden") or []
                                if isinstance(s, str)],
                 "cap_reached": bool(entry.get("cap_reached")),
-                "capped": bool(entry.get("capped"))})
+                "capped": bool(entry.get("capped")),
+                **{k: [i for i in entry[k] if isinstance(i, dict)]
+                   for k in ("requested", "excepted")
+                   if isinstance(entry.get(k), list) and entry[k]}})
             continue
         skip = skipped.get(rel)
         action = True
@@ -918,6 +986,16 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                 f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — {todo}, or "
                 "ask the user if it is intended (row duplication, no rows, "
                 "an empty column).")
+            asked = [f"{r.get('rule')} ({r.get('declaration')})"
+                     for r in entry.get("requested") or []
+                     if isinstance(r, dict)]
+            if asked:
+                blocks.append(
+                    f"[TrueQuery] waiver requested by the agent, not "
+                    f"approved: {', '.join(asked)} on {rel} stays open. Tell "
+                    "the user; only the owner can waive it, with an "
+                    "exception (reason, expires) in the contract or metric "
+                    "file.")
         hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]
         if hidden and once(f"override\0{rel}\0{sha}"):
             nudges.append(
@@ -1223,6 +1301,7 @@ def main(args) -> int:
             and os.path.isdir(claimed) else os.path.abspath("."))
     paths = []
     contract_edits = []
+    ignores_edits = []
     if event != "stop":
         raw_paths = extract_paths(payload)
         real_root = os.path.realpath(root)
@@ -1232,14 +1311,17 @@ def main(args) -> int:
             if os.path.isfile(full) and P.is_contract_or_metric_path(full, root):
                 contract_edits.append(
                     os.path.relpath(full, real_root).replace(os.sep, "/"))
+            elif os.path.relpath(full, real_root).replace(
+                    os.sep, "/") == IGNORES_REL:
+                ignores_edits.append(IGNORES_REL)
         paths = [p for p in raw_paths
                  if is_sql_path(p) or p.lower().endswith(".py")]
         paths = [p for p in paths
                  if (os.path.isfile(os.path.join(root, p))
                      or os.path.isfile(p))
                  and is_checked_path(p, root)]
-        if not paths and not contract_edits and not _may_run_sql(payload,
-                                                                 root):
+        if not paths and not contract_edits and not ignores_edits \
+                and not _may_run_sql(payload, root):
             # No SQL or contract/metric in the edited files (or no files at
             # all: a reminder, a skill load), and no SQL run through the shell
             # with hook_result_checks on: a silent no-op that never loads or
@@ -1248,6 +1330,10 @@ def main(args) -> int:
     # A continued turn extends the chain (bounded); a new turn resets it.
     continued = payload.get("stop_hook_active") is True
     session = load_session(root, session_key(harness, payload))
+    try:
+        record_declared_baseline(root, session, contract_edits + ignores_edits)
+    except Exception:  # noqa: BLE001 - never break the session
+        pass
     notice = None
     updated = None  # rule-settings baseline result, see _settings_baseline
     block = False  # only result-check nudges alone stay non-blocking

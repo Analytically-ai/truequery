@@ -420,13 +420,19 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     if rel is None:
         checks = _inline_all_null(checks, sql, kind, result)
         checks = _inline_empty(checks)
-    overridden = set()
-    if rel is not None:
-        from truequery.cli import _result_ignored
-        overridden = _result_ignored(root, rel, sql, kind)
+    # The same split as verify --query: ignores hide our own guesses; a
+    # declared finding stays open unless the owner's exception covers it.
+    from truequery import declared as D
+    checks = D.tag(checks, grain_decl=(D.key_id(auto["grain"])
+                                       if "grain" in auto else None),
+                   metric_decl=(D.metric_id(metric[0])
+                                if metric is not None else None))
+    waived = D.resolve(checks, root=root, rel=rel, sql=sql, dialect=kind,
+                       contracts=contracts)
+    checks = waived.checks
     failing = [c for c in checks if c.status == "fail"]
-    open_slugs = sorted({c.rule for c in failing if c.rule not in overridden})
-    hidden = sorted({c.rule for c in failing if c.rule in overridden})
+    open_slugs = waived.open_slugs
+    hidden = waived.hidden_slugs
     summary = getattr(extra, "summary", None) or {}
     capped = RC.stopped(summary)
     sha = RC.sql_sha256(sql)
@@ -441,6 +447,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         entries = session.setdefault("result_checks", {})
         entry = RC.record_attempt(entries.get(rel), sha, open_slugs, now)
         entry["overridden"] = hidden
+        entry.update(waived.session_fields())
         entry["by"] = "hook"
         if capped:
             entry["capped"] = True
@@ -455,7 +462,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
               "queries": queries, "probes": summary or None,
               "checks": [{"rule": c.rule, "status": c.status,
                           "metrics": c.metrics} for c in checks],
-              "overridden": hidden}
+              "overridden": hidden, **waived.evidence_fields()}
     if rel is None:
         record["inline"] = True
     from truequery import verify as V
@@ -467,7 +474,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         return Outcome(status, entry=entry,
                        reason="a cap stopped a check" if capped else "")
     return Outcome("finding", lines=_finding_lines(
-        failing, open_slugs, rel, connection, entry),
+        failing, open_slugs, rel, connection, entry, waived),
         open_slugs=open_slugs, entry=entry)
 
 
@@ -622,15 +629,21 @@ def _short_literals(line: str) -> str:
     return _QUOTED.sub(cut, line)
 
 
-def _finding_lines(failing, open_slugs, rel, connection, entry) -> list[str]:
+def _finding_lines(failing, open_slugs, rel, connection, entry,
+                   waived=None) -> list[str]:
     from truequery import resultcheck as RC
+    from truequery import declared as D
     label = rel or INLINE
     lines = []
     for c in failing:
         if c.rule not in open_slugs:
             continue
-        lines.append(_short_literals(f"[TrueQuery] {label} [{c.rule}] {c.why}"
-                     + (f" (fix: {c.fix})" if c.fix else "")))
+        tag = D.finding_tag(c, waived) if waived is not None else ""
+        # Each part on its own: an apostrophe in the why and one in the
+        # fix must not read as one long quoted literal.
+        lines.append(_short_literals(f"[TrueQuery] {label} [{c.rule}] {c.why}")
+                     + tag + (f" (fix: {_short_literals(c.fix)})"
+                              if c.fix else ""))
         lines.extend(_short_literals(f"  {line}") for line in c.display)
     if entry is not None and entry.get("cap_reached"):
         lines.append("[TrueQuery] " + RC.CAP_MESSAGE.format(cap=RC.RETRY_CAP)

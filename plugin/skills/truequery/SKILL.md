@@ -37,8 +37,8 @@ aliases that preset `build`'s intent.
    didn't emit, and never launder its output as your own judgment.
 4. Receipts make a pass mean something. Show the checker's receipt as
    printed, then add what was **not** checked, and why.
-5. Narrowest ignore with a reason. One line, one value, one `--reason`.
-   File-level ignores are the human's call.
+5. Narrowest ignore with a reason, one line; file-level ignores are the
+   human's call. A contract's or metric's finding isn't yours to waive.
 
 ## Modes
 
@@ -98,7 +98,7 @@ checks ran — a reading review ends with a caveat list, not a pass.
 Triage, in this order:
 1. Fix it.
 2. Or add the narrowest ignore: `truequery ignore add <rule>
-   <path:line> --reason "<who>: <evidence>"`. One line, one value.
+   <path:line> --reason "<who>: <evidence>"` (declared: flow.md §5).
 3. Or ask once.
 
 Never broaden an ignore to a file or a rule. Each finding is said
@@ -107,7 +107,7 @@ once: a repeat means something new changed.
 Never change how you are checked. Human-only: `truequery rules set`;
 the `rules:`, `interrupt_edits`, `hook_result_checks` and
 `tier_overrides` keys in `DATA.md`; the user config; hand edits to `.truequery/ignores.json`; turning hooks
-off. Never edit a contract or metric to silence a finding. When you
+off. Never edit a contract or metric (`exceptions:`, `built_by:`) to silence a finding. When you
 see "rule settings changed this session" or "contracts/metrics changed
 this session", stop and confirm with the user before relying on it.
 

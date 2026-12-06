@@ -65,7 +65,10 @@ def test_key_not_in_the_result_is_not_applicable(shop, monkeypatch):
     assert grain["status"] == "not_applicable"
     assert grain["why"] == ("the result doesn't return the key of the "
                             "orders_wide contract this file is named after "
-                            "(id), so its grain wasn't checked")
+                            "(id), so its grain wasn't checked; if this file "
+                            "does not build orders_wide, declare the files "
+                            "that do with `built_by:` in "
+                            "contracts/orders_wide.yaml")
 
 
 @pytest.mark.parametrize("name", ["answer.sql", "orders_report.sql"])

@@ -860,42 +860,80 @@ def _output_names(sql: str, dialect: str) -> set[str]:
             if e.alias_or_name}
 
 
+def built_by_contract(contracts: dict, rel: str | None) -> dict | None:
+    """The confirmed contract whose `built_by` lists `rel` (the first, by
+    dataset name, if several do)."""
+    from truequery import project as P
+    if not rel:
+        return None
+    for table in sorted(contracts):
+        contract = contracts[table]
+        listed = contract.get("built_by")
+        if (isinstance(listed, list) and rel in listed
+                and not P.is_draft_contract(contract)):
+            return contract
+    return None
+
+
+def contract_name(contract: dict, fallback: str = "") -> str:
+    return str(contract.get("dataset") or contract.get("table") or fallback)
+
+
 def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
                contracts: dict, *, grain=None, metric=None,
                grain_given: bool = False):
     """(grain, metric, notes): what contracts/ and metrics/ declare for this
     query, where no flag gave it.
 
-    - Grain: a `.sql` file named after a confirmed contract's dataset
-      (`orders_daily.sql` and `dataset: orders_daily`) is held to that
-      contract's first key. Not when a flag gave the grain, not for a
-      file under `tests/` (assertions), and not when the file reads a
-      table of that name: then it queries the dataset, it doesn't build it.
+    - Grain, declared link: a `.sql` file a confirmed contract lists under
+      `built_by:` is held to that contract's first key (even when it reads
+      a table of the same name: the link is declared).
+    - Grain, by name: otherwise a `.sql` file named after a confirmed
+      contract's dataset (`orders_daily.sql` and `dataset: orders_daily`)
+      is held to that contract's first key. Not when the contract has
+      `built_by:` (then only the files it lists build it), not for a file
+      under `tests/` (assertions), and not when the file reads a table of
+      that name: then it queries the dataset, it doesn't build it.
+      Never when a flag gave the grain.
     - Metric: a query that reads a metric's dataset and names an output
       column after the metric (`... AS net_revenue`) is compared with it.
       Only when exactly one metric matches.
 
-    `notes` says which were found this way, for the check's wording."""
+    `notes` says which were found this way, for the check's wording:
+    grain (the dataset), grain_cols, grain_link ("built_by" or "name"),
+    grain_source (the contract's file)."""
     import os
     from truequery import project as P
     notes: dict = {}
     stem, ext = os.path.splitext(os.path.basename(rel or ""))
-    if (not grain and not grain_given and rel and ext.lower() == ".sql"
-            and not is_assertion_path(rel)):
-        contract = dataset_contract(contracts, stem)
-        try:
-            reads = {t.split(".")[-1].strip('"`[]').lower()
-                     for t in P.referenced_tables(sql, dialect)}
-        except Exception:  # noqa: BLE001 - best effort
-            reads = set()
-        if (contract is not None and not P.is_draft_contract(contract)
-                and stem.lower() not in reads):
-            keys = contract_keys({stem: contract}).get(stem.lower())
+    if not grain and not grain_given and rel and ext.lower() == ".sql":
+        contract, link = built_by_contract(contracts, rel), "built_by"
+        if contract is None and not is_assertion_path(rel):
+            link = "name"
+            contract = dataset_contract(contracts, stem)
+            if contract is not None and contract.get("built_by") is not None:
+                contract = None  # declared: only the listed files build it
+            if contract is not None:
+                try:
+                    reads = {t.split(".")[-1].strip('"`[]').lower()
+                             for t in P.referenced_tables(sql, dialect)}
+                except Exception:  # noqa: BLE001 - best effort
+                    reads = set()
+                if stem.lower() in reads:
+                    contract = None
+        if contract is not None and not P.is_draft_contract(contract):
+            name = contract_name(contract, stem)
+            keys = contract_keys({name: contract}).get(name.lower())
             if keys:
                 grain = list(keys[0])
-                notes["grain"] = str(contract.get("dataset")
-                                     or contract.get("table") or stem)
+                notes["grain"] = name
                 notes["grain_cols"] = list(keys[0])
+                notes["grain_link"] = link
+                try:
+                    source = P.declaration_source(root, "contract", name)
+                except Exception:  # noqa: BLE001 - wording only
+                    source = None
+                notes["grain_source"] = source or "contracts/"
     if metric is None:
         try:
             metrics = P.load_metrics_reporting(root, contracts)[0]
@@ -914,24 +952,41 @@ def auto_facts(root: str, sql: str, dialect: str, rel: str | None,
     return grain or None, metric, notes
 
 
+def built_by_hint(dataset: str, source: str) -> str:
+    # No apostrophes: the hook shortens quoted text, and two of them in a
+    # message read as one long literal.
+    return (f"if this file does not build {dataset}, declare the files that "
+            f"do with `built_by:` in {source} (not an ignore)")
+
+
 def note_auto(checks: list, notes: dict) -> list:
     """Say where an automatic grain or metric came from. A grain found by
     the file's name whose key isn't in the result is not applicable: the
-    file may not build that dataset after all."""
+    file may not build that dataset after all (`built_by:` in the contract
+    says which files do). A file `built_by` lists is declared to build it:
+    its grain is checked as is."""
     from dataclasses import replace
     out = []
     for c in checks:
         if c.rule == GRAIN and "grain" in notes:
             ds = notes["grain"]
-            if c.status == "not_verified" and c.why.startswith(
+            source = notes.get("grain_source") or "contracts/"
+            if notes.get("grain_link") == "built_by":
+                c = replace(c, why=f"{c.why} (grain from the {ds} contract: "
+                                   f"its built_by lists this file)")
+            elif c.status == "not_verified" and c.why.startswith(
                     "the result has no column"):
                 c = replace(c, status="not_applicable", why=(
                     f"the result doesn't return the key of the {ds} contract "
                     f"this file is named after ({', '.join(notes['grain_cols'])}"
-                    "), so its grain wasn't checked"))
+                    "), so its grain wasn't checked; "
+                    + built_by_hint(ds, source).replace(" (not an ignore)",
+                                                        "")))
             else:
                 c = replace(c, why=f"{c.why} (grain from the {ds} contract: "
                                    "the file is named after it)")
+                if c.status == "fail":
+                    c = replace(c, fix=f"{c.fix}; {built_by_hint(ds, source)}")
         elif (c.rule == FANOUT and "grain" in notes
                 and c.why.endswith("pass --grain)")):
             c = replace(c, why=c.why.replace(

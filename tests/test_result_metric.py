@@ -230,8 +230,16 @@ def test_allow_result_takes_the_metric_rule(shop, monkeypatch):
                             "--allow-result", "result/metric-reconciles",
                             "--allow-result", "result/join-fanout"],
                            monkeypatch, shop)
-    assert code == 0
-    assert "Ignored      result/metric-reconciles on ad-hoc ignored" in out
+    # The metric is a declaration: --allow-result can't silence it (only
+    # the owner's exception in the metric's file can); the fan-out, our
+    # own guess, is still ignored.
+    assert code == 1
+    assert "Ignored      result/join-fanout on ad-hoc (ignored: --allow-result" in out
+    assert ("Not ignored  result/metric-reconciles on ad-hoc (metric:revenue): "
+            "--allow-result doesn't cover a finding from a declaration; only "
+            "the owner can waive it, with an exception in "
+            "metrics/revenue.yaml") in out
+    assert "Ignored      result/metric-reconciles" not in out
 
 
 # -- Postgres -------------------------------------------------------------------

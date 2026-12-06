@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **Behaviour change: waivers are split by who owns the truth.** A result
+  finding from TrueQuery's own guesses (`result/join-fanout`,
+  `result/empty-result`, `result/all-null-column`,
+  `result/value-not-in-column`, `result/null-input-column`, a grain given
+  with `--grain`) still takes `truequery ignore add`, now printed as
+  `(ignored: <reason>, added with truequery ignore add)` instead of
+  `(ignored at the user's request)`; `--allow-result` prints
+  `(ignored: --allow-result was passed)`. A finding from a declaration,
+  `result/metric-reconciles` (`metric:<name>`) and
+  `result/duplicate-output-grain` when the grain is a contract's key
+  (`contract:<dataset>:key`), is never hidden by an ignore or
+  `--allow-result`: `truequery ignore add … --declaration <id>` (required
+  for `result/metric-reconciles`) files a request that changes neither the
+  exit code nor the verdict, and the receipt says "waiver requested by the
+  agent, not approved". An ignore entry names one declaration; an entry
+  without one no longer hides a declared finding, so a project that
+  ignored such a finding sees it again. The owner approves an exception in
+  the contract or metric file: `exceptions:` with `reason` and `expires`
+  (and, in a contract, `check: key`; optional `files:`). An exception that
+  applies makes the finding `excepted` (exit 0 for it); an expired one
+  leaves it open and says so. Contracts take `built_by:` (the `.sql`
+  files that build the dataset): it replaces the link by file name, and a
+  file only named like a dataset is fixed there, not ignored; the grain
+  finding's fix says so. The receipt (`truequery review`, `verify --query`)
+  names files under `contracts/`, `metrics/` and `.truequery/ignores.json`
+  added, changed or removed since the agent session's first hook event.
+  The hook applies the same rules. The JSON schemas for contracts and
+  metrics have the new fields.
 - The grain and metric checks no longer need a flag when the project
   declares the facts. `verify --query`, the MCP tool and the hook hold a
   `.sql` file named after a confirmed contract's dataset
@@ -16,9 +44,10 @@
   named after (it queries the dataset, it doesn't build it), or a result
   without the contract's whole key. The receipt says where each came
   from. **Behaviour change:** `verify --query` can now exit 1 on such a
-  query with no flag; accept a result with `truequery ignore add
-  result/<rule> <file:line> --reason "..."` (or `--allow-result` for
-  `--sql`).
+  query with no flag; fix the query, declare which files build a dataset
+  with `built_by:`, or have the owner add an exception (see the entry
+  above: these findings come from a declaration, so an ignore no longer
+  hides them).
 - `result/metric-reconciles` (also with `--metric`): a column that isn't
   an aggregate isn't compared (a row-level column isn't a total); a zero
   where the metric gives NULL (a total over no rows) is a match; a
