@@ -515,9 +515,9 @@ def _mysql_call_refusal(sql: str, server_version: str | None = None) -> str | No
         if upper in lists.BUILTIN_FUNCTIONS and server_version is not None:
             which = (f"MySQL {server_version}" if server_version
                      else "its version couldn't be read")
-            return (f"the query calls {name}(), which isn't a built-in "
-                    f"function on this server ({which}), so "
-                    "TrueQuery won't run it. "
+            return (f"the query calls {name}(), which TrueQuery can't "
+                    "confirm is a built-in function on this server "
+                    f"({which}), so it won't run it. "
                     + (unreadable.strip() or _how_to_allow()))
         return (f"the query calls {name}(), which isn't one of MySQL's "
                 "built-in functions, so TrueQuery won't run it. "

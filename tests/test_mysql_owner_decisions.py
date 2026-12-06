@@ -228,7 +228,7 @@ def test_builtins_follow_the_server_version(version, ok, refused):
         res = check_readonly(f"SELECT {call} FROM t", "mysql", server_version=version)
         assert not res.ok, (version, call)
         shown = f"MySQL {version}" if version else "its version couldn't be read"
-        assert f"isn't a built-in function on this server ({shown})" \
+        assert f"can't confirm is a built-in function on this server ({shown})" \
             in res.reason or "isn't one of MySQL's built-in" in res.reason
         assert CONFIG_HINT in res.reason
     # before connecting, the gate doesn't know the version: any version's
@@ -459,7 +459,7 @@ def test_adapter_checks_with_the_server_version():
     adapter.server_version = "8.0.40"
     with pytest.raises(errors.QueryRefused) as exc:
         adapter.execute_readonly("SELECT DISTANCE(a, b) FROM t")
-    assert "isn't a built-in function on this server (MySQL 8.0.40)" in str(exc.value)
+    assert "can't confirm is a built-in function on this server (MySQL 8.0.40)" in str(exc.value)
 
 
 def test_host_name_mismatch_says_how_to_connect(monkeypatch):
