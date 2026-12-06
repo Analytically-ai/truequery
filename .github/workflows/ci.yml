@@ -132,7 +132,8 @@ jobs:
   # mysql-server, stopped by default; root's password is "root" on GitHub's
   # Ubuntu images). The main job covers 8.4 in Docker.
   mysql-80:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, whose image ships MySQL 8.4; 24.04's ships 8.0.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
