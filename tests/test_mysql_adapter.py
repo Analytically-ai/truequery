@@ -481,3 +481,48 @@ def test_bad_password_is_scrubbed(shop):
     text = str(info.value)
     assert text.startswith("can't connect: OperationalError [1045]")
     assert shop.user["ro"] not in text
+
+
+def test_every_builtin_the_gate_allows_exists_on_this_server(shop):
+    """The live form of tools/data/mysql-builtins/probe-*.tsv: on this
+    server, every name the gate lets through for its version is a native
+    function (or grammar), never "FUNCTION does not exist" (1305), which
+    would mean a stored or loadable function of that name could answer.
+    Side-effect functions, which the gate refuses anyway, aren't called."""
+    a = _open(shop, "ro")
+    try:
+        version = a.server_version
+    finally:
+        a.close()
+    names = sorted(n for n in sql_gate.mysql_builtins_for(version)
+                   if not sql_gate._matches(n.lower(), sql_gate._FUNCS_MYSQL))
+    assert len(names) > 300
+    pymysql = mysql_shop.pymysql_or_skip()
+    con = shop._admin(shop.db)
+    missing = []
+    try:
+        with con.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM information_schema.ROUTINES "
+                        "WHERE ROUTINE_SCHEMA = DATABASE()")
+            assert cur.fetchone() == (0,)
+            for name in names:
+                try:
+                    cur.execute(f"SELECT {name}()")
+                    cur.fetchall()
+                except pymysql.err.MySQLError as exc:
+                    if exc.args and exc.args[0] == 1305:
+                        missing.append(name)
+    finally:
+        con.close()
+    assert not missing, (version, missing)
+    # The names the issue was about, through the adapter itself.
+    a = _open(shop, "ro")
+    try:
+        calls = ["SHA2('a', 256)", "INET6_NTOA(INET6_ATON('::1'))",
+                 "IS_IPV6('::1')", "GTID_SUBSET('', '')"]
+        if "MD5" in sql_gate.mysql_builtins_for(version):
+            calls += ["MD5('a')", "SHA1('a')"]
+        res = a.execute_readonly("SELECT " + ", ".join(calls))
+        assert len(res.rows) == 1
+    finally:
+        a.close()

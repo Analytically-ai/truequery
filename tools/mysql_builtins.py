@@ -1,51 +1,60 @@
 #!/usr/bin/env python3
 """Generate plugin/engine/src/truequery/adapters/mysql_builtins.py from
-MySQL's own reference manuals, read from files on disk (no network).
+MySQL's reference manuals and from probes of real MySQL servers, read
+from files in tools/data/mysql-builtins/ (no network).
 
 The read-only gate lets a MySQL query call only MySQL's built-in
-functions (`sql_gate.py`). This tool turns three pages of the manual, for
-each version, into the lists the gate reads:
+functions (`sql_gate.py`). This tool turns two kinds of input, per MySQL
+release series, into the lists the gate reads.
 
-    built-in-function-reference.html  "Built-In Function and Operator
-                                       Reference": BUILTIN_FUNCTIONS (the
-                                       union over the versions) and
-                                       NOT_BUILTIN_IN (per version, the
-                                       names it lacks)
-    keywords.html                     "Keywords and Reserved Words":
-                                       RESERVED_WORDS (reserved in every
-                                       version)
-    function-resolution.html          "Function Name Parsing and
-                                       Resolution": SPACE_SENSITIVE (the
-                                       union)
+1. manual-<series>.txt: names extracted from three pages of that series'
+   manual (the pages themselves aren't committed: MySQL's documentation
+   has its own licence). Sections:
 
-Download each page for each version into one folder, named
-`fn-<v>.html`, `kw-<v>.html` and `fnp-<v>.html`, for example:
+       [functions]        "Built-In Function and Operator Reference"
+                          (built-in-function-reference.html)
+       [introduced]       its "Introduced" column (9.x): NAME VERSION
+       [reserved]         words "Keywords and Reserved Words"
+                          (keywords.html) marks reserved
+       [space_sensitive]  the names "Function Name Parsing and
+                          Resolution" (function-resolution.html) lists
+                          as special
 
-    for v in 8.0 8.4 9.7; do
-      for p in fn:built-in-function-reference kw:keywords \\
-               fnp:function-resolution; do
-        curl -sL -o "${p%%:*}-$v.html" \\
-          "https://dev.mysql.com/doc/refman/$v/en/${p#*:}.html"
-      done
-    done
+   To refresh them, download the pages into one folder as `fn-<v>.html`,
+   `kw-<v>.html` and `fnp-<v>.html`:
+
+       for v in 8.0 8.4 9.7; do
+         for p in fn:built-in-function-reference kw:keywords \\
+                  fnp:function-resolution; do
+           curl -sL -o "${p%%:*}-$v.html" \\
+             "https://dev.mysql.com/doc/refman/$v/en/${p#*:}.html"
+         done
+       done
+       python tools/mysql_builtins.py --extract HTML_DIR
+
+2. probe-<server version>.tsv: what a real server of that version
+   answered to `SELECT <NAME>()` (no arguments) for each name, in a
+   database with no stored functions: `NAME<TAB>error code`, 0 when it
+   ran. 1582 (wrong argument count for a native function) or 0 means the
+   server has NAME as a native function; 1305 (FUNCTION does not exist)
+   means it doesn't; 1064 (syntax error) means MySQL's grammar reads
+   `NAME(` itself, so it never resolves to a loadable or stored function.
+   Lines starting with # are comments.
+
+A name is built-in in a series when
+- that series' manual lists it, or its server answered it as native
+  (1582 or 0);
+- and its server didn't answer 1305 (a manual entry the server doesn't
+  have is left out, and reported);
+- for a series with no manual of its own (9.1: dev.mysql.com redirects
+  the 9.0 to 9.6 manuals to 9.7's), a name its server answered with
+  1064 also counts when another series' manual lists it as a function
+  (CAST, EXTRACT, ...): the grammar handles it, nothing can replace it.
 
 Then:
 
-    python tools/mysql_builtins.py DIR            # write
-    python tools/mysql_builtins.py DIR --check    # compare
-
-A server's help tables can fill gaps in a version's reference table: put
-the output of
-    SELECT t.name, c.name, IFNULL(p.name, '') FROM mysql.help_topic t
-    JOIN mysql.help_category c USING (help_category_id)
-    LEFT JOIN mysql.help_category p
-      ON c.parent_category_id = p.help_category_id
-(tab-separated, no header) in the folder as `help-<version>.tsv` (for
-example help-8.4.13.tsv, from a MySQL 8.4.13 server). A function those
-help tables list counts as built-in in that version (8.4) when another
-version's reference lists it too (8.4's reference leaves out INET6_ATON,
-which its help tables and 8.0's reference have). Names only the help
-tables know (enterprise and internal functions) stay out.
+    python tools/mysql_builtins.py                  # write
+    python tools/mysql_builtins.py DATA_DIR --check  # compare
 """
 import argparse
 import glob
@@ -54,10 +63,24 @@ import os
 import re
 import sys
 
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugin",
-                   "engine", "src", "truequery", "adapters", "mysql_builtins.py")
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "..", "plugin", "engine", "src", "truequery",
+                   "adapters", "mysql_builtins.py")
+DATA = os.path.join(HERE, "data", "mysql-builtins")
 _WORD = re.compile(r"[A-Z_][A-Z0-9_]*")
+NATIVE = {"0", "1582"}
+ABSENT = "1305"
+KEYWORD = "1064"
+SECTIONS = ("functions", "introduced", "reserved", "space_sensitive")
+PAGES = {"fn": "built-in-function-reference", "kw": "keywords",
+         "fnp": "function-resolution"}
 
+
+def _key(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in v.split("."))
+
+
+# -- reading the manual's HTML (--extract) ------------------------------------
 
 def _text(fragment: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", "", fragment)).split())
@@ -68,17 +91,20 @@ def _title_version(page: str) -> str:
     return m.group(1) if m else "?"
 
 
-def functions(page: str, reserved: set[str]) -> set[str]:
-    """`NAME()` entries of the reference table, plus single words listed
-    without parentheses that aren't reserved words (the 8.x manuals list
-    LAST_DAY that way)."""
+def _reference_table(page: str) -> str:
     start = page.find('summary="A reference that lists all built-in functions '
                       'and operators."')
     if start < 0:
         raise SystemExit("no function reference table in the page")
-    table = page[start:page.find("</table>", start)]
+    return page[start:page.find("</table>", start)]
+
+
+def functions(page: str, reserved: set[str]) -> set[str]:
+    """`NAME()` entries of the reference table, plus single words listed
+    without parentheses that aren't reserved words (the 8.x manuals list
+    LAST_DAY that way)."""
     out = set()
-    for row in re.findall(r"<tr>(.*?)</tr>", table, re.S):
+    for row in re.findall(r"<tr>(.*?)</tr>", _reference_table(page), re.S):
         head = re.search(r'<th scope="row">(.*?)</th>', row, re.S)
         if not head:
             continue
@@ -89,15 +115,15 @@ def functions(page: str, reserved: set[str]) -> set[str]:
                 out.add(name[:-2])
             elif _WORD.fullmatch(name) and name not in reserved:
                 out.add(name)
+    if len(out) < 300:
+        raise SystemExit("too few functions read: the page changed")
     return out
 
 
 def introduced(page: str) -> dict[str, str]:
     """Names the reference table marks with an "Introduced" version (the
     9.x manuals have that column; 8.0 and 8.4 don't)."""
-    start = page.find('summary="A reference that lists all built-in functions '
-                      'and operators."')
-    table = page[start:page.find("</table>", start)]
+    table = _reference_table(page)
     head = re.search(r"<thead>(.*?)</thead>", table, re.S)
     columns = [_text(c) for c in re.findall(r"<th[^>]*>(.*?)</th>",
                                             head.group(1), re.S)] if head else []
@@ -149,6 +175,167 @@ def space_sensitive(page: str) -> set[str]:
             if w not in ("IGNORE_SPACE", "SYM_FN")}
 
 
+def manual_text(series: str, html_dir: str) -> str:
+    """The manual-<series>.txt text for one series' three pages."""
+    def page(kind: str) -> str:
+        with open(os.path.join(html_dir, f"{kind}-{series}.html"),
+                  encoding="utf-8") as handle:
+            text = handle.read()
+        if _title_version(text) != series:
+            raise SystemExit(f"{kind}-{series}.html is the manual for "
+                             f"{_title_version(text)}, not {series}")
+        return text
+    fn, kw, fnp = page("fn"), page("kw"), page("fnp")
+    reserved = reserved_words(kw)
+    parts = {
+        "functions": sorted(functions(fn, reserved)),
+        "introduced": [f"{k} {v}" for k, v in sorted(introduced(fn).items())],
+        "reserved": sorted(reserved),
+        "space_sensitive": sorted(space_sensitive(fnp)),
+    }
+    lines = [f"# MySQL {series} Reference Manual: names extracted by "
+             "tools/mysql_builtins.py --extract from",
+             *(f"# https://dev.mysql.com/doc/refman/{series}/en/{p}.html"
+               for p in PAGES.values())]
+    for section in SECTIONS:
+        lines += ["", f"[{section}]", *parts[section]]
+    return "\n".join(lines) + "\n"
+
+
+# -- reading the committed inputs ---------------------------------------------
+
+def read_manual(path: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {s: [] for s in SECTIONS}
+    section = None
+    with open(path, encoding="utf-8") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.fullmatch(r"\[(\w+)\]", line)
+            if m:
+                if m.group(1) not in out:
+                    raise SystemExit(f"{path}: unknown section [{m.group(1)}]")
+                section = m.group(1)
+            elif section is None:
+                raise SystemExit(f"{path}: a name before any section")
+            else:
+                out[section].append(line)
+    if len(out["functions"]) < 300 or len(out["reserved"]) < 200:
+        raise SystemExit(f"{path}: too few names")
+    return out
+
+
+def read_probe(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    with open(path, encoding="utf-8") as handle:
+        for n, raw in enumerate(handle, 1):
+            line = raw.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            name, _, code = line.partition("\t")
+            if not _WORD.fullmatch(name) or not code.isdigit() or name in out:
+                raise SystemExit(f"{path}:{n}: expected NAME<TAB>error code")
+            out[name] = code
+    if len(out) < 300:
+        raise SystemExit(f"{path}: too few names")
+    return out
+
+
+def _series_of(full: str) -> str:
+    return ".".join(full.split(".")[:2])
+
+
+def build(folder: str) -> tuple[str, list[str]]:
+    """The module's text, and the report lines."""
+    manuals = {re.sub(r"^manual-|\.txt$", "", os.path.basename(p)): read_manual(p)
+               for p in glob.glob(os.path.join(folder, "manual-*.txt"))}
+    probes: dict[str, tuple[str, dict[str, str]]] = {}
+    for p in glob.glob(os.path.join(folder, "probe-*.tsv")):
+        full = re.sub(r"^probe-|\.tsv$", "", os.path.basename(p))
+        if not re.fullmatch(r"\d+\.\d+\.\d+", full):
+            raise SystemExit(f"{os.path.basename(p)}: name it probe-<x.y.z>.tsv")
+        series = _series_of(full)
+        if series in probes:
+            raise SystemExit(f"two probes for MySQL {series}")
+        probes[series] = (full, read_probe(p))
+    if not manuals:
+        raise SystemExit(f"no manual-<series>.txt in {folder}")
+    series_all = sorted(set(manuals) | set(probes), key=_key)
+    listed = set().union(*(set(m["functions"]) for m in manuals.values()))
+    report: list[str] = []
+    have: dict[str, set[str]] = {}
+    for s in series_all:
+        manual = set(manuals[s]["functions"]) if s in manuals else set()
+        full, codes = probes.get(s, ("", {}))
+        native = {n for n, c in codes.items() if c in NATIVE}
+        absent = {n for n, c in codes.items() if c == ABSENT}
+        keyword = {n for n, c in codes.items() if c == KEYWORD}
+        names = manual | native
+        if s not in manuals:
+            names |= keyword & listed
+        names -= absent
+        have[s] = names
+        source = (f"manual {s}" if s in manuals else "no manual of its own") \
+            + (f", server {full}" if full else ", no server probe")
+        report.append(f"MySQL {s} ({source}): {len(names)} built-in names")
+        if codes:
+            other = {n: c for n, c in codes.items()
+                     if c not in NATIVE and c not in (ABSENT, KEYWORD)}
+            report.append(f"  probe: {len(codes)} names; native {len(native)}, "
+                          f"not a function {len(absent)}, keyword "
+                          f"{len(keyword)}, other {len(other)}"
+                          + (" (" + ", ".join(f"{n} {c}" for n, c in
+                                              sorted(other.items())) + ")"
+                             if other else ""))
+        if codes and s in manuals:
+            def line(label: str, found: set[str]) -> None:
+                report.append(f"  {label}: " + (" ".join(sorted(found)) or "none"))
+            line("in the manual, server has no such function (left out)",
+                 manual & absent)
+            line("native on the server, not in the manual (added)",
+                 native - manual)
+            line("in the manual, a grammar keyword on the server",
+                 manual & keyword)
+            line("in the manual, other answer from the server",
+                 {n for n in manual & set(codes)
+                  if codes[n] not in NATIVE | {ABSENT, KEYWORD}})
+            line("in the manual, not probed", manual - set(codes))
+        elif codes:
+            report.append("  keyword answers counted (another manual lists "
+                          "them): " + " ".join(sorted(keyword & listed)))
+            report.append("  other manuals' functions this server doesn't "
+                          "have: " + " ".join(sorted(listed & absent)))
+    fns = set().union(*have.values())
+    lacks = {s: fns - have[s] for s in series_all}
+    since: dict[str, str] = {}
+    reserved_by = []
+    spaced: set[str] = set()
+    for s in sorted(manuals, key=_key):
+        for entry in manuals[s]["introduced"]:
+            name, version = entry.split()
+            since[name] = version
+        reserved_by.append(set(manuals[s]["reserved"]))
+        spaced |= set(manuals[s]["space_sensitive"])
+    reserved = set.intersection(*reserved_by)
+    if spaced - fns:
+        raise SystemExit("whitespace-sensitive names not built-in anywhere: "
+                         f"{sorted(spaced - fns)}")
+    for s in series_all:
+        report.append(f"not built-in in {s}: " + (" ".join(sorted(lacks[s])) or "none"))
+    report.append("introduced in a patch release: "
+                  + (" ".join(f"{k} {v}" for k, v in sorted(since.items())) or "none"))
+    report.append(f"{len(fns)} functions, {len(reserved)} reserved words, "
+                  f"{len(spaced)} whitespace-sensitive names "
+                  f"(MySQL {', '.join(series_all)})")
+    text = render(fns, reserved, spaced, series_all, lacks, since,
+                  sorted(manuals, key=_key),
+                  {s: probes[s][0] for s in sorted(probes, key=_key)})
+    return text, report
+
+
+# -- writing the module -------------------------------------------------------
+
 def _wrapped(name: str, words: set[str]) -> list[str]:
     lines, line = [f"{name} = frozenset({{" if not name.endswith(":")
                    else f"{name} frozenset({{"], "   "
@@ -165,30 +352,43 @@ def _wrapped(name: str, words: set[str]) -> list[str]:
 
 def render(fns: set[str], reserved: set[str], spaced: set[str],
            versions: list[str], missing: dict[str, set[str]],
-           helped: dict[str, str], since: dict[str, str]) -> str:
-    vs = ", ".join(versions)
-    helps = "; ".join(f"{v} with MySQL {full}'s" for v, full in sorted(helped.items()))
-    helps = (f"\n  Gaps in a version's reference filled from a server's help tables\n"
-             f"  (mysql.help_topic): {helps}.") if helps else ""
+           since: dict[str, str], manual_series: list[str],
+           servers: dict[str, str]) -> str:
+    ms = ", ".join(manual_series)
+    sv = ", ".join(servers.values()) or "none"
     head = f'''"""MySQL's built-in function names, reserved words and whitespace-sensitive
 function names, for the read-only gate (`sql_gate.py`). Generated: don't
-edit by hand; run tools/mysql_builtins.py.
+edit by hand; run tools/mysql_builtins.py (inputs in
+tools/data/mysql-builtins/).
 
-Source: MySQL's reference manuals, versions {vs}
-(https://dev.mysql.com/doc/refman/<version>/en/...):
-- BUILTIN_FUNCTIONS: every function in "Built-In Function and Operator
-  Reference" (built-in-function-reference.html), in any of the versions.{helps}
+Sources, per release series ({", ".join(versions)}):
+- MySQL's reference manuals {ms}
+  (https://dev.mysql.com/doc/refman/<series>/en/...); the 9.0 to 9.6
+  manuals redirect to 9.7's, so 9.1 has none of its own;
+- real servers, MySQL {sv}:
+  `SELECT <NAME>()` with no arguments, in a database with no stored
+  functions. An "incorrect parameter count in the call to native
+  function" error (1582), or a result, means the server has that native
+  function; "FUNCTION does not exist" (1305) means it doesn't (MD5, SHA
+  and SHA1 on 9.7: MySQL 9.6 moved them to its classic_hashing
+  component, a loadable function).
+
+- BUILTIN_FUNCTIONS: every name that is built-in in any of the series:
+  in that series' "Built-In Function and Operator Reference"
+  (built-in-function-reference.html) or native on its server, and not
+  missing (1305) on its server.
   The gate still refuses the ones on its own list of functions with side
   effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
-- NOT_BUILTIN_IN: for each version, the names of BUILTIN_FUNCTIONS that
-  version's reference doesn't list. On that server the name isn't a
-  built-in, so it may be a loadable function an administrator installed:
-  the gate refuses it there (sql_gate.py maps a server version to these).
-  The lists are per release series, from each series' latest manual.
+- NOT_BUILTIN_IN: for each series, the names of BUILTIN_FUNCTIONS that
+  aren't built-in there. On that server the name may be a loadable
+  function an administrator installed: the gate refuses it there
+  (sql_gate.py maps a server version to these; a version between two
+  series gets only the names both have, so 9.2 to 9.6 get what 9.1 and
+  9.7 share).
 - INTRODUCED: names a manual marks as added in a patch release (only the
   9.x manuals have that column): refused on any server older than that.
 - RESERVED_WORDS: the words "Keywords and Reserved Words" (keywords.html)
-  marks reserved in every one of the versions. MySQL's parser never reads
+  marks reserved in every one of the manuals. MySQL's parser never reads
   an unquoted reserved word as the name of a function to look up.
 - SPACE_SENSITIVE: the built-in names "Function Name Parsing and
   Resolution" (function-resolution.html) lists as special: with a space
@@ -212,89 +412,48 @@ Source: MySQL's reference manuals, versions {vs}
     return "\n".join(body) + "\n"
 
 
-def help_names(path: str) -> set[str]:
-    out = set()
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 3 or not any("Function" in p or "Operator" in p
-                                         for p in parts[1:]):
-                continue
-            name = parts[0].strip().upper().removesuffix("()")
-            if _WORD.fullmatch(name):
-                out.add(name)
-    return out
+def _compare_or_write(path: str, text: str, check: bool) -> int:
+    old = None
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            old = handle.read()
+    if check:
+        if old != text:
+            print(f"{os.path.relpath(path)} differs: run without --check",
+                  file=sys.stderr)
+            return 1
+        print(f"{os.path.relpath(path)} up to date")
+        return 0
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    print(f"wrote {os.path.relpath(path)}")
+    return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("folder")
-    ap.add_argument("--check", action="store_true")
+    ap.add_argument("folder", nargs="?", default=DATA,
+                    help="the inputs (default: tools/data/mysql-builtins)")
+    ap.add_argument("--extract", metavar="HTML_DIR",
+                    help="write manual-<series>.txt into the folder from "
+                         "the manual pages in HTML_DIR")
+    ap.add_argument("--check", action="store_true",
+                    help="compare instead of writing; exit 1 on a difference")
     args = ap.parse_args()
-    versions = sorted({re.sub(r"^fn-|\.html$", "", os.path.basename(p))
-                       for p in glob.glob(os.path.join(args.folder, "fn-*.html"))},
-                      key=lambda v: tuple(int(x) for x in v.split(".")))
-    if not versions:
-        raise SystemExit(f"no fn-<version>.html in {args.folder}")
-
-    def page(kind: str, v: str) -> str:
-        with open(os.path.join(args.folder, f"{kind}-{v}.html"),
-                  encoding="utf-8") as handle:
-            text = handle.read()
-        if _title_version(text) != v:
-            raise SystemExit(f"{kind}-{v}.html is the manual for "
-                             f"{_title_version(text)}, not {v}")
-        return text
-
-    reserved_by = {v: reserved_words(page("kw", v)) for v in versions}
-    reserved = set.intersection(*reserved_by.values())
-    by_version = {v: functions(page("fn", v), reserved_by[v]) for v in versions}
-    referenced = set.union(*by_version.values())
-    helped: dict[str, str] = {}
-    for path in sorted(glob.glob(os.path.join(args.folder, "help-*.tsv"))):
-        full = re.sub(r"^help-|\.tsv$", "", os.path.basename(path))
-        series = ".".join(full.split(".")[:2])
-        if series not in by_version:
-            raise SystemExit(f"{os.path.basename(path)}: no manual for {series} "
-                             "in the folder")
-        names = help_names(path)
-        added = (names & referenced) - by_version[series]
-        print(f"help tables of MySQL {full}: added to {series}:",
-              " ".join(sorted(added)) or "none")
-        print("  only in the help tables (left out):",
-              " ".join(sorted(names - referenced - reserved)) or "none")
-        by_version[series] |= added
-        helped[series] = full
-    fns = set.union(*by_version.values())
-    lacks = {v: fns - by_version[v] for v in versions}
-    since: dict[str, str] = {}
-    for v in versions:
-        since.update(introduced(page("fn", v)))
-    spaced: set[str] = set()
-    for v in versions:
-        spaced |= space_sensitive(page("fnp", v))
-    missing = spaced - fns
-    if missing:
-        raise SystemExit(f"whitespace-sensitive names not in the reference: "
-                         f"{sorted(missing)}")
-    for v in versions:
-        print(f"not built-in in {v}:", " ".join(sorted(lacks[v])) or "none")
-    print("introduced in a patch release:",
-          " ".join(f"{k} {v}" for k, v in sorted(since.items())) or "none")
-    text = render(fns, reserved, spaced, versions, lacks, helped, since)
-    print(f"{len(fns)} functions, {len(reserved)} reserved words, "
-          f"{len(spaced)} whitespace-sensitive names (MySQL {', '.join(versions)})")
-    if args.check:
-        with open(OUT, encoding="utf-8") as handle:
-            if handle.read() != text:
-                print(f"{OUT} differs: run without --check", file=sys.stderr)
-                return 1
-        print("up to date")
-        return 0
-    with open(OUT, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    print(f"wrote {OUT}")
-    return 0
+    if args.extract:
+        found = sorted({re.sub(r"^fn-|\.html$", "", os.path.basename(p))
+                        for p in glob.glob(os.path.join(args.extract, "fn-*.html"))},
+                       key=_key)
+        if not found:
+            raise SystemExit(f"no fn-<series>.html in {args.extract}")
+        status = 0
+        for s in found:
+            status |= _compare_or_write(os.path.join(args.folder, f"manual-{s}.txt"),
+                                        manual_text(s, args.extract), args.check)
+        return status
+    text, report = build(args.folder)
+    print("\n".join(report))
+    return _compare_or_write(OUT, text, args.check)
 
 
 if __name__ == "__main__":
