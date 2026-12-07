@@ -28,12 +28,13 @@ from truequery import report as RP
 
 __all__ = ["shop"]   # the fixture, imported for this module's tests
 
-MISSING = RP.RECORD_MISSING_LINE
-STOP_MISSING = ("[TrueQuery] the session record for this project "
-                "(.truequery/session.json) is missing or emptied (it was "
-                "written when the session started), so changes to the user's "
-                "TrueQuery config and to contracts, metrics and ignores can't "
-                "be checked. Tell the user and ask them to check any such "
+MISSING = RP.record_line("missing")
+OLDER = RP.record_line("older")
+STOP_MISSING = ("[TrueQuery] .truequery/session.json, which TrueQuery wrote "
+                "earlier in this session, is missing or emptied, so changes "
+                "to the user's TrueQuery config can't be checked, and changes "
+                "to contracts, metrics and ignores only against git's last "
+                "commit, if any. Tell the user and ask them to check any such "
                 "changes themselves; never change .truequery/session.json "
                 "yourself.")
 
@@ -197,7 +198,7 @@ def test_review_json_says_it(shop, monkeypatch):
     session_start(shop, monkeypatch)
     record(shop).unlink()
     doc = json.loads(review(shop, monkeypatch, "--json")[1])
-    assert doc["receipt"]["session_record_missing"] is True
+    assert doc["receipt"]["session_record"] == "missing"
 
 
 def test_mcp_first_line_says_it(shop, monkeypatch):
@@ -206,8 +207,9 @@ def test_mcp_first_line_says_it(shop, monkeypatch):
     for name, args in (("truequery_verify_query", {"path": "models/q.sql"}),
                        ("truequery_review", {"paths": ["models/q.sql"]})):
         first = mcp_call(shop, name, args).splitlines()[0]
-        assert ("; the session record is missing, so changes can't be "
-                "checked (see Changed below): tell the user") in first, first
+        assert ("; the session record is missing or out of date, so changes "
+                "can't be checked (see Changed below): tell the user"
+                ) in first, first
 
 
 def test_mcp_clauses_combine():
@@ -216,8 +218,8 @@ def test_mcp_clauses_combine():
            "(declarations and waivers: confirm with the owner)\n" + MISSING)
     assert mcp_server._changed_warning(out) == (
         "; contracts, metrics or ignores changed; the session record is "
-        "missing, so changes can't be checked (see Changed below): tell the "
-        "user")
+        "missing or out of date, so changes can't be checked (see Changed "
+        "below): tell the user")
 
 
 def test_exit_codes_unchanged(shop, monkeypatch):
@@ -240,16 +242,154 @@ def test_shim_skips_session_start_without_data_md(tmp_path, has_data_md):
     project.mkdir()
     if has_data_md:
         (project / "DATA.md").write_text("# p\n")
-    fake_root = tmp_path / "plugin"     # no engine: the shim's last line
+    fake_root = tmp_path / "plugin"     # no engine of its own
     (fake_root / ".claude-plugin").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"          # a `truequery` that leaves a stamp
+    bin_dir.mkdir()
+    stamp = tmp_path / "ran"
+    fake = bin_dir / "truequery"
+    fake.write_text(f"#!/bin/sh\ncat >/dev/null\necho ran > '{stamp}'\n")
+    fake.chmod(0o755)
+    # a nested "cwd" later in the payload must not be the one read
     payload = json.dumps({"session_id": "x", "cwd": str(project),
                           "hook_event_name": "SessionStart",
-                          "source": "startup"})
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+                          "source": "startup",
+                          "extra": {"cwd": str(tmp_path / "elsewhere")}})
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
            "CLAUDE_PLUGIN_ROOT": str(fake_root)}
     out = subprocess.run(["sh", str(SHIM)], input=payload, env=env,
                          capture_output=True, text=True, timeout=30).stdout
-    if has_data_md:
-        assert "[TrueQuery]" in out      # went on to start the checker
-    else:
-        assert out == ""                 # stopped before any Python
+    assert out == ""                     # SessionStart never prints
+    assert stamp.exists() is has_data_md   # went on only with DATA.md
+
+
+@pytest.mark.skipif(shutil.which("sh") is None or os.name == "nt",
+                    reason="needs a POSIX sh")
+def test_shim_session_start_is_silent_without_a_checker(tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "DATA.md").write_text("# p\n")
+    fake_root = tmp_path / "plugin"
+    (fake_root / ".claude-plugin").mkdir(parents=True)
+    payload = json.dumps({"session_id": "x", "cwd": str(project),
+                          "hook_event_name": "SessionStart"})
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+           "CLAUDE_PLUGIN_ROOT": str(fake_root)}
+    run = subprocess.run(["sh", str(SHIM)], input=payload, env=env,
+                         capture_output=True, text=True, timeout=30)
+    assert run.stdout == "" and run.returncode == 0
+    stop = json.dumps({"session_id": "x", "cwd": str(project),
+                       "hook_event_name": "Stop"})
+    out = subprocess.run(["sh", str(SHIM)], input=stop, env=env,
+                         capture_output=True, text=True, timeout=30).stdout
+    assert "[TrueQuery] the checker is not installed" in out   # said later
+
+
+# -- review round 3 ------------------------------------------------------------------
+def drop_like_0_3_2(root):
+    """What an older TrueQuery's save does: rewrite session.json with only
+    the fields it knows (no baselines of the user config, no writer)."""
+    data = session(root)
+    data.pop("user_config_base")
+    data.pop("pending_notes", None)
+    data.pop("writer")
+    record(root).write_text(json.dumps(data))
+
+
+def test_an_older_truequery_rewriting_the_record_is_said_once(shop,
+                                                             monkeypatch):
+    from truequery import __version__
+    write_config({"rules": {}})
+    session_start(shop, monkeypatch)
+    drop_like_0_3_2(shop)
+    assert OLDER in review(shop, monkeypatch)[1]
+    assert __version__ in OLDER and "missing or emptied" not in OLDER
+    out = stop(shop, monkeypatch)
+    assert "an older TrueQuery (an MCP server or a `truequery` on PATH) " \
+        "rewrote .truequery/session.json" in out
+    assert MISSING.split("Changed      ")[1][:20] not in out
+    # a new record starts: receipts quiet, later changes named again
+    assert isinstance(session(shop)["user_config_base"], dict)
+    assert "session record" not in review(shop, monkeypatch)[1]
+    write_config({"rules": {}, "mysql_functions": ["f"]})
+    out = stop(shop, monkeypatch)
+    assert "older TrueQuery" not in out and "mysql_functions (added)" in out
+
+
+def test_older_record_at_the_first_post_event_is_said_there(shop,
+                                                            monkeypatch):
+    session_start(shop, monkeypatch)
+    drop_like_0_3_2(shop)
+    out = edit(shop, monkeypatch, shop / "models" / "q.sql")
+    assert "rewrote .truequery/session.json" in out
+    assert "rewrote" not in stop(shop, monkeypatch)        # said once
+
+
+def test_a_new_sessions_own_record_is_not_missing(shop, monkeypatch):
+    """No SessionStart (Muse): the new session's first step is a
+    `verify --query`, which writes a record with the new id and no
+    baselines yet; the old marker mustn't make that "missing"."""
+    session_start(shop, monkeypatch)
+    monkeypatch.setenv("MUSE_SESSION_ID", "s2")
+    verify(shop, monkeypatch)
+    assert session(shop)["session_id"] == "s2"
+    assert "session record" not in verify(shop, monkeypatch)[1]
+    assert "session record" not in review(shop, monkeypatch)[1]
+
+
+def test_no_session_id_never_says_missing(shop, monkeypatch):
+    hook_event_no_id = {"hook_event_name": "SessionStart", "cwd": str(shop)}
+    from test_user_config_changed import Args
+    import io
+    monkeypatch.setattr(hook, "read_stdin",
+                        lambda timeout=5.0: json.dumps(hook_event_no_id))
+    monkeypatch.setattr(hook.sys, "stdout", io.StringIO())
+    hook.main(Args())
+    assert json.loads(markers()[0].read_text())["session_id"] is None
+    record(shop).unlink()
+    assert "session record" not in review(shop, monkeypatch)[1]
+
+
+def test_no_marker_when_the_record_cant_be_written(shop, monkeypatch,
+                                                   tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    try:
+        (shop / ".truequery").symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("no symlinks here")
+    session_start(shop, monkeypatch)
+    assert markers() == [] and list(elsewhere.iterdir()) == []
+    assert "session record" not in stop(shop, monkeypatch)
+    assert "session record" not in review(shop, monkeypatch)[1]
+
+
+def test_a_relative_cache_folder_is_never_used(shop, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative-cache")
+    session_start(shop, monkeypatch)
+    assert not (shop / "relative-cache").exists()
+    assert not Path("relative-cache").exists()
+    # ~/.cache (the test's home) is used instead
+    home_cache = Path(os.environ["HOME"]) / ".cache" / "truequery" / "sessions"
+    assert len(list(home_cache.glob("*.json"))) == 1
+
+
+def test_verify_json_carries_both(shop, monkeypatch):
+    write_config({"rules": {}})
+    session_start(shop, monkeypatch)
+    write_config({"rules": {}, "mysql_functions": [SECRET_FN]})
+    code, out, _ = run_json(shop, monkeypatch)
+    doc = json.loads(out)
+    assert doc["user_config_changed"] == {
+        "how": "changed", "settings": [["mysql_functions", "added"]],
+        "sets": []}
+    assert "session_record" not in doc and SECRET_FN not in out
+    record(shop).unlink()
+    doc = json.loads(run_json(shop, monkeypatch)[1])
+    assert doc["session_record"] == "missing"
+
+
+def run_json(root, monkeypatch):
+    from resultcheck_shop import run_cli
+    return run_cli(["verify", "--query", "models/q.sql", "--json"],
+                   monkeypatch, root)

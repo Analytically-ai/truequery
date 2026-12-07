@@ -38,8 +38,9 @@
   tools' first line name the settings (never values) changed in
   `~/.config/truequery/config.yaml` since the agent session started (the
   plugin now runs its hook at session start in Claude Code, in a folder
-  with a `DATA.md`), and say when the session's record was deleted (a
-  marker in `~/.cache/truequery/sessions/` remembers it was taken);
+  with a `DATA.md`), and say when the session's record was deleted or
+  emptied (a marker in `~/.cache/truequery/sessions/` remembers it was
+  taken);
   without a hook session nothing is said; exit codes don't change.
 - **Read-only MySQL (not released yet; ships in a later release).** A
   `kind: mysql` connection in `DATA.md` (connection string from

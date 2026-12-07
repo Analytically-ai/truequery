@@ -90,8 +90,13 @@ def baseline(root, monkeypatch):
 
 
 def stop(root, monkeypatch, sid="s1"):
-    return hook_event(root, monkeypatch, {"hook_event_name": "Stop",
-                                          "stop_hook_active": False}, sid)
+    """What the agent is told at the end of the turn (decoded from the
+    hook's JSON, so Windows paths compare as printed), or ""."""
+    out = hook_event(root, monkeypatch, {"hook_event_name": "Stop",
+                                         "stop_hook_active": False}, sid)
+    if not out.strip():
+        return ""
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"]
 
 
 def session(root):
@@ -389,8 +394,7 @@ def test_stop_names_it_once(shop, monkeypatch):
     write_config({"rules": {}})
     baseline(shop, monkeypatch)
     write_config({"rules": {}, "allow_write_role": {str(shop): ["lite"]}})
-    out = stop(shop, monkeypatch)
-    text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    text = stop(shop, monkeypatch)
     assert (f"[TrueQuery] the user's TrueQuery config ({label()}) changed since "
             "this session started: allow_write_role (added). Tell the user and "
             "ask them to confirm they made this change; never change their "

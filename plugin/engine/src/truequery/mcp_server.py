@@ -715,8 +715,8 @@ def _status_line(
 
 # The receipt's Changed line for the user's own config (report.user_config_line).
 _USER_CONFIG_CHANGED = "Changed      your config ("
-# ... and for a session record gone missing (report.RECORD_MISSING_LINE).
-_RECORD_MISSING = "Changed      the session record for this project"
+# ... and for a session record missing or rewritten (report.record_line).
+_RECORD_MISSING = "Changed      the session record ("
 
 
 def _changed_warning(out: str) -> str:
@@ -733,7 +733,8 @@ def _changed_warning(out: str) -> str:
         (["contracts, metrics or ignores"] if declared else [])
         + (["the user's TrueQuery config"] if user else []))
     clauses = ([f"{what} changed"] if what else []) + (
-        ["the session record is missing, so changes can't be checked"]
+        ["the session record is missing or out of date, so changes can't "
+         "be checked"]
         if missing else [])
     if not clauses:
         return ""

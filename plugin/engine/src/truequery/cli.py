@@ -297,7 +297,7 @@ def cmd_review(args: argparse.Namespace) -> int:
                                declared_changed=hook.declared_changes(root),
                                user_config_changed=(
                                    hook.session_user_config_change(root)),
-                               session_record_missing=(
+                               session_record=(
                                    hook.session_record_missing(root)))
     if args.sarif:
         print(RP.render_sarif(results, ENGINE_VERSION))
@@ -848,6 +848,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             out["excepted"] = waived.excepted
         out["session_recorded"] = recorded
         out["warnings"] = warnings
+        # Names only, as in the text receipt's Changed lines.
+        if user_config:
+            out["user_config_changed"] = RP.user_config_json(user_config)
+        if record_missing:
+            out["session_record"] = record_missing
         if args.rows:
             out["columns"] = list(result.columns)
             out["rows"] = RC.shown_rows(result, masked)

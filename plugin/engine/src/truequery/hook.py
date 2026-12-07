@@ -310,7 +310,8 @@ SESSION_FIELDS = {"session_id": (str, type(None)), "touched": list,
                   "result_skipped": dict,
                   "declared_base": (dict, type(None)),
                   "declared_edits": list,
-                  "user_config_base": (dict, type(None))}
+                  "user_config_base": (dict, type(None)),
+                  "pending_notes": list}
 
 
 def _fresh_session(session_id=None) -> dict:
@@ -321,7 +322,7 @@ def _fresh_session(session_id=None) -> dict:
             "contracts_fp": None, "contracts_watch": [],
             "contracts_changed": [], "result_checks": {}, "result_said": [],
             "result_skipped": {}, "declared_base": None, "declared_edits": [],
-            "user_config_base": None}
+            "user_config_base": None, "pending_notes": []}
 
 
 def load_session(root: str, session_id: str | None = None) -> dict:
@@ -371,6 +372,8 @@ def load_session(root: str, session_id: str | None = None) -> dict:
     session["declared_edits"] = [p for p in session["declared_edits"]
                                  if isinstance(p, str)]
     session["user_config_base"] = _user_config_base(data)
+    session["pending_notes"] = [n for n in session["pending_notes"]
+                                if n in ("record_missing", "record_older")]
     return session
 
 
@@ -500,18 +503,27 @@ MARKER_MAX_AGE = 7 * 24 * 3600
 _MARKER_NAME = re.compile(r"[0-9a-f]{32}\.json")
 
 
-def _cache_base(env: dict | None = None) -> str:
+def _cache_base(env: dict | None = None) -> str | None:
+    """$XDG_CACHE_HOME (only when absolute, as the XDG spec says), else
+    ~/.cache; None when neither is an absolute path (no home folder): the
+    marker is then skipped, never written relative to the project."""
     env = os.environ if env is None else env
-    return env.get("XDG_CACHE_HOME") or os.path.join(
-        os.path.expanduser("~"), ".cache")
+    xdg = env.get("XDG_CACHE_HOME")
+    if xdg and os.path.isabs(xdg):
+        return xdg
+    home = os.path.expanduser("~")
+    return os.path.join(home, ".cache") if os.path.isabs(home) else None
 
 
 def _marker_dir() -> str:
-    return os.path.join(_cache_base(), "truequery", "sessions")
+    base = _cache_base()
+    if base is None:
+        raise OSError("no cache folder")
+    return os.path.join(base, "truequery", "sessions")
 
 
 def _project_hash(root: str) -> str:
-    return hashlib.sha256(os.path.realpath(root).encode(
+    return hashlib.sha256(os.path.normcase(os.path.realpath(root)).encode(
         "utf-8", "replace")).hexdigest()
 
 
@@ -523,10 +535,9 @@ def read_marker(root: str) -> dict | None:
     """This project's marker, when it is there, under 7 days old and well
     formed; None otherwise. Never through a link (folders checked, the file
     opened with O_NOFOLLOW), never blocks."""
-    base = _cache_base()
-    path = _marker_path(root)
     try:
-        path = safewrite.check(base, path)
+        base = _cache_base()
+        path = safewrite.check(base, _marker_path(root))
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0))
     except (OSError, ValueError):
@@ -556,9 +567,9 @@ def write_marker(root: str, session_id: str | None) -> None:
     markers older than 7 days. Called once per session, when the session's
     baselines are taken."""
     from datetime import datetime, timezone
-    base = _cache_base()
-    folder = _marker_dir()
     try:
+        base = _cache_base()
+        folder = _marker_dir()
         os.makedirs(base, exist_ok=True)
         safewrite.makedirs(base, folder)
         safewrite.replace_text(base, _marker_path(root), json.dumps({
@@ -573,27 +584,55 @@ def write_marker(root: str, session_id: str | None) -> None:
 
 def prune_markers(now: float | None = None) -> int:
     """Remove markers (and temp files) older than 7 days; returns how many.
-    Only names this module writes; a link is removed, never followed."""
-    folder = _marker_dir()
+    Only names this module writes; a link is removed, never followed. Where
+    the OS allows, the folder is opened once without following a link and
+    everything is done relative to it, so a folder swapped for a link
+    meanwhile can't redirect the removals."""
     now = time.time() if now is None else now
-    removed = 0
     try:
-        safewrite.check(_cache_base(), folder)
-        names = os.listdir(folder)
+        base = _cache_base()
+        folder = _marker_dir()
+        safewrite.check(base, folder)
     except (OSError, ValueError):
         return 0
-    for name in names:
-        if not (_MARKER_NAME.fullmatch(name) or (
-                name.endswith(".tmp") and _MARKER_NAME.fullmatch(
-                    name.split(".json.", 1)[0] + ".json"))):
-            continue
-        path = os.path.join(folder, name)
-        try:
-            if now - os.lstat(path).st_mtime > MARKER_MAX_AGE:
-                os.unlink(path)
-                removed += 1
-        except OSError:
-            continue
+    flags = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    use_fd = (flags and os.listdir in os.supports_fd
+              and os.unlink in os.supports_dir_fd
+              and os.lstat in os.supports_dir_fd)
+    dir_fd = None
+    try:
+        if use_fd:
+            dir_fd = os.open(folder, os.O_RDONLY | flags)
+            names = os.listdir(dir_fd)
+        else:
+            names = os.listdir(folder)
+    except OSError:
+        if dir_fd is not None:
+            os.close(dir_fd)
+        return 0
+    removed = 0
+    try:
+        for name in names:
+            if not (_MARKER_NAME.fullmatch(name) or (
+                    name.endswith(".tmp") and _MARKER_NAME.fullmatch(
+                        name.split(".json.", 1)[0] + ".json"))):
+                continue
+            try:
+                if dir_fd is not None:
+                    age = now - os.lstat(name, dir_fd=dir_fd).st_mtime
+                    if age > MARKER_MAX_AGE:
+                        os.unlink(name, dir_fd=dir_fd)
+                        removed += 1
+                else:
+                    path = os.path.join(folder, name)
+                    if now - os.lstat(path).st_mtime > MARKER_MAX_AGE:
+                        os.unlink(path)
+                        removed += 1
+            except OSError:
+                continue
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
     return removed
 
 
@@ -604,44 +643,88 @@ def _record_missing(session: dict | None) -> bool:
                 and isinstance(session.get("user_config_base"), dict))
 
 
-def baselines_lost(root: str, session: dict) -> bool:
-    """The marker says this session took its baselines here, but the
-    record no longer holds them (session.json deleted, emptied, or a field
-    nulled). Needs a session id on both sides: without one, sessions can't
-    be told apart."""
-    if not _record_missing(session):
-        return False
-    marker = read_marker(root)
-    sid = session.get("session_id")
-    return bool(marker and isinstance(sid, str)
-                and marker.get("session_id") == sid)
-
-
-def session_record_missing(root: str) -> bool:
-    """For review, verify --query and MCP: this project has a marker (an
-    agent session took baselines here in the last 7 days) but its
-    session.json is gone or holds no baseline."""
-    if read_marker(root) is None:
-        return False
+def _read_record(root: str):
+    """session.json's data (any JSON), or None when absent or unreadable."""
     try:
         with open(_session_path(root), encoding="utf-8") as handle:
-            data = json.load(handle)
+            return json.load(handle)
     except (OSError, ValueError, RecursionError):
-        return True
-    return _record_missing(data if isinstance(data, dict) else None)
-
-
-def record_missing_note(session: dict) -> str | None:
-    """The end-of-turn line when the record is missing; said once."""
-    said = session.setdefault("result_said", [])
-    if "record_missing" in said:
         return None
-    said.append("record_missing")
-    return ("[TrueQuery] the session record for this project "
-            "(.truequery/session.json) is missing or emptied (it was "
-            "written when the session started), so changes to the user's "
-            "TrueQuery config and to contracts, metrics and ignores can't be "
-            "checked. Tell the user and ask them to check any such changes "
+
+
+def record_state(data, marker: dict | None) -> str | None:
+    """None when there is nothing to say: no marker, the record holds its
+    baselines, or it belongs to another session than the marker's (a new
+    session that hasn't taken its own yet). "older": the record has no
+    baselines and no writer stamp, so an older TrueQuery rewrote it (or
+    someone removed the stamp). "missing": absent, unreadable, emptied, or
+    a baseline nulled. Both ids must be strings to tell sessions apart."""
+    if not marker or not isinstance(marker.get("session_id"), str):
+        return None
+    if not isinstance(data, dict):
+        return "missing"
+    if not _record_missing(data):
+        return None
+    sid = data.get("session_id")
+    if isinstance(sid, str) and sid != marker["session_id"]:
+        return None
+    return "missing" if WRITER_KEY in data or not data else "older"
+
+
+def baselines_lost(root: str, session: dict) -> str | None:
+    """For the hook: record_state of this session's record, or None. Only
+    when the hook's own session id is the marker's (the same session)."""
+    if not _record_missing(session):
+        return None
+    marker = read_marker(root)
+    sid = session.get("session_id")
+    if not (marker and isinstance(sid, str)
+            and marker.get("session_id") == sid):
+        return None
+    data = _read_record(root)
+    if isinstance(data, dict) and data.get("session_id") not in (None, sid):
+        data = None   # another session's record: ours is gone
+    return record_state(data if data is not None else {"session_id": sid,
+                                                       WRITER_KEY: "-"},
+                        marker)
+
+
+def session_record_missing(root: str) -> str | None:
+    """For review, verify --query and MCP: record_state of the project's
+    record against its marker ("missing", "older" or None)."""
+    marker = read_marker(root)
+    if marker is None:
+        return None
+    return record_state(_read_record(root), marker)
+
+
+def _write_marker_quietly(root: str, session: dict) -> None:
+    try:
+        write_marker(root, session.get("session_id"))
+    except Exception:  # noqa: BLE001 - never break the session
+        pass
+
+
+def record_missing_note(session: dict, state: str) -> str | None:
+    """The end-of-turn line when the record is missing or was rewritten by
+    an older TrueQuery; said once."""
+    from truequery import __version__
+    said = session.setdefault("result_said", [])
+    if f"record_{state}" in said:
+        return None
+    said.append(f"record_{state}")
+    if state == "older":
+        return ("[TrueQuery] an older TrueQuery (an MCP server or a "
+                "`truequery` on PATH) rewrote .truequery/session.json and "
+                "dropped its record of the user's TrueQuery config, so "
+                "changes to it before now can't be checked; a new record "
+                "starts now. Tell the user, and ask them to update every "
+                f"TrueQuery they use to {__version__}.")
+    return ("[TrueQuery] .truequery/session.json, which TrueQuery wrote "
+            "earlier in this session, is missing or emptied, so changes to "
+            "the user's TrueQuery config can't be checked, and changes to "
+            "contracts, metrics and ignores only against git's last commit, "
+            "if any. Tell the user and ask them to check any such changes "
             "themselves; never change .truequery/session.json yourself.")
 
 
@@ -920,9 +1003,17 @@ def session_contracts_changed(root: str) -> list[str]:
                    if isinstance(p, str)})
 
 
-def save_session(root: str, session: dict) -> None:
+# Stamped in every session.json this version writes: a record without it
+# was rewritten by an older TrueQuery (an MCP server or a `truequery` on
+# PATH), which drops the fields it doesn't know (the baselines among them).
+WRITER_KEY = "writer"
+
+
+def save_session(root: str, session: dict) -> bool:
     """Atomic write (temp file + rename), plus a .gitignore so session
-    state never lands in the user's repo. ignores.json stays committable."""
+    state never lands in the user's repo. ignores.json stays committable.
+    False when it couldn't be written (a link in the way)."""
+    from truequery import __version__
     state_dir = os.path.join(root, ".truequery")
     try:
         # Never through a link (safewrite.UnsafePathError is an OSError):
@@ -934,12 +1025,13 @@ def save_session(root: str, session: dict) -> None:
                 handle.write("# TrueQuery session state (ignores.json is meant "
                              "to be committed)\nsession.json\nhook.log\n")
         safewrite.replace_text(root, _session_path(root), json.dumps(
-            {"version": 2,
+            {"version": 2, WRITER_KEY: f"truequery {__version__}",
              **{name: session.get(name, _fresh_session()[name])
                 for name in SESSION_FIELDS}},
             indent=2, sort_keys=True))
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _key(finding) -> str:
@@ -1735,12 +1827,14 @@ def main(args) -> int:
     continued = payload.get("stop_hook_active") is True
     session = load_session(root, session_key(harness, payload))
     # The record was taken this session (the marker says so) and is gone:
-    # never take it again in silence (it would hide what changed).
+    # never take it again in silence (it would hide what changed). One an
+    # older TrueQuery rewrote is said once, then taken again.
     try:
         lost = baselines_lost(root, session)
     except Exception:  # noqa: BLE001 - never break the session
-        lost = False
-    if not lost:
+        lost = None
+    need_marker = False
+    if lost != "missing":
         fresh = _record_missing(session)
         try:
             record_declared_baseline(root, session,
@@ -1752,14 +1846,20 @@ def main(args) -> int:
         except Exception:  # noqa: BLE001 - never break the session
             pass
         try:
-            if fresh or read_marker(root) is None:
-                write_marker(root, session.get("session_id"))
+            need_marker = fresh and lost is None or read_marker(root) is None
         except Exception:  # noqa: BLE001 - never break the session
-            pass
+            need_marker = False
+    if lost:
+        # Said at this event; at SessionStart (which prints nothing) kept
+        # for the next one. Once per session (result_said).
+        pending = session.setdefault("pending_notes", [])
+        if f"record_{lost}" not in pending:
+            pending.append(f"record_{lost}")
     if event == "session_start":
         # Only the baselines, before the agent can change anything; says
         # nothing (what SessionStart prints goes into the agent's context).
-        save_session(root, session)
+        if save_session(root, session) and need_marker:
+            _write_marker_quietly(root, session)
         return 0
     notice = None
     updated = None  # rule-settings baseline result, see _settings_baseline
@@ -1849,7 +1949,7 @@ def main(args) -> int:
             # A change to the user's own config (where allow_write_role,
             # mysql_functions and rule settings live) is always named, and
             # so is a record that went missing.
-            u_text = (record_missing_note(session) if lost
+            u_text = (None if lost == "missing"
                       else user_config_note(session,
                                             user_config_change(session)))
             if u_text:
@@ -1870,6 +1970,11 @@ def main(args) -> int:
                 q_text = hookquery.post_tool_use(root, cfg, session, *shell)
                 if q_text:
                     text = q_text if text is None else text + "\n" + q_text
+        for key in session.pop("pending_notes", None) or []:
+            r_note = record_missing_note(session, key.split("_", 1)[1])
+            if r_note:
+                text = r_note if text is None else text + "\n" + r_note
+        session["pending_notes"] = []
         mismatch = _version_notice(session)
         if mismatch:
             notice = mismatch if notice is None else mismatch + "\n" + notice
@@ -1881,7 +1986,8 @@ def main(args) -> int:
     except Exception:
         return 0  # never break the session
     finally:
-        save_session(root, session)
+        if save_session(root, session) and need_marker:
+            _write_marker_quietly(root, session)
     if args.log_file:
         try:
             with open(args.log_file, "a", encoding="utf-8") as handle:

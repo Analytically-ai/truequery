@@ -361,17 +361,29 @@ when a session takes it, the hook also writes a small marker outside the
 project, in your cache folder (`$XDG_CACHE_HOME/truequery/sessions/`, else
 `~/.cache/truequery/sessions/`): the session id, a hash of the project's
 path and the time, never config text or values (never through a link;
-markers older than 7 days are removed). If the record is then deleted,
-emptied or damaged, the hook doesn't take it again in silence, and the
-receipt, the end of the turn and the MCP first line say so instead:
+markers older than 7 days are removed; one marker per project folder,
+for its latest session). If the record is then deleted or emptied (a
+damaged one is named as above), the hook doesn't take it again in
+silence, and the receipt, the end of the turn and the MCP first line say
+so instead:
 
 ```
-Changed      the session record for this project (.truequery/session.json) is missing or emptied (it was written when the agent session started), so changes to your config and to contracts, metrics and ignores since then can't be checked. Check that you made any such changes yourself.
+Changed      the session record (.truequery/session.json), written by TrueQuery earlier in the last agent session, is missing or emptied, so changes to your config since then can't be checked, and changes to contracts, metrics and ignores only against git's last commit, if any. Check that you made any such changes yourself.
 ```
 
-With no marker (no hook session, a marker older than 7 days, or one
-removed from the cache too) nothing is said, as before. Like the line for
-declarations, it is a notice: exit codes don't change.
+An older TrueQuery that rewrites the record (an MCP server pinned to an
+older version, or an older `truequery` on your `PATH`) drops what it
+doesn't know; that is named once as "rewritten by an older TrueQuery",
+with the version to update to, and a new record starts. Nothing is said
+with no marker (no hook session, a marker older than 7 days, or one
+removed from the cache too), when the record belongs to a newer session
+than the marker (a session that hasn't taken its own yet), or when the
+harness gives no session id (sessions can't be told apart). Two agent
+sessions at once in the same folder share one record and one marker:
+the later one replaces the earlier one's. With `--json`, `review` (in
+its receipt) and `verify --query` carry `user_config_changed` (setting
+names only) and `session_record` (`missing` or `older`). Like the line
+for declarations, it is a notice: exit codes don't change.
 
 ### Run by the hook (`hook_result_checks`)
 

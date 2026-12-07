@@ -29,14 +29,20 @@ PAYLOAD=$(cat)
 # the user's config) before the agent does anything. Only a project with a
 # DATA.md in the payload's cwd (the folder the checker reads it from) gets
 # them then; anywhere else stop here, before the uv start-up, and the first
-# later hook event takes them. When the cwd can't be read, it goes on.
+# later hook event takes them. When the cwd can't be read, it goes on. The
+# first "cwd" is the payload's own (harnesses put it before tool input).
+# SessionStart never prints anything: what it prints goes into the agent's
+# context, so even "the checker couldn't start" waits for the next event.
+SESSION_START=
 case "$PAYLOAD" in
   *SessionStart*)
     if printf '%s' "$PAYLOAD" | grep -qE \
         '"(hook_event_name|hookEventName)"[[:space:]]*:[[:space:]]*"SessionStart"'
     then
-      CWD=$(printf '%s' "$PAYLOAD" | sed -n \
-        's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+      SESSION_START=1
+      CWD=$(printf '%s' "$PAYLOAD" | grep -oE \
+        '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -n \
+        's/^"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)"$/\1/p')
       case "$CWD" in
         ''|*'\'*) ;;
         *) [ -f "$CWD/DATA.md" ] || exit 0 ;;
@@ -108,6 +114,7 @@ if command -v truequery >/dev/null 2>&1; then
   run truequery
   exit 0
 fi
+[ -n "$SESSION_START" ] && exit 0
 if [ -f "$ROOT/engine/pyproject.toml" ]; then
   echo "[TrueQuery] the checker couldn't start, so nothing was checked. It runs with uv (https://docs.astral.sh/uv/), and its first run needs internet once to fetch two dependencies. The /truequery skill still works without it."
 else
