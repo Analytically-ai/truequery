@@ -497,7 +497,8 @@ def test_every_builtin_the_gate_allows_exists_on_this_server(shop):
         version = a.server_version
     finally:
         a.close()
-    moved = (sql_gate._version(version) or (0, 0, 0)) >= (9, 6)
+    parsed = sql_gate._version(version)
+    moved = parsed is None or parsed >= (9, 6, 0)
     names = sorted(n for n in sql_gate.mysql_builtins_for(version)
                    if not sql_gate._matches(n.lower(), sql_gate._FUNCS_MYSQL))
     assert len(names) > 300

@@ -77,10 +77,11 @@ HASHING = ("MD5", "SHA", "SHA1")
 def test_legacy_hashing_functions_pass_everywhere(version, name):
     """MySQL 9.4.0 deprecated MD5() and SHA1(); 9.6.0 moved them (and SHA,
     SHA1's synonym) out of the server into the classic_hashing component
-    ("Legacy Hashing Component"). They read only their argument, and on a
-    server without the component MySQL answers "FUNCTION does not exist"
-    (the 9.7.4 server answers 1305), so the gate allows them on every
-    version, as component functions rather than probe results."""
+    ("Legacy Hashing Component"). The owner allowed them on every
+    version, as component functions rather than probe results (the 9.7.4
+    server answers 1305 without the component). From 9.6 a loadable
+    function an administrator installs under the name would answer
+    instead: an accepted trade-off, documented in docs/databases.md."""
     assert B.COMPONENT_FUNCTIONS[name] == "classic_hashing"
     assert name in mysql_builtins_for(version)
     res = check_readonly(f"SELECT {name}('a') AS h FROM t", "mysql",
@@ -103,6 +104,13 @@ def test_97_keeps_sha2_and_inet6(version):
                  "IS_IPV6(x)", "GTID_SUBTRACT('a', 'b')"):
         res = check_readonly(f"SELECT {call} FROM t", "mysql", server_version=version)
         assert res.ok, (version, call, res.reason)
+
+
+@pytest.mark.parametrize("version", ["9.4.0", "9.7.4", None])
+def test_side_effect_wrappers_around_hashes_still_refused(version):
+    res = check_readonly("SELECT BENCHMARK(1, MD5('a')) FROM t", "mysql",
+                         server_version=version)
+    assert not res.ok and "has side effects" in res.reason, res.reason
 
 
 def test_component_functions_are_only_the_legacy_hashes():

@@ -70,11 +70,11 @@
   vector functions on 8.x) is refused. The built-in function list is
   checked against MySQL 8.0, 8.4, 9.1 and 9.7 servers, and 9.1 is its own
   series: `INET6_ATON`, the GTID and the vector functions pass on 9.1,
-  and `INET6_ATON`, `IS_IPV6` and the GTID functions pass on 9.7. `MD5`, `SHA` and `SHA1`
-  pass on every version, 9.6 and later included, where MySQL moved them
-  into its Legacy Hashing Component (`classic_hashing`): without it, MySQL
-  answers that the function doesn't exist. To allow a
-  function you trust, list it under `mysql_functions:` in your own
+  and `INET6_ATON`, `IS_IPV6` and the GTID functions pass on 9.7.
+  `MD5`, `SHA` and `SHA1` pass on every version. From 9.6 they are in
+  MySQL's Legacy Hashing Component (`classic_hashing`), and TrueQuery
+  can't tell them from a loadable function an administrator installed
+  under the same name. To allow a function you trust, list it under `mysql_functions:` in your own
   `~/.config/truequery/config.yaml`; DATA.md can't set it.
 - **MySQL: a warning when the server's certificate isn't checked.** Every
   connection to a remote host without `ssl_ca` (or with

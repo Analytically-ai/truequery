@@ -15,10 +15,13 @@ Sources, per release series (8.0, 8.4, 9.1, 9.7):
   "can't initialize function" (1123) means the name is a loadable
   function;
 - COMPONENT_FUNCTIONS: functions MySQL moved out of the server into one
-  of its own components, allowed on every series by decision: they read
-  only their arguments, and without the component MySQL answers "FUNCTION
-  does not exist". Each maps to its component; the comments name the
-  release that moved it and MySQL's own pages that say so.
+  of its own components, allowed on every series by the owner's decision.
+  MySQL's own versions read only their arguments. From the release that
+  moved them, a loadable function an administrator installs under the
+  name, or a stored function in the current database (needs EXECUTE,
+  which the role check refuses), answers instead; with neither, MySQL
+  says "FUNCTION does not exist". Each maps to its component; the
+  comments name the release that moved it and MySQL's own pages.
 
 - BUILTIN_FUNCTIONS: every name that is built-in in any of the series:
   in that series' "Built-In Function and Operator Reference"
@@ -163,7 +166,8 @@ NOT_BUILTIN_IN = {
 
 COMPONENT_FUNCTIONS = {
     # Legacy Hashing Component (file://component_classic_hashing):
-    # moved out of the server in MySQL 9.6.0.
+    # deprecated in MySQL 9.4.0, moved out of the server in 9.6.0.
+    # https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-4-0.html
     # https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-6-0.html
     # https://dev.mysql.com/doc/refman/9.7/en/legacy-hashing-component.html
     "MD5": "classic_hashing",
