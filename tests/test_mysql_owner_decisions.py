@@ -215,18 +215,25 @@ def test_data_md_cant_allow_functions(tmp_path):
      ["ETAG(a)", "JSON_DUALITY_OBJECT(a)", "VERSION_WITH_UPDATE()"]),
     # between 8.4 and 9.1: only what both have
     ("9.0.1", ["MD5('a')", "INET6_ATON('::1')"], ["VECTOR_DIM(a)", "ETAG(a)"]),
-    # between 9.1 and 9.7: only what both have (MD5 left 9.x in 9.6)
-    ("9.4.0", ["VECTOR_DIM(a)", "INET6_ATON('::1')", "SHA2('a', 256)"],
-     ["MD5('a')", "SHA1('a')", "ETAG(a)"]),
+    # between 9.1 and 9.7: only what both have. MD5, SHA and SHA1 pass on
+    # every version: MySQL 9.6 moved them into its classic_hashing
+    # component, allowed as such (COMPONENT_FUNCTIONS)
+    ("9.4.0", ["VECTOR_DIM(a)", "INET6_ATON('::1')", "SHA2('a', 256)",
+               "MD5('a')", "SHA1('a')", "SHA('a')"],
+     ["ETAG(a)", "VERSION_WITH_UPDATE()"]),
+    ("9.6.0", ["MD5('a')", "SHA1('a')", "SHA('a')", "VECTOR_DIM(a)"],
+     ["ETAG(a)", "VERSION_WITH_UPDATE()"]),
     ("9.7.0", ["VECTOR_DIM(a)", "ETAG(a)", "INET6_ATON('::1')",
-               "GTID_SUBSET('a', 'b')", "SHA2('a', 256)"],
-     ["MD5('a')", "SHA1('a')", "SHA('a')", "VERSION_WITH_UPDATE()"]),
-    ("9.7.4", ["VERSION_WITH_UPDATE()", "VECTOR_DIM(a)"], ["MD5('a')"]),
+               "GTID_SUBSET('a', 'b')", "SHA2('a', 256)", "MD5('a')",
+               "SHA1('a')", "SHA('a')"],
+     ["VERSION_WITH_UPDATE()"]),
+    ("9.7.4", ["VERSION_WITH_UPDATE()", "VECTOR_DIM(a)", "MD5('a')"], []),
     ("8.0.44-0ubuntu0.24.04.1", ["MD5('a')"], ["VECTOR_DIM(a)"]),
-    ("9.7.1-commercial", ["VECTOR_DIM(a)"], ["MD5('a')"]),
-    ("10.0.0", ["VECTOR_DIM(a)"], ["MD5('a')"]),         # newest series' list
-    ("garbled", ["UPPER('a')"], ["VECTOR_DIM(a)", "MD5('a')"]),  # every version's
-    ("", ["UPPER('a')"], ["VECTOR_DIM(a)", "MD5('a')", "VERSION_WITH_UPDATE()"]),
+    ("9.7.1-commercial", ["VECTOR_DIM(a)", "MD5('a')"], ["VERSION_WITH_UPDATE()"]),
+    ("10.0.0", ["VECTOR_DIM(a)", "MD5('a')", "VERSION_WITH_UPDATE()"],
+     []),                                              # newest series' list
+    ("garbled", ["UPPER('a')", "MD5('a')"], ["VECTOR_DIM(a)"]),  # every version's
+    ("", ["UPPER('a')", "MD5('a')"], ["VECTOR_DIM(a)", "VERSION_WITH_UPDATE()"]),
 ])
 def test_builtins_follow_the_server_version(version, ok, refused):
     for call in ok:
@@ -246,8 +253,11 @@ def test_builtins_follow_the_server_version(version, ok, refused):
 
 
 def test_owner_config_allows_a_version_gap(isolated_home):
-    _user_config(isolated_home, "mysql_functions: [md5]\n")
-    assert check_readonly("SELECT MD5('a')", "mysql", server_version="9.7.0").ok
+    assert not check_readonly("SELECT ETAG(a) FROM t", "mysql",
+                              server_version="9.4.0").ok
+    _user_config(isolated_home, "mysql_functions: [etag]\n")
+    assert check_readonly("SELECT ETAG(a) FROM t", "mysql",
+                          server_version="9.4.0").ok
 
 
 def test_unreadable_config_keeps_the_reason(isolated_home):

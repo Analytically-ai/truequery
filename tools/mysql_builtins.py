@@ -55,6 +55,18 @@ A name is built-in in a series when
   1064 also counts when another series' manual lists it as a function
   (CAST, EXTRACT, ...): the grammar handles it, nothing can replace it.
 
+On top of that, COMPONENT_FUNCTIONS below names functions MySQL moved
+out of the server into one of its own components. They count as
+built-in in every series, whatever the probes say. This is the owner's
+decision, not a probe result, so it is kept apart and printed as such.
+MySQL's own versions read only their arguments. From the release that
+moved them, the name is no longer reserved for MySQL's function: a
+loadable function an administrator installs under it (no privilege
+needed to call) or a stored function in the current database (needs
+EXECUTE, which the MySQL adapter's role check refuses unless the owner
+set allow_write_role) answers instead; with neither, MySQL says
+"FUNCTION does not exist".
+
 Then:
 
     python tools/mysql_builtins.py                  # write
@@ -78,6 +90,31 @@ KEYWORD = "1064"
 SECTIONS = ("functions", "introduced", "reserved", "space_sensitive")
 PAGES = {"fn": "built-in-function-reference", "kw": "keywords",
          "fnp": "function-resolution"}
+
+# Functions MySQL moved from the server into one of its own components,
+# allowed on every series (owner's decision, 2026-12-06). Each entry: the
+# component's name and URN, the release that moved the functions out of
+# the server, and where MySQL says so.
+COMPONENT_FUNCTIONS = {
+    "classic_hashing": {
+        "title": "Legacy Hashing Component",
+        "urn": "file://component_classic_hashing",
+        "names": ("MD5", "SHA", "SHA1"),
+        "deprecated_in": "9.4.0",
+        "moved_in": "9.6.0",
+        "sources": (
+            # "Deprecation and Removal Notes": MD5() and SHA1() deprecated
+            # as of 9.4.0 (WL #16955)
+            "https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-4-0.html",
+            # "Security Notes", Important Change: MD5() and SHA1() relocated
+            # to a separate component (deprecated in 9.4.0, WL #16955)
+            "https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-6-0.html",
+            # 7.5.8 Legacy Hashing Component: MD5(), SHA1(), and SHA() as
+            # SHA1()'s synonym
+            "https://dev.mysql.com/doc/refman/9.7/en/legacy-hashing-component.html",
+        ),
+    },
+}
 
 
 def _key(v: str) -> tuple[int, ...]:
@@ -282,7 +319,8 @@ def build(folder: str) -> tuple[str, list[str]]:
         have[s] = names
         source = (f"manual {s}" if s in manuals else "no manual of its own") \
             + (f", server {full}" if full else ", no server probe")
-        report.append(f"MySQL {s} ({source}): {len(names)} built-in names")
+        report.append(f"MySQL {s} ({source}): {len(names)} built-in names "
+                      "(before component functions)")
         if codes:
             other = {n: c for n, c in codes.items()
                      if c not in NATIVE | ABSENT | {KEYWORD}}
@@ -310,6 +348,15 @@ def build(folder: str) -> tuple[str, list[str]]:
                           "them): " + " ".join(sorted(keyword & listed)))
             report.append("  other manuals' functions this server doesn't "
                           "have: " + " ".join(sorted(listed & absent)))
+    for component, entry in COMPONENT_FUNCTIONS.items():
+        names = set(entry["names"])
+        for s in series_all:
+            added = names - have[s]
+            if added:
+                report.append(f"MySQL {s}: {' '.join(sorted(added))} allowed as "
+                              f"{entry['title']} ({component}) functions, "
+                              f"moved out of the server in {entry['moved_in']}")
+            have[s] |= names
     fns = set().union(*have.values())
     lacks = {s: fns - have[s] for s in series_all}
     since: dict[str, str] = {}
@@ -341,7 +388,8 @@ def build(folder: str) -> tuple[str, list[str]]:
                   f"(MySQL {', '.join(series_all)})")
     text = render(fns, reserved, spaced, series_all, lacks, since,
                   sorted(manuals, key=_key),
-                  {s: probes[s][0] for s in sorted(probes, key=_key)})
+                  {s: probes[s][0] for s in sorted(probes, key=_key)},
+                  COMPONENT_FUNCTIONS)
     return text, report
 
 
@@ -364,7 +412,7 @@ def _wrapped(name: str, words: set[str]) -> list[str]:
 def render(fns: set[str], reserved: set[str], spaced: set[str],
            versions: list[str], missing: dict[str, set[str]],
            since: dict[str, str], manual_series: list[str],
-           servers: dict[str, str]) -> str:
+           servers: dict[str, str], components: dict) -> str:
     ms = ", ".join(manual_series)
     sv = ", ".join(servers.values()) or "none"
     head = f'''"""MySQL's built-in function names, reserved words and whitespace-sensitive
@@ -380,17 +428,25 @@ Sources, per release series ({", ".join(versions)}):
   `SELECT <NAME>()` with no arguments, in a database with no stored
   functions. An "incorrect parameter count in the call to native
   function" error (1582), or a result, means the server has that native
-  function; "FUNCTION does not exist" (1305) means it doesn't (MD5, SHA
-  and SHA1 on 9.7: MySQL 9.6 moved them to its classic_hashing
-  component), and "can't initialize function" (1123) means the name is a
-  loadable function.
+  function; "FUNCTION does not exist" (1305) means it doesn't, and
+  "can't initialize function" (1123) means the name is a loadable
+  function;
+- COMPONENT_FUNCTIONS: functions MySQL moved out of the server into one
+  of its own components, allowed on every series by the owner's decision.
+  MySQL's own versions read only their arguments. From the release that
+  moved them, a loadable function an administrator installs under the
+  name, or a stored function in the current database (needs EXECUTE,
+  which the role check refuses unless the owner set allow_write_role),
+  answers instead; with neither, MySQL says "FUNCTION does not exist".
+  Each maps to its component; the comments name the release that moved
+  it and MySQL's own pages.
 
 - BUILTIN_FUNCTIONS: every name that is built-in in any of the series:
   in that series' "Built-In Function and Operator Reference"
   (built-in-function-reference.html) or native on its server, and not
-  missing (1305) or loadable (1123) on its server.
-  The gate still refuses the ones on its own list of functions with side
-  effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
+  missing (1305) or loadable (1123) on its server; plus every name in
+  COMPONENT_FUNCTIONS. The gate still refuses the ones on its own list
+  of functions with side effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
 - NOT_BUILTIN_IN: for each series, the names of BUILTIN_FUNCTIONS that
   aren't built-in there. On that server the name may be a loadable
   function an administrator installed: the gate refuses it there
@@ -414,6 +470,15 @@ Sources, per release series ({", ".join(versions)}):
     for v in versions:
         body += ["    " + line for line in _wrapped(f'"{v}":', missing[v])]
         body[-1] += ","
+    body += ["}", ""]
+    body.append("COMPONENT_FUNCTIONS = {")
+    for component, entry in sorted(components.items()):
+        body.append(f"    # {entry['title']} ({entry['urn']}):")
+        body.append(f"    # deprecated in MySQL {entry['deprecated_in']}, moved out "
+                    f"of the server in {entry['moved_in']}.")
+        body += [f"    # {url}" for url in entry["sources"]]
+        for name in sorted(entry["names"]):
+            body.append(f'    "{name}": "{component}",')
     body += ["}", ""]
     body.append("INTRODUCED = {")
     for name in sorted(since):

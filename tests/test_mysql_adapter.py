@@ -12,7 +12,7 @@ import time
 import pytest
 
 import mysql_shop
-from truequery.adapters import errors, sql_gate
+from truequery.adapters import errors, mysql_builtins, sql_gate
 
 REFUSED = {
     "super": ("it can change data (INSERT, UPDATE, DELETE) in every database",
@@ -488,12 +488,17 @@ def test_every_builtin_the_gate_allows_exists_on_this_server(shop):
     server, every name the gate lets through for its version is a native
     function (or grammar), never "FUNCTION does not exist" (1305), which
     would mean a stored or loadable function of that name could answer.
-    Side-effect functions, which the gate refuses anyway, aren't called."""
+    Side-effect functions, which the gate refuses anyway, aren't called.
+    The component functions (MD5, SHA, SHA1: in the server before 9.6, in
+    the classic_hashing component from 9.6) may answer 1305 on 9.6 and
+    later when the component isn't installed."""
     a = _open(shop, "ro")
     try:
         version = a.server_version
     finally:
         a.close()
+    parsed = sql_gate._version(version)
+    moved = parsed is None or parsed >= (9, 6, 0)
     names = sorted(n for n in sql_gate.mysql_builtins_for(version)
                    if not sql_gate._matches(n.lower(), sql_gate._FUNCS_MYSQL))
     assert len(names) > 300
@@ -513,7 +518,8 @@ def test_every_builtin_the_gate_allows_exists_on_this_server(shop):
                     cur.execute(f"SELECT {name}()")
                     cur.fetchall()
                 except pymysql.err.MySQLError as exc:
-                    if exc.args and exc.args[0] == 1305:
+                    if exc.args and exc.args[0] == 1305 and not (
+                            moved and name in mysql_builtins.COMPONENT_FUNCTIONS):
                         missing.append(name)
     finally:
         con.close()
@@ -523,8 +529,8 @@ def test_every_builtin_the_gate_allows_exists_on_this_server(shop):
     try:
         calls = ["SHA2('a', 256)", "INET6_NTOA(INET6_ATON('::1'))",
                  "IS_IPV6('::1')", "GTID_SUBSET('', '')"]
-        if "MD5" in sql_gate.mysql_builtins_for(version):
-            calls += ["MD5('a')", "SHA1('a')"]
+        if not moved:
+            calls += ["MD5('a')", "SHA1('a')", "SHA('a')"]
         res = a.execute_readonly("SELECT " + ", ".join(calls))
         assert len(res.rows) == 1
     finally:

@@ -11,17 +11,25 @@ Sources, per release series (8.0, 8.4, 9.1, 9.7):
   `SELECT <NAME>()` with no arguments, in a database with no stored
   functions. An "incorrect parameter count in the call to native
   function" error (1582), or a result, means the server has that native
-  function; "FUNCTION does not exist" (1305) means it doesn't (MD5, SHA
-  and SHA1 on 9.7: MySQL 9.6 moved them to its classic_hashing
-  component), and "can't initialize function" (1123) means the name is a
-  loadable function.
+  function; "FUNCTION does not exist" (1305) means it doesn't, and
+  "can't initialize function" (1123) means the name is a loadable
+  function;
+- COMPONENT_FUNCTIONS: functions MySQL moved out of the server into one
+  of its own components, allowed on every series by the owner's decision.
+  MySQL's own versions read only their arguments. From the release that
+  moved them, a loadable function an administrator installs under the
+  name, or a stored function in the current database (needs EXECUTE,
+  which the role check refuses unless the owner set allow_write_role),
+  answers instead; with neither, MySQL says "FUNCTION does not exist".
+  Each maps to its component; the comments name the release that moved
+  it and MySQL's own pages.
 
 - BUILTIN_FUNCTIONS: every name that is built-in in any of the series:
   in that series' "Built-In Function and Operator Reference"
   (built-in-function-reference.html) or native on its server, and not
-  missing (1305) or loadable (1123) on its server.
-  The gate still refuses the ones on its own list of functions with side
-  effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
+  missing (1305) or loadable (1123) on its server; plus every name in
+  COMPONENT_FUNCTIONS. The gate still refuses the ones on its own list
+  of functions with side effects (SLEEP, GET_LOCK, LOAD_FILE, ...).
 - NOT_BUILTIN_IN: for each series, the names of BUILTIN_FUNCTIONS that
   aren't built-in there. On that server the name may be a loadable
   function an administrator installed: the gate refuses it there
@@ -153,8 +161,19 @@ NOT_BUILTIN_IN = {
         "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
     }),
     "9.7": frozenset({
-        "MD5", "SHA", "SHA1", "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
+        "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
     }),
+}
+
+COMPONENT_FUNCTIONS = {
+    # Legacy Hashing Component (file://component_classic_hashing):
+    # deprecated in MySQL 9.4.0, moved out of the server in 9.6.0.
+    # https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-4-0.html
+    # https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-6-0.html
+    # https://dev.mysql.com/doc/refman/9.7/en/legacy-hashing-component.html
+    "MD5": "classic_hashing",
+    "SHA": "classic_hashing",
+    "SHA1": "classic_hashing",
 }
 
 INTRODUCED = {

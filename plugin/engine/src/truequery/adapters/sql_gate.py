@@ -389,7 +389,9 @@ def mysql_builtins_for(server_version: str | None) -> frozenset[str]:
     have; one older than all of them, or unreadable (""), only the names
     every one has; one newer than all of them, the newest's. The lists
     are per release series; a name a manual marks as introduced in a
-    patch release is left out below that release. With no version (None:
+    patch release is left out below that release. The functions MySQL
+    moved into its own components (COMPONENT_FUNCTIONS: MD5, SHA, SHA1)
+    are on every list. With no version (None:
     the checks made before connecting) every name any of them has: the
     adapter checks the query again with the server's version before it
     runs it."""
