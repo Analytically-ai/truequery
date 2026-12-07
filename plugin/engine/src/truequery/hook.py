@@ -596,9 +596,10 @@ def prune_markers(now: float | None = None) -> int:
     except (OSError, ValueError):
         return 0
     flags = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    use_fd = (flags and os.listdir in os.supports_fd
-              and os.unlink in os.supports_dir_fd
-              and os.lstat in os.supports_dir_fd)
+    use_fd = bool(flags and os.listdir in os.supports_fd
+                  and os.unlink in os.supports_dir_fd
+                  and os.stat in os.supports_dir_fd
+                  and os.stat in os.supports_follow_symlinks)
     dir_fd = None
     try:
         if use_fd:
@@ -619,7 +620,8 @@ def prune_markers(now: float | None = None) -> int:
                 continue
             try:
                 if dir_fd is not None:
-                    age = now - os.lstat(name, dir_fd=dir_fd).st_mtime
+                    age = now - os.stat(name, dir_fd=dir_fd,
+                                        follow_symlinks=False).st_mtime
                     if age > MARKER_MAX_AGE:
                         os.unlink(name, dir_fd=dir_fd)
                         removed += 1
@@ -714,12 +716,15 @@ def record_missing_note(session: dict, state: str) -> str | None:
         return None
     said.append(f"record_{state}")
     if state == "older":
-        return ("[TrueQuery] an older TrueQuery (an MCP server or a "
-                "`truequery` on PATH) rewrote .truequery/session.json and "
-                "dropped its record of the user's TrueQuery config, so "
-                "changes to it before now can't be checked; a new record "
-                "starts now. Tell the user, and ask them to update every "
-                f"TrueQuery they use to {__version__}.")
+        return ("[TrueQuery] .truequery/session.json was rewritten without "
+                "TrueQuery's own stamp and lost its record of the user's "
+                "TrueQuery config (an older TrueQuery does this, such as an "
+                "MCP server pinned to an older version or an older "
+                "`truequery` on PATH), so changes to that config before now "
+                "can't be checked; a new record starts now. Tell the user, "
+                "and ask them to check any such changes themselves and to "
+                f"update every TrueQuery they use to {__version__}; never "
+                "change .truequery/session.json yourself.")
     return ("[TrueQuery] .truequery/session.json, which TrueQuery wrote "
             "earlier in this session, is missing or emptied, so changes to "
             "the user's TrueQuery config can't be checked, and changes to "

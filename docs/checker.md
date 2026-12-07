@@ -373,15 +373,23 @@ Changed      the session record (.truequery/session.json), written by TrueQuery 
 
 An older TrueQuery that rewrites the record (an MCP server pinned to an
 older version, or an older `truequery` on your `PATH`) drops what it
-doesn't know; that is named once as "rewritten by an older TrueQuery",
-with the version to update to, and a new record starts. Nothing is said
-with no marker (no hook session, a marker older than 7 days, or one
-removed from the cache too), when the record belongs to a newer session
-than the marker (a session that hasn't taken its own yet), or when the
-harness gives no session id (sessions can't be told apart). Two agent
-sessions at once in the same folder share one record and one marker:
-the later one replaces the earlier one's. With `--json`, `review` (in
-its receipt) and `verify --query` carry `user_config_changed` (setting
+doesn't know, including TrueQuery's own stamp. A record without the stamp
+is named once as "rewritten without TrueQuery's own stamp", with the
+version to update to, whatever removed the stamp, and a new record
+starts. The hook names each case once per session: if a record loses
+its stamp again in that session, it isn't named again, and changes made
+in between can't be checked. A missing record isn't taken again, so the
+receipts go on naming it until the session ends.
+
+Nothing is said with no marker (no hook session, a marker older than 7
+days, or one removed from the cache too), when the record belongs to a
+newer session than the marker (a session that hasn't taken its own yet),
+or when the harness gives no session id (sessions can't be told apart).
+Two agent sessions at once in the same folder share one record and one
+marker: the later one replaces the earlier one's, so the earlier session
+can be told its record is missing although nobody removed it.
+
+With `--json`, `review` (in its receipt) and `verify --query` carry `user_config_changed` (setting
 names only) and `session_record` (`missing` or `older`). Like the line
 for declarations, it is a notice: exit codes don't change.
 

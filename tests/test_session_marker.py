@@ -305,8 +305,10 @@ def test_an_older_truequery_rewriting_the_record_is_said_once(shop,
     assert OLDER in review(shop, monkeypatch)[1]
     assert __version__ in OLDER and "missing or emptied" not in OLDER
     out = stop(shop, monkeypatch)
-    assert "an older TrueQuery (an MCP server or a `truequery` on PATH) " \
-        "rewrote .truequery/session.json" in out
+    assert ("[TrueQuery] .truequery/session.json was rewritten without "
+            "TrueQuery's own stamp and lost its record of the user's "
+            "TrueQuery config (an older TrueQuery does this") in out
+    assert __version__ in out
     assert MISSING.split("Changed      ")[1][:20] not in out
     # a new record starts: receipts quiet, later changes named again
     assert isinstance(session(shop)["user_config_base"], dict)
@@ -321,8 +323,8 @@ def test_older_record_at_the_first_post_event_is_said_there(shop,
     session_start(shop, monkeypatch)
     drop_like_0_3_2(shop)
     out = edit(shop, monkeypatch, shop / "models" / "q.sql")
-    assert "rewrote .truequery/session.json" in out
-    assert "rewrote" not in stop(shop, monkeypatch)        # said once
+    assert "rewritten without TrueQuery's own stamp" in out
+    assert "own stamp" not in stop(shop, monkeypatch)       # said once
 
 
 def test_a_new_sessions_own_record_is_not_missing(shop, monkeypatch):
@@ -393,3 +395,24 @@ def run_json(root, monkeypatch):
     from resultcheck_shop import run_cli
     return run_cli(["verify", "--query", "models/q.sql", "--json"],
                    monkeypatch, root)
+
+
+@pytest.mark.skipif(not (os.listdir in os.supports_fd
+                         and os.stat in os.supports_dir_fd),
+                    reason="no dir_fd support here")
+def test_prune_works_relative_to_the_opened_folder(shop, monkeypatch):
+    folder = marker_dir()
+    folder.mkdir(parents=True)
+    old = folder / ("b" * 32 + ".json")
+    old.write_text("{}")
+    stale = time.time() - 8 * 24 * 3600
+    os.utime(old, (stale, stale))
+    real_listdir = os.listdir
+
+    def by_fd_only(target="."):
+        if not isinstance(target, int):
+            raise AssertionError("listed by path, not through the folder fd")
+        return real_listdir(target)
+    monkeypatch.setattr(os, "listdir", by_fd_only)
+    monkeypatch.setattr(os, "supports_fd", os.supports_fd | {by_fd_only})
+    assert hook.prune_markers() == 1 and not old.exists()

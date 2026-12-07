@@ -802,12 +802,13 @@ def record_line(state: str) -> str:
     rewritten by an "older" TrueQuery."""
     from truequery import __version__
     if state == "older":
-        return (f"{RECORD_PREFIX} was rewritten by an older TrueQuery (an MCP "
-                "server or a `truequery` on PATH), which dropped its record "
-                "of your config, so changes to your config during the last "
-                "agent session can't be checked. Update every TrueQuery you "
-                f"use to {__version__}, and check that you made any such "
-                "changes yourself.")
+        return (f"{RECORD_PREFIX} was rewritten without TrueQuery's own stamp "
+                "and lost its record of your config (an older TrueQuery does "
+                "this, such as an MCP server pinned to an older version or "
+                "an older `truequery` on PATH), so changes to your config "
+                "during the last agent session can't be checked. Check that "
+                "you made any such changes yourself, and update every "
+                f"TrueQuery you use to {__version__}.")
     return (f"{RECORD_PREFIX}, written by TrueQuery earlier in the last agent "
             "session, is missing or emptied, so changes to your config since "
             "then can't be checked, and changes to contracts, metrics and "
