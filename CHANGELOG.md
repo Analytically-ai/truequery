@@ -33,6 +33,15 @@
    quiet no. Runs and receipts still say when a user that can write was
    used.
 
+- **The receipt names a change to your own config during an agent
+  session:** `review`, `verify --query`, the end of the turn and the MCP
+  tools' first line name the settings (never values) changed in
+  `~/.config/truequery/config.yaml` since the agent session started (the
+  plugin now runs its hook at session start in Claude Code, in a folder
+  with a `DATA.md`), and say when the session's record was deleted or
+  emptied (a marker in `~/.cache/truequery/sessions/` remembers it was
+  taken);
+  without a hook session nothing is said; exit codes don't change.
 - **Read-only MySQL (not released yet; ships in a later release).** A
   `kind: mysql` connection in `DATA.md` (connection string from
   `dsn_env` only) works everywhere Postgres does: `init --from-db`,

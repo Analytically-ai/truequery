@@ -316,10 +316,82 @@ Inside a git work tree, changes are also found by comparing these files
 with the last commit (`git status`, read-only and local), so an edit
 made before the session's first hook event, or with no hook at all, is
 seen. Outside git, only the session's changes are seen: a change made
-before the session's first hook event (an edit, a `sqlite3` command, or
-the end of a turn) isn't, and with no hook an exception the agent wrote
+before the session's first hook event (in Claude Code with the plugin,
+the session's start, in a folder with a `DATA.md`; otherwise an edit, a
+`sqlite3` command, or the end
+of a turn) isn't, and with no hook an exception the agent wrote
 gets no "uncommitted" note. A file git ignores (`metrics/` listed in
 `.gitignore`) is never seen as changed.
+
+Your own config (`~/.config/truequery/config.yaml`, or
+`$XDG_CONFIG_HOME/truequery/config.yaml`) holds `allow_write_role`,
+`mysql_functions` and your rule settings, so a change to it during an
+agent session is named in the same places. At the session's first hook
+event (in Claude Code with the plugin, when the session starts, before
+the agent does anything, in a folder with a `DATA.md`) the hook keeps a fingerprint of it in
+`.truequery/session.json`: a hash of the file, its top-level setting
+names and a hash of each one's value, never its text or a value. The
+receipt then names the settings that changed since (names only, never
+values):
+
+```
+Changed      your config (~/.config/truequery/config.yaml) changed since the last agent session started: allow_write_role (added), mysql_functions. Check that you made these changes yourself.
+```
+
+A config that was created, deleted, can't be read or isn't valid YAML any
+more gets its own wording (an invalid config also stops `review` and
+`verify --query` with its own error, as before). Rewriting a setting
+another way (the same `mysql_functions` in another order or case, a
+folder with a trailing `/`) is "edited, but no setting in it changed";
+restoring the exact bytes says nothing. The settings TrueQuery reads
+(`allow_write_role`, `mysql_functions`, `rules`, `hook_result_checks`,
+`interrupt_edits`, `version`) are always named; other names are named up
+to 10, and a name that isn't plain letters, digits, `_`, `.` or `-` is
+only counted. With no hook session (a terminal, CI, MCP without hooks)
+nothing is said: the file has no git history to compare with. Nothing is
+said either when the receipt reads a different config file than the hook
+did (another `HOME` or `XDG_CONFIG_HOME`). Where no session-start event
+runs (Muse Code and Codex aren't tested with it yet, and `truequery
+install` doesn't add one), a change made before the session's first hook
+event isn't seen, unless that event itself writes the config (an edit
+tool, or a shell `>`/`tee` into it), which is then named as "edited
+before TrueQuery first looked at it". This is a tripwire, not a lock:
+the record sits in the project folder, which the agent can write. So
+when a session takes it, the hook also writes a small marker outside the
+project, in your cache folder (`$XDG_CACHE_HOME/truequery/sessions/`, else
+`~/.cache/truequery/sessions/`): the session id, a hash of the project's
+path and the time, never config text or values (never through a link;
+markers older than 7 days are removed; one marker per project folder,
+for its latest session). If the record is then deleted or emptied (a
+damaged one is named as above), the hook doesn't take it again in
+silence, and the receipt, the end of the turn and the MCP first line say
+so instead:
+
+```
+Changed      the session record (.truequery/session.json), written by TrueQuery earlier in the last agent session, is missing or emptied, so changes to your config since then can't be checked, and changes to contracts, metrics and ignores only against git's last commit, if any. Check that you made any such changes yourself.
+```
+
+An older TrueQuery that rewrites the record (an MCP server pinned to an
+older version, or an older `truequery` on your `PATH`) drops what it
+doesn't know, including TrueQuery's own stamp. A record without the stamp
+is named once as "rewritten without TrueQuery's own stamp", with the
+version to update to, whatever removed the stamp, and a new record
+starts. The hook names each case once per session: if a record loses
+its stamp again in that session, it isn't named again, and changes made
+in between can't be checked. A missing record isn't taken again, so the
+receipts go on naming it until the session ends.
+
+Nothing is said with no marker (no hook session, a marker older than 7
+days, or one removed from the cache too), when the record belongs to a
+newer session than the marker (a session that hasn't taken its own yet),
+or when the harness gives no session id (sessions can't be told apart).
+Two agent sessions at once in the same folder share one record and one
+marker: the later one replaces the earlier one's, so the earlier session
+can be told its record is missing although nobody removed it.
+
+With `--json`, `review` (in its receipt) and `verify --query` carry `user_config_changed` (setting
+names only) and `session_record` (`missing` or `older`). Like the line
+for declarations, it is a notice: exit codes don't change.
 
 ### Run by the hook (`hook_result_checks`)
 

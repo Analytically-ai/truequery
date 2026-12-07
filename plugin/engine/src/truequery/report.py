@@ -251,7 +251,9 @@ def build_receipt(results, modes: list[str], contracts: dict,
                   data: dict | None = None,
                   local_data: list[str] | None = None,
                   result_checks: dict | None = None,
-                  declared_changed: dict | None = None) -> dict:
+                  declared_changed: dict | None = None,
+                  user_config_changed: dict | None = None,
+                  session_record: str | None = None) -> dict:
     """`data` is this run's `review --data` result (None: data not read);
     `local_data` names the contracts whose data could be read here;
     `result_checks` is hook.result_check_summary (None: no database)."""
@@ -365,6 +367,12 @@ def build_receipt(results, modes: list[str], contracts: dict,
         **({"declared_changed": {k: [list(c) for c in v]
                                  for k, v in declared_changed.items()}}
            if declared_changed and any(declared_changed.values()) else {}),
+        # Only when a hook session recorded the user config's fingerprint
+        # and it changed since: setting names, never values.
+        **({"user_config_changed": user_config_json(user_config_changed)}
+           if user_config_changed else {}),
+        # "missing" or "older" (hook.session_record_missing).
+        **({"session_record": session_record} if session_record else {}),
     }
 
 
@@ -567,6 +575,11 @@ def render_receipt(receipt: dict) -> str:
                      + ", ".join(receipt["contracts_missing"]))
     if receipt.get("declared_changed"):
         lines.append(changed_line(receipt["declared_changed"]))
+    uc_line = user_config_line(receipt.get("user_config_changed"))
+    if uc_line:
+        lines.append(uc_line)
+    if receipt.get("session_record"):
+        lines.append(record_line(receipt["session_record"]))
     if receipt.get("contracts_changed") and not (
             receipt.get("declared_changed") or {}).get("session"):
         changed = ", ".join(receipt["contracts_changed"])
@@ -696,11 +709,143 @@ def changed_line(changes) -> str:
             "waivers: confirm with the owner)")
 
 
+_MAX_OTHER_SETTINGS = 10
+
+
+def _setting_names(items) -> str:
+    """`a (added), b, c (removed)`: setting names only (never a value).
+    The settings TrueQuery reads are always named; up to 10 others are,
+    the rest (and any name that isn't plain, kept as `other:<hash>`) are
+    counted."""
+    from truequery import settings as S
+    known, others, hidden = [], [], 0
+    for item in items:
+        name, how = item if isinstance(item, (list, tuple)) else (item,
+                                                                  "changed")
+        if not S.SETTING_NAME.fullmatch(name):
+            hidden += 1
+            continue
+        text = name if how == "changed" else f"{name} ({how})"
+        (known if name in S.KNOWN_USER_SETTINGS else others).append(text)
+    shown = known + others[:_MAX_OTHER_SETTINGS]
+    rest = max(len(others) - _MAX_OTHER_SETTINGS, 0) + hidden
+    text = ", ".join(shown)
+    if rest:
+        tail = f"{rest} other setting{'s' if rest != 1 else ''}"
+        text = f"{text} and {tail}" if text else tail
+    return text
+
+
+def user_config_text(change, whose: str = "your config",
+                     since: str = "since the last agent session started"
+                     ) -> str | None:
+    """One sentence on the user config changing (hook.user_config_change),
+    or None. Names settings, never values."""
+    if not change:
+        return None
+    from truequery import settings as S
+    where = f"{whose} ({S.user_config_label()})"
+    how = change.get("how")
+    names = _setting_names(change.get("settings") or [])
+    sets = _setting_names(change.get("sets") or [])
+    big = f"over {S.USER_CONFIG_MAX_BYTES // (1 << 20)} MiB"
+    if how == "changed":
+        return f"{where} changed {since}: {names}."
+    if how == "edited":
+        return f"{where} was edited {since}, but no setting in it changed."
+    if how == "created":
+        return (f"{where} was created {since}; it sets: {sets}." if sets
+                else f"{where} was created {since}; it sets nothing.")
+    if how == "deleted":
+        return (f"{where} was deleted {since} (it set: {sets})." if sets
+                else f"{where} was deleted {since}.")
+    if how == "unreadable":
+        return f"{where} changed {since} and can't be read now."
+    if how == "invalid":
+        verb = "was created" if change.get("created") else "changed"
+        return (f"{where} {verb} {since} and isn't a valid config now, so "
+                "its settings can't be named.")
+    if how == "large":
+        verb = "was created" if change.get("created") else "changed"
+        return (f"{where} {verb} {since}; it's {big}, so its settings "
+                "aren't named.")
+    if how == "unknown_before":
+        return (f"{where} changed {since}; it couldn't be read before, and "
+                + (f"now sets: {sets}." if sets else "now sets nothing."))
+    if how == "no_record":
+        return (f"{where} can't be compared: the record of it kept when the "
+                "agent session started (in .truequery/session.json) was "
+                "changed or is damaged.")
+    if how == "first_edit":
+        return (f"{where} was edited {since}, before TrueQuery first looked "
+                "at it, so which settings changed isn't known"
+                + (f"; it sets: {sets}." if sets else "."))
+    return None
+
+
+# The project's session record went missing, or an older TrueQuery rewrote
+# it, after an agent session took it (hook.session_record_missing): what
+# changed since can't be checked.
+RECORD_PREFIX = f"{'Changed':<13}the session record (.truequery/session.json)"
+
+
+def user_config_json(change: dict) -> dict:
+    """hook.user_config_change for JSON output: setting names only."""
+    return {"how": change["how"],
+            "settings": [list(s) for s in change.get("settings") or []],
+            "sets": list(change.get("sets") or []),
+            **({"created": True} if change.get("created") else {})}
+
+
+def record_line(state: str) -> str:
+    """The receipt's line for a session record that is "missing" or was
+    rewritten by an "older" TrueQuery."""
+    from truequery import __version__
+    if state == "older":
+        return (f"{RECORD_PREFIX} was rewritten without TrueQuery's own stamp "
+                "and lost its record of your config (an older TrueQuery does "
+                "this, such as an MCP server pinned to an older version or "
+                "an older `truequery` on PATH), so changes to your config "
+                "during the last agent session can't be checked. Check that "
+                "you made any such changes yourself, and update every "
+                f"TrueQuery you use to {__version__}.")
+    return (f"{RECORD_PREFIX}, written by TrueQuery earlier in the last agent "
+            "session, is missing or emptied, so changes to your config since "
+            "then can't be checked, and changes to contracts, metrics and "
+            "ignores only against git's last commit, if any. Check that you "
+            "made any such changes yourself.")
+
+
+def user_config_line(change) -> str | None:
+    """`Changed      your config (~/.config/truequery/config.yaml) changed
+    since the last agent session started: allow_write_role (added). Check
+    that you made this change yourself.`, or None."""
+    text = user_config_text(change)
+    if not text:
+        return None
+    return f"{'Changed':<13}{text} {user_config_ask(change)}"
+
+
+def user_config_ask(change, who: str = "you") -> str:
+    """What to check, after user_config_text."""
+    if change.get("how") == "no_record":
+        return ("Check that it holds only settings you made." if who == "you"
+                else "Tell the user and ask them to check that it holds only "
+                "settings they made; never change their config yourself.")
+    several = len(change.get("settings") or []) > 1
+    what = "these changes" if several else "this change"
+    if who == "you":
+        return f"Check that you made {what} yourself."
+    return (f"Tell the user and ask them to confirm they made {what}; never "
+            "change their config yourself.")
+
+
 def render_query_receipt(report, static_counts: dict, overrides=(),
                          cap_line: str | None = None,
                          evidence: str | None = None,
                          warnings=(), waivers=None, changed=None,
-                         invalid=()) -> str:
+                         invalid=(), user_config=None,
+                         record_missing: str | None = None) -> str:
     """The receipt for one `verify --query` run."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
@@ -723,6 +868,11 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     lines.extend(waiver_lines(waivers, report.target))
     if changed and changed_text(changed):
         lines.append(changed_line(changed))
+    uc_line = user_config_line(user_config)
+    if uc_line:
+        lines.append(uc_line)
+    if record_missing:
+        lines.append(record_line(record_missing))
     if evidence:
         lines.append(f"{'Evidence':<13}{evidence}")
     if cap_line:

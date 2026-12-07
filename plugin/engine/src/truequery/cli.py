@@ -294,7 +294,11 @@ def cmd_review(args: argparse.Namespace) -> int:
                                    root, [r.rel for r in results
                                           if r.kind == "sql"],
                                    P.load_config(root)),
-                               declared_changed=hook.declared_changes(root))
+                               declared_changed=hook.declared_changes(root),
+                               user_config_changed=(
+                                   hook.session_user_config_change(root)),
+                               session_record=(
+                                   hook.session_record_missing(root)))
     if args.sarif:
         print(RP.render_sarif(results, ENGINE_VERSION))
     elif args.json:
@@ -764,6 +768,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     # Ignores hide our own guesses; a declared finding stays open unless
     # an exception in its contract or metric file covers it.
     changes = hook.declared_changes(root)
+    record_missing = hook.session_record_missing(root)  # before it's saved
+    user_config = hook.session_user_config_change(root)
     waived = D.resolve(checks, root=root, rel=rel, sql=sql, dialect=dialect,
                        contracts=contracts, allow_result=args.allow_result,
                        changed={p for p, _ in changes["git"]
@@ -842,6 +848,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             out["excepted"] = waived.excepted
         out["session_recorded"] = recorded
         out["warnings"] = warnings
+        # Names only, as in the text receipt's Changed lines.
+        if user_config:
+            out["user_config_changed"] = RP.user_config_json(user_config)
+        if record_missing:
+            out["session_record"] = record_missing
         if args.rows:
             out["columns"] = list(result.columns)
             out["rows"] = RC.shown_rows(result, masked)
@@ -870,7 +881,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         report, counts, overrides=[(r, target, why)
                                    for r, why in waived.override_lines()],
         cap_line=cap_line, evidence=evidence, warnings=warnings,
-        waivers=waived, changed=changes, invalid=invalid))
+        waivers=waived, changed=changes, invalid=invalid,
+        user_config=user_config, record_missing=record_missing))
 
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "
