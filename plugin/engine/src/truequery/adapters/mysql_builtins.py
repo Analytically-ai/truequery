@@ -19,9 +19,10 @@ Sources, per release series (8.0, 8.4, 9.1, 9.7):
   MySQL's own versions read only their arguments. From the release that
   moved them, a loadable function an administrator installs under the
   name, or a stored function in the current database (needs EXECUTE,
-  which the role check refuses), answers instead; with neither, MySQL
-  says "FUNCTION does not exist". Each maps to its component; the
-  comments name the release that moved it and MySQL's own pages.
+  which the role check refuses unless the owner set allow_write_role),
+  answers instead; with neither, MySQL says "FUNCTION does not exist".
+  Each maps to its component; the comments name the release that moved
+  it and MySQL's own pages.
 
 - BUILTIN_FUNCTIONS: every name that is built-in in any of the series:
   in that series' "Built-In Function and Operator Reference"

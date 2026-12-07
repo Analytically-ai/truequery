@@ -74,8 +74,9 @@
   `MD5`, `SHA` and `SHA1` pass on every version. From 9.6 they are in
   MySQL's Legacy Hashing Component (`classic_hashing`), and TrueQuery
   can't tell them from a loadable function an administrator installed
-  under the same name. To allow a function you trust, list it under `mysql_functions:` in your own
-  `~/.config/truequery/config.yaml`; DATA.md can't set it.
+  under the same name. To allow a function you trust, list it under
+  `mysql_functions:` in your own `~/.config/truequery/config.yaml`;
+  DATA.md can't set it.
 - **MySQL: a warning when the server's certificate isn't checked.** Every
   connection to a remote host without `ssl_ca` (or with
   `ssl_verify_cert=false`, `ssl_verify_identity=false` or `ssl_disabled`)

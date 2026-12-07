@@ -63,8 +63,9 @@ MySQL's own versions read only their arguments. From the release that
 moved them, the name is no longer reserved for MySQL's function: a
 loadable function an administrator installs under it (no privilege
 needed to call) or a stored function in the current database (needs
-EXECUTE, which the MySQL adapter's role check refuses) answers instead;
-with neither, MySQL says "FUNCTION does not exist".
+EXECUTE, which the MySQL adapter's role check refuses unless the owner
+set allow_write_role) answers instead; with neither, MySQL says
+"FUNCTION does not exist".
 
 Then:
 
@@ -435,9 +436,10 @@ Sources, per release series ({", ".join(versions)}):
   MySQL's own versions read only their arguments. From the release that
   moved them, a loadable function an administrator installs under the
   name, or a stored function in the current database (needs EXECUTE,
-  which the role check refuses), answers instead; with neither, MySQL
-  says "FUNCTION does not exist". Each maps to its component; the
-  comments name the release that moved it and MySQL's own pages.
+  which the role check refuses unless the owner set allow_write_role),
+  answers instead; with neither, MySQL says "FUNCTION does not exist".
+  Each maps to its component; the comments name the release that moved
+  it and MySQL's own pages.
 
 - BUILTIN_FUNCTIONS: every name that is built-in in any of the series:
   in that series' "Built-In Function and Operator Reference"

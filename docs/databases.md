@@ -502,7 +502,8 @@ no longer reserved for MySQL: TrueQuery can't tell the component's
 functions from a loadable function an administrator installed under the
 same name (calling one needs no privilege), and lets that through too.
 A stored function of that name would need `EXECUTE`, which the role
-check refuses (above). With neither, MySQL answers that the function
+check refuses (above), unless your own config sets `allow_write_role`
+for the connection. With neither, MySQL answers that the function
 doesn't exist. A function the 9.x manual marks as introduced in a patch
 release (`VERSION_WITH_UPDATE`, 9.7.4) is refused on older servers;
 other patch-level additions aren't tracked (the 8.0 and 8.4 manuals
