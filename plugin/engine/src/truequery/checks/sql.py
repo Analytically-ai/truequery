@@ -1062,6 +1062,238 @@ def _is_lookup_join(join, stmt, keys):
     return any(key <= covered for key in candidates)
 
 
+# The same fact without a declared key: the SQL itself builds the nullable
+# side with at most one row per joined value (SELECT DISTINCT, GROUP BY,
+# LIMIT 1), so each preserved row comes out once.
+def _matches_once_by_construction(join, sel):
+    """A LEFT JOIN to a derived table or CTE that has at most one row, or
+    is unique on columns that the join condition all sets equal. The query
+    must also read that side outside the ON clause: joining a unique side
+    nothing reads changes no row, so COUNT(*) was meant to count it."""
+    if _join_side(join) != "LEFT":
+        return False  # RIGHT / FULL: the left side is nullable too
+    query, renames = _joined_query(join)
+    if query is None:
+        return False
+    names = _output_names(query, renames)
+    if not _reads_joined_side(join, sel, set(names or ())):
+        return False
+    if _limited_to_one(query):
+        return True
+    key = _distinct_key(query, names) if names is not None else None
+    return bool(key) and key <= _columns_set_equal(join, set(names))
+
+
+def _reads_joined_side(join, sel, names):
+    """A column of the joined side appears in this SELECT outside the
+    join's own ON. An unqualified name that is also an output alias or a
+    USING column may be something else, so it doesn't count."""
+    alias, on = _alias_key(join.this), join.args.get("on")
+    own = {id(c) for c in on.find_all(exp.Column)} if on is not None else set()
+    other = {p.alias.lower() for p in sel.expressions
+             if isinstance(p, exp.Alias)}
+    other |= {u.name.lower() for u in join.args.get("using") or []}
+    for col in sel.find_all(exp.Column):
+        if id(col) in own or _owning_select(col) is not sel:
+            continue
+        table = col.args.get("table")
+        if _ident_key(table) == alias if table is not None \
+                else col.name.lower() in names - other:
+            return True
+    return False
+
+
+def _joined_query(join):
+    """(the query behind a join's right side, its column-alias lists), or
+    (None, []) for a plain table."""
+    item, renames = join.this, []
+    alias = item.args.get("alias") if item is not None else None
+    if isinstance(alias, exp.TableAlias):
+        renames.append(alias.args.get("columns") or [])
+    query = None
+    if isinstance(item, exp.Subquery):
+        query = item
+    elif isinstance(item, exp.Lateral):
+        query = item.this
+    elif isinstance(item, exp.Table) and item.name and not item.db \
+            and not item.args.get("pivots"):
+        cte = _visible_cte(join, _ident_key(item.this))
+        if cte is not None:
+            query = cte.this
+            renames.insert(0, cte.args["alias"].args.get("columns") or [])
+    while isinstance(query, exp.Subquery):
+        if query.args.get("joins") or query.args.get("pivots"):
+            return None, []
+        query = query.this
+    return (query, renames) if isinstance(query, exp.Query) else (None, [])
+
+
+def _visible_cte(node, key):
+    """The CTE a bare table name means where the node stands: the nearest
+    WITH first, and inside a CTE only the ones written before it."""
+    path = []
+    while node is not None:
+        path.append(node)
+        node = getattr(node, "parent", None)
+    for node in path:
+        with_ = node.args.get("with_")
+        for cte in with_.expressions if with_ is not None else []:
+            if any(cte is step for step in path):
+                break
+            if _alias_key(cte) == key:
+                return cte
+    return None
+
+
+def _limited_to_one(query):
+    """LIMIT 1, without WITH TIES, PERCENT or ClickHouse's LIMIT 1 BY."""
+    limit = query.args.get("limit")
+    if limit is None or not _limit_is_one(limit) \
+            or limit.args.get("expressions"):
+        return False
+    options = limit.args.get("limit_options")
+    return options is None or not (options.args.get("percent")
+                                   or options.args.get("with_ties"))
+
+
+# What can stand around an aggregate and still give one value per group. A
+# function outside this list might return several rows (`unnest(...)`).
+_ONE_VALUE = (exp.Alias, exp.Column, exp.Literal, exp.Null, exp.Boolean,
+              exp.Paren, exp.Binary, exp.Unary, exp.Cast, exp.Coalesce,
+              exp.Nullif, exp.Round, exp.Case, exp.If, exp.Filter)
+
+
+def _one_value(node):
+    return _made_of(node, _ONE_VALUE, exp.AggFunc)
+
+
+def _made_of(node, allowed, leaves=()):
+    """Every part of the expression is of an allowed kind. What stands
+    inside a leaf isn't looked at. (A stack: generated SQL nests deep.)"""
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        if leaves and isinstance(node, leaves):
+            continue
+        if not isinstance(node, allowed) or node.is_star:
+            return False
+        if not isinstance(node, exp.Column):
+            stack.extend(c for c in node.iter_expressions() if not isinstance(
+                c, (exp.Identifier, exp.DataType, exp.Where, exp.Var)))
+    return True
+
+
+def _output_names(query, renames):
+    """The query's output column names, lowercased ("" for an unnamed one),
+    after its column-alias lists; None when a `*` hides them or two match."""
+    if any(query.args.get(k) for k in ("by_name", "side", "kind", "match")):
+        return None  # UNION BY NAME and the like: not the left side's list
+    while isinstance(query, exp.SetOperation):
+        query = query.this
+        while isinstance(query, exp.Subquery):
+            query = query.this
+    if not isinstance(query, exp.Select) \
+            or any(p.is_star for p in query.expressions):
+        return None
+    names = [p.alias_or_name.lower() for p in query.expressions]
+    for columns in renames:
+        if len(columns) > len(names):
+            return None
+        names[:len(columns)] = [c.name.lower() for c in columns]
+    named = [n for n in names if n]
+    return names if len(named) == len(set(named)) else None
+
+
+def _distinct_key(query, names):
+    """Output columns whose values together appear in one row at most, or
+    None when the query doesn't show that."""
+    if isinstance(query, exp.SetOperation):
+        return None if not query.args.get("distinct") or "" in names \
+            else set(names)
+    distinct, group = query.args.get("distinct"), query.args.get("group")
+    if distinct is not None:
+        on = distinct.args.get("on")
+        if on is None:
+            return None if "" in names else set(names)
+        return _outputs_of(on.expressions if isinstance(on, exp.Tuple)
+                           else [on], query, names)
+    if group is None or any(v for k, v in group.args.items()
+                            if k != "expressions"):
+        return None  # ROLLUP, CUBE, TOTALS, ALL: more rows than the keys say
+    key = _outputs_of(group.expressions, query, names)
+    others = [p for p, n in zip(query.expressions, names)
+              if key and n not in key]
+    return key if all(_one_value(p) for p in others) else None
+
+
+def _outputs_of(exprs, query, names):
+    """The output columns holding each of these GROUP BY / DISTINCT ON
+    expressions, or None when one isn't in the output. A name is read as an
+    input column only: `c_id AS k … GROUP BY k` groups by the table's own k
+    if it has one, which the SQL doesn't show."""
+    out = set()
+    for expr in exprs:
+        expr = _unparen(expr)
+        found = None
+        if isinstance(expr, exp.Literal) and expr.is_int:
+            if 1 <= int(expr.name) <= len(names):
+                found = int(expr.name) - 1
+        else:
+            for i, proj in enumerate(query.expressions):
+                if _same_expression(proj.unalias(), expr):
+                    found = i
+                    break
+            if isinstance(expr, exp.Column) and not expr.table and any(
+                    isinstance(proj, exp.Alias) and i != found
+                    and proj.alias.lower() == expr.name.lower()
+                    for i, proj in enumerate(query.expressions)):
+                return None
+        if found is None or not names[found]:
+            return None
+        out.add(names[found])
+    return out
+
+
+def _same_expression(a, b):
+    a = _unparen(a)
+    if isinstance(a, exp.Column) and isinstance(b, exp.Column):
+        return _ident_key(a.this) == _ident_key(b.this) and (
+            not a.table or not b.table
+            or _ident_key(a.args["table"]) == _ident_key(b.args["table"]))
+    return type(a) is type(b) and a.sql() == b.sql()
+
+
+# What a joined column may be set equal to: one value per row. `= ANY(...)`
+# and `= unnest(...)` look like equalities and match several.
+_SCALAR = (exp.Column, exp.Literal, exp.Null, exp.Boolean, exp.Paren, exp.Neg,
+           exp.Cast, exp.Lower, exp.Upper, exp.Trim, exp.Substring,
+           exp.Coalesce, exp.Date, exp.DateTrunc, exp.TimestampTrunc)
+
+
+def _columns_set_equal(join, names):
+    """The joined query's output columns the join condition sets equal to
+    one value from outside it: the USING list, and top-level AND
+    equalities."""
+    out = {u.name.lower() for u in join.args.get("using") or []}
+    alias = _alias_key(join.this)
+
+    def ours(col):
+        table = col.args.get("table")
+        return _ident_key(table) == alias if table is not None \
+            else col.name.lower() in names
+
+    for conj in _conjuncts(join.args.get("on")):
+        if not isinstance(conj, (exp.EQ, exp.NullSafeEQ)):
+            continue
+        for a, b in ((conj.left, conj.right), (conj.right, conj.left)):
+            a = _unparen(a)
+            if isinstance(a, exp.Column) and ours(a) \
+                    and _made_of(b, _SCALAR) \
+                    and not any(map(ours, b.find_all(exp.Column))):
+                out.add(a.name.lower())
+    return out & names
+
+
 def _owning_select(node):
     """Nearest enclosing Select, or None. Query-level attribution: a
     COUNT(*) belongs to the SELECT it is written in, not to a sibling
@@ -1094,14 +1326,18 @@ def count_star_after_left_join(stmt, loc, ctx):
             continue
         seen.add(id(sel))
         # Lookup suppression: when every outer join at this level
-        # matches at most one row (ON covers a declared key of the
-        # nullable side), COUNT(*) counts preserved rows correctly.
-        outer = _outer_joins(sel)
-        if keys and outer and all(
-                _is_lookup_join(join, stmt, keys) for join in outer):
+        # matches at most one row (the SQL builds the nullable side that
+        # way, or ON covers a declared key of it), COUNT(*) counts
+        # preserved rows correctly.
+        unproved = [join for join in _outer_joins(sel)
+                    if not _matches_once_by_construction(join, sel)]
+        if not unproved:
+            continue
+        if keys and all(_is_lookup_join(join, stmt, keys)
+                        for join in unproved):
             loc.suppressed.append("sql/count-star-after-left-join")
             continue
-        alias = _alias_display(outer[0].this) if outer else "child"
+        alias = _alias_display(unproved[0].this)
         out.append((count,
                     "COUNT(*) over an outer join counts 1 for unmatched rows",
                     f"count the nullable-side key instead, e.g. "

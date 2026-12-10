@@ -424,3 +424,162 @@ def test_unparseable_subquery_join_is_not_called_clean():
     res = check_text("SELECT 1 FROM a JOIN f ON a.code IN (SELECT s.code "
                      "FROM s WHERE s.yr = ;", dialect="postgres")
     assert res["verified"] is False
+
+
+# -- COUNT(*) where each outer join matches at most one row, by the SQL itself --
+COUNT_STAR = "sql/count-star-after-left-join"
+
+
+@pytest.mark.parametrize("item,on", [
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT o.c_id AS cid FROM o) d", "c.id = d.cid"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND d.yr = c.yr"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND d.yr = 2024"),
+    ("(SELECT DISTINCT c_id FROM o) AS d(cid)", "d.cid = c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "(d.c_id) = c.id AND c.active = 1"),
+    ("(SELECT DISTINCT c_id FROM o) d", "c_id = c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id IS NOT DISTINCT FROM c.id"),
+    ("(SELECT DISTINCT ON (c_id) c_id, v FROM o ORDER BY c_id, ts DESC) d",
+     "d.c_id = c.id"),
+    ("(SELECT c_id, SUM(v) AS total FROM o GROUP BY c_id) d", "d.c_id = c.id"),
+    ("(SELECT c_id, SUM(v) FROM o GROUP BY 1) d", "d.c_id = c.id"),
+    ("(SELECT o.c_id AS cid, COUNT(*) * 1.0 AS n FROM o GROUP BY c_id "
+     "HAVING COUNT(*) > 1) d", "d.cid = c.id"),
+    ("(SELECT LOWER(email) AS mail, MAX(v) AS v FROM o GROUP BY LOWER(email)) d",
+     "d.mail = LOWER(c.email)"),
+    ("(SELECT c_id, yr, MAX(v) AS v FROM o GROUP BY yr, c_id) d",
+     "d.c_id = c.id AND d.yr = c.yr AND d.v > 0"),
+    ("(SELECT c_id FROM o UNION SELECT c_id FROM p) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d",
+     "d.c_id = CAST(c.id AS INT) AND d.yr = COALESCE(c.yr, 2024)"),
+    ("LATERAL (SELECT o.c_id FROM o WHERE o.c_id = c.id ORDER BY o.ts DESC "
+     "LIMIT 1) d", "TRUE"),
+])
+def test_count_star_quiet_when_the_joined_side_is_unique(item, on):
+    # d.* columns differ per case; COUNT(d.<any>) reads the joined side.
+    col = {"d(cid)": "cid", "AS cid": "cid", "AS mail": "mail"}
+    read = next((v for k, v in col.items() if k in item), "c_id")
+    sql = (f"SELECT c.region, COUNT(*) AS n, COUNT(d.{read}) AS matched FROM c "
+           f"LEFT JOIN {item} ON {on} GROUP BY c.region;")
+    assert COUNT_STAR not in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("sql,dialect", [
+    ("WITH d AS (SELECT c_id, SUM(v) AS v FROM o GROUP BY c_id) "
+     "SELECT c.region, COUNT(*), AVG(v) FROM c LEFT JOIN d ON d.c_id = c.id "
+     "GROUP BY c.region;", "mysql"),
+    ("WITH d (cid) AS (SELECT DISTINCT c_id FROM o) "
+     "SELECT COUNT(1) FROM c LEFT JOIN d AS x ON x.cid = c.id "
+     "WHERE x.cid IS NULL;", "sqlite"),
+    ("WITH d AS (SELECT DISTINCT c_id FROM o) "
+     "SELECT COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN d USING (c_id);", "duckdb"),
+    ("SELECT COUNT(*), COUNT(`d`.`c_id`) FROM c LEFT JOIN "
+     "(SELECT DISTINCT `c_id` FROM `o`) `d` ON `d`.`c_id` <=> `c`.`id`;", "mysql"),
+    ("SELECT COUNT(*), COUNT(d.c_id), SUM(f.v) FROM c "
+     "LEFT JOIN (SELECT DISTINCT c_id FROM o) d "
+     "ON d.c_id = c.id LEFT JOIN (SELECT k, MAX(v) v FROM e GROUP BY k) f "
+     "ON f.k = c.k;", None),
+    ("SELECT * FROM (WITH d AS (SELECT DISTINCT c_id FROM o) SELECT COUNT(*) "
+     "AS n FROM c LEFT JOIN d ON d.c_id = c.id GROUP BY d.c_id) x;", "duckdb"),
+])
+def test_count_star_quiet_when_the_joined_side_is_unique_other_forms(sql, dialect):
+    assert COUNT_STAR not in _rules(sql, dialect)
+
+
+@pytest.mark.parametrize("item,on", [
+    ("o", "o.c_id = c.id"),
+    # Not joined on every column that makes a row unique.
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id"),
+    ("(SELECT c_id, yr, SUM(v) AS v FROM o GROUP BY c_id, yr) d", "d.c_id = c.id"),
+    ("(SELECT c_id, SUM(v) AS v FROM o GROUP BY c_id, yr) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id > c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = c.id OR d.c_id = c.alt_id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id IN (c.id, c.alt_id)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "LOWER(d.c_id) = c.id"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND d.yr = d.c_id"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND yr = c_id"),
+    # Not unique, or the columns aren't known.
+    ("(SELECT c_id FROM o) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT * FROM o) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT o.*, 1 AS one FROM o) d", "d.c_id = c.id AND d.one = 1"),
+    ("(SELECT c_id FROM o UNION ALL SELECT c_id FROM p) d", "d.c_id = c.id"),
+    ("(SELECT c_id, COUNT(DISTINCT v) AS n FROM o GROUP BY ROLLUP (c_id, yr)) d",
+     "d.c_id = c.id"),
+    ("(SELECT c_id, unnest(array_agg(v)) AS v FROM o GROUP BY c_id) d",
+     "d.c_id = c.id"),
+    # GROUP BY k is the input column k (if there is one), so the output k
+    # can repeat.
+    ("(SELECT c_id AS k, COUNT(*) AS n FROM o GROUP BY c_id, k) d", "d.k = c.k"),
+    ("(SELECT c_id AS k, COUNT(*) AS n FROM o GROUP BY k) d", "d.k = c.k"),
+    ("(SELECT LOWER(k) AS k, COUNT(*) AS n FROM o GROUP BY k) d", "d.k = c.k"),
+    ("(SELECT o.v FROM o ORDER BY o.ts LIMIT 5) d", "TRUE"),
+    ("(SELECT v, SUM(v) OVER () AS t FROM o) d", "d.v = c.id"),
+    ("(SELECT MAX(c_id) AS c_id FROM o) d", "TRUE"),
+    # Equalities that can match several rows.
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = ANY(c.ids)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = ANY(ARRAY[c.id, c.alt_id])"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = ANY(SELECT e.k FROM e)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = SOME(c.ids)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = unnest(c.ids)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = COALESCE(unnest(c.ids), 0)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = my_function(c.ids)"),
+])
+def test_count_star_still_fires_when_not_proved_unique(item, on):
+    right = "o" if item == "o" else "d"
+    sql = (f"SELECT c.id, COUNT(*) AS n, MAX({right}.c_id) AS m FROM c "
+           f"LEFT JOIN {item} ON {on} GROUP BY c.id;")
+    assert COUNT_STAR in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("sql", [
+    # A unique side nothing reads: the count is meant to count its matches.
+    "SELECT c.region, COUNT(*) AS buyers FROM c LEFT JOIN (SELECT DISTINCT c_id "
+    "FROM o) d ON d.c_id = c.id GROUP BY c.region;",
+    "SELECT c.id, COUNT(*) FROM c LEFT JOIN (SELECT c_id, SUM(v) AS v FROM o "
+    "GROUP BY c_id) d ON d.c_id = c.id AND d.v > 0 GROUP BY c.id;",
+    # These names are the output alias, the USING column, another d.
+    "SELECT COUNT(*) AS v FROM c LEFT JOIN (SELECT c_id, SUM(v) AS v FROM o "
+    "GROUP BY c_id) d ON d.c_id = c.id ORDER BY v;",
+    "SELECT c_id, COUNT(*) FROM c LEFT JOIN (SELECT DISTINCT c_id FROM o) d "
+    "USING (c_id) GROUP BY c_id;",
+    "SELECT COUNT(*) FROM c LEFT JOIN (SELECT DISTINCT c_id FROM o) d "
+    "ON d.c_id = c.id WHERE c.x IN (SELECT d.x FROM d2 AS d);",
+])
+def test_count_star_still_fires_when_nothing_reads_the_joined_side(sql):
+    assert COUNT_STAR in _rules(sql, "postgres"), sql
+
+
+def test_count_star_on_a_very_long_sum():
+    terms = " + ".join(f"SUM(s.c{i})" for i in range(700))
+    sql = (f"SELECT a.id, COUNT(*), MAX(d.v) FROM a LEFT JOIN (SELECT k, {terms} "
+           "AS v FROM s GROUP BY k) d ON d.k = a.k GROUP BY a.id;")
+    assert COUNT_STAR not in _rules(sql, "postgres")
+
+
+@pytest.mark.parametrize("sql", [
+    # The unique side is the preserved one, or both sides are nullable.
+    "SELECT d.c_id, COUNT(*) FROM o RIGHT JOIN (SELECT DISTINCT c_id FROM c) d "
+    "ON d.c_id = o.c_id GROUP BY d.c_id;",
+    "SELECT COUNT(*), COUNT(d.c_id) FROM c FULL JOIN (SELECT DISTINCT c_id FROM o) d "
+    "ON d.c_id = c.id;",
+    # One unique join doesn't vouch for the other.
+    "SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN (SELECT DISTINCT c_id "
+    "FROM e) d ON d.c_id = c.id LEFT JOIN o ON o.c_id = c.id GROUP BY c.id;",
+    # `d` here is a real table: the CTE d belongs to another query.
+    "SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN d ON d.c_id = c.id WHERE c.x IN "
+    "(WITH d AS (SELECT DISTINCT c_id FROM o) SELECT c_id FROM d) GROUP BY c.id;",
+    "WITH d AS (SELECT DISTINCT c_id FROM o) SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c "
+    "LEFT JOIN raw.d ON d.c_id = c.id GROUP BY c.id;",
+    # The plain-table lookup: nothing in the SQL says i.uuid is unique.
+    "SELECT m.status, COUNT(*), AVG(i.mem) FROM m LEFT JOIN i "
+    "ON i.uuid = m.i_uuid GROUP BY m.status;",
+])
+def test_count_star_still_fires_in_look_alikes(sql):
+    assert COUNT_STAR in _rules(sql, "postgres"), sql
+
+
+def test_count_star_names_the_join_that_is_not_unique():
+    sql = ("SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN (SELECT DISTINCT c_id FROM e) "
+           "d ON d.c_id = c.id LEFT JOIN o ON o.c_id = c.id GROUP BY c.id;")
+    [f] = [f for f in check_text(sql)["findings"] if f["rule"] == COUNT_STAR]
+    assert "COUNT(o.<key>)" in f["fix"]

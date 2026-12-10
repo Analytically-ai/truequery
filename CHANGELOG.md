@@ -114,6 +114,17 @@
   to a constant (`s.yr = f.yr AND s.yr = 2024`) are still flagged. The one
   exception is a wildcard on the linking column itself: `s.yr = f.yr OR s.yr
   IS NULL` is a link.
+- **`sql/count-star-after-left-join` is quiet when the SQL itself makes
+  each row match once** and the query reads the joined side. `COUNT(*)` with
+  `AVG(o.spent)` over a `LEFT JOIN` to a derived table or CTE built with
+  `SELECT DISTINCT`, `GROUP BY` or `LIMIT 1`, joined on every column that
+  makes its rows unique, counts the left table's rows once each. Before,
+  only a key declared in a contract or a dbt test said so, and for a plain
+  table it still does. When the query reads nothing from the joined side,
+  `COUNT(*)` was probably meant to count its matches, so that is still
+  flagged. The trade-off: a query that reads the joined side and also meant
+  its `COUNT(*)` as a count of matches is no longer flagged. With several
+  outer joins, the fix now names one that isn't known to match once.
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is
