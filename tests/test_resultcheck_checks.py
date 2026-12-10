@@ -433,3 +433,366 @@ def test_cells_null_and_long_text():
     empty = QueryResult(columns=("a",), rows=(), row_count=0, truncated=False,
                         bytes_scanned=None, duration_ms=1, query_sha256="x")
     assert RC.render_result_table(empty, set()).splitlines()[0] == "Result: 0 rows"
+
+
+# -- COUNT of a repeated table's key that means "count the joined rows" ----------
+# In the shop: Ann (DE) has orders 101 and 102; Di (US) has 105 and 106; Ed
+# (US) and Fay (FR) have none; order 101 has three items, 103 has two.
+USERS_ORDERS = "FROM users u JOIN orders o ON o.user_id = u.id"
+PERCENT_PAID = ("100.0 * SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END) "
+                "/ COUNT(u.id)")
+
+
+def fanout(sql, monkeypatch, shop, conn):
+    code, doc, _ = q(sql, monkeypatch, shop, conn)
+    found = by_rule(doc, "result/join-fanout")
+    if len(found) > 1:   # SUM(o.amount) / COUNT(u.id): the repeated table's
+        found = [f for f in found if f["metrics"]["table"] == "users"]
+    (f,) = found
+    return code, f
+
+
+@pytest.mark.parametrize("sql,meant", [
+    # One entity picked by the WHERE: "how many orders does Ann have?"
+    (f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name = 'Ann'", "one row picked"),
+    (f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.id = 1", "one row picked"),
+    (f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE ('Ann') = u.name "
+     "AND o.amount > 0", "one row picked"),
+    (f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE (u.name IN ('Ann'))",
+     "one row picked"),
+    (f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE name = 'Ann'", "one row picked"),
+    (f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.country = 'DE' "
+     "AND u.active = 1", "one row picked"),
+    ('SELECT COUNT("U"."id") AS n FROM "users" AS "U" JOIN orders o '
+     'ON o.user_id = "U"."id" WHERE "U"."name" = \'Ann\'', "one row picked"),
+    (f"SELECT o.status, COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name = 'Ann' "
+     "GROUP BY o.status", "one row picked"),
+    (f"SELECT COUNT(CASE WHEN o.amount > 100 THEN u.id END) AS n {USERS_ORDERS} "
+     "WHERE u.name = 'Ann'", "one row picked"),
+    ("SELECT COUNT(u.id) AS n FROM orders o LEFT JOIN users u "
+     "ON o.user_id = u.id WHERE u.name = 'Ann'", "one row picked"),
+    # One entity per group.
+    (f"SELECT u.id, COUNT(u.id) AS n {USERS_ORDERS} GROUP BY u.id",
+     "grouped by its key"),
+    (f"SELECT u.id AS who, COUNT(u.id) AS n {USERS_ORDERS} GROUP BY 1",
+     "grouped by its key"),
+    (f"SELECT u.name, COUNT(u.id) AS n {USERS_ORDERS} GROUP BY u.id, u.name "
+     "HAVING COUNT(u.id) > 1", "grouped by its key"),
+])
+def test_count_of_the_joined_rows_is_not_a_finding(monkeypatch, shop, conn, sql,
+                                                   meant):
+    _, f = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "pass", f
+    # not a bare pass: the rows repeat, and the COUNT counts joined rows
+    assert "users rows repeat after the join" in f["why"]
+    some = "some of the joined rows" if "CASE" in sql else "joined rows"
+    assert f" counts {some}, one per " in f["why"]
+    assert f["fix"] == ""
+    m = f["metrics"]
+    assert m["joined_rows"] > m["distinct_keys"] and m["rows_per_key"] > 1
+    assert m["counts_joined_rows"] == meant
+
+
+@pytest.mark.parametrize("sql", [
+    # No pin.
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS}",
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE o.status = 'paid'",
+    # Not one literal, not a top-level AND, or not one row of users.
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name IN ('Ann', 'Di')",
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name = 'Ann' OR o.amount > 0",
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE NOT (u.name = 'Bob')",
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name LIKE 'Ann'",
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name <= 'Ann'",
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.active = 1",
+    # Two US users, and only one has orders: one is left by the join.
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.country = 'US'",
+    # One user left by a filter on orders.
+    f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE o.amount < 5000 AND o.amount > 2000 "
+    "AND o.status = 'paid' OR o.id = 106",
+    # SUM and AVG of the repeated table's column, and COUNT beside them.
+    "SELECT SUM(o.amount) AS s FROM orders o JOIN order_items i "
+    "ON i.order_id = o.id WHERE o.id = 101",
+    "SELECT AVG(o.amount) AS s FROM orders o JOIN order_items i "
+    "ON i.order_id = o.id",
+    "SELECT COUNT(o.id) AS n, SUM(o.amount) AS s FROM orders o "
+    "JOIN order_items i ON i.order_id = o.id WHERE o.id = 101",
+    "SELECT o.id, COUNT(o.id) AS n, AVG(o.amount) AS s FROM orders o "
+    "JOIN order_items i ON i.order_id = o.id GROUP BY o.id",
+    f"SELECT {PERCENT_PAID} AS pct, SUM(u.active) AS a {USERS_ORDERS}",
+    # A column that isn't the key.
+    f"SELECT COUNT(u.country) AS n {USERS_ORDERS} WHERE u.name = 'Ann'",
+    # Grouped by something else.
+    f"SELECT u.country, COUNT(u.id) AS n {USERS_ORDERS} GROUP BY u.country",
+    # A LEFT JOIN counts 1 for a user with no orders.
+    "SELECT u.id, COUNT(u.id) AS n FROM users u LEFT JOIN orders o "
+    "ON o.user_id = u.id GROUP BY u.id",
+    "SELECT COUNT(u.id) AS n FROM users u LEFT JOIN orders o "
+    "ON o.user_id = u.id WHERE u.name = 'Ann'",
+    "SELECT " + PERCENT_PAID + " AS pct FROM users u LEFT JOIN orders o "
+    "ON o.user_id = u.id",
+    # Orders per user, not a percentage.
+    f"SELECT COUNT(*) * 1.0 / COUNT(u.id) AS per_user {USERS_ORDERS}",
+    f"SELECT 100.0 * COUNT(*) / COUNT(u.id) AS per_user {USERS_ORDERS}",
+    f"SELECT SUM(o.amount) / COUNT(u.id) AS per_user {USERS_ORDERS}",
+    f"SELECT SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END) * 1.0 "
+    f"/ COUNT(u.id) AS paid_per_user {USERS_ORDERS}",
+    # The condition is about the user: a percentage of users, weighted by orders.
+    f"SELECT 100.0 * SUM(CASE WHEN u.country = 'DE' THEN 1 ELSE 0 END) "
+    f"/ COUNT(u.id) AS pct {USERS_ORDERS}",
+    # COUNT(CASE … ELSE 0 END) counts every row.
+    f"SELECT 100.0 * COUNT(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END) "
+    f"/ COUNT(u.id) AS pct {USERS_ORDERS}",
+    # A ratio stays a finding: of the joined rows, or of users? The SQL is
+    # the same. So does one per user, or for one user.
+    f"SELECT {PERCENT_PAID} AS pct {USERS_ORDERS}",
+    f"SELECT {PERCENT_PAID} AS pct {USERS_ORDERS} WHERE u.name = 'Ann'",
+    f"SELECT u.id, COUNT(*) * 1.0 / COUNT(u.id) AS per_user {USERS_ORDERS} "
+    "GROUP BY u.id",
+    f"SELECT 100.0 * COUNT(u.id) / COUNT(*) AS pct {USERS_ORDERS}",
+    # A percentage, beside a plain COUNT of users.
+    f"SELECT COUNT(u.id) AS users, {PERCENT_PAID} AS pct {USERS_ORDERS}",
+])
+def test_count_over_repeated_rows_still_fires(monkeypatch, shop, conn, sql):
+    code, f = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail" and code == 1, f
+    assert "counts_joined_rows" not in f["metrics"]
+
+
+def lite_shop(tmp_path, *statements):
+    """The fixture shop's SQLite copy, with more tables or rows."""
+    import sqlite3
+    root = make_shop(tmp_path, default="lite", duck=False)
+    con = sqlite3.connect(root / "data" / "shop.sqlite")
+    for statement in statements:
+        con.execute(statement)
+    con.commit()
+    con.close()
+    return root
+
+
+@pytest.mark.parametrize("end", [
+    "WHERE u.name = 'Ann'", "WHERE u.name = 'Ann' AND {other} > 0",
+    "GROUP BY u.id"])
+@pytest.mark.parametrize("other,join", [
+    # Ann's orders times Ann's logins: the joined rows are no table's rows.
+    ("l.id", "JOIN logins l ON l.user_id = u.id"),
+    # The items of Ann's orders: not her orders, whatever the column says.
+    ("i.order_id", "JOIN order_items i ON i.order_id = o.id"),
+])
+def test_count_with_a_second_one_to_many_join_still_fires(
+        tmp_path, monkeypatch, other, join, end):
+    root = lite_shop(
+        tmp_path, "CREATE TABLE logins (id INTEGER PRIMARY KEY, user_id INTEGER)",
+        "INSERT INTO logins VALUES (1, 1), (2, 1), (3, 4)")
+    sql = f"SELECT COUNT(u.id) AS n_orders {USERS_ORDERS} {join} {end}"
+    _, f = fanout(sql.format(other=other), monkeypatch, root, "lite")
+    assert f["status"] == "fail", f
+    # COUNT(*) would count the same items, so the ratio's fix doesn't offer it
+    ratio = f"SELECT {PERCENT_PAID} AS pct {USERS_ORDERS} {join}"
+    _, f = fanout(ratio, monkeypatch, root, "lite")
+    assert f["status"] == "fail" and "COUNT(*)" not in f["fix"]
+
+
+@pytest.mark.parametrize("end", ["WHERE u.name = 'Ann'", "GROUP BY u.id"])
+@pytest.mark.parametrize("inner", [
+    # The items of Ann's orders again, with the second join out of sight.
+    "SELECT o.user_id FROM orders o JOIN order_items i ON i.order_id = o.id",
+    "SELECT user_id FROM orders UNION ALL SELECT user_id FROM orders",
+    # Fine in fact, but nothing checks what a CTE's rows are.
+    "SELECT user_id FROM orders WHERE amount > 1",
+])
+def test_count_over_a_cte_or_subquery_keeps_the_finding(
+        monkeypatch, shop, conn, inner, end):
+    for sql in (
+            f"WITH x AS ({inner}) SELECT COUNT(u.id) AS n_orders "
+            f"FROM users u JOIN x ON x.user_id = u.id {end}",
+            "SELECT COUNT(u.id) AS n_orders FROM users u "
+            f"JOIN ({inner}) x ON x.user_id = u.id {end}"):
+        code, f = fanout(sql, monkeypatch, shop, conn)
+        assert f["status"] == "fail" and code == 1, f
+
+
+@pytest.mark.parametrize("end", ["WHERE u.name = 'Ann'", "GROUP BY u.id"])
+def test_count_with_a_lookup_join_is_not_a_finding(tmp_path, monkeypatch, end):
+    root = lite_shop(tmp_path, "CREATE TABLE states (code TEXT PRIMARY KEY)",
+                     "INSERT INTO states SELECT DISTINCT status FROM orders")
+    sql = (f"SELECT COUNT(u.id) AS n {USERS_ORDERS} "
+           f"JOIN states s ON s.code = o.status {end}")
+    _, f = fanout(sql, monkeypatch, root, "lite")
+    assert f["status"] == "pass" and "one per orders row" in f["why"], f
+
+
+@pytest.mark.parametrize("end", [
+    "WHERE a.account_id = 1", "GROUP BY a.account_id"])
+def test_declared_key_that_repeats_keeps_the_finding(tmp_path, monkeypatch, end):
+    """The contract says one row per account, the table holds history."""
+    root = lite_shop(
+        tmp_path, "CREATE TABLE accounts (account_id INTEGER, plan TEXT)",
+        "INSERT INTO accounts VALUES (1, 'old'), (1, 'new'), (2, 'new')",
+        "CREATE TABLE logins (id INTEGER PRIMARY KEY, account_id INTEGER)",
+        "INSERT INTO logins VALUES (1, 1), (2, 1), (3, 2)")
+    (root / "contracts").mkdir()
+    (root / "contracts" / "accounts.yaml").write_text(
+        "version: 2\ndataset: accounts\ntable: accounts\n"
+        "grain: one row per account\nkeys: [account_id]\n", encoding="utf-8")
+    sql = ("SELECT COUNT(a.account_id) AS logins FROM accounts a "
+           f"JOIN logins l ON l.account_id = a.account_id {end}")
+    _, doc, _ = q(sql, monkeypatch, root, "lite")
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "fail", f
+
+
+def test_category_that_holds_one_row_keeps_the_finding(tmp_path, monkeypatch):
+    """One user in France today: a country, not one picked user."""
+    root = lite_shop(
+        tmp_path, "INSERT INTO users SELECT 100 + value, 'user ' || value, "
+        "CASE WHEN value = 1 THEN 'FR' ELSE 'US' END, '2024-01-01', 1 "
+        "FROM json_each('[1,2,3,4,5,6,7,8]')",
+        "INSERT INTO orders SELECT 900 + value, 101, 10, 'paid', 'x', NULL "
+        "FROM json_each('[1,2]')")
+    count = f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE "
+    _, f = fanout(count + "u.country = 'FR'", monkeypatch, root, "lite")
+    assert f["status"] == "fail", f
+    _, f = fanout(count + "u.name = 'user 1'", monkeypatch, root, "lite")
+    assert f["status"] == "pass", f
+
+
+def test_ratio_fix_names_both_readings(monkeypatch, shop, conn):
+    for hundred in ("", "100.0 * "):
+        sql = (f"SELECT {hundred}SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 "
+               f"END) * 1.0 / COUNT(u.id) AS r {USERS_ORDERS}")
+        _, f = fanout(sql, monkeypatch, shop, conn)
+        assert f["status"] == "fail"
+        assert "COUNT(DISTINCT u.id)" in f["fix"] and "COUNT(*)" in f["fix"]
+        # no second reading over a LEFT JOIN: COUNT(*) counts unmatched users
+        left = sql.replace("JOIN orders", "LEFT JOIN orders")
+        _, f = fanout(left, monkeypatch, shop, conn)
+        assert f["status"] == "fail" and "COUNT(*)" not in f["fix"]
+
+
+def test_ratio_fix_over_distinct_users_has_one_reading(monkeypatch, shop, conn):
+    """Distinct users on top: dividing by COUNT(*) would be wrong."""
+    sql = ("SELECT 100.0 * COUNT(DISTINCT CASE WHEN o.status = 'paid' "
+           f"THEN u.id END) / COUNT(u.id) AS pct {USERS_ORDERS}")
+    _, f = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail"
+    assert "COUNT(DISTINCT u.id)" in f["fix"] and "COUNT(*)" not in f["fix"]
+
+
+def test_pass_line_names_the_aggregate_as_written(tmp_path, monkeypatch):
+    root = lite_shop(
+        tmp_path, "CREATE TABLE seats (hall INTEGER, seat INTEGER, kind TEXT, "
+        "PRIMARY KEY (hall, seat))",
+        "INSERT INTO seats VALUES (1, 1, 'a'), (1, 2, 'b'), (2, 1, 'c')",
+        "CREATE TABLE visits (id INTEGER PRIMARY KEY, hall INTEGER, seat INTEGER)",
+        "INSERT INTO visits VALUES (1, 1, 1), (2, 1, 1), (3, 1, 2)")
+    sql = ("SELECT COUNT(CASE WHEN v.id > 1 THEN St.seat END) AS n FROM seats St "
+           "JOIN visits v ON v.hall = St.hall AND v.seat = St.seat "
+           "WHERE St.kind = 'a'")
+    _, doc, _ = q(sql, monkeypatch, root, "lite")
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "pass"
+    assert ("seats rows repeat after the join (2 joined rows for 1 distinct seats "
+            "(hall, seat)) and COUNT(CASE WHEN … THEN St.seat END) counts some of "
+            "the joined rows, one per visits row (the WHERE picks one seats row)"
+            ) in f["why"]
+    # Tied on half of the key, the joined rows aren't one per visit.
+    _, doc, _ = q(sql.replace(" AND v.seat = St.seat", ""), monkeypatch, root,
+                  "lite")
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "fail"
+
+
+def test_at_most_three_extra_queries_and_they_run_last(tmp_path, monkeypatch):
+    """Four tables picked by a literal: the fourth keeps its finding, and the
+    checks after join-fanout have already run."""
+    names = ["a", "b", "c", "d"]
+    root = lite_shop(tmp_path, *(s for n in names for s in (
+        f"CREATE TABLE {n} (id INTEGER PRIMARY KEY, label TEXT)",
+        f"INSERT INTO {n} VALUES (1, '{n}1'), (2, '{n}2')")),
+        "CREATE TABLE facts (id INTEGER PRIMARY KEY, "
+        + ", ".join(f"{n}_id INTEGER" for n in names) + ")",
+        "INSERT INTO facts VALUES (1,1,1,1,1), (2,1,1,1,1), (3,2,2,2,2)")
+    sql = ("SELECT " + ", ".join(f"COUNT({n}.id) AS n{n}" for n in names)
+           + " FROM facts f " + " ".join(
+               f"JOIN {n} ON {n}.id = f.{n}_id" for n in names)
+           + " WHERE " + " AND ".join(f"{n}.label = '{n}1'" for n in names))
+    code, doc, _ = q(sql, monkeypatch, root, "lite")
+    found = by_rule(doc, "result/join-fanout")
+    assert [f["status"] for f in found] == ["pass", "fail", "fail", "fail"], found
+    asked = [x["purpose"] for x in doc["evidence_record"]["queries"]]
+    settled = [i for i, p in enumerate(asked) if "what COUNT counts" in p]
+    assert len(settled) == 3 and settled == list(range(len(asked)))[-3:], asked
+
+
+def test_count_of_joined_rows_receipt_and_exit(monkeypatch, shop, conn):
+    sql = f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name = 'Ann'"
+    code, out, _ = run_cli(["verify", "--sql", sql, "--connection", conn],
+                           monkeypatch, shop)
+    assert code == 0, out
+    (line,) = [ln for ln in out.splitlines() if ln.startswith("Result ")]
+    assert "users rows repeat after the join" in line
+    assert "counts joined rows" in line
+    assert "no fan-out on" not in out and "no result findings" in out
+    # what the WHERE compares with never reaches the message
+    assert "Ann" not in line.partition("):")[2]
+
+
+def test_pin_query_that_cannot_run_keeps_the_finding(monkeypatch, shop):
+    from truequery import resultcheck as RC
+    monkeypatch.setattr(RC, "MAX_PROBES", 1)
+    monkeypatch.setattr(RC.Runner.__init__, "__defaults__", (1,))
+    sql = f"SELECT COUNT(u.id) AS n {USERS_ORDERS} WHERE u.name = 'Ann'"
+    _, f = fanout(sql, monkeypatch, shop, "lite")
+    assert f["status"] == "fail", f
+
+
+@pytest.mark.parametrize("dialect,sql,ran", [
+    ("mysql", "SELECT COUNT(u.id) FROM `users` u JOIN posts p ON p.owner = u.id "
+     'WHERE `u`.`name` = "Ann"', "(SELECT COUNT(*) FROM `users` AS u WHERE"),
+    ("postgres", "SELECT COUNT(u.id) FROM shop.users u JOIN shop.posts p "
+     "ON p.owner = u.id WHERE u.joined = DATE '2024-01-01'", "FROM shop.users AS u"),
+    ("duckdb", "SELECT u.id, COUNT(u.id) FROM users u JOIN posts p "
+     "ON p.owner = u.id GROUP BY u.id",
+     "SELECT DISTINCT id AS _tq_c0 FROM users AS u"),
+    # Nothing to look up: a parameter, WITH ROLLUP's total row, GROUP BY ALL.
+    ("postgres", "SELECT COUNT(u.id) FROM users u JOIN posts p ON p.owner = u.id "
+     "WHERE u.name = $1", None),
+    ("mysql", "SELECT u.id, COUNT(u.id) FROM users u JOIN posts p "
+     "ON p.owner = u.id GROUP BY u.id WITH ROLLUP", None),
+    ("duckdb", "SELECT u.id, COUNT(u.id) FROM users u JOIN posts p "
+     "ON p.owner = u.id GROUP BY ALL", None),
+])
+def test_joined_rows_queries_per_dialect(dialect, sql, ran):
+    """The extra query is valid, read-only SQL in the query's own dialect,
+    and no answer from it leaves the finding as it was."""
+    from truequery import joinedrows as JR
+    from truequery import resultcheck as RC
+    from truequery.adapters import sql_gate
+    sent = []
+
+    class Runner:
+        adapter, attempts, max_probes = None, 0, 40
+
+        def left_ms(self):
+            return 1000
+
+        def run(self, text, purpose):
+            sent.append(text)
+            return None, "not run"
+    runner = Runner()
+    runner.dialect = dialect
+    shape = RC.parse_shape(sql, dialect)
+    measures, _ = RC._measures(shape)
+    name, node = shape.sources["u"]
+    findings = ["the finding"]
+    JR.settle(findings, [JR.Case(0, shape, "u", name, node, ("id",),
+                                 [a for _, a in measures], 9, 1)],
+              runner, {}, {})
+    assert findings == ["the finding"]
+    if ran is None:
+        assert sent == []
+        return
+    (text,) = sent
+    assert ran in text
+    assert sql_gate.check_readonly(text, dialect).ok, text

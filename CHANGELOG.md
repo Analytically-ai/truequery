@@ -125,6 +125,24 @@
   flagged. The trade-off: a query that reads the joined side and also meant
   its `COUNT(*)` as a count of matches is no longer flagged. With several
   outer joins, the fix now names one that isn't known to match once.
+- **`result/join-fanout` knows when `COUNT` means "count the joined rows".**
+  `SELECT COUNT(u.id) FROM users u JOIN posts p ON p.owner = u.id WHERE u.name
+  = 'Ann'` asks how many posts Ann has, and the fix the check suggested,
+  `COUNT(DISTINCT u.id)`, could only answer 1. It is no longer a finding when
+  the `WHERE` picks one row of the table, or the query groups by the table's
+  key, and each joined row is one row of the table joined on that key. The
+  check looks at the data before it says so: at most 3 more counting queries,
+  after every other check. Its line then says that the rows repeat and what
+  the `COUNT` counted; `--json` has it as `counts_joined_rows`. Still
+  findings: `SUM` and `AVG` over repeated rows, a `COUNT` beside them or with
+  no such sign, a second join that repeats the rows again, a CTE or subquery
+  joined on the key, a declared key that repeats in the data, a category that
+  happens to hold one row, and a `LEFT JOIN` that counts an unmatched row as
+  1. A percentage or other ratio over `COUNT(u.id)` is still a finding too:
+  when it divides a conditional count and each joined row is one row of the
+  table joined on the key, its fix now names both readings, a share of users
+  and a share of the joined rows.
+  [What this can hide](docs/checker.md#checks-on-a-querys-result).
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is

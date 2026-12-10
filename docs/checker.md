@@ -190,6 +190,37 @@ top [result/empty-result] the query returned 0 rows, though tracks has rows: a f
 top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE elevation IS NOT NULL drops every row (fix: elevation is never filled: use another column that holds this fact (list them with `truequery context`), or tell the user the data has no values for it)
 ```
 
+`result/join-fanout` fails when a join repeats a table's rows and the query
+adds up, averages or counts that table's columns. A `COUNT` of the table's
+key can also be how people write "count the joined rows". That passes when
+the query gives a sign and the data confirms it:
+
+- **One row picked:** the `WHERE` sets columns of the table equal to one value
+  each (`WHERE u.name = 'Ann'`), and they match one row of it. The columns
+  must also mostly tell the table's rows apart (fewer than two rows per
+  value), so a plan or a country that happens to hold one row isn't enough.
+- **Grouped by the key:** the query groups by the table's key
+  (`GROUP BY u.id`), and that key really is unique in the table.
+- **In both:** each joined row is one row of the table joined on that key. A
+  second join that repeats the rows again (the items of each order) still
+  fails, and so do a join on that key to a CTE or subquery, whose own rows
+  may already repeat, and a `LEFT JOIN` that counts a row with no match as 1.
+
+A percentage or other ratio over such a `COUNT` still fails. `SUM(CASE WHEN
+p.score > 5 THEN 1 ELSE 0 END) / COUNT(u.id)` can be meant as a share of
+posts or of users, and the SQL is the same, so the fix names both.
+
+**What this can hide:** "how many users called Ann have posts?" written as
+`COUNT(u.id)` passes when there is one Ann, and returns her number of posts.
+In a very small table, a category can still look like a name. `verify` and
+`--json` say what was counted; the hook, which speaks only about findings,
+doesn't. A view counts as a table here: if the view itself repeats orders,
+`one per … row` counts the repeats.
+
+```
+Result       ann.sql on shop (sqlite): users rows repeat after the join (2 joined rows for 1 distinct users (id)) and COUNT(u.id) counts joined rows, one per orders row (the WHERE picks one users row), the total covers rows, …
+```
+
 `result/value-not-in-column` looks at every comparison of a table's column
 with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a
 FILTER clause), even when the query returned rows. If no row holds the

@@ -470,7 +470,11 @@ def _key_for(name: str, node, contract_keys: dict, adapter,
     return None
 
 
-def check_fanout(shape, runner, contract_keys, target, connection) -> list:
+def check_fanout(shape, runner, contract_keys, target, connection,
+                 cases: list | None = None) -> list:
+    """One finding per measured table. A repeated table that is only counted
+    is also added to `cases`: run_checks has joinedrows.py settle, last,
+    whether the COUNT means the joined rows."""
     def na(why, table=None):
         metrics = {"table": table} if table else {}
         return ResultFinding(FANOUT, "warning", "not_applicable", target,
@@ -525,6 +529,12 @@ def check_fanout(shape, runner, contract_keys, target, connection) -> list:
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
                    f"so they are counted {ratio:.2f} times each on average; "
                    + _agg_effect(measures, alias, name))
+            aggs = [a for al, a in measures if al == alias]
+            if cases is not None and all(isinstance(a, exp.Count)
+                                         for a in aggs):
+                from truequery import joinedrows
+                cases.append(joinedrows.Case(len(out), shape, alias, name, node,
+                                             key, aggs, joined, distinct))
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
@@ -832,7 +842,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
             auto=len(metric) > 3 and bool(metric[3]))
         metric_findings.append(replace(found, metrics={
             **found.metrics, "declaration": D.metric_id(name)}))
-    findings = check_fanout(shape, runner, contract_keys, target, connection)
+    counted: list = []
+    findings = check_fanout(shape, runner, contract_keys, target, connection,
+                            counted)
     if not grains:
         findings.append(check_grain(result, runner, sql, None, target,
                                     connection))
@@ -867,6 +879,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
             for f in [RN.check_declared(
                 runner, sql, plan, target=target, connection=connection,
                 contracts=contracts or {}, columns=result.columns)]])
+    if counted:
+        from truequery import joinedrows
+        joinedrows.settle(findings, counted, runner, contract_keys, catalog)
     return findings, runner.log()
 
 
