@@ -102,6 +102,18 @@
   minutes)**, on every database: `DATA.md` is committed, so a cloned
   repository can't hold a query open on your server for hours. A larger
   value is an error.
+- **`sql/accidental-cross-join` sees a link written inside a subquery.**
+  `a JOIN f ON a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr)`
+  is no longer flagged: the subquery reads `f`, and its result is compared
+  with a column of `a`. The same goes for `EXISTS`, a scalar subquery
+  (`a.v = (SELECT MAX(...) ...)`) and a comma join linked that way in
+  `WHERE`. Mentioning both tables isn't enough: the comparisons have to
+  tie them together. `EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND f.yr =
+  2024)`, a name that is the subquery's own table, a link in only one
+  branch of an `OR`, and a link on a column the subquery's `WHERE` sets equal
+  to a constant (`s.yr = f.yr AND s.yr = 2024`) are still flagged. The one
+  exception is a wildcard on the linking column itself: `s.yr = f.yr OR s.yr
+  IS NULL` is a link.
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is

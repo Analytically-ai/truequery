@@ -274,3 +274,153 @@ def test_nested_jinja_in_config_string_is_one_tag():
     sql = ("{{\n  config(\n    post_hook=\"{{ insert(this, kind='nodes') }}\"\n  )\n}}\n"
            "select 1 as x\n")
     assert check_text(sql)["verified"]
+
+
+# -- a join linked inside a subquery in its condition ---------------------------
+CROSS = "sql/accidental-cross-join"
+
+
+@pytest.mark.parametrize("on", [
+    # The subquery reads f, and its result is compared with a column of a.
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr)",
+    "a.code NOT IN (SELECT s.code FROM s WHERE s.code IS NOT NULL AND s.yr = f.yr)",
+    "f.yr IN (SELECT s.yr FROM s WHERE s.code = a.code)",
+    "a.v = (SELECT MAX(s.v) FROM s WHERE s.k = f.k)",
+    "a.v > (SELECT COUNT(*) FROM s WHERE s.k = f.k)",
+    "(SELECT MAX(s.v) FROM s WHERE s.k = a.k) = (SELECT MAX(t.v) FROM t WHERE t.k = f.k)",
+    "a.v = ANY (SELECT s.v FROM s WHERE s.k = f.k)",
+    "(a.code, a.kind) IN (SELECT s.code, s.kind FROM s WHERE s.yr = f.yr)",
+    "a.code IN (SELECT f.code)",
+    # One row of s has to match both.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y)",
+    "NOT EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y)",
+    "NOT (NOT EXISTS (SELECT * FROM s WHERE s.x = a.x AND s.y = f.y))",
+    "EXISTS (SELECT 1 FROM s WHERE a.x = f.x)",
+    "EXISTS (SELECT 1 FROM s WHERE x2 = a.x AND y2 = f.y)",
+    "EXISTS (SELECT 1 FROM s JOIN t ON t.id = s.id WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s JOIN t USING (id) WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s, t WHERE t.id = s.id AND s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.y = f.y OR s.y IS NULL))",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x GROUP BY s.y HAVING s.y = f.y)",
+    "EXISTS (SELECT 1 FROM (SELECT q.y, q.x FROM q) d WHERE d.x = a.x AND d.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.since <= f.d OR s.since IS NULL))",
+    # Nested one level deeper, and through both branches of a UNION.
+    "a.code IN (SELECT s.code FROM s WHERE s.r IN (SELECT r.id FROM r WHERE r.yr = f.yr))",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr "
+    "UNION SELECT t.code FROM t WHERE t.yr = f.yr)",
+    # Constants on columns that aren't the link, and a range on one that is.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.kind = 'k')",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.y > 1)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.y IN (1, 2))",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.y = ANY(ARRAY[1, 2]))",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr AND code2 = 'k')",
+    # Beside a condition on one side only.
+    "a.flag = 1 AND a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr)",
+])
+@pytest.mark.parametrize("join", ["JOIN", "LEFT JOIN"])
+def test_join_linked_inside_a_subquery(join, on):
+    sql = f"SELECT a.id, f.id FROM a {join} f ON {on};"
+    assert CROSS not in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("sql,dialect", [
+    ('SELECT 1 FROM "A" JOIN "F" ON "A".code IN '
+     '(SELECT s.code FROM s WHERE s.yr = "F".yr);', "postgres"),
+    ("SELECT 1 FROM `a` JOIN `f` ON `a`.`code` IN "
+     "(SELECT `s`.`code` FROM `s` WHERE `s`.`yr` = `f`.`yr`);", "mysql"),
+    ("WITH big AS (SELECT * FROM facts) SELECT 1 FROM accounts AS acc "
+     "JOIN big ON acc.code IN (SELECT s.code FROM s WHERE s.yr = big.yr);",
+     "duckdb"),
+    ("SELECT 1 FROM a JOIN b ON b.id = a.b_id JOIN f ON b.code IN "
+     "(SELECT s.code FROM s WHERE s.yr = f.yr);", None),
+    ("SELECT 1 FROM a JOIN f ON a.tag IN (SELECT j.value FROM "
+     "json_each(f.tags) AS j);", "sqlite"),
+    ("SELECT 1 FROM a, f WHERE a.code IN "
+     "(SELECT s.code FROM s WHERE s.yr = f.yr);", "sqlite"),
+    ("UPDATE t SET x = 1 FROM a JOIN f ON a.code IN "
+     "(SELECT s.code FROM s WHERE s.yr = f.yr) WHERE a.id = t.id;", "postgres"),
+])
+def test_join_linked_inside_a_subquery_other_forms(sql, dialect):
+    assert CROSS not in _rules(sql, dialect)
+
+
+@pytest.mark.parametrize("on", [
+    # The subquery mentions one side, or neither.
+    "a.code = '18'",
+    "a.code IN (SELECT s.code FROM s)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = a.yr)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x)",
+    "EXISTS (SELECT 1 FROM s WHERE s.y = f.y)",
+    "EXISTS (SELECT 1 FROM s)",
+    # The name inside is the subquery's own table, not the outer f.
+    "a.code IN (SELECT f.code FROM s AS f WHERE f.yr = 2024)",
+    "a.code IN (SELECT f.code FROM f WHERE f.yr = 2024)",
+    "a.code IN (SELECT s.code FROM s WHERE s.r IN "
+    "(SELECT f.id FROM r AS f WHERE f.yr = s.yr))",
+    "EXISTS (SELECT 1 FROM s AS f WHERE f.x = a.x)",
+    # Both sides are mentioned, and nothing ties them to each other.
+    "a.code IN (SELECT s.code FROM s WHERE f.yr = 2024)",
+    "a.code IN (SELECT 18 FROM s WHERE s.yr = f.yr)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND f.yr = 2024)",
+    "EXISTS (SELECT 1 FROM s WHERE a.x = 1 AND f.y = 2)",
+    "EXISTS (SELECT 1 FROM s, t WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s CROSS JOIN t WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x OR s.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE NOT (s.x = a.x AND s.y = f.y))",
+    "EXISTS (SELECT 1 FROM s LEFT JOIN t ON t.y = f.y AND t.id = s.id "
+    "WHERE s.x = a.x)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x) AND "
+    "EXISTS (SELECT 1 FROM s WHERE s.y = f.y)",
+    "a.flag = 1 OR EXISTS (SELECT 1 FROM s WHERE s.y = f.y)",
+    # A column set to a constant links nothing: a.x = 1 with every f.y = 2.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.x = 1 AND s.y = 2)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND (2 = s.y))",
+    "EXISTS (SELECT 1 FROM s WHERE x2 = a.x AND y2 = f.y AND x2 = 1)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND y = -2)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr AND s.yr = 2024)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr AND s.code = 'x')",
+    "EXISTS (SELECT 1 FROM s JOIN t ON t.id = s.id WHERE s.x = a.x "
+    "AND t.y = f.y AND t.y = CAST('2024-01-01' AS DATE))",
+    # A NULL test is a wildcard only beside a comparison of the same column.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y OR s.deleted_at IS NULL)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y OR s.y IS NULL)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.y = f.y OR s.deleted_at IS NULL))",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.y = f.y OR s.y IS NOT NULL))",
+    "EXISTS (SELECT 1 FROM s WHERE NOT (s.x = a.x AND s.y = f.y AND s.y IS NULL))",
+    # An aggregate without GROUP BY always returns a row: always true.
+    "EXISTS (SELECT COUNT(*) FROM s WHERE s.x = a.x AND s.y = f.y)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr "
+    "UNION SELECT t.code FROM t)",
+])
+@pytest.mark.parametrize("join", ["JOIN", "LEFT JOIN"])
+def test_subquery_that_links_nothing_still_fires(join, on):
+    sql = f"SELECT a.id, f.id FROM a {join} f ON {on};"
+    assert CROSS in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "sqlite", "mysql"])
+@pytest.mark.parametrize("test", ["IS NULL", "IS NOT NULL"])
+def test_null_test_is_not_a_link_in_any_dialect(dialect, test):
+    sql = ("SELECT a.id, f.id FROM a JOIN f ON EXISTS (SELECT 1 FROM s "
+           f"WHERE s.x = a.x AND s.y = f.y OR s.deleted_at {test});")
+    assert CROSS in _rules(sql, dialect)
+
+
+def test_unlinked_comma_join_with_a_subquery_still_fires():
+    for where in ("a.code IN (SELECT s.code FROM s)",
+                  "a.code IN (SELECT f.code FROM f WHERE f.yr = 2024)",
+                  "EXISTS (SELECT 1 FROM s WHERE s.x = a.x)"):
+        assert CROSS in _rules(f"SELECT 1 FROM a, f WHERE {where};")
+
+
+def test_subquery_link_survives_a_very_long_condition():
+    ors = " OR ".join(f"s.v = {i}" for i in range(3000))
+    sql = ("SELECT 1 FROM a JOIN f ON a.code IN (SELECT s.code FROM s "
+           f"WHERE s.yr = f.yr AND ({ors}));")
+    assert CROSS not in _rules(sql, "postgres")
+
+
+def test_unparseable_subquery_join_is_not_called_clean():
+    res = check_text("SELECT 1 FROM a JOIN f ON a.code IN (SELECT s.code "
+                     "FROM s WHERE s.yr = ;", dialect="postgres")
+    assert res["verified"] is False

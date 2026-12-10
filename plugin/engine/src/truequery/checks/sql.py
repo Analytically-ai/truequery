@@ -529,6 +529,8 @@ def _joined_on_ast(join, this_alias):
         if (this_alias in quals and quals & others) or (
                 "" in quals and _links_unqualified(operand)):
             return True
+        if _links_in_subquery(operand, this_alias, others):
+            return True
     return False
 
 
@@ -589,7 +591,224 @@ def _on_links_both_sides(join, right_alias):
             return True
         if quals == {""} and _links_unqualified(operand):
             return True  # ON customer_id = cust_id
+        if _links_in_subquery(operand, right_alias, others):
+            return True
     return False
+
+
+# A link written inside a subquery: `a.code IN (SELECT s.code FROM s WHERE
+# s.yr = f.yr)` ties a to f through s. Mentioning both sides isn't enough
+# (`EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND f.yr = 2024)` still pairs
+# every matching a with every matching f), so the condition is read as
+# groups of names its comparisons tie together: an outer alias is
+# ("outer", key), a subquery's own FROM item (its SELECT's id, key), a
+# subquery's result (id, "="). a and f are linked when one group holds both.
+def _links_in_subquery(operand, this_alias, others):
+    if operand.find(exp.Query) is None:
+        return False
+    this = ("outer", this_alias)
+    rest = {("outer", o) for o in others}
+    return any(this in g and g & rest
+               for g in _tied_by_condition(operand, [], False))
+
+
+def _merged(groups):
+    """The groups, with any two that share a name joined into one."""
+    out = []
+    for group in groups:
+        group = set(group)
+        apart = []
+        for other in out:
+            if group & other:
+                group |= other
+            else:
+                apart.append(other)
+        out = apart + [group]
+    return out
+
+
+def _tied_in_both(left, right):
+    """What an OR (or a UNION) ties: only what each of its sides ties."""
+    return [a & b for a in left for b in right if len(a & b) > 1]
+
+
+def _tied_by_condition(node, scopes, negated):
+    """The groups of names a condition ties together. AND adds up; an OR
+    ties only what every branch ties, apart from the wildcard in
+    `s.y = f.y OR s.y IS NULL`. NOT swaps the two (De Morgan)."""
+    node = _unparen(node)
+    if isinstance(node, exp.Not):
+        return _tied_by_condition(node.this, scopes, not negated)
+    if not isinstance(node, (exp.And, exp.Or)):
+        return _tied_by_expression(node, scopes)
+    branches = list(node.flatten())
+    if isinstance(node, exp.And) != negated:
+        return _merged(g for b in branches
+                       for g in _tied_by_condition(b, scopes, negated))
+    parts = [_tied_by_condition(b, scopes, negated) for b in branches
+             if negated or not _is_wildcard(b, branches)]
+    tied = parts[0]
+    for part in parts[1:]:
+        tied = _tied_in_both(tied, part)
+    return tied
+
+
+def _is_wildcard(branch, branches):
+    """`s.y IS NULL` beside a branch that is a comparison of s.y itself.
+    Any other NULL test (`… OR s.deleted_at IS NULL`) is a branch that
+    lets unlinked rows through."""
+    test = _unparen(branch)
+    if not (isinstance(test, exp.Is) and isinstance(test.expression, exp.Null)
+            and not test.args.get("negate")
+            and isinstance(test.this, exp.Column)):
+        return False
+    return any(isinstance(b, (exp.EQ, exp.LT, exp.LTE, exp.GT, exp.GTE))
+               and any(isinstance(side, exp.Column)
+                       and _col_key(side) == _col_key(test.this)
+                       for side in (b.left, b.right))
+               for b in map(_unparen, branches))
+
+
+def _names_at_level(nodes, scopes):
+    """(names, subqueries) at the nodes' own query level. A qualifier is
+    the innermost FROM item with that name, so a subquery's own table
+    hides an outer alias. An unqualified column (or `*`) inside a subquery
+    is read as a column of one of its own tables, (id, "?", name); outside
+    one, it could be either side's, so it ties nothing. Nor does a column
+    its subquery sets to a constant."""
+    names, queries, stack = set(), [], list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, exp.Query):
+            queries.append(node)
+        elif isinstance(node, exp.Column) and node.args.get("table") is not None:
+            key = _ident_key(node.args["table"])
+            sid, fixed = next(((sid, fixed) for sid, own, fixed
+                               in reversed(scopes) if key in own),
+                              ("outer", ()))
+            if (key, node.name.lower()) not in fixed:
+                names.add((sid, key))
+        elif isinstance(node, (exp.Column, exp.Star)):
+            if scopes and ("", node.name.lower()) not in scopes[-1][2]:
+                names.add((scopes[-1][0], "?", node.name.lower()))
+        else:
+            stack.extend(node.iter_expressions())
+    return names, queries
+
+
+def _fixed_columns(query, own):
+    """The (table, column) pairs the WHERE sets to one constant: `s.x = a.x
+    AND s.x = 1` says a.x = 1, and nothing about the other side. With one
+    table, a column counts with and without its name ("" when unqualified)."""
+    where = query.args.get("where")
+    cond = _unparen(where.this) if where is not None else None
+    out = set()
+    for conj in cond.flatten() if isinstance(cond, exp.And) else [cond]:
+        conj = _unparen(conj)
+        if not isinstance(conj, exp.EQ):
+            continue
+        for col, value in ((conj.left, conj.right), (conj.right, conj.left)):
+            col = _unparen(col)
+            if isinstance(col, exp.Column) \
+                    and value.find(exp.Column, exp.Query, exp.Any) is None:
+                table = col.args.get("table")
+                key = _ident_key(table) if table is not None else ""
+                out.add((key, col.name.lower()))
+                if len(own) == 1 and key in own | {""}:
+                    out |= {(k, col.name.lower()) for k in own | {""}}
+    return out
+
+
+def _tied_by_expression(node, scopes):
+    """One comparison (or any other expression) ties every name at its own
+    level and the result of each subquery in it. EXISTS has no result: it
+    only passes on what its subquery ties."""
+    names, queries = _names_at_level([node], scopes)
+    groups = []
+    for query in queries:
+        result = None
+        if not isinstance(query.parent, exp.Exists):
+            result = (id(query), "=")
+            names.add(result)
+        groups += _tied_by_query(query, scopes, result)
+    return _merged([names] + groups if names else groups)
+
+
+def _tied_by_query(query, scopes, result):
+    """The groups of names a subquery ties together, its result included
+    (None for EXISTS, which only asks whether a row is there)."""
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if isinstance(query, exp.SetOperation):
+        return _tied_in_both(_tied_by_query(query.this, scopes, result),
+                             _tied_by_query(query.expression, scopes, result))
+    if not isinstance(query, exp.Select):
+        return []
+    plain = [p.unalias() for p in query.expressions]
+    totals = any(_owning_select(a) is query for p in plain
+                 for a in p.find_all(exp.AggFunc))
+    if result is None and totals and not query.args.get("group") \
+            and not query.args.get("having"):
+        return []  # EXISTS (SELECT COUNT(*) ...): one row always, so true
+    sid = id(query)
+    joins = query.args.get("joins") or []
+    from_ = query.args.get("from_")
+    items = ([from_.this] if from_ is not None else []) + [
+        j.this for j in joins]
+    own = {_alias_key(item) for item in items}
+    inner = scopes + [(sid, own, _fixed_columns(query, own))]
+    groups = []
+    for item in items:
+        groups += _tied_by_from_item(item, scopes, inner)
+    for i, join in enumerate(joins):
+        before = items[:len(items) - len(joins) + i]
+        if join.args.get("using") or \
+                (join.args.get("method") or "").upper() == "NATURAL":
+            groups.append({(sid, _alias_key(item))
+                           for item in before + [join.this]})
+        if join.args.get("on") is not None:
+            tied = _tied_by_condition(join.args["on"], inner, False)
+            if _join_side(join):
+                # An outer join's ON never removes a row, so it can't tie
+                # the subquery to an outer table; it ties its own tables.
+                tied = [{n for n in g if n[0] == sid} for g in tied]
+            groups += tied
+    for clause in ("where", "having", "qualify"):
+        if query.args.get(clause) is not None:
+            groups += _tied_by_condition(query.args[clause].this, inner, False)
+    if result is not None:
+        names, queries = _names_at_level(plain, inner)
+        if totals:
+            names.add((sid, "?", "*"))  # COUNT(*): every row it reads
+        for nested in queries:
+            names.add((id(nested), "="))
+            groups += _tied_by_query(nested, inner, (id(nested), "="))
+        groups.append(names | {result})
+    groups = _merged(groups)
+    # An unqualified column is one of the subquery's own tables: which one
+    # only matters when nothing ties those tables to each other.
+    nodes = {(sid, key) for key in own}
+    known = len(nodes) == 1 or any(nodes <= g for g in groups)
+    out = []
+    for group in groups:
+        unknown = {n for n in group if n[0] == sid and len(n) == 3}
+        out.append((group - unknown) | (nodes if known and unknown else set()))
+    return _merged(g for g in out if g)
+
+
+def _tied_by_from_item(item, scopes, inner):
+    """What a subquery's own FROM item ties to its alias: a derived table
+    may read the outer tables too, and so may a function
+    (`json_each(f.tags) AS j`). A CTE isn't looked into."""
+    name = (inner[-1][0], _alias_key(item))
+    if isinstance(item, exp.Subquery):
+        return _tied_by_query(item, scopes, name)
+    if isinstance(item, exp.Lateral) and isinstance(item.this, exp.Query):
+        return _tied_by_query(item.this, inner, name)
+    if isinstance(item, exp.Table) and isinstance(item.this, exp.Identifier):
+        return []
+    names, _ = _names_at_level([item], inner)
+    return [names | {name}] if names else []
 
 
 # -- sql/left-join-null-rejecting-where -----------------------------------------
