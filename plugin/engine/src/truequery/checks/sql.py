@@ -477,10 +477,27 @@ def _one_row_side(join, sel, dialect=None, memo=None):
         "predicate")
 
 
+# Aggregates that add up every row they see: over a cross join, copies of
+# a one-row side's value are each counted. AVG, MIN, MAX and STDDEV of one
+# repeated value are that value, so they aren't here.
+_ADDITIVE = (exp.Sum, exp.Count, exp.GroupConcat, exp.ArrayAgg)
+
+
+def _additive(agg, dialect=None) -> bool:
+    if isinstance(agg, exp.Anonymous):   # SQLite's TOTAL(x)
+        return (dialect in (None, "sqlite") and str(agg.this).lower()
+                == "total" and len(agg.expressions) == 1)
+    if not isinstance(agg, _ADDITIVE):
+        return False
+    return not isinstance(agg.this, exp.Distinct)   # one value, counted once
+
+
 def _aggregate_reads(sel, side, dialect=None):
-    """(aggregate, column) for an aggregate of `sel` (its own level) that
-    reads a column of `side`: one qualified with its name, or an
-    unqualified one it may provide; None when none does."""
+    """(aggregate, column) for an additive aggregate of `sel` (its own
+    level) whose argument reads a column of the one-row `side` and no
+    column of the other side: it adds up the copies the cross join makes.
+    A column qualified with the side's name is its; an unqualified one is
+    its unless its column list shows otherwise. None when there is none."""
     names = {i.alias_or_name.lower() for i in side if i.alias_or_name}
     outputs: set | None = set()
     for item in side:
@@ -495,15 +512,23 @@ def _aggregate_reads(sel, side, dialect=None):
             nodes.append(sel.args[key])
     for node in nodes:
         for agg in _own_level(node):
-            if not _is_aggregate(agg):
+            if not (_is_aggregate(agg) or isinstance(agg, exp.Anonymous)) \
+                    or not _additive(agg, dialect):
                 continue
+            mine = None
+            other = False
             for col in agg.find_all(exp.Column):
                 table = col.table.lower() if col.table else ""
                 if table:
-                    if table in names:
-                        return agg, col
-                elif outputs is None or col.name.lower() in outputs:
-                    return agg, col
+                    ours = table in names
+                else:
+                    ours = outputs is None or col.name.lower() in outputs
+                if ours:
+                    mine = mine or col
+                else:
+                    other = True
+            if mine is not None and not other:
+                return agg, mine
     return None
 
 
