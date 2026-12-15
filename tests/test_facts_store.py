@@ -136,6 +136,48 @@ def test_a_link_is_never_followed(tmp_path, isolated_home, monkeypatch, capsys, 
     assert os.listdir(outside) == ["keep.txt"]
 
 
+@pytest.mark.parametrize("where", ["cache", "deep", "home", "link", "same"])
+def test_never_inside_the_project(tmp_path, monkeypatch, where):
+    root = project(tmp_path)
+    inside = {"cache": root / ".cache", "deep": root / "a" / "b", "same": root,
+              "home": root, "link": tmp_path / "link"}[where]
+    if where == "link":
+        (root / "real").mkdir()
+        try:
+            inside.symlink_to(root / "real", target_is_directory=True)
+        except OSError:
+            pytest.skip("no symbolic links here")
+    if where == "home":
+        monkeypatch.delenv("XDG_CACHE_HOME")
+        monkeypatch.setenv("HOME", str(inside))
+        monkeypatch.setenv("USERPROFILE", str(inside))
+    else:
+        monkeypatch.setenv("XDG_CACHE_HOME", str(inside))
+    before = sorted(p for p in root.rglob("*"))
+    with pytest.raises(F.FactsError, match="set (it|XDG_CACHE_HOME) to") as err:
+        F.require_outside(str(root))
+    assert "XDG_CACHE_HOME" in str(err.value) and "inside the project" in str(err.value)
+    target = F.resolve(str(root), "shop", conns(root))
+    store = F.Store(target.id, target.root)        # and the writer itself
+    for write in (lambda: store.set_meta(values=True),
+                  lambda: store.write_facts(doc(), NAMES),
+                  lambda: F.turn_values_off(target)):
+        with pytest.raises(F.FactsError, match="inside the project"):
+            write()
+    assert sorted(p for p in root.rglob("*")) == before
+
+
+def test_a_project_inside_the_home_folder_is_fine(tmp_path, monkeypatch):
+    root = project(tmp_path)
+    (tmp_path / ".git").mkdir()          # many people keep their home in Git
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "project.cache"))
+    F.require_outside(str(root))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / ".cache"))
+    target = F.resolve(str(root), "shop", conns(root))
+    F.turn_values_off(target)
+    assert F.Store(target.id, target.root).meta()["values"] is False
+
+
 # -- which database -------------------------------------------------------------
 
 def test_identity_never_uses_the_password(tmp_path, monkeypatch):
@@ -173,9 +215,23 @@ def test_two_projects_share_a_database_and_a_third_cant_reach_it(tmp_path, monke
     monkeypatch.delenv("FACTS_MY")
     with pytest.raises(F.FactsError, match="FACTS_MY isn't set"):
         F.resolve(str(a), "my", conns(a))
+    there = F.resolve(str(a), "shop", conns(a))
     (a / "shop.sqlite").unlink()
     with pytest.raises(F.FactsError, match="isn't there"):
         F.resolve(str(a), "shop", conns(a))
+    assert F.resolve(str(a), "shop", conns(a), must_exist=False) == there
+
+
+def test_one_file_has_one_store_however_it_is_spelled(tmp_path):
+    root = project(tmp_path)
+    (root / "data").mkdir()
+    (root / "shop.sqlite").rename(root / "data" / "shop.sqlite")
+    if not (root / "DATA" / "Shop.sqlite").exists():
+        pytest.skip("this disk tells upper case from lower")
+    spelled = {F.resolve(str(r), "x", {"x": {"kind": "sqlite", "path": p}}).id
+               for r, p in ((root, "data/shop.sqlite"), (root, "Data/SHOP.sqlite"),
+                            (tmp_path / "PROJ", "data/shop.sqlite"))}
+    assert len(spelled) == 1
 
 
 # -- what may be in it -------------------------------------------------------------
@@ -263,6 +319,96 @@ def test_drop_values_reaches_every_file(tmp_path):
     assert len(store.pieces()) == 1
 
 
+def test_a_marked_column_loses_its_values_at_once(tmp_path):
+    store = filled(project(tmp_path))
+    piece = {"piece": "table", "values": True, "name": "main.orders",
+             "table": doc()["tables"]["main.orders"]}
+    store.add_piece(piece, NAMES)
+    with store.lock():
+        assert store.mark({"Orders": {"STATUS"}}) == {"orders": ["status"]}
+    for name in os.listdir(store.folder):
+        assert SECRET not in Path(store.path(name)).read_text(encoding="utf-8")
+    for table in (store.facts()["tables"]["main.orders"], store.pieces()[0]["table"]):
+        assert table["measured"]["columns"]["status"]["personal"] == F.MARKED
+        assert table["measured"]["columns"]["id"]["min"] == 1
+    # The mark outlives store.json: the facts say it too.
+    Path(store.path("store.json")).write_text("", encoding="utf-8")
+    with store.lock():
+        assert store.mark({}) == {"main.orders": ["status"]}
+
+
+@pytest.mark.parametrize("marks,relation,want", [
+    ({"people": ["x"]}, "main.people", {"x"}),
+    ({"main.a.b": ["x"]}, "main.a.b", {"x"}),
+    ({"a.b": ["x"]}, "main.a.b", {"x"}),
+    ({"b": ["x"], "main.a.b": ["y"]}, "Main.A.b", {"x", "y"}),
+    ({"main.other": ["x"]}, "main.people", set()),
+])
+def test_a_mark_is_found_however_the_table_is_spelled(marks, relation, want):
+    assert F.marked_columns(marks, relation) == want
+
+
+def test_an_unreadable_choice_means_no_values(tmp_path):
+    store = filled(project(tmp_path))
+    assert not store.meta_lost()
+    for text in ("", "not json", '{"version": 2, "values": true}', None):
+        if text is None:
+            os.unlink(store.path("store.json"))
+        else:
+            Path(store.path("store.json")).write_text(text, encoding="utf-8")
+        assert store.meta_lost()
+    keep, said = F.choose_values(store.meta(), None, store.meta_lost())
+    assert keep is False and "can't be read" in said and "--values" in said
+    assert F.choose_values({}, True, True) == (True, None)
+    store.remove("facts.json")
+    assert not store.meta_lost()         # nothing here: a first build
+
+
+def test_values_go_before_anything_else_can_fail(tmp_path):
+    root = project(tmp_path)
+    store = filled(root)
+    (root / "shop.sqlite").unlink()
+    target = F.resolve(str(root), "shop", conns(root), must_exist=False)
+    assert F.turn_values_off(target) is True and F.turn_values_off(target) is False
+    assert store.meta()["values"] is False
+    assert SECRET not in Path(store.path("facts.json")).read_text(encoding="utf-8")
+
+
+def test_what_is_missing_is_counted_in_one_place(tmp_path, monkeypatch, capsys):
+    root = project(tmp_path)
+    store = filled(root)
+    assert store.facts()["missing"] == {"tables": {}, "other": 0}
+
+    def said() -> str:
+        monkeypatch.chdir(root)
+        cli.main(["facts", "status", "--connection", "shop"])
+        return capsys.readouterr().out
+    out = said()
+    assert "missing" not in out and "build     finished\n" in out
+    some = doc()
+    some["tables"]["main.old"] = {
+        "type": "table", "declared": {"columns": {}, "keys": []},
+        "not_measured": {"reason": "not asked for"}}
+    store.write_facts(some, NAMES)
+    out = said()                         # everything asked for was measured
+    assert "missing   1 table (not asked for)" in out
+    assert "build     finished\n" in out
+    some["tables"]["main.old"]["not_measured"] = {"reason": "budget"}
+    some["tables"]["main.orders"]["measured"]["columns"]["status"] = {
+        "not_measured": {"reason": "timed out"}}
+    some["links"] = [{"from": {"table": "main.orders", "columns": ["id"]},
+                      "to": {"table": "main.old", "columns": ["id"]},
+                      "not_measured": {"reason": "query failed"}}]
+    some["not_checked"] = [{"what": "links", "table": "main.orders", "count": 3,
+                            "reason": "too many"}]
+    store.write_facts(some, NAMES)
+    assert store.facts()["missing"] == {"tables": {"budget": 1}, "other": 5}
+    out = said()
+    assert ("missing   1 table (budget), 5 smaller things (listed in the file)"
+            in out)
+    assert "build     finished, with 6 things not measured" in out
+
+
 def test_the_choice_is_remembered():
     assert F.choose_values({}, None) == (True, None)
     assert F.choose_values({"values": False}, None)[0] is False
@@ -277,9 +423,17 @@ def test_a_torn_last_line_and_a_strange_file_are_dropped(tmp_path):
     with open(store.path("progress.jsonl"), "a", encoding="utf-8") as handle:
         handle.write('{"piece": "table", "name": "main.ol')
     assert [p["name"] for p in store.pieces()] == ["main.orders"]
+    store.remove("progress.jsonl")
     for text in ("not json", "[]", '{"version": 2}', '{"version": 1, "x": 1}'):
         Path(store.path("facts.json")).write_text(text, encoding="utf-8")
         assert store.facts() == {}
+        said = "\n".join(F.status_lines("shop", store))
+        assert "not readable by this version" in said and "finished" not in said
+        assert "values    unknown" in said and store.path("facts.json") in said
+    with store.lock():
+        store.mark({})                  # it could hold a marked value
+    assert "facts.json" not in os.listdir(store.folder)
+    assert "nothing measured yet" in F.status_lines("shop", store)[0]
 
 
 def test_one_build_at_a_time(tmp_path):
@@ -347,6 +501,10 @@ def test_status_and_forget_never_connect(tmp_path, monkeypatch, capsys):
     assert cli.main(["facts", "status"]) == 0
     assert "connection my: nothing measured yet" in capsys.readouterr().out
     assert cli.main(["facts", "forget", "--connection", "my"]) == 0
+    # A database file that is gone still has facts to remove.
+    (root / "shop.sqlite").unlink()
+    assert cli.main(["facts", "forget", "--connection", "shop"]) == 0
+    assert "removed connection shop" in capsys.readouterr().out
 
 
 def test_a_second_schema_belongs_to_its_connection(tmp_path, monkeypatch, capsys):

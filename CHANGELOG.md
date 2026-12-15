@@ -112,7 +112,8 @@
   stored (how much, from when, with values from the data or without, where)
   and `truequery facts forget --connection NAME` or `--all` removes it.
   Neither connects to a database. Connection strings and passwords are
-  never stored, not even hashed. The hooks and the checker never read it.
+  never stored, not even hashed. A cache folder inside the project is
+  refused. The hooks and the checker never read it.
 
 ## 0.4.0 (2026-12-16)
 
