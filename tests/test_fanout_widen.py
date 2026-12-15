@@ -248,6 +248,26 @@ def test_window_count_of_a_picked_row_counts_joined_rows(monkeypatch, shop,
     assert "DISTINCT" not in f["fix"]
 
 
+def test_window_count_partitioned_by_its_key_counts_joined_rows(
+        monkeypatch, shop, conn):
+    # like GROUP BY u.id: each partition is one user, so COUNT(u.id) is
+    # her number of orders
+    sql = ("SELECT o.id, COUNT(u.id) OVER (PARTITION BY u.id) AS n "
+           "FROM users u JOIN orders o ON o.user_id = u.id")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "pass", f
+    assert f["metrics"]["counts_joined_rows"] == "grouped by its key"
+    assert f["why"] == (
+        "users rows repeat after the join (6 joined rows for 4 distinct users "
+        "(id) per partition) and COUNT(u.id) counts joined rows, one per "
+        "orders row (each partition is one users row)")
+    # a SUM partitioned the same way is still a finding
+    sql = ("SELECT o.id, SUM(u.active) OVER (PARTITION BY u.id) AS n "
+           "FROM users u JOIN orders o ON o.user_id = u.id")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail"
+
+
 def test_unparseable_query_says_so(monkeypatch, shop):
     from truequery import resultcheck as RC
     shape = RC.parse_shape("SELECT SUM(x) OVER (PARTITION BY FROM", "duckdb")
