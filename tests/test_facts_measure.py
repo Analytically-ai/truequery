@@ -653,6 +653,77 @@ def test_links_go_to_the_largest_of_a_chain(tmp_path):
                                 ("carts", "who", "everyone", "handle")}
 
 
+@pytest.mark.parametrize("names,most", [("own", 50_000), ("shared", 1_000_000)])
+def test_a_wide_schema_never_holds_its_pairs(monkeypatch, names, most):
+    """150 tables of 40 columns have 7 million pairs of a column and a key.
+    Few are looked at (each name in every table is the worst case), and only
+    one column's are kept at a time."""
+    from array import array
+    from types import SimpleNamespace as N
+    import random
+    rnd, cols = random.Random(5), []
+    for t in range(150):
+        of = f"_{t}" if names == "own" else ""
+        named = [f"c{i}x{of}" for i in range(8)] + [f"n{i}{of}" for i in range(8, 40)]
+        table = M.Table(
+            meta=N(relation=f"main.t{t}", columns=[N(name=n) for n in named]),
+            bare=f"t{t}", sql_name="", is_view=False, digest="", families={},
+            entry={"declared": {"keys": []}, "measured": {"rows": 60}})
+        for i, n in enumerate(named):
+            text = i < 8
+            col = L.Column(table, n, "text" if text else "number", {
+                "distinct": 60 if text else 50, "max_length": 12, "digits": False},
+                text, L.core(n))
+            if not text:
+                col.low, col.high = 0.0, 49.0
+            col.sketch = array("q", sorted(rnd.sample(range(10**9), 60)))
+            cols.append(col)
+    looked, held = [0], [0]
+
+    def counted(name):
+        real = getattr(L, name)
+
+        def call(*a):
+            looked[0] += 1
+            return real(*a)
+        monkeypatch.setattr(L, name, call)
+    for name in ("names_fit", "_can_be", "_estimate"):
+        counted(name)
+    others = L._Others(cols, lambda a, b: True)
+    used = others.used()
+    assert len(used) == 1200
+    others.note_hashes()
+    for x in cols:
+        found = others.of(x)
+        held[0] = max(held[0], len(found))
+        assert L._sift(x, found, lambda why: 0.95) == []
+    assert looked[0] < most and held[0] < 150
+    assert sum(map(len, others.holding.values())) < 10 * 1200
+
+
+def test_many_columns_keep_fewer_hashes_each(tmp_path, monkeypatch):
+    """The hashes of all columns together have a limit, and links don't
+    change: the database counts them, the hashes only choose which to count."""
+    db = database(tmp_path / "x.sqlite",
+                  part=("part_code TEXT", [(f"p{i * 7919}",) for i in range(3000)]),
+                  used=("what TEXT, n INTEGER",
+                        [(f"p{i * 7919}", 1) for i in range(1, 2900)] * 2))
+    kept = []
+    real = L._Asker.sketch
+
+    def sketch(self, c):
+        real(self, c)
+        kept.append(len(c.sketch))
+    monkeypatch.setattr(L._Asker, "sketch", sketch)
+    before = build(db).doc["links"]
+    assert max(kept) == 3000
+    kept.clear()
+    monkeypatch.setattr(L, "ALL_SKETCHES", 3 * 600)
+    after = build(db, fresh=True).doc["links"]
+    assert max(kept) == 600
+    assert [timeless(x) for x in after] == [timeless(x) for x in before] != []
+
+
 def test_text_digits_join_numbers(tmp_path):
     db = database(tmp_path / "x.sqlite",
                   sites=("site_id INTEGER, a TEXT", [(i * 3, "a") for i in range(1, 41)]),

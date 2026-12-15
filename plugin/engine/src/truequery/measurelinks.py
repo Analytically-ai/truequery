@@ -39,6 +39,7 @@ from truequery.measure import (
 from truequery.measuresql import DATE, NUMBER, TEXT
 
 SKETCH = 5_000             # hashes kept per column
+ALL_SKETCHES = 8_000_000   # ... and of all columns together: 64 MB
 SKETCH_MARGIN = 0.1        # a sketch this far under the bar drops a pair
 SKETCH_ENOUGH = 20         # fewer comparable hashes say nothing
 
@@ -73,6 +74,8 @@ SELF_WORDS = frozenset(map(_singular, (
 # Names two tables share without being about the same thing.
 WHEN_WORDS = frozenset({"date", "time", "day", "month", "year", "timestamp",
                         "datetime"})
+
+PROBES = 8                 # hashes of a column looked up among the keys
 
 PART_WHY = "part of the name"
 FORMAT = 2                 # change it to work out the links again
@@ -213,13 +216,9 @@ def shared_part(x: Column, k: Column) -> int:
     0 when too few; below MIN_KEY_ROWS rows only a whole word counts."""
     if x.table is k.table or not x.core or counts(x.name):
         return 0
-    mine = x.core[-1].rstrip("0123456789")
-    own = _common(mine, "".join(words(x.table.bare)))
-    whole, mine = mine, mine[own if own >= PART and len(mine) - own >= PART else 0:]
+    whole, mine = _last_word(x)
     best = 0
-    others = {*words(k.name), *words(k.table.bare), "".join(words(k.name)),
-              "".join(words(k.table.bare))}
-    for other in others:
+    for other in _key_words(k):
         n = _common(mine, other)
         if len(mine) >= SHORT_WORD and other.endswith(mine):
             n = len(mine)
@@ -229,6 +228,19 @@ def shared_part(x: Column, k: Column) -> int:
                 k.is_key or n >= SHORT_WORD and n == len(other)):
             best = max(best, n)
     return best
+
+
+def _last_word(x: Column) -> tuple[str, str]:
+    """The last word of a name, and what is left of it without the letters
+    it shares with its own table."""
+    whole = x.core[-1].rstrip("0123456789")
+    own = _common(whole, "".join(words(x.table.bare)))
+    return whole, whole[own if own >= PART and len(whole) - own >= PART else 0:]
+
+
+def _key_words(k: Column) -> set[str]:
+    return {*words(k.name), *words(k.table.bare), "".join(words(k.name)),
+            "".join(words(k.table.bare))}
 
 
 def _common(a: str, b: str) -> int:
@@ -330,26 +342,18 @@ def _one_part(x: Column, others: list[tuple]) -> list[tuple]:
     return out
 
 
-def _sift(pairs: list[tuple], bar) -> dict[str, dict]:
-    """{table: {column: [(other, why, estimate)]}}: the pairs the sketches
-    don't rule out, best first. `pairs` come grouped by their first column;
-    `bar(why)` is the share a link needs."""
-    out: dict[str, dict] = {}
-    for _id, group in groupby(pairs, key=lambda p: id(p[0])):
-        group = list(group)
-        x = group[0][0]
-        mine = set(x.sketch or ())
-        keep = []
-        for _x, k, why in group:
-            guess = _estimate(x, mine, k)
-            if guess is None or guess >= bar(why) - SKETCH_MARGIN:
-                keep.append((k, why, guess))
-        keep = _one_part(x, keep)
-        keep.sort(key=lambda c: (c[1] is None, -(c[2] or 0), c[0].table.rows,
-                                 c[0].table.name, c[0].name))
-        if keep:
-            out.setdefault(x.table.name, {})[x.name] = (x, keep)
-    return out
+def _sift(x: Column, others: list[tuple], bar) -> list[tuple]:
+    """[(other, why, estimate)]: those of `others` the sketches don't rule
+    out, best first. `bar(why)` is the share a link needs."""
+    mine, keep = set(x.sketch or ()), []
+    for k, why in others:
+        guess = _estimate(x, mine, k)
+        if guess is None or guess >= bar(why) - SKETCH_MARGIN:
+            keep.append((k, why, guess))
+    keep = _one_part(x, keep)
+    keep.sort(key=lambda c: (c[1] is None, -(c[2] or 0), c[0].table.rows,
+                             c[0].table.name, c[0].name))
+    return keep
 
 
 def _estimate(x: Column, mine: set, k: Column) -> float | None:
@@ -371,6 +375,7 @@ def _estimate(x: Column, mine: set, k: Column) -> float | None:
 class _Asker:
     def __init__(self, reader: Reader, sql, found: Found) -> None:
         self.reader, self.sql, self.found = reader, sql, found
+        self.keep = SKETCH
 
     def ranges(self, columns: list[Column]) -> None:
         """Smallest and largest of the number columns, one scan a table."""
@@ -395,11 +400,11 @@ class _Asker:
         try:
             got = self.reader.rows(self.sql.sketch(
                 c.table.sql_name, c.name, c.family, c.family == TEXT and c.numeric,
-                SKETCH), c.table.rows, max_rows=SKETCH)
+                self.keep), c.table.rows, max_rows=self.keep)
         except _Failed:
             return
         hashes = sorted({int(r[0]) for r in got if r[0] is not None})
-        c.sketch, c.cut = array("q", hashes), len(got) == SKETCH
+        c.sketch, c.cut = array("q", hashes), len(got) == self.keep
 
     @staticmethod
     def _ends(a: Table, a_cols, b: Table, b_cols) -> tuple:
@@ -579,29 +584,161 @@ def _small_targets(cols: list[Column]) -> list[Column]:
             and (_own_id(c) or _first(c) or c.family == TEXT)]
 
 
-def _key_pairs(cols: list[Column]) -> list[tuple]:
-    out = []
-    targets = [c for c in cols if _is_target(c)] + _small_targets(cols)
-    for x in cols:
+class _Others:
+    """What each column could point at, worked out one column at a time. A
+    schema of hundreds of tables has tens of millions of pairs: they are
+    never in memory together, and most are never looked at, because the keys
+    are looked up by the parts of a name that could fit, by how many values
+    they have, and by a few hashes."""
+
+    def __init__(self, cols: list[Column], is_open) -> None:
+        self.cols, self.is_open = cols, is_open
+        self.targets = [c for c in cols if _is_target(c)] + _small_targets(cols)
+        self.by_name: dict[tuple, list[int]] = {}
+        self.pools: dict[object, list[int]] = {True: [], TEXT: []}
+        self.enough: list[float] = []      # fewest values that are evidence
+        for n, k in enumerate(self.targets):
+            for at in self._places(k):
+                self.by_name.setdefault(at, []).append(n)
+            if k.numeric:
+                self.pools[True].append(n)
+            if k.family == TEXT:
+                self.pools[TEXT].append(n)
+            chance = k.distinct / _room(k)
+            self.enough.append(0 if not k.is_key else math.inf if chance >= 1
+                               else max(MIN_VALUES, EVIDENCE / -math.log10(chance) - 1))
+        self.group_of: dict[int, int] = {}
+        self.first: dict[int, int] = {}    # group: the id of its first column
+        self.holding: dict[int, array] | None = None
+        self.blind: list[int] = []
+
+    @staticmethod
+    def _places(k: Column) -> set[tuple]:
+        """Where `named` looks for a key, by the parts of its names."""
+        out = {("own", k.table.name), ("core", *k.core)}
+        table = _table_words(k.table)
+        if table:
+            out |= {("table", table[-1]), ("table", table[-1][:SHORT_WORD], "")}
+        for word in _key_words(k):
+            out |= {("start", word[:PART]), ("end", word[-SHORT_WORD:])}
+        return out
+
+    def named(self, x: Column) -> dict[int, str]:
+        """{key: why} for the keys the name of `x` fits, in order."""
         # A table's own id isn't a shortened name of another's.
-        own = _own_key(x)
-        for k in targets:
+        part = x.family != DATE and not _own_key(x) and bool(x.core) and \
+            not counts(x.name)
+        at = {("own", x.table.name)}
+        mine = x.core
+        while len(mine) > 1 and mine[-1].isdigit():
+            mine = mine[:-1]
+        if mine:
+            at |= {("table", mine[-1]), ("table", mine[-1][:SHORT_WORD], "")}
+            at |= {("core", *mine[i:]) for i in range(len(mine))}
+        if part:
+            whole, left = _last_word(x)
+            at |= {("start", whole[:PART]), ("start", left[:PART]),
+                   ("end", left[-SHORT_WORD:])}
+        out = {}
+        for n in sorted({n for place in at for n in self.by_name.get(place, ())}):
+            k = self.targets[n]
             if x is k or not _comparable(x, k):
                 continue
             why = names_fit(x, k)
-            if why is None and x.family != DATE and not own and (
-                    _own_key(k) or not k.is_key) and shared_part(x, k) and \
-                    _can_be(x, k, PART_WHY, False):
+            if why is None and part and (_own_key(k) or not k.is_key) and \
+                    shared_part(x, k) and _can_be(x, k, PART_WHY, True):
                 why = PART_WHY
-            if _can_be(x, k, why, False):
-                out.append((x, k, why))
-    return out
+            if why:
+                out[n] = why
+        return out
+
+    def _by_values(self, x: Column, among) -> list[int]:
+        """Which of `among` only the values could tie `x` to."""
+        if x.family == DATE or x.distinct < SMALL_VALUES:
+            return []
+        least = VALUES_SHARE * x.distinct
+        return [n for n in among if self.enough[n] <= x.distinct
+                and self.targets[n].distinct >= least and self.targets[n] is not x
+                and _can_be(x, self.targets[n], None, True)]
+
+    def _pool(self, x: Column) -> list[int]:
+        return (self.pools[True] if x.numeric else []) + (
+            self.pools[TEXT] if x.family == TEXT else [])
+
+    def used(self) -> set[int]:
+        """The ids of the columns in at least one pair: those to sketch."""
+        out: set[int] = set()
+        for x in self.cols:
+            named = self.named(x)
+            found = [n for n, why in named.items()
+                     if _can_be(x, self.targets[n], why, True)]
+            # Columns already in a pair need no second one.
+            found += self._by_values(x, [
+                n for n in self._pool(x) if n not in named
+                and (id(x) not in out or id(self.targets[n]) not in out)])
+            for n in found:
+                if self.is_open(x, self.targets[n]):
+                    out |= {id(x), id(self.targets[n])}
+        return out
+
+    def note_hashes(self) -> None:
+        """Which keys hold a column's few smallest hashes. One that holds
+        none of them can't hold nearly all its values."""
+        wanted = {h for x in self.cols for h in (x.sketch or ())[:PROBES]}
+        self.holding = {}
+        for n, k in enumerate(self.targets):
+            for h in k.sketch or ():
+                if h in wanted:
+                    self.holding.setdefault(h, array("I")).append(n)
+            if not k.sketch or k.cut:
+                self.blind.append(n)       # can't be ruled out that way
+
+    def of(self, x: Column) -> list[tuple]:
+        """[(key, why)] for one column, best of each group only."""
+        named = self.named(x)
+        probes = (x.sketch or ())[:PROBES]
+        among = self._pool(x)
+        if probes:
+            held = {n for h in probes for n in self.holding.get(h, ())}
+            held |= {n for n in self.blind if not self.targets[n].sketch
+                     or self.targets[n].sketch[-1] < probes[-1]}
+            among = sorted(held.intersection(among))
+        found = [(n, why) for n, why in named.items()
+                 if _can_be(x, self.targets[n], why, True)]
+        found += [(n, None) for n in self._by_values(
+            x, [n for n in among if n not in named])]
+        return self.best([(self.targets[n], why) for n, why in sorted(
+            found, key=lambda f: f[0]) if self.is_open(x, self.targets[n])], x)
+
+    def set_groups(self, groups: list[list[Column]]) -> None:
+        for n, columns in enumerate(groups):
+            self.first[n] = id(columns[0])
+            self.group_of.update((id(c), n) for c in columns)
+
+    def best(self, others: list[tuple], x: Column) -> list[tuple]:
+        """No pair inside a group, one from a column to a group, and only
+        the group's first column (or one whose name says so) pointing out
+        of it."""
+        mine = self.group_of.get(id(x))
+        out, best = [], {}
+        for k, why in others:
+            theirs = self.group_of.get(id(k))
+            if mine is not None and (mine == theirs or why in (None, PART_WHY)
+                                     and self.first[mine] != id(x)):
+                continue
+            if theirs is None:
+                out.append((k, why))
+                continue
+            rank = _closeness(x, k)
+            if theirs not in best or rank > best[theirs][0]:
+                best[theirs] = (rank, (k, why))
+        return out + [p for _rank, p in best.values()]
 
 
-def _plain_pairs(cols: list[Column]) -> list[tuple]:
-    """Columns of two tables with the same name, neither unique. A plain
-    name (no id, no code) needs more: text with many values, so `status`
-    and `type` don't count."""
+def _plain_names(cols: list[Column]) -> dict[int, list[Column]]:
+    """{a column's id: the columns with its name}, for names neither side
+    has unique. A plain name (no id, no code) needs more: text with many
+    values, so `status` and `type` don't count."""
     by_name: dict[tuple, list[Column]] = {}
     for c in cols:
         if not c.is_key and c.family != DATE and c.core and (
@@ -609,10 +746,7 @@ def _plain_pairs(cols: list[Column]) -> list[tuple]:
                 and not c.facts.get("personal")
                 and not WHEN_WORDS & set(words(c.name))):
             by_name.setdefault(tuple(c.core), []).append(c)
-    return [(a, b, "same name") for a in cols
-            for b in by_name.get(tuple(a.core), ()) if not a.is_key
-            and a in by_name[tuple(a.core)] and a.table.name < b.table.name
-            and _comparable(a, b)]
+    return {id(c): same for same in by_name.values() for c in same}
 
 
 def _declared_links(tables: list[Table], foreign_keys, ask: _Asker) -> dict:
@@ -707,12 +841,16 @@ def _alike(cols: list[Column]) -> list[tuple[bool, list[Column]]]:
             by.setdefault((c.numeric, c.distinct), []).append(c)
         elif c.core and c.low is not None and (idish(c.name) or _is_target(c)):
             by.setdefault((True, c.distinct, *c.core), []).append(c)
-    named = {at: g for at, g in by.items() if len(at) > 2}
-    for (_n, distinct, *name), group in named.items():
+    firsts: dict[int, list] = {}           # distinct: [(name, its columns)]
+    for (_n, distinct, *name), group in by.items():
+        if name:
+            firsts.setdefault(distinct, []).append(
+                (name, [k for k in group if _first(k)]))
+    for (_n, distinct, *name), group in by.items():
         start = "".join(name)
-        group += [k for (_m, d, *other), g in named.items()
-                  if d == distinct and other != name and len(start) >= SHORT_WORD
-                  for k in g if _first(k) and "".join(words(k.name)).startswith(start)]
+        if len(start) >= SHORT_WORD:
+            group += [k for other, keys in firsts[distinct] if other != name
+                      for k in keys if "".join(words(k.name)).startswith(start)]
     return [(len(at) > 2, g) for at, g in by.items() if _groupable(g)]
 
 
@@ -762,30 +900,6 @@ def _groups(cols: list[Column], twins: set, ask: _Asker) -> list[dict]:
                 ask.found.missed.append({"what": "groups", "table": first.table.name,
                                          "columns": [first.name], **exc.why})
     return out
-
-
-def _one_per_group(pairs: list[tuple], group_of: dict[int, int]) -> list[tuple]:
-    """No pair inside a group, one from a column to a group, and only the
-    group's first column (or one whose name says so) pointing out of it."""
-    out, best = [], {}
-    firsts = {}
-    for c, n in group_of.items():
-        firsts.setdefault(n, c)
-    for x, k, why in pairs:
-        mine, theirs = group_of.get(id(x)), group_of.get(id(k))
-        if mine is not None and (mine == theirs or why in (None, PART_WHY)
-                                 and firsts[mine] != id(x)):
-            continue
-        if theirs is None:
-            out.append((x, k, why))
-            continue
-        rank = _closeness(x, k)
-        at = (id(x), theirs)
-        if at not in best or rank > best[at][0]:
-            best[at] = (rank, (x, k, why))
-    out += [p for _rank, p in best.values()]
-    order = {id(x): n for n, (x, _k, _w) in reversed(list(enumerate(pairs)))}
-    return sorted(out, key=lambda p: order[id(p[0])])
 
 
 def _cant_tell(cols: list[Column], linked: set[int], found: Found) -> None:
@@ -848,10 +962,11 @@ def _plain_link(a: Column, b: Column, why: str, ask: _Asker) -> dict | None:
                     kind="no key", why=[why])
 
 
-def _try(work: dict, make, linked: set, ask: _Asker) -> list[dict]:
-    """The links of one table's columns, the likeliest others first."""
+def _try(work: list[tuple], make, linked: set, ask: _Asker) -> list[dict]:
+    """The links of one table's columns, the likeliest others first. `work`:
+    [(column, its others)]."""
     out = []
-    for _name, (x, others) in work.items():
+    for x, others in work:
         others = [o for o in others
                   if frozenset((id(x), id(o[0]))) not in linked]
         for n, (k, why, _guess) in enumerate(others):
@@ -929,11 +1044,11 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
     note([{"from": {"table": a.name, "columns": f}, "to": {"table": b.name, "columns": k}}
           for each in declared.values() for a, f, b, k in each])
 
-    def open_pair(p) -> bool:
-        """Not a declared link already, nor the same column of two twins."""
-        return frozenset((id(p[0]), id(p[1]))) not in linked and not (
-            p[0].name.lower() == p[1].name.lower()
-            and frozenset((p[0].table.name, p[1].table.name)) in twins)
+    def is_open(a: Column, b: Column) -> bool:
+        """Not a link already, nor the same column of two twins."""
+        return frozenset((id(a), id(b))) not in linked and not (
+            a.name.lower() == b.name.lower()
+            and frozenset((a.table.name, b.table.name)) in twins)
 
     sketched: set[int] = set()
 
@@ -945,45 +1060,58 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
             ask.sketch(c)
             if len(sketched) % 50 == 0:
                 say(f"columns compared: {len(sketched):,}")
-    key_pairs = [p for p in _key_pairs(cols) if open_pair(p)]
-    ask.ranges(_used(cols, key_pairs))
+    ask.keep = max(500, min(SKETCH, ALL_SKETCHES // max(1, len(cols))))
+    ask.ranges(cols)
     alike = {id(c) for _named, g in _alike(cols) for c in g}
     sketch([c for c in cols if id(c) in alike])
     found.groups = piece("groups", database, lambda: {
         "groups": _groups(cols, twins, ask)})["groups"]
-    group_of = {id(at[(m["table"], m["column"])]): n
-                for n, g in enumerate(found.groups) for m in g["columns"]}
-    key_pairs = _one_per_group([p for p in key_pairs if _can_be(*p, True)], group_of)
-    plain = _one_per_group([p for p in _plain_pairs(cols) if open_pair(p)], group_of)
-    sketch(_used(cols, key_pairs + plain))
-    work = _sift(key_pairs, lambda why: NAMED_SHARE if why else VALUES_SHARE)
-    for t in tables:
-        if t.name in declared or t.name in work:
-            got = piece("to a key", t.name, lambda: {"links": [
-                _declared_link(*d, ask) for d in declared.get(t.name, [])] + _try(
-                work.get(t.name, {}), _key_link, linked, ask)})
+    others = _Others(cols, is_open)
+    others.set_groups([[at[(m["table"], m["column"])] for m in g["columns"]]
+                       for g in found.groups])
+    by_name = _plain_names(cols)
+
+    def same_name(x: Column) -> list[tuple]:
+        """Two columns that point at one key are joined through it: saying
+        so for every two of them would bury the rest."""
+        mine = points_at.get(id(x), set())
+        return others.best([(k, "same name") for k in by_name.get(id(x), ())
+                            if x.table.name < k.table.name and _comparable(x, k)
+                            and is_open(x, k)
+                            and not mine & points_at.get(id(k), set())], x)
+    used = others.used()
+    for x in cols:
+        if id(x) in by_name:
+            used |= {id(c) for k, _why in same_name(x) for c in (x, k)}
+    sketch([c for c in cols if id(c) in used])
+    others.note_hashes()
+    of_table: dict[str, list[Column]] = {}
+    for c in cols:
+        of_table.setdefault(c.table.name, []).append(c)
+
+    def look(kind: str, what, bar, make) -> None:
+        """One piece per table, with its pairs worked out only then."""
+        for t in tables:
+            first = declared.get(t.name, []) if kind == "to a key" else []
+            work = [] if (kind, t.name) in done else [
+                (x, keep) for x in of_table.get(t.name, ())
+                if (keep := _sift(x, what(x), bar))]
+            if not (work or first or (kind, t.name) in done):
+                continue
+            got = piece(kind, t.name, lambda: {"links": [
+                _declared_link(*d, ask) for d in first] + _try(
+                    work, make, linked, ask)})
             note(got["links"])
-            say(f"links from {F.shown(t.name)}: {len(got['links']):,}")
-    # Two columns that point at one key are joined through it; saying so
-    # for every two of them would bury the rest.
-    plain = [p for p in plain if not points_at.get(id(p[0]), set())
-             & points_at.get(id(p[1]), set())]
-    work = _sift(plain, lambda why: OVERLAP)
-    for t in tables:
-        if t.name in work:
-            got = piece("no key", t.name, lambda: {
-                "links": _try(work[t.name], _plain_link, linked, ask)})
-            say(f"links without a key from {F.shown(t.name)}: {len(got['links']):,}")
+            say(f"links {'' if kind == 'to a key' else 'without a key '}from "
+                f"{F.shown(t.name)}: {len(got['links']):,}")
+    look("to a key", others.of, lambda why: NAMED_SHARE if why else VALUES_SHARE,
+         _key_link)
+    look("no key", same_name, lambda why: OVERLAP, _plain_link)
     linked_before = found.links
     found.links = _without_detours(found.links, found.groups)
     _cant_tell(cols, {id(at[(link[e]["table"], c)]) for link in linked_before
                       for e in ("from", "to") for c in link[e]["columns"]
-                      if (link[e]["table"], c) in at} | group_of.keys(), found)
+                      if (link[e]["table"], c) in at} | others.group_of.keys(), found)
     found.links.sort(key=lambda x: (x["from"]["table"], x["from"]["columns"],
                                     x["to"]["table"], x["to"]["columns"]))
     return found
-
-
-def _used(cols: list[Column], pairs) -> list[Column]:
-    ids = {id(c) for p in pairs for c in p[:2]}
-    return [c for c in cols if id(c) in ids]
