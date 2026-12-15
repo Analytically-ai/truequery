@@ -1515,7 +1515,7 @@ def slow(monkeypatch, interrupt, at: int, cls=SQLiteAdapter,
 
 
 @pytest.mark.parametrize("at", [18, 45, 90])     # tables, sketches, links
-def test_ctrl_c_during_a_query(proj, capsys, monkeypatch, isolated_home, at):
+def test_ctrl_c_during_a_query(ctrl_c, proj, capsys, monkeypatch, isolated_home, at):
     run = ["init", str(proj), "--from-db", "shop", "--measure"]
     # Twice: the first writes the drafts, whose marks the next one reads.
     assert cli.main(run) == 0 and cli.main([*run, "--fresh"]) == 0
@@ -1532,7 +1532,7 @@ def test_ctrl_c_during_a_query(proj, capsys, monkeypatch, isolated_home, at):
     assert again == whole and "query failed" not in json.dumps(again)
 
 
-def test_ctrl_c_during_another_command(proj, capsys, monkeypatch):
+def test_ctrl_c_during_another_command(ctrl_c, proj, capsys, monkeypatch):
     (proj / "q.sql").write_text("SELECT id FROM customers\n", encoding="utf-8")
     slow(monkeypatch, _thread.interrupt_main, 0)
     assert cli.main(["verify", "--query", "q.sql", "--connection", "shop"]) == 130
