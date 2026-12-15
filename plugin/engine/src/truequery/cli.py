@@ -837,7 +837,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         any(waived.is_open(c) and c.severity in levels for c in failing)
         or any(f.severity in levels for f in static)) else EXIT_CLEAN
     # The result's values: stdout only, never evidence, session or receipt.
-    masked = RC.masked_columns(sql, dialect, result.columns, contracts)
+    masked = RC.masked_columns(
+        sql, dialect, result.columns, contracts,
+        building=RC.builds(contracts, rel, getattr(args, "dataset", None)))
     if args.json:
         out = report.to_dict()
         out["exit_code"] = code
@@ -854,6 +856,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         if record_missing:
             out["session_record"] = record_missing
         if args.rows:
+            if masked and RC.marks_unreadable(contracts):
+                out["warnings"] = [*warnings, RC.hidden_why(contracts)]
             out["columns"] = list(result.columns)
             out["rows"] = RC.shown_rows(result, masked)
             out["value_hints"] = [line for c in checks for line in c.display]

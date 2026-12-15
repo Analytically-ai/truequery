@@ -554,6 +554,8 @@ def load_contract(path: str) -> dict:
         raise ContractError(f"{path}: keys must be a list")
     if contract_v2.pii_marks({"pii": raw.get("pii")})[1]:
         raise ContractError(f"{path}: pii must be a list of column names")
+    if contract_v2.pii_marks(raw)[1]:
+        raise ContractError(f"{path}: a pii mark names no column")
     return raw
 
 
@@ -564,7 +566,8 @@ class Contracts(dict):
 
     `left_out`: the data of each such file. `unreadable`: the files that
     can't be read, or mark something without saying which column, so no one
-    can tell what they want hidden."""
+    can tell what they want hidden. Pass the object itself on: a plain
+    copy of the dict drops both."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -585,8 +588,8 @@ class Contracts(dict):
         except OSError:
             self.unreadable.append(rel)
             return
-        if b"pii" not in text.lower():
-            return
+        if b"pii" not in text.lower() and b"\0" not in text and b"\\" not in text:
+            return     # (UTF-16, or an escaped key, is parsed to be sure)
         try:
             raw = yaml.safe_load(text)
         except (yaml.YAMLError, ValueError, RecursionError):

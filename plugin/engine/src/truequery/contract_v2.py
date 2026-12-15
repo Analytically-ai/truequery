@@ -1427,54 +1427,114 @@ def check_metric_against_contracts(
     return problems
 
 
+_PII_WORD = re.compile(r"(?:^|[^a-z0-9])pii(?:$|[^a-z0-9])")
+_PII_YES = frozenset({"true", "yes", "y", "on", "1", "all", "any", "*"})
+_PII_NO = frozenset({"", "false", "no", "n", "off", "0", "none", "null"})
+
+
 def pii_marks(contract) -> tuple[frozenset[str], bool]:
     """(lowercased names of the columns a contract marks `pii`, whether it
     also has a mark that names no column).
 
     Read from the file's own data, so it works for a contract that isn't
-    valid too: one mistake in a file must not show the columns it marks. The
-    v1 `pii` key holds names as a list, one word (`pii: email`) or a map;
-    in v2, and anywhere else in the file, `pii: true` belongs to the key
-    it sits under."""
+    valid too: one mistake in a file must not show the columns it marks. At
+    the top, `pii` holds names: a list, one or more words, a map. Below a
+    column, `pii: true` (or `tags: [pii]`, `is_pii: true`) marks it. In
+    doubt a name counts: a mark too many hides a value, one too few shows
+    it."""
     names: set[str] = set()
     unclear = False
 
-    def entry(value) -> None:
+    def add(text: str) -> None:
+        for part in {text, *re.split(r"[,;\s]+", text)}:
+            part = part.strip().strip("`\"'[]").lower()
+            if part:
+                names.update((part, part.rpartition(".")[2] or part))
+
+    def named(value) -> None:
+        """What stands under a `pii` key that holds names."""
         nonlocal unclear
-        if isinstance(value, str) and value.strip():
-            names.add(value.strip().lower())
-            names.update(p.strip().lower() for p in value.split(",") if p.strip())
-        elif isinstance(value, dict) and isinstance(value.get("column"), str):
-            names.add(value["column"].strip().lower())
-        elif isinstance(value, dict) and value:
-            names.update(str(k).strip().lower() for k in value)
-        elif value not in (None, False, "", {}):
+        if isinstance(value, str):
+            word = value.strip().lower()
+            if word in _PII_YES:
+                unclear = True
+            elif word not in _PII_NO:
+                add(value)
+        elif isinstance(value, dict):
+            under = [v for k, v in value.items() if str(k).strip().lower() in (
+                "column", "columns", "field", "fields")]
+            if under:      # {column: email, masking: hash}
+                for v in under:
+                    named(v)
+                return
+            for k, v in value.items():
+                if v is not False:
+                    add(str(k))
+                if isinstance(v, (str, list, dict)) and not (
+                        isinstance(v, str) and v.strip().lower() in _PII_YES):
+                    named(v)
+        elif isinstance(value, (list, tuple)):
+            for v in value:
+                named(v)
+        elif value is not None and value is not False:
             unclear = True
 
-    def walk(node: dict, owner: str | None, depth: int) -> None:
+    def marked(path: list[str]) -> None:
         nonlocal unclear
+        if len(path) < 2:     # nothing between the top of the file and the mark
+            unclear = True
+        names.update(path[1:])
+
+    def says_pii(word: str) -> bool:
+        return bool(_PII_WORD.search(word.replace("_", " ")))
+
+    def walk(node: dict, path: list[str]) -> None:
         for key, value in node.items():
-            if str(key).strip().lower() == "pii":
-                if owner is None:
-                    for one in value if isinstance(value, list) else [value]:
-                        entry(one)
-                elif isinstance(value, dict):      # a column called `pii`
-                    walk(value, "pii", depth + 1)
-                elif isinstance(value, list) or value in (None, False) or (
-                        str(value).strip().lower() in ("", "false", "no", "off", "0")):
-                    pass
-                elif owner == "columns":
-                    unclear = True
-                else:
-                    names.add(owner)
-            elif isinstance(value, dict) and depth < 8:
-                walk(value, str(key).strip().lower(), depth + 1)
-            elif isinstance(value, list) and depth < 8:
+            word = str(key).strip().lower()
+            text = value.strip().lower() if isinstance(value, str) else value
+            if not path and word in ("contract", "contracts"):
+                for one in value if isinstance(value, list) else [value]:
+                    if isinstance(one, dict) and one is not node:
+                        walk(one, [])
+            elif word == "pii" and not path:
+                named(value)
+            elif word == "pii" and isinstance(value, dict):   # a column's name
+                walk(value, [*path, word])
+            elif word == "pii" and isinstance(value, list):
+                named(value)
+            elif word == "pii":
+                if text is not None and text is not False and text not in _PII_NO:
+                    marked(path)
+            elif says_pii(word) and isinstance(value, list):    # pii_columns: [email]
+                named(value)
+            elif says_pii(word) and (value is True or text in ("true", "yes")):
+                marked(path)                                    # is_pii: true
+            elif text == "pii" or isinstance(value, list) and any(
+                    isinstance(v, str) and v.strip().lower() == "pii" for v in value):
+                # `shade: pii`, or `tags: [pii]` under shade
+                marked([*path, word] if text == "pii" else path)
+            elif isinstance(value, dict) and len(path) < 12:
+                walk(value, [*path, word])
+            elif isinstance(value, list) and len(path) < 12:
                 for one in value:    # `columns` written as a list
                     if isinstance(one, dict):
                         name = one.get("name", one.get("column"))
-                        walk(one, str(name if name is not None else key)
-                             .strip().lower(), depth + 1)
+                        walk(one, [*path, word] if name is None else
+                             [*path, word, str(name).strip().lower()])
     if isinstance(contract, dict):
-        walk(contract, None, 0)
+        walk(contract, [])
     return frozenset(names), unclear
+
+
+def dataset_names(contract: dict) -> set[str]:
+    """Every name a contract's table may go by in a query, lowercased:
+    `table`, `dataset` and `location.relation`, with and without what
+    stands before each dot (`main.person` and `person`)."""
+    loc = contract.get("location")
+    out: set[str] = set()
+    for value in (contract.get("table"), contract.get("dataset"),
+                  loc.get("relation") if isinstance(loc, dict) else None):
+        if isinstance(value, str) and value.strip():
+            parts = value.strip().lower().replace('"', "").replace("`", "").split(".")
+            out.update(".".join(parts[n:]) for n in range(len(parts)))
+    return out - {""}

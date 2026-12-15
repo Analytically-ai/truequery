@@ -231,6 +231,7 @@ def compile_contract_assertions(
     relation: str | None = None,
     sample_limit: int | None = None,
     all_columns: tuple[str, ...] | list[str] | None = None,
+    pii: frozenset[str] | None = None,
 ) -> list[CompiledAssertion]:
     """Compile a validated contract into dialect-specific assertions."""
     if dialect not in SUPPORTED_DIALECTS:
@@ -248,7 +249,8 @@ def compile_contract_assertions(
             rel_name = str(loc["relation"])
         else:
             rel_name = dataset
-    pii_cols = _pii_columns(contract)
+    # `pii`: what every contract about this table marks, when the caller knows.
+    pii_cols = _pii_columns(contract) if pii is None else pii
     pk_cols = _primary_key_columns(contract)
     prov = _provenance_params(contract)
     columns = contract.get("columns") if isinstance(contract.get("columns"), dict) else {}

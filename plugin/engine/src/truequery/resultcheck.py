@@ -1243,15 +1243,15 @@ def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
     (every contract when the tables aren't known). A contract that isn't
     valid counts too, and for every table when it names none."""
     from truequery.assertions import _pii_columns
+    from truequery.contract_v2 import dataset_names
     wanted = None if tables is None else {t.lower() for t in tables}
     out: set[str] = set()
     for table, contract in contracts.items():
-        names = {str(table).lower(), str(contract.get("dataset") or "").lower(),
-                 str(contract.get("table") or "").lower()}
+        names = {str(table).lower()} | dataset_names(contract)
         if wanted is None or names & wanted:
             out |= _pii_columns(contract)
     for raw in getattr(contracts, "left_out", ()):
-        names = {str(raw[k]).lower() for k in ("table", "dataset") if raw.get(k)}
+        names = dataset_names(raw)
         if wanted is None or not names or names & wanted:
             out |= _pii_columns(raw)
     return out
@@ -1263,6 +1263,12 @@ def marks_unreadable(contracts) -> list[str]:
     return getattr(contracts, "unreadable", [])
 
 
+def hidden_why(contracts) -> str:
+    return (f"every value is hidden: the pii marks of "
+            f"{', '.join(marks_unreadable(contracts))} can't be read. Ask the "
+            "user about that file; don't remove a mark to see the values")
+
+
 class _EveryName(frozenset):
     def __contains__(self, name) -> bool:
         return True
@@ -1271,7 +1277,20 @@ class _EveryName(frozenset):
 EVERY_NAME = _EveryName()
 
 
-def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]:
+def builds(contracts: dict, rel: str | None, dataset: str | None = None) -> list[str]:
+    """Names of the datasets the file `rel` builds (named after one, or in
+    its `built_by`), whose marks then count for the file's own output."""
+    out = [dataset] if dataset else []
+    if rel and rel.lower().endswith(".sql"):
+        out.append(rel.replace("\\", "/").rpartition("/")[2][:-4])
+        contract = built_by_contract(contracts, rel)
+        if contract is not None:
+            out.append(str(contract.get("dataset") or contract.get("table")))
+    return out
+
+
+def masked_columns(sql: str, dialect: str, columns, contracts: dict,
+                   building: list[str] | None = None) -> set[int]:
     """Indexes of result columns to show as <pii>: a column whose name
     equals a pii column of the tables read (or an alias anywhere in the
     query over one), or (when the SELECT list lines up with the result)
@@ -1289,9 +1308,39 @@ def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]
                          if t.name and t.name.lower() not in ctes})
     except Exception:  # noqa: BLE001 - unreadable: mask against every contract
         tree, tables = None, None
-    pii = contract_pii(contracts, tables)
+    pii = contract_pii(
+        contracts, None if tables is None else tables + (building or []))
     if not pii:
         return set()
+
+    def says(node) -> bool:
+        return any(c.name.lower() in pii for c in node.find_all(exp.Column))
+
+    def selects(node) -> list:
+        """The SELECTs whose rows come out of `node`, through UNIONs."""
+        while isinstance(node, exp.Subquery):
+            node = node.this
+        if isinstance(node, exp.SetOperation):
+            return selects(node.left) + selects(node.right)
+        return [node] if isinstance(node, exp.Select) else []
+
+    def places(node, width: int) -> set[int]:
+        """Positions of `node`'s columns that hold a marked one."""
+        found: set[int] = set()
+        branches = [one.expressions for one in selects(node)]
+
+        def star(p) -> bool:
+            return isinstance(p, exp.Star) or (
+                isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+        if all(len(items) == 1 and star(items[0]) for items in branches):
+            # The columns keep their names; only a new name list hides them.
+            return set(range(width)) if node is not tree else set()
+        for items in branches:
+            if any(star(p) for p in items):
+                return set(range(width))     # no telling which is where
+            found |= {i for i, p in enumerate(items) if says(p) or (
+                p.alias_or_name.lower() in pii)}
+        return found
     if tree is not None:  # an alias over a pii column is pii too (CTEs, subqueries)
         aliases = list(tree.find_all(exp.Alias))
         grown = True
@@ -1299,18 +1348,32 @@ def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]
             grown = False
             for a in aliases:
                 name = a.alias.lower()
-                if name not in pii and any(c.name.lower() in pii
-                                           for c in a.this.find_all(exp.Column)):
+                if name not in pii and says(a.this):
                     pii.add(name)
                     grown = True
+            # `with a(x) as (select shade …)`, `(select shade …) as a(x)`
+            for holder in tree.find_all(exp.CTE, exp.Subquery):
+                alias = holder.args.get("alias")
+                renamed = [c.name.lower() for c in (
+                    alias.args.get("columns") or [])] if alias else []
+                if not renamed and len(selects(holder.this)) > 1:
+                    # A UNION's columns go by its first branch's names.
+                    renamed = [p.alias_or_name.lower() for p in
+                               selects(holder.this)[0].expressions]
+                for i in places(holder.this, len(renamed)) if renamed else ():
+                    if i < len(renamed) and renamed[i] not in pii:
+                        pii.add(renamed[i])
+                        grown = True
     out = {i for i, c in enumerate(columns) if str(c).lower() in pii}
     if isinstance(tree, exp.Select):
         projections = tree.expressions
         if len(projections) == len(columns) and not any(
                 isinstance(p, exp.Star) or p.find(exp.Star) for p in projections):
             for i, p in enumerate(projections):
-                if any(col.name.lower() in pii for col in p.find_all(exp.Column)):
+                if says(p):
                     out.add(i)
+    elif isinstance(tree, exp.SetOperation):
+        out |= {i for i in places(tree, len(columns)) if i < len(columns)}
     return out
 
 
@@ -1339,11 +1402,8 @@ def render_result_table(result, masked: set[int], contracts=None) -> str:
         title = f"Result: {n:,} row" + ("" if n == 1 else "s")
     if result.truncated:
         title += " (truncated at max_rows)"
-    unreadable = marks_unreadable(contracts)
-    if masked and unreadable:
-        title += (f"; {PII_MASK} = hidden, all of them: the pii marks of "
-                  f"{', '.join(unreadable)} can't be read. Fix that file to "
-                  "see the rest")
+    if masked and marks_unreadable(contracts):
+        title += f"; {hidden_why(contracts)}"
     elif masked:
         title += f"; {PII_MASK} = a column a contract marks pii"
     header = [str(c) for c in result.columns]
