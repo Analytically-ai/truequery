@@ -267,13 +267,18 @@ there.
   i AS (SELECT COUNT(*) c, AVG(x) v FROM b WHERE …) SELECT m.c, i.c, i.v
   FROM m, i` puts two totals side by side, and pairing with one row
   repeats nothing. The rule is now quiet when both sides are at most one
-  row, or when one side is and no aggregate of that `SELECT` reads its
-  columns (`SELECT o.*, m.c FROM orders o, m` and `COUNT(*)` are quiet;
-  any aggregate that reads the one-row side's columns still fires, as in
-  `SELECT SUM(m.c) FROM m, orders`, and says so: "m is at most one row,
-  but it has no join predicate: its value is repeated once per row of
-  orders, and SUM(m.c) adds up every copy", with the fix to aggregate
-  orders first). A side is at most one row, from the SQL
+  row, or when one side is and no additive aggregate of that `SELECT`
+  adds up the one-row side's value on its own. It still fires on `SUM`,
+  `COUNT` of a column, SQLite's `TOTAL`, `GROUP_CONCAT`, `STRING_AGG`,
+  `LISTAGG` or `ARRAY_AGG` whose argument reads the one-row side and no
+  column of the other side, as in `SELECT SUM(m.c) FROM m, orders`, and
+  says so: "m is at most one row, but it has no join predicate: its value
+  is repeated once per row of orders, and SUM(m.c) adds up every copy",
+  with the fix to aggregate orders first. Quiet: `SELECT o.*, m.c FROM
+  orders o, m`, `COUNT(*)`, `AVG`, `MIN`, `MAX`, `STDDEV` or `VARIANCE` of
+  the one-row side (one repeated value gives that value), a `DISTINCT`
+  aggregate, and an aggregate that also reads the other side
+  (`SUM(o.amount * m.fx)` counts each order once). A side is at most one row, from the SQL
   alone, when it is a CTE or derived table whose `SELECT` has aggregates and no
   `GROUP BY` (and no window or set-returning function in its `SELECT`
   list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW
@@ -283,7 +288,7 @@ there.
   in its `SELECT` list (it may return many rows), and, outside SQLite, a
   name inside a CTE that only a later CTE defines (a table there). An
   unqualified column in an aggregate counts as the one-row side's unless
-  its column list shows otherwise. An explicit `CROSS JOIN` stays quiet,
+  its column list shows otherwise, and as the other side's when it does. An explicit `CROSS JOIN` stays quiet,
   as before. Not seen: an outer query that adds up the repeated value
   through a derived table or CTE (`SELECT SUM(x.c) FROM (SELECT m.c FROM
   orders, m) x`). Past 50 levels of CTEs or derived tables (or on a
