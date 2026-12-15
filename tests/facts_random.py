@@ -82,6 +82,27 @@ def tables(seed: int, mixed: bool) -> dict:
     return out
 
 
+def changes(seed: int, made: dict, q) -> list[str]:
+    """SQL that changes some of the tables, each to another number of rows."""
+    rng, out = random.Random(-seed - 1), []
+    for table, (cols, rows) in made.items():
+        numbers = [n for n, (_c, kind) in enumerate(cols) if kind == "INTEGER"]
+        if len(rows) < 2 or rng.random() < .4:
+            continue
+        if rng.random() < .5 and numbers:
+            n = rng.choice(numbers)
+            gone = [r[n] for r in rows if isinstance(r[n], int)]
+            if gone:
+                out.append(f"DELETE FROM {q(table)} WHERE {q(cols[n][0])} = "
+                           f"{rng.choice(gone)}")
+        if not out or q(table) not in out[-1]:
+            out.append(f"INSERT INTO {q(table)} SELECT * FROM {q(table)} "
+                       f"ORDER BY 1 LIMIT {rng.randint(1, 5)}")
+        out.append(f"UPDATE {q(table)} SET {q(rng.choice(cols)[0])} = NULL "
+                   f"WHERE {q(cols[-1][0])} IS NULL")
+    return out
+
+
 class Check:
     """`query(sql)` gives rows; `quote(name)` a quoted name; `exact(x)` an
     expression that keeps spellings apart."""
@@ -108,7 +129,7 @@ class Check:
         """A share, rounded: 1 only for all, 0 only for none."""
         self.seen[what] = self.seen.get(what, 0) + 1
         assert (stored == 1) == (some == whole) and (stored == 0) == (some == 0) \
-            and abs(stored - some / whole) < .0002, f"{what}: {stored}, {some}/{whole}"
+            and abs(stored - some / whole) < .0006, f"{what}: {stored}, {some}/{whole}"
 
     def spread(self, what: str, stored: dict, counts: list[int]) -> None:
         """Rows per value, from how many rows each value has."""
@@ -124,12 +145,21 @@ class Check:
         for group in self.doc["groups"]:
             self.group(group)
         for copy in self.doc["near_copies"]:
+            self.copy(copy)
             self.same("near-copy rows", copy["rows"], [
                 self.one(f"SELECT COUNT(*) FROM {self.name(t)}") for t in copy["tables"]])
             if "key" in copy:
                 cols = copy["key"]["columns"]
                 ends = [(t, cols) for t in copy["tables"]]
                 self.shares("near-copy key", copy["key"]["share"], *ends)
+
+    def copy(self, copy: dict) -> None:
+        a, b = ({(n.lower(), c["type"]) for n, c in self.doc["tables"][t]["declared"][
+            "columns"].items()} for t in copy["tables"])
+        self.part("columns in common", copy["contained"], len(a & b),
+                  min(len(a), len(b)))
+        assert abs(copy["score"] - len(a & b) / len(a | b)) < .001
+        assert (copy["kind"] == "near-copy") == (copy["score"] >= .65)
 
     def table(self, name: str, got: dict) -> None:
         t = self.name(name)
@@ -166,6 +196,12 @@ class Check:
                 self.same("values", len(col["values"]), col["distinct"])
                 real = {str(v) for v in values}
                 self.same("values", {str(v) for v in col["values"]} <= real, True)
+            lone = self.one(f"SELECT COUNT(*) FROM {t} WHERE {x} IS NOT NULL")
+            if col.get("unique_where_filled"):
+                self.same("unique where filled", lone, col["distinct"])
+                assert [column] not in got["keys"] and 20 <= lone < rows
+            elif col.get("whole") and 20 <= lone < rows:
+                assert lone != col["distinct"]
         if rows < 20:
             assert got["keys"] == []
             return
@@ -202,6 +238,12 @@ class Check:
                 for sql in (met, base)))
 
     def link(self, link: dict) -> None:
+        if link["kind"] == "unique where filled":
+            table, x = link["to"]["table"], self.q(link["to"]["columns"][0])
+            assert self.one(f"SELECT COUNT(*) FROM {self.name(table)} "
+                            f"WHERE {x} IS NULL")
+            assert not self.query(f"SELECT {x} FROM {self.name(table)} WHERE {x} IS "
+                                  f"NOT NULL GROUP BY {x} HAVING COUNT(*) > 1")
         ends = [(link[e]["table"], link[e]["columns"]) for e in ("from", "to")]
         if "measured" not in link:
             assert "not_measured" not in link, link

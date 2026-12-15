@@ -1014,6 +1014,15 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
                 print(facts.shown(f"truequery: {meta.relation} gets no draft "
                                   f"contract: {why}. It is measured"),
                       file=sys.stderr)
+        away = [m for m in metas
+                if not m.relation.startswith(f"{target.database}.")]
+        if away:
+            print(facts.shown(
+                f"truequery: measuring the tables of {target.database} only. "
+                f"{facts._plural(len(away), 'table')} of other databases "
+                "this user can read get draft contracts without counts "
+                "(--schema NAME measures another, and drafts only its tables)"),
+                file=sys.stderr)
         built, code = _measure(root, args, target, tables, private, keep)
         if built is None:
             return code
@@ -1047,6 +1056,12 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         for line in fromdb.render_text(result, written):
             print(line)
         if built:
+            if away:
+                print(facts.shown(
+                    f"Only {target.database} was measured "
+                    f"({facts._plural(len(metas) - len(away), 'table')}), not the "
+                    f"{facts._plural(len(away), 'table')} of other databases "
+                    "(--schema NAME measures another)"))
             for line in measure.summary_lines(args.from_db, built):
                 print(line)
     return EXIT_CLEAN

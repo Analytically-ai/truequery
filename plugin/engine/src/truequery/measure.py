@@ -36,7 +36,7 @@ from truequery.adapters import errors
 from truequery.measuresql import DATE, DIALECTS, NUMBER, OTHER, TEXT
 from truequery.resultcheck import MAX_TIMEOUT_MS
 
-# The budget: an overnight build at most, at the one to five million rows a
+# The limits: an overnight build at most, at the one to five million rows a
 # second a database reads for such queries. Tables may use the first share
 # of it, what is needed to compare columns the next: the rest is for links.
 MAX_QUERIES = 50_000
@@ -54,7 +54,7 @@ MAX_PAIR_TRIES = 15               # pairs tried as a two-column key, per table
 MAX_PAIR_KEYS = 3                 # found, then no more are tried
 MIN_REPEATS = 3                   # repeats expected if a pair were unrelated
 
-FORMAT = 2                        # change it to measure everything again
+FORMAT = 3                        # change it to measure everything again
 
 ID_WORDS = frozenset({"id", "ids", "key", "code", "no", "nr", "num", "number",
                       "uuid", "guid", "ref", "reference", "identifier", "ident",
@@ -75,7 +75,9 @@ class _Failed(Exception):
 class Reader:
     """One query at a time through the adapter (its gate, its read-only
     transaction, its timeouts). Opens the connection again when a query
-    broke it. `spent` is the budget's count, `ran` what this run did."""
+    broke it. `spent` counts against the limits: this build, the parts of
+    it a stopped run did too. `ran` is what this run did. `busy`: something
+    else was measured before, so what doesn't fit may fit the next run."""
 
     def __init__(self, connect) -> None:
         self._connect = connect
@@ -83,6 +85,7 @@ class Reader:
         self.spent = {"queries": 0, "rows": 0}
         self.ran = {"queries": 0, "rows": 0}
         self.share = 1.0
+        self.busy = False
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
@@ -92,16 +95,29 @@ class Reader:
         return (self.spent["queries"] + queries <= MAX_QUERIES * self.share
                 and self.spent["rows"] + rows <= MAX_ROWS * self.share)
 
+    def limit(self, rows: int) -> dict:
+        """Why `afford(rows)` said no."""
+        queries = self.spent["queries"] + 1 > MAX_QUERIES * self.share
+        if rows > MAX_ROWS * self.share or not self.busy:
+            return {"reason": "too many" if queries and not self.busy
+                    else F.TOO_LARGE}
+        return {"reason": "query limit" if queries else "row limit"}
+
     def charge(self, rows: int, queries: int = 1) -> None:
         self.spent["queries"] += queries
         self.spent["rows"] += rows
+
+    def replay(self, read: dict) -> None:
+        """Charge what a stopped run of this build did."""
+        self.charge(read["rows"], read["queries"])
+        self.busy = self.busy or bool(read["queries"])
 
     def rows(self, sql: str, cost: int, *, max_rows: int = 1,
              charge: bool = True) -> tuple:
         """The query's rows; `cost` is how many rows of tables it reads."""
         if charge:
             if not self.afford(cost):
-                raise _Failed("budget")
+                raise _Failed(self.limit(cost)["reason"])
             self.charge(cost)
         self.ran["queries"] += 1
         self.ran["rows"] += cost
@@ -141,7 +157,13 @@ class Table:
     digest: str
     entry: dict                       # its entry in facts.json
     families: dict[str, str]
+    generated: set[str] = field(default_factory=set)   # the database computes them
     missed: list[dict] = field(default_factory=list)   # not_checked entries
+
+    def forget(self) -> None:
+        """Back to what the catalog says."""
+        self.entry = declared_entry(self.meta, self.is_view, self.generated)
+        self.missed = []
 
     @property
     def name(self) -> str:
@@ -362,14 +384,16 @@ def _native(column) -> str:
     return text.split("(", 1)[0] if text.lower().startswith(("enum", "set")) else text
 
 
-def declared_entry(meta, is_view: bool) -> dict:
+def declared_entry(meta, is_view: bool, generated=frozenset()) -> dict:
     there = {c.name for c in meta.columns}
     keys = [list(k) for k in ((meta.primary_key,) if meta.primary_key else ())]
     keys += [list(k) for k in meta.unique_keys if list(k) not in keys]
     keys = [k for k in keys if there.issuperset(k)]   # a hidden column's key
     return {"type": "view" if is_view else "table", "declared": {
         "columns": {c.name: {"type": c.logical_type, "native": _native(c),
-                             "nullable": c.nullable} for c in meta.columns},
+                             "nullable": c.nullable,
+                             **({"generated": True} if c.name in generated else {})}
+                    for c in meta.columns},
         "keys": keys}}
 
 
@@ -386,12 +410,15 @@ def measure_table(t: Table, rows: int, reader: Reader, sql, values: bool,
     if rows:
         _column_facts(t, rows, reader, sql, columns)
         timeouts = 0
-        for name, col in columns.items():
+        # Computed columns last: one can repeat any other of the table.
+        for name in sorted(columns, key=lambda n: n in t.generated):
+            col = columns[name]
             why = (F.MARKED if name.lower() in private else None) or \
                 personal_by_name(by_name[name]) or (
                     "its values look like card numbers" if any(
                         _card_inside(col[e]) for e in ("min", "max") if e in col)
-                    else None)
+                    else None) or (F.COMPUTED if name in t.generated and any(
+                        "personal" in c for c in columns.values()) else None)
             if why:
                 col["personal"] = why
                 _drop_values(col)
@@ -412,6 +439,11 @@ def measure_table(t: Table, rows: int, reader: Reader, sql, values: bool,
                 t.missed.append({"what": "columns", "table": t.name,
                                  "columns": [name], **exc.why})
         measured["keys"] = _keys(t, rows, reader, sql, columns)
+        for name, col in columns.items():
+            if 0 < col.get("nulls", 0) <= rows - MIN_KEY_ROWS and \
+                    col.get("distinct") == rows - col["nulls"] and \
+                    joinable(t.families[name], col):
+                col["unique_where_filled"] = True
     t.entry["read"] = {k: reader.spent[k] - before[k] for k in before}
 
 
@@ -455,7 +487,8 @@ def _column_facts(t: Table, rows: int, reader: Reader, sql, columns: dict) -> No
                 cells = reader.one(sql.column_facts(t.sql_name, part), rows)
             except _Failed as exc:
                 timeouts += exc.why["reason"] == "timed out"
-                if len(part) > 1 and exc.why["reason"] != "budget" \
+                if len(part) > 1 and exc.why["reason"] not in \
+                        (*F.LIMITS, F.TOO_LARGE) \
                         and timeouts < GIVE_UP_AFTER:
                     todo = [[c] for c in part] + todo   # one bad column
                     continue
@@ -600,13 +633,14 @@ def _tables(metas, details, sql, schema: str) -> list[Table]:
     out = []
     for meta in sorted(metas, key=lambda m: m.relation):
         is_view = meta.relation in details.views
-        entry = declared_entry(meta, is_view)
+        generated = {c for r, c in details.generated if r == meta.relation}
+        entry = declared_entry(meta, is_view, generated)
         fks = [[list(k.columns), k.to_relation, list(k.to_columns)]
                for k in details.foreign_keys if k.relation == meta.relation]
         # relation is schema.table; either may hold a dot
         bare = meta.relation[len(schema) + 1:]
         out.append(Table(
-            meta=meta, bare=bare, is_view=is_view, entry=entry,
+            meta=meta, bare=bare, is_view=is_view, entry=entry, generated=generated,
             sql_name=f"{sql.ident(schema)}.{sql.ident(bare)}",
             families={c.name: sql.family(c) for c in meta.columns},
             digest=_digest([FORMAT, MAX_QUERIES, MAX_ROWS, meta.relation,
@@ -683,9 +717,9 @@ def _build(store, target, reader, wanted, values, private, say, started):
                    if redo & {"*", *t.spelled} and t.name not in renewed
                    and not t.is_view and not (asked is None or asked & t.spelled))
 
-    # Rows first: tables with few rows go first, so a budget that runs out
+    # Rows first: tables with few rows go first, so a limit that is reached
     # has covered the most tables.
-    counted, changed = [], 0
+    counted, changed, counting = [], 0, {"queries": 0, "rows": 0}
     for t in tables:
         if t.is_view:
             continue
@@ -702,34 +736,53 @@ def _build(store, target, reader, wanted, values, private, say, started):
                     t.entry["not_measured"] = exc.why
                 continue
             reader.ran["rows"] += rows
+            counting["queries"] += 1
+            counting["rows"] += rows
             if t in reused:
-                if rows == t.rows:
+                cut = t.name not in renewed and F.limited(
+                    {"table": t.entry, "not_checked": t.missed})
+                if rows == t.rows and not cut:
+                    continue
+                if rows == t.rows:      # kept, should the limit come before it
+                    counted.append((rows, t))
                     continue
                 reused.remove(t)
-                t.entry, t.missed, changed = declared_entry(t.meta, False), [], changed + 1
+                t.forget()
+                changed += 1
                 say(f"{F.shown(t.name)}: the number of rows changed, so it is "
                     "measured again")
             counted.append((rows, t))
-    # What finished tables cost counts too, so a build that was stopped ends
-    # at the same point as one that wasn't. Counting the rows is free: it
-    # decides the order.
+    # What a stopped run of this build did counts too, so it ends at the
+    # same point as one that wasn't stopped. An earlier build's doesn't, so
+    # the run after a limit goes on. Counting the rows is free: it decides
+    # the order.
     for t in reused:
-        reader.charge(t.entry["read"]["rows"], t.entry["read"]["queries"])
+        if t.name in renewed:
+            reader.replay(t.entry["read"])
     counted.sort(key=lambda pair: (pair[0], pair[1].name))
+
+    measured = []
 
     def measure(todo: list, share: float) -> None:
         reader.share = share
         for n, (rows, t) in enumerate(todo, 1):
             if not reader.afford(rows):
-                t.entry["not_measured"] = {"reason": "budget"}
+                why = reader.limit(rows)
+                if t not in reused:
+                    t.entry["not_measured"] = why
                 say(f"[{n}/{len(todo)}] {F.shown(t.name)}: not measured "
-                    f"({F.LIMIT})")
+                    f"({F.LIMITS.get(why['reason'], why['reason'])})")
                 continue
+            if t in reused:
+                reused.remove(t)
+                t.forget()
+            measured.append(t)
             measure_table(t, rows, reader, sql, values,
                           F.marked_columns(private, t.name))
             store.add_piece({"piece": "table", "digest": t.digest, "name": t.name,
                              "values": values, "table": t.entry,
                              "not_checked": t.missed}, names)
+            reader.busy = True
             keys = len(t.entry["measured"]["keys"])
             say(f"[{n}/{len(todo)}] {F.shown(t.name)}: {rows:,} rows, "
                 f"{F._plural(len(t.meta.columns), 'column')}"
@@ -751,7 +804,8 @@ def _build(store, target, reader, wanted, values, private, say, started):
             say(f"{F.shown(t.name)}: its rows changed since they were "
                 "measured, so it is measured again")
             reused.remove(t)
-            rows, t.entry, t.missed = t.rows, declared_entry(t.meta, False), []
+            rows = t.rows
+            t.forget()
             measure([(rows, t)], 1.0)
         changed += len(edited)
         pieces = store.pieces()
@@ -763,14 +817,18 @@ def _build(store, target, reader, wanted, values, private, say, started):
         "cant_tell": links.cant_tell, "cant_tell_more": links.cant_tell_more,
         "near_copies": links.near_copies,
         "not_checked": [m for t in tables for m in t.missed] + links.missed,
-        "read": dict(reader.spent), "links_digest": links.digest,
+        "read": {k: n + counting[k] for k, n in reader.spent.items()},
+        "links_digest": links.digest,
         "digests": {t.name: t.digest for t in tables if t.rows is not None},
     }
-    unchanged = not counted and links.reused
+    unchanged = not measured and links.reused
     if unchanged and old:
-        doc["started"], doc["finished"] = old["started"], old["finished"]
+        doc.update({k: old[k] for k in ("started", "finished", "read")})
     store.write_facts(doc, names)
-    store.remove(F.PROGRESS)
+    if links.to_go_on:
+        store.write_pieces(links.to_go_on)
+    else:
+        store.remove(F.PROGRESS)
     store.set_meta(fresh=later)
     return Result(doc=doc, path=store.path(F.FACTS), ran=dict(reader.ran),
                   seconds=time.monotonic() - started, reused=len(reused),
@@ -779,8 +837,9 @@ def _build(store, target, reader, wanted, values, private, say, started):
 
 def _reuse(tables, pieces, old, values, redo) -> list[Table]:
     """Take finished tables from a stopped build, then from the last
-    facts file (not one to `redo`: --fresh). Not when the columns, the keys or the limits changed, nor
-    for a table measured without values when they are wanted."""
+    facts file (not one to `redo`: --fresh). Not when the columns, the keys
+    or the limits changed, nor for a table measured without values when
+    they are wanted."""
     done: dict[str, tuple] = {}
     for name, digest in (old.get("digests") or {}).items():
         if name in old["tables"]:
@@ -814,7 +873,7 @@ def summary(result: Result) -> dict:
     keys = [e for e in measured if e["measured"]["keys"] and not e["declared"]["keys"]]
     missing = F.missing(doc)
     return {
-        "tables": len(measured), "views": sum(e["type"] == "view" for e in entries),
+        "database": doc["database"], "tables": len(measured), "views": sum(e["type"] == "view" for e in entries),
         "empty_tables": sum(not e["measured"]["rows"] for e in measured),
         "tables_with_a_declared_key": sum(bool(e["declared"]["keys"]) for e in measured),
         "tables_with_a_measured_key": len(keys),
@@ -823,7 +882,9 @@ def summary(result: Result) -> dict:
         "links_declared": sum(x["source"] == "declared" for x in doc["links"]),
         "groups": len(doc["groups"]),
         "cant_tell": len(doc["cant_tell"]) + doc["cant_tell_more"],
-        "near_copies": len(doc["near_copies"]),
+        "near_copies": sum(c["kind"] == F.NEAR_COPY for c in doc["near_copies"]),
+        "cut_down_copies": sum(c["kind"] == F.CUT_DOWN for c in doc["near_copies"]),
+        "limit_reached": F.limited(doc),
         "tables_not_measured": missing["tables"], "not_checked": missing["other"],
         "values_stored": doc["values"],
         "seconds": round(result.seconds, 1), "queries": result.ran["queries"],
@@ -836,7 +897,9 @@ def summary(result: Result) -> dict:
 def summary_lines(name: str, result: Result) -> list[str]:
     s = summary(result)
     n = F._plural
-    lines = [f"measured {name}: {n(s['tables'], 'table')}"
+    where = "" if result.doc["kind"] == "sqlite" else \
+        f", database {F.shown(s['database'])}"
+    lines = [f"measured {name}{where}: {n(s['tables'], 'table')}"
              + (f" ({s['empty_tables']:,} empty)" if s["empty_tables"] else "")
              + (f", {n(s['views'], 'view')} (columns only)" if s["views"] else "")]
     lines.append(f"  keys         {n(s['tables_with_a_declared_key'], 'table')} with "
@@ -853,8 +916,10 @@ def summary_lines(name: str, result: Result) -> list[str]:
         lines.append(f"  can't tell   {n(s['cant_tell'], 'number column')} may point "
                      "at a key that counts 1, 2, 3, but only the values say so "
                      "(listed in the file)")
-    lines.append(f"  near-copies  {n(s['near_copies'], 'pair')} of tables")
+    lines.append(f"  near-copies  {F.copies(doc=result.doc)}")
     lines.append(f"  missing      {F.missing_text(result.doc)[0] or 'nothing'}")
+    if s["limit_reached"]:
+        lines.append(f"               {F.GO_ON} (without --fresh)")
     lines.append(
         f"  read         only the row counts: they and the columns are the same "
         f"as in the build of {result.doc['finished']} (--fresh measures again)"

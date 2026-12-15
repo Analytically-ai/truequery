@@ -86,6 +86,7 @@ SHOP_LINKS = {
     ("order_items", "order_id", "orders", "order_id"),
     ("order_items", "order_id", "orders_archive", "order_id"),   # half of them
     ("order_items", "product_id", "products", "id"),
+    ("orders_archive", "order_id", "orders", "order_id"),        # some of them
     ("visits", "customer_id", "customers", "id"),
     ("invoices", "order_id", "orders", "order_id"),      # DECIMAL to INTEGER
     ("invoices", "order_id", "orders_archive", "order_id"),
@@ -323,6 +324,20 @@ def test_an_id_word_run_on_is_still_a_name(tmp_path, name):
     assert links(build(db)) == {("cust", name, "orders", "id")}
 
 
+@pytest.mark.parametrize("name,joins", [
+    ("customerage", False), ("customerscore", False), ("customerid", True),
+    ("customerref", True), ("customerno", True)])
+def test_what_is_left_of_a_name_against_a_key_named_run_on(tmp_path, name, joins):
+    """The key is `customerid`, not `id`: the same rule for what is left."""
+    db = database(tmp_path / "x.sqlite",
+                  shoppers=("customerid INTEGER, t TEXT",
+                            [(i, "x") for i in range(1, 301)]),
+                  sales=(f"w TEXT, {name} INTEGER",
+                         [("x", i % 200 + 1) for i in range(1, 601)]))
+    assert links(build(db)) == ({("sales", name, "shoppers", "customerid")}
+                                if joins else set())
+
+
 def test_a_column_with_no_values_shifts_nothing(tmp_path):
     db = database(tmp_path / "x.sqlite", t=(
         "a INTEGER, gone INTEGER, b INTEGER, c TEXT, none DECIMAL(9,2), d REAL",
@@ -482,6 +497,82 @@ def test_generated_columns_are_measured(tmp_path):
     entry = result.doc["tables"]["main.g"]
     assert entry["declared"]["keys"] == [["id"], ["low"]]
     assert list(result.doc["tables"]["main.docs"]["declared"]["columns"]) == ["body"]
+
+
+def test_a_computed_column_beside_a_personal_one_keeps_no_values(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  "CREATE TABLE f (id INTEGER, shade TEXT, kind TEXT, norm TEXT "
+                  "GENERATED ALWAYS AS (LOWER(shade)) STORED, n INTEGER AS (id + 0))",
+                  "CREATE TABLE g (id INTEGER, shade TEXT, norm TEXT AS (LOWER(shade)))")
+    con = sqlite3.connect(db)
+    con.executemany("INSERT INTO f (id, shade, kind) VALUES (?, ?, ?)",
+                    [(i, f"ZSH{i % 3}", f"k{i % 2}") for i in range(30)])
+    con.executemany("INSERT INTO g (id, shade) VALUES (?, ?)",
+                    [(i, f"plain{i % 3}") for i in range(30)])
+    con.commit()
+    con.close()
+    for private in ({"f": {"shade"}}, {}):       # a mark stays
+        result = build(db, private=private, fresh=True)
+        assert "zsh" not in Path(result.path).read_text(encoding="utf-8").lower()
+        assert column(result, "f", "norm")["personal"] == F.COMPUTED
+        assert not {"min", "max", "values"} & column(result, "f", "n").keys()
+        assert column(result, "f", "kind")["values"] == ["k0", "k1"]
+        assert column(result, "g", "norm")["values"] == ["plain0", "plain1", "plain2"]
+
+
+def test_unique_apart_from_empty_cells(tmp_path):
+    """A code list with one NULL: others point at it. It is no key."""
+    codes = [(None if n == 5 else f"K{n:03d}", f"name {n}") for n in range(128)]
+    sparse = [(f"J{n:03d}" if n < 60 else None, n % 3) for n in range(128)]
+    db = database(tmp_path / "x.sqlite",
+                  areas=("area_code TEXT, label TEXT", codes),
+                  sites=("site_no INTEGER, area_code TEXT, zone_code TEXT", [
+                      (n, f"K{n % 100 + 10:03d}", f"J{n % 50:03d}") for n in range(300)]),
+                  zones=("zone_code TEXT, size INTEGER", sparse))
+    result = build(db)
+    assert keys(result, "areas") == [["label"]]
+    assert column(result, "areas", "area_code")["unique_where_filled"] is True
+    assert column(result, "zones", "zone_code")["unique_where_filled"] is True
+    [link] = [x for x in result.doc["links"] if x["from"]["columns"] == ["area_code"]]
+    assert link["kind"] == "unique where filled"
+    assert link["to"] == {"table": "main.areas", "columns": ["area_code"]}
+    assert link["rows_per_value"]["to"]["max"] == 1
+    # Mostly empty, it says little: the two names are the same, no more.
+    assert [x["kind"] for x in result.doc["links"]
+            if x["from"]["columns"] == ["zone_code"]] == ["no key"]
+
+
+def test_a_short_and_a_full_list_of_the_same_things(tmp_path):
+    def rows(n, step=17):
+        return [(1000 + step * i, f"z{i % 5}", i % 3) for i in range(n)]
+    db = database(
+        tmp_path / "x.sqlite",
+        # of one shape, so near-copies too
+        active_depts=("dept INTEGER, area TEXT, grade INTEGER", rows(30)),
+        all_depts=("dept INTEGER, area TEXT, grade INTEGER", rows(200)),
+        # not first, not named as an id
+        few=("note TEXT, team INTEGER", [(f"n{i % 4}", 50 + 31 * i) for i in range(40)]),
+        many=("memo TEXT, team INTEGER", [(f"m{i % 4}", 50 + 31 * i) for i in range(90)]),
+        # a rank is unique in both, and says nothing
+        cups=("city TEXT, rank INTEGER", [(f"c{i % 4}", i + 1) for i in range(40)]),
+        games=("town TEXT, rank INTEGER", [(f"t{i % 4}", i + 1) for i in range(90)]))
+    result = build(db)
+    assert links(result) == {("active_depts", "dept", "all_depts", "dept"),
+                             ("few", "team", "many", "team")}
+    assert {x["measured"]["share"] for x in result.doc["links"]} == {1}
+
+
+def test_a_cut_down_copy(tmp_path):
+    wide = ", ".join(f"f{i} TEXT" for i in range(47))
+    small = ", ".join(f"f{i} TEXT" for i in range(19)) + ", own TEXT"
+    few = ", ".join(f"f{i} TEXT" for i in range(5))
+    db = database(tmp_path / "x.sqlite", wide=(wide, []), small=(small, []),
+                  few=(few, []))
+    [copy] = build(db).doc["near_copies"]
+    assert copy["kind"] == "most of its columns are in"
+    assert copy["tables"] == ["main.small", "main.wide"]
+    assert copy["contained"] == .95 and copy["score"] == round(19 / 48, 3)
+    assert copy["only_in"][0] == ["own"] and len(copy["only_in"][1]) == 28
 
 
 def test_a_key_on_a_column_the_catalog_hides(shop_db):
@@ -1046,11 +1137,12 @@ def test_the_budget_is_counted_and_what_is_left_is_listed(shop_db, monkeypatch):
     one, two = build(shop_db, fresh=True), build(shop_db, fresh=True)
     assert timeless(one.doc) == timeless(two.doc)
     read = one.doc["read"]
-    assert read["rows"] <= 30_000
+    rows = sum(len(rows) for _cols, rows in S.tables().values())   # counting them
+    assert rows < read["rows"] <= 30_000 + rows
     left = [n for n, t in one.doc["tables"].items()
-            if t.get("not_measured") == {"reason": "budget"}]
+            if t.get("not_measured") == {"reason": "row limit"}]
     assert "main.order_items" in left and "main.refunds" not in left
-    assert M.summary(one)["tables_not_measured"] == {"budget": len(left)}
+    assert M.summary(one)["tables_not_measured"] == {"row limit": len(left)}
     # a stopped build ends at the same point
     with pytest.raises(KeyboardInterrupt):
         build(shop_db, stopped_after(30), fresh=True)
@@ -1061,7 +1153,7 @@ def test_no_links_left_to_look_for_is_said(shop_db, monkeypatch):
     monkeypatch.setattr(M, "MAX_QUERIES", 95)
     monkeypatch.setattr(M, "TABLE_SHARE", 1.0)
     missed = build(shop_db).doc["not_checked"]
-    assert [m for m in missed if m["what"] == "links" and m["reason"] == "budget"]
+    assert [m for m in missed if m["what"] == "links" and m["reason"] == "query limit"]
 
 
 def many_tables(path: Path, n: int) -> Path:
@@ -1088,16 +1180,16 @@ def test_the_limit_leaves_queries_for_the_surest_links(tmp_path, monkeypatch):
     got, read = links(result), result.doc["read"]["queries"]
     assert ("last", "up", "partaa", "id") in got
     by_name = {x for x in got if x[1] == "partaa_id" and x[2:] == ("partaa", "id")}
-    assert len(by_name) >= 20 and read <= 300
+    assert len(by_name) == 29 and read <= 300 + 31   # and one count a table
     # ... and it says in words that the rest wasn't looked at.
     left = M.summary(result)["links_not_compared"]
     assert left > 0
     said = "\n".join(M.summary_lines("x", result))
-    words = (f"not all looked for: the query limit was reached with {left:,} pairs "
+    words = (f"not all looked for: the limit on queries was reached with {left:,} pairs "
              "of columns still to compare")
     assert words in said
-    assert f"{left:,} pairs of columns not compared (the query limit was reached)" \
-        in said
+    assert (f"{left:,} pairs of columns not compared (the limit on queries was "
+            "reached)") in said
     assert words in "\n".join(F.status_lines("x", F.Store(target(db).id)))
     unseen = {(m["table"], *m["columns"]) for m in result.doc["not_checked"]
               if m["what"] == "links"}
@@ -1115,12 +1207,121 @@ def test_the_limit_leaves_queries_for_the_surest_links(tmp_path, monkeypatch):
         M.summary_lines("x", whole))
 
 
+def test_every_best_name_comes_before_any_second_guess(tmp_path, monkeypatch):
+    """Each `mark` fits ten keys by its values. Trying them table by table
+    would leave nothing for the names of the later tables."""
+    parts = {f"part{chr(97 + i)}": (
+        f"part{chr(97 + i)}_code INTEGER, home_id INTEGER, mark INTEGER",
+        [(1000 + 17 * n if n < 60 else 5000 + 17 * n + 2000 * i, 7000 + 13 * (n % 40),
+          1000 + 17 * (n % 50)) for n in range(70)]) for i in range(10)}
+    db = database(tmp_path / "x.sqlite", **parts, homes=(
+        "id INTEGER, label TEXT", [(7000 + 13 * n, f"h{n}") for n in range(50)]))
+    whole = build(db)
+    named = {(p, "home_id", "homes", "id") for p in parts}
+    assert named <= links(whole)
+    asked: list[str] = []
+    build(db, failing(asked.append, None), fresh=True)
+    joins = [s for s in asked if '"mark"' in s and '"home_id"' not in s
+             and s.count("SELECT") > 2]
+    assert len(joins) > 60
+    monkeypatch.setattr(M, "MAX_QUERIES", whole.doc["read"]["queries"] - 60)
+    short = build(db)
+    assert F.limited(short.doc) and named <= links(short)
+
+
+def test_the_run_after_a_limit_goes_on(tmp_path, shop_db, monkeypatch):
+    def same(doc):
+        return {k: v for k, v in timeless(doc).items() if k in (
+            "tables", "links", "groups", "near_copies", "cant_tell")}
+    for db, what, limits in (
+            (shop_db, "MAX_ROWS", (25_000, 40_000)),
+            (many_tables(tmp_path / "x.sqlite", 12), "MAX_QUERIES", (60, 90, 130))):
+        whole, most = build(db, fresh=True), 0
+        for limit in limits:
+            monkeypatch.setattr(M, what, limit)
+            result, runs = build(db, fresh=True), 1
+            assert F.limited(result.doc)
+            assert F.GO_ON in "\n".join(M.summary_lines("x", result))
+            said = "\n".join(F.status_lines("x", F.Store(target(db).id)))
+            assert F.GO_ON in said and "not finished" not in said
+            while F.limited(result.doc):
+                done = {n for n, t in result.doc["tables"].items() if "measured" in t}
+                found = links(result) if len(done) == len(whole.doc["tables"]) else set()
+                if runs == 2:       # stopped on the way, it ends the same
+                    stored = {n: Path(F.Store(target(db).id).path(n)).read_bytes()
+                              for n in F.Store(target(db).id).files()[0]
+                              if n.endswith((".json", ".jsonl"))}
+                    once = build(db)
+                    for name, data in stored.items():
+                        Path(F.Store(target(db).id).path(name)).write_bytes(data)
+                    if F.PROGRESS not in stored:
+                        F.Store(target(db).id).remove(F.PROGRESS)
+                    with pytest.raises(KeyboardInterrupt):
+                        build(db, stopped_after(25))
+                    result = build(db)
+                    assert timeless(result.doc) == timeless(once.doc)
+                else:
+                    result = build(db)
+                runs += 1
+                assert runs < 20
+                assert done <= {n for n, t in result.doc["tables"].items()
+                                if "measured" in t}          # nothing is forgotten
+                assert found <= links(result)
+            most = max(most, runs)
+            assert same(result.doc) == same(whole.doc)
+            assert build(db).unchanged
+            monkeypatch.undo()
+        assert most > 3             # and the tables were cut too, not only the links
+
+
+def test_tables_names_the_one_to_go_on_with(tmp_path, monkeypatch):
+    rows = [(n, n % 7) for n in range(2_000)]
+    db = database(tmp_path / "x.sqlite", **{
+        t: ("id INTEGER, kind INTEGER", rows) for t in ("a", "b", "c", "d")},
+        huge=("id INTEGER, kind INTEGER", rows * 10))
+    monkeypatch.setattr(M, "MAX_ROWS", 20_000)
+    first = build(db)
+    why = {n: t["not_measured"]["reason"] for n, t in first.doc["tables"].items()
+           if "measured" not in t}
+    assert why["main.d"] == "row limit" and why["main.huge"] == F.TOO_LARGE
+    assert "the limit on rows read was reached" in "\n".join(
+        M.summary_lines("x", first)) and first.ran["queries"] < 60
+    then = build(db, wanted=["d"])
+    assert "measured" in then.doc["tables"]["main.d"]
+    assert "measured" in then.doc["tables"]["main.a"]
+
+
+def test_a_table_cut_in_the_middle_is_finished_by_the_next_run(tmp_path, monkeypatch):
+    def rows(n):
+        return [(i, i % 7, i % 5, i % 3) for i in range(n)]
+    db = database(tmp_path / "x.sqlite",
+                  a=("id INTEGER, p INTEGER, q INTEGER, r INTEGER", rows(1_000)),
+                  b=("id INTEGER, p INTEGER, q INTEGER, r INTEGER", rows(1_100)),
+                  c=("id INTEGER, p INTEGER, q INTEGER, r INTEGER", rows(3_000)))
+    monkeypatch.setattr(M, "MAX_ROWS", 12_000)
+    first = build(db)
+    assert [m for m in first.doc["not_checked"] if m["what"] == "columns"]
+    assert F.limited(first.doc)
+    runs = 1
+    result = first
+    while F.limited(result.doc):
+        result, runs = build(db), runs + 1
+        assert runs < 8
+    # c takes more than one run may read: what isn't there says so.
+    late = [m for m in result.doc["not_checked"] if m["what"] == "columns"]
+    assert late and {(m["table"], m["reason"]) for m in late} == {
+        ("main.c", F.TOO_LARGE)}
+    assert column(result, "b", "r")["values"] == [0, 1, 2]
+    assert build(db).unchanged
+
+
 def test_fresh_for_some_tables_keeps_the_others(shop_db):
     whole = build(shop_db, fresh=True)
     asked = []
     some = build(shop_db, failing(lambda sql: asked.append(sql), None),
                  wanted=["orders"], fresh=True)
-    assert some.reused == 13 and timeless(some.doc) == timeless(whole.doc)
+    assert some.reused == 13
+    assert {**timeless(some.doc), "read": 0} == {**timeless(whole.doc), "read": 0}
     assert [s for s in asked if 'COUNT(DISTINCT "order_id")' in s]
     with pytest.raises(KeyboardInterrupt):
         build(shop_db, stopped_after(1), wanted=["orders"], fresh=True)
@@ -1587,13 +1788,29 @@ def random_check(path: Path, seed: int) -> dict:
             con.executemany(f"INSERT INTO {q(name)} VALUES "
                             f"({', '.join('?' * len(cols))})", rows)
     con.commit()
-    check = R.Check(build(path).doc, lambda sql: con.execute(sql).fetchall(), q,
-                    lambda x: f"{x} COLLATE BINARY")
+    seen: dict[str, int] = {}
+
+    def check(result: M.Result) -> None:
+        one = R.Check(result.doc, lambda sql: con.execute(sql).fetchall(), q,
+                      lambda x: f"{x} COLLATE BINARY")
+        one.everything()
+        for what, n in one.seen.items():
+            seen[what] = seen.get(what, 0) + n
     try:
-        check.everything()
+        check(build(path))
+        changes = R.changes(seed, made, q)
+        for sql in changes:
+            con.execute(sql)
+        con.commit()
+        again = build(path)         # only what changed, and all that rests on it
+        check(again)
+        seen["kept"], seen["changed"] = again.reused, again.changed
+        fresh = build(path, fresh=True)
+        assert {k: v for k, v in timeless(again.doc).items() if k != "read"} == \
+            {k: v for k, v in timeless(fresh.doc).items() if k != "read"}
     finally:
         con.close()
-    return check.seen
+    return seen
 
 
 def test_every_number_against_plain_sql(tmp_path):
@@ -1607,5 +1824,6 @@ def test_every_number_against_plain_sql(tmp_path):
     # No part of the check is idle.
     assert {w for w, n in seen.items() if n > 5} >= {
         "rows", "nulls", "distinct", "min", "max", "whole", "digits", "max_length",
-        "values", "keys", "link share", "rows per value",
+        "values", "keys", "unique where filled", "columns in common", "kept",
+        "changed", "link share", "rows per value",
         "rows per value on the join", "near-copy key", "group"}, dict(seen)
