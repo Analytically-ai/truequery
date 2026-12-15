@@ -42,9 +42,9 @@
   read only the facts file: no database, no network, no model. Every answer
   says when the facts were measured and that nobody confirmed them. When
   `verify --query` fails because the database doesn't know a table or a
-  column, the message adds the closest real names, if there are facts. The
-  skill looks tables up first when there are facts, and never makes them by
-  itself.
+  column, the message adds the closest real names, if there are facts.
+  `truequery context` says when there are facts. The skill looks tables up
+  first then, and never makes facts by itself.
 - **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
   too) with "stopped" and exit 130. On SQLite it was reported as a failed
   query.

@@ -744,12 +744,19 @@ truequery facts name custmer_id                  # the closest real names
 - `search` lists the best tables first (at most 25) and puts tables that
   look alike next to each other, with what tells them apart. It matches
   words and parts of words, not meanings: a search for "women" won't find a
-  `gender` column. It never says which of two similar tables is right.
-- `table` shows keys, look-alikes and joins first, then every column.
+  `gender` column. It names every word it didn't find. A small word ("in",
+  "or", "show") counts only when it is a whole table, column or value name;
+  otherwise the answer lists it as ignored. It never says which of two
+  similar tables is right.
+- `table` shows keys, look-alikes and joins first, then every column. "One
+  row per X" is said only of a key with no empty cells. A unique column with
+  empty cells reads "no value twice where filled", with how many are empty.
 - `path` writes the join out and says whose rows it repeats, how many times,
   and what to do about it. It says what each link is based on: declared,
-  measured, or columns that hold the same values. When it finds none it
-  says what wasn't measured. "No path" never means there is none.
+  measured, or columns that hold the same values. A join that returns no
+  rows, such as a declared link nobody filled, says so and comes last. When
+  it finds none it says what wasn't measured anywhere in the database. "No
+  path" never means there is none.
 - `name` finds the real name behind a wrong one.
 
 `path` lists links in one step first. When each of them repeats rows of
@@ -761,7 +768,12 @@ answer has at most 4,000 characters; its last line says how to get the next
 page. Exit codes: 0 answered (also when nothing matched), 2 nothing is
 measured yet, or no such table or page. The facts are as old as the date on
 the first line, and nobody has confirmed them. A column marked `pii: true`
-after the facts were made shows no values.
+after the facts were made shows no values. While any file in `contracts/`
+isn't a valid contract, no value is shown at all, and the answer names the
+file: it may be the one that marks a column.
+
+When there are facts, `truequery context` says so in one line, with how many
+tables and from when.
 
 When a database refuses a query in `verify --query` because a table or
 column doesn't exist, and there are facts for it, the message ends with the
