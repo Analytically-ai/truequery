@@ -1508,7 +1508,13 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
             elif word == "pii" and not path:
                 named(value)
             elif word in _PII_ELSEWHERE and path[-1:] != ["columns"]:
-                continue
+                # ... unless it is a column of that name, in a file that isn't
+                # valid: `colums: {notes: {pii: true}}`.
+                if isinstance(value, dict) and any(
+                        str(k).strip().lower() == "pii" and (
+                            v is True or str(v).strip().lower() == "true")
+                        for k, v in value.items()):
+                    names.update([*path[1:], word])
             elif word == "pii" and isinstance(value, dict):   # a column's name
                 walk(value, [*path, word])
             elif word == "pii" and isinstance(value, list):

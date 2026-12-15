@@ -1302,8 +1302,8 @@ def _traced(sql: str, dialect: str, contracts, building) -> tuple:
 def masked_columns(sql: str, dialect: str, columns, contracts: dict,
                    building: list[str] | None = None) -> set[int]:
     """Indexes of result columns to show as <pii>: those that hold a marked
-    column of a table the query reads (see `piimask`), and those a dataset
-    this file builds marks by name. A query that can't be followed has every
+    column of a table the query reads, or have its name (see `piimask`), and
+    those a dataset this file builds marks by name. A query that can't be followed has every
     column masked when any contract marks one; so has every query with a
     contract whose marks can't be read."""
     everything = set(range(len(columns)))
@@ -1314,7 +1314,8 @@ def masked_columns(sql: str, dialect: str, columns, contracts: dict,
     traced, built = _traced(sql, dialect, contracts, building)
     if traced is None:
         return everything
-    return piimask.positions(traced, columns) | {
+    return piimask.positions(traced, columns) | piimask.by_name(
+        sql, dialect, columns, lambda name: contract_pii(contracts, [name])) | {
         i for i, c in enumerate(columns) if str(c).lower() in built}
 
 
@@ -1326,7 +1327,8 @@ def masked_keys(sql: str, dialect: str, keys, contracts: dict,
     if not contract_pii(contracts, None):
         return False
     traced, built = _traced(sql, dialect, contracts, building)
-    return traced is None or any(
+    return traced is None or bool(piimask.by_name(
+        sql, dialect, keys, lambda name: contract_pii(contracts, [name]))) or any(
         k in built or any(c.says(k) for c in traced)
         for k in (str(key).lower() for key in keys))
 

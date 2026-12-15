@@ -77,6 +77,7 @@ def test_nothing_marked_stays_nothing(shop, capsys, pii):
     "version: 2\ncolumns:\n  shade: {type: string, tags: [pii]}\n",
     "version: 2\ncolumns:\n  shade: {type: string, is_pii: true}\n",
     "version: 2\ncolumns:\n  shade: pii\n",
+    "version: 2\ncolums:\n  shade: {type: string, pii: true}\n",
     "pii_columns: [shade]\n",
 ])
 def test_a_mistake_elsewhere_doesnt_show_the_column(shop, capsys, extra):
@@ -198,6 +199,15 @@ def test_a_table_name_with_a_dot_or_a_space(shop, capsys):
     "select (select max(p.shade) from people p where p.id <= o.id) from people o",
     "select x.* from (select a.town, b.shade as town from people a join people b on a.id = b.id) x join three on true",
     "select x.* from (select id, upper(shade) from people) x join three on true",
+    "with t as (select id, count(*) as n from people group by id) select * from people join t using (id)",
+    "with c as (select shade as z, id from people) select * from other join c using (id)",
+    "with c as (select shade as z, id from people), o as (select id, 1 as n from other) select * from o join c using (id)",
+    "with c as (select shade as z, id from people) select * from three natural join other join c on true",
+    "select c.* from three join (select shade as z, id from people) c on true natural join other",
+    "with b as (select x as y from a), a as (select shade as x from people) select y from b",
+    "select three.*, printf('%s', p.shade), other.* from three join people p on true join other on true",
+    "select three.*, cast(p.shade as text), other.* from three join people p on true join other on true",
+    "select * from (select * from (select a.*, b.* from people a join people b on true) join people on true) join three on true",
     "select shade from people intersect select shade from people",
 ])
 def test_a_column_under_another_name(shop, capsys, sql):
@@ -208,10 +218,8 @@ def test_a_column_under_another_name(shop, capsys, sql):
 
 @pytest.mark.parametrize("sql", [
     "with people as (select id, town from main.people) select * from people",
-    "select p.town, t.shade from people p join other t on t.id = p.id",
     "select town from people where shade = 'Zsecret'",
     "select count(*) as n, town from people group by town",
-    "select id, town from people union all select id, shade from other",
     "with a(i, t) as (select id, town from people) select * from a",
     "select *, upper(town) from (select id, town from people)",
 ])
@@ -228,6 +236,17 @@ def test_columns_that_hold_no_marked_one_are_shown(shop, capsys, sql):
     ("select x.p.shade from (select p from people p) x", ["shade"], {0}),
     ("select columns('s.*') from people", ["shade"], {0}),
     ("from people", ["id", "shade", "town"], {1}),
+    ("select lower(shade) as m, split_part(m, '@', 1) as who, town from people", ["m", "who", "town"], {0, 1}),
+    ("select z: shade, y: z, town from people", ["z", "y", "town"], {0, 1}),
+    ("select * from (select shade as m, m || 'x' as n, town from people)", ["m", "n", "town"], {0, 1}),
+    ("select #2 from people", ["shade"], {0}),
+    ("select shade.lower() as m, town from people", ["m", "town"], {0}),
+    ("select people.shade.upper() u from people", ["u"], {0}),
+    ("select s.a from (select {'a': shade} as s from people)", ["a"], {0}),
+    ("select v.k, v.val from people a cross join lateral (values ('x', a.shade)) v(k, val)", ["k", "val"], {0, 1}),
+    ("select id, lower(shade) from people union all by name select 1 as id", ["id", "lower(shade)"], {0, 1}),
+    ("select * exclude (id) from (select id, upper(shade) from people)", ["upper(shade)"], {0}),
+    ("select * from (select shade as z, id from people) c semi join other using (id)", ["z", "id"], {0}),
     ("select * rename (shade as z) from people", ["id", "z"], {1}),
     ("select * exclude (id) from people", ["shade", "town"], {0}),
     ("select * replace (shade as town) from people", ["id", "shade", "town"], {1, 2}),
@@ -313,3 +332,17 @@ def test_notes_that_mention_pii_mark_nothing():
                      {"columns": {"a": {"values": ["public", "pii"]}}},
                      {"columns": {"pii_flag": {"type": "boolean"}}}, {"allowed_values": {"kind": ["a", "b"]}}):
         assert pii_marks(contract) == (frozenset(), False), contract
+
+
+def test_a_column_named_like_a_contract_key_in_a_file_with_a_mistake():
+    for name in ("notes", "description", "key", "values"):
+        assert name in pii_marks({"colums": {name: {"type": "string", "pii": True}}})[0]
+
+
+def test_nothing_the_names_hide_is_shown():
+    """The trace only adds to what goes by name."""
+    contracts = P.Contracts(people={"table": "people", "pii": ["shade"]})
+    for sql, names in (("select p.town, t.shade from people p join other t on true", ["town", "shade"]),
+                       ("select t.* from people p, other t", ["id", "shade"]),
+                       ("with a(i) as (select town as shade from people) select i as shade from a", ["shade"])):
+        assert names.index("shade") in RC.masked_columns(sql, "sqlite", names, contracts)

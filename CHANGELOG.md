@@ -46,11 +46,10 @@
     whole row as one value;
   - the query's file builds a dataset whose own contract marks the column.
 
-  Each output column is now traced back to the tables it comes from, also
-  for the values printed beside a finding and for `--reconcile`'s example
-  keys. Where a column can't be traced, it is hidden. This also shows
-  some columns that were hidden only because another table has a marked
-  column of the same name.
+  Besides the check by name, each output column is now traced back to the
+  tables it comes from, also for the values printed beside a finding and for
+  `--reconcile`'s example keys. A query whose columns can't be traced has
+  them all hidden.
 
   Marks in a contract that isn't used (a mistake elsewhere in the file, a
   second file for the same table) count too. That includes `truequery

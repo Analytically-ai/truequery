@@ -2,10 +2,13 @@
 
 `trace` follows each output column back to the tables it is read from:
 through CTEs (also recursive, or named like the table they read), subqueries,
-column lists, UNIONs and stars. Two rules keep it on the safe side: an
-expression that mentions a marked column is marked, and where the columns
+column lists, UNIONs, joins and stars. Two rules keep it on the safe side:
+an expression that mentions a marked column is marked, and where the columns
 can't be told apart (a star beside a UNION, a query that can't be parsed) all
-of them are. A view isn't looked into: it needs its own contract.
+of them are. `resultcheck.masked_columns` also goes by name (`by_name`), so a
+shape this misses is no worse off than with names alone. Limits: a view isn't
+looked into (it needs its own contract), and a UNION of `*` from two tables
+that mark the same columns is taken to list them in the same order.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ class _EveryName(frozenset):
 
 
 EVERY_NAME = _EveryName()
-_NUMBERED = re.compile(r"[:_]\d+$")     # `email:1`, the engine's second `email`
+_NUMBERED = re.compile(r"(?:[:_]\d+)+$")     # `email:1`, the engine's second `email`
 
 
 class Column:
@@ -50,6 +53,22 @@ class Column:
 def _star(names) -> Column:
     return Column("*", bool(names), names if names is EVERY_NAME
                   else frozenset(names))
+
+
+def _unplaced(columns: list) -> list:
+    """The same columns, known by name only."""
+    if any(c.names is EVERY_NAME or c.marked and not c.name for c in columns):
+        return [_star(EVERY_NAME)]
+    names: set = set()
+    for c in columns:
+        names |= c.names or (frozenset({c.name}) if c.marked else frozenset())
+    return [_star(names)]
+
+
+def _own_name(node) -> str:
+    """The name an output column has for sure; the engine makes up others."""
+    return node.alias_or_name.lower() if isinstance(
+        node, (exp.Alias, exp.Column)) else ""
 
 
 def _any(columns: list) -> bool:
@@ -90,7 +109,9 @@ class _Trace:
             return self.select(node, env, outer)
         if isinstance(node, exp.Table):
             return self.source(node, env, [outer])[1]
-        marked = any(self.table(t.name) for t in node.find_all(exp.Table))
+        marked = any(self.table(t.name) for t in node.find_all(exp.Table)) or (
+            any(self.expression(c, env, outer)
+                for c in node.find_all(exp.Column, exp.Dot)))
         return [_star(EVERY_NAME if marked else ())]
 
     def ctes(self, node, env: dict, outer: list) -> dict:
@@ -98,6 +119,15 @@ class _Trace:
         if with_ is None:
             return env
         env = dict(env)
+        # SQLite lets a CTE read a later one: not followed, only marked.
+        for at, cte in enumerate(with_.expressions):
+            for later in with_.expressions[at + 1:]:
+                name = later.alias_or_name.lower()
+                if any(t.name.lower() == name and not t.args.get("db")
+                       for t in cte.find_all(exp.Table)) and any(
+                        self.table(t.name) or _any(env.get(t.name.lower(), []))
+                        for t in later.find_all(exp.Table)):
+                    env[name] = [_star(EVERY_NAME)]
         for cte in with_.expressions:
             name, alias = cte.alias_or_name.lower(), cte.args.get("alias")
             body = cte.this
@@ -137,12 +167,7 @@ class _Trace:
         if [c.key() for c in left] == [c.key() for c in right]:
             return left
         if node.args.get("by_name"):
-            names: set = set()
-            for c in left + right:
-                if c.names is EVERY_NAME:
-                    return [_star(EVERY_NAME)]
-                names |= c.names or (frozenset({c.name}) if c.marked else frozenset())
-            return [_star(names)]
+            return _unplaced(left + right)
         if any(c.names is not None for c in left + right) or (
                 len(left) != len(right)):
             return [_star(EVERY_NAME)]      # no telling which is where
@@ -162,7 +187,7 @@ class _Trace:
             columns = self.query(node.this, env, scopes)
         else:      # VALUES, UNNEST, a table function: what goes in comes out
             marked = any(self.expression(c, env, scopes)
-                         for c in node.find_all(exp.Column, exp.Subquery))
+                         for c in node.find_all(exp.Column, exp.Subquery, exp.Dot))
             columns = [_star(EVERY_NAME if marked else ())]
         if node.args.get("pivots") and _any(columns):
             columns = [_star(EVERY_NAME)]
@@ -170,9 +195,24 @@ class _Trace:
 
     def select(self, node, env: dict, outer: list) -> list:
         here: list = []
-        scopes = [here, *outer]
+        listed: list = []         # `lower(email) AS m, m || 'x'`: m, so far
+        scopes = [here, [("", listed)], *outer]
+        shared: set = set()       # columns a join returns once, for both sides
+        merged = False            # ... so `*` has fewer columns than its tables
         items = [from_.this] if (from_ := _arg(node, "from")) else []
-        items += [j.this for j in node.args.get("joins") or []]
+
+        def joined(of) -> list:
+            nonlocal merged
+            joins = of.args.get("joins") or []
+            for j in joins:
+                shared.update(c.name.lower() for c in j.args.get("using") or [])
+                if j.args.get("using") or j.args.get("method") or str(
+                        j.args.get("kind") or "").upper() in ("SEMI", "ANTI"):
+                    merged = True
+                if str(j.args.get("method") or "").upper() == "NATURAL":
+                    shared.add("*")
+            return [j.this for j in joins]
+        items += joined(node)
         items += node.args.get("laterals") or []
         while items:
             item = items.pop(0)
@@ -180,19 +220,32 @@ class _Trace:
                     isinstance(item.this, exp.Table)):     # FROM (a JOIN b)
                 items = [item.this, *items]
                 continue
-            items = [j.this for j in item.args.get("joins") or []
-                     if not isinstance(item, exp.Select)] + items
+            items = joined(item) + items
             here.append(self.source(item, env, scopes))
+        if merged:
+            # Either side's mark counts for a column both share.
+            both = set()
+            for _, columns in here:
+                for c in columns:
+                    found = c.names if c.names is not None else (
+                        {c.name} if c.marked else set())
+                    both |= set() if found is EVERY_NAME else found
+            if "*" not in shared:
+                both = {n for n in both if n in shared}
+            here[:] = [(name, _unplaced(columns + [_star(both)]))
+                       for name, columns in here]
         out: list = []
         for p in node.expressions:
             if _is_star(p):
-                out += self.star(p, env, scopes)
+                out += _unplaced(self.star(p, env, scopes)) if merged else (
+                    self.star(p, env, scopes))
             elif p.find(exp.Columns) is not None:     # DuckDB's COLUMNS('e.*')
                 out.append(_star(EVERY_NAME if any(
                     _any(c) for _, c in here) else ()))
             else:
-                out.append(Column(p.alias_or_name.lower(),
-                                  self.expression(p, env, scopes)))
+                out.append(Column(_own_name(p), self.expression(p, env, scopes)))
+                if isinstance(p, exp.Alias):
+                    listed.append(out[-1])
         return out
 
     def star(self, node, env: dict, scopes: list) -> list:
@@ -207,13 +260,8 @@ class _Trace:
         if not (changed or _arg(inner, "except")) or not changed and not _any(out):
             return out
         # EXCLUDE, REPLACE, RENAME: the same columns by name, no longer by place.
-        names: set = set()
-        for c in out:
-            if c.names is EVERY_NAME:
-                return [_star(EVERY_NAME)]
-            names |= c.names if c.names is not None else {c.name} if c.marked else set()
-        return [_star(names | {c.alias_or_name.lower() for c in changed
-                               if self.expression(c, env, scopes)})]
+        return _unplaced(out + [Column(_own_name(c), self.expression(c, env, scopes))
+                                for c in changed])
 
     def expression(self, node, env: dict, scopes: list) -> bool:
         """Whether a value computed by `node` may show a marked column."""
@@ -226,11 +274,27 @@ class _Trace:
                 continue
             if isinstance(at, exp.Column) and self.column(at, scopes):
                 return True
+            if isinstance(at, exp.PositionalColumn) and any(
+                    _any(columns) for _, columns in scopes[0]):
+                return True
+            if isinstance(at, exp.Dot) and any(
+                    self.named(i.name.lower(), scopes) for i in at.find_all(
+                        exp.Identifier)):      # DuckDB's `p.email.lower()`
+                return True
             stack += [c for c in at.iter_expressions()]
         return False
 
+    @staticmethod
+    def named(name: str, scopes: list) -> bool:
+        """Whether a bare `name` is a marked column, or a table that has one."""
+        return any(source == name and _any(columns) or any(
+            c.says(name) for c in columns)
+            for scope in scopes for source, columns in scope)
+
     def column(self, node, scopes: list) -> bool:
         of, name = node.table.lower(), node.name.lower()
+        if not of and not isinstance(node.this, exp.Star):
+            return self.named(name, scopes)
         known = False
         for scope in scopes:
             for source, columns in scope:
@@ -240,12 +304,10 @@ class _Trace:
                 if isinstance(node.this, exp.Star) and _any(columns) or any(
                         c.says(name) for c in columns):
                     return True
-                if not of and source == name and _any(columns):
-                    return True       # `SELECT p FROM people p`: the whole row
-        # `row.email`, or a source that isn't here: go by the name alone.
+        # `row.email`, a field of a column, or a source that isn't here.
         return not known and bool(of) and any(
-            p.name.lower() in self.seen for p in node.parts
-            if isinstance(p, exp.Identifier))
+            p.name.lower() in self.seen or self.named(p.name.lower(), scopes)
+            for p in node.parts if isinstance(p, exp.Identifier))
 
 
 def trace(sql: str, dialect: str, marks) -> list | None:
@@ -282,6 +344,37 @@ def positions(columns: list, names: list) -> set[int]:
         return out | set(between)       # an unnamed expression between stars
     return out | {i for i in between
                   if any(c.says(str(names[i]).lower()) for c in middle)}
+
+
+def by_name(sql: str, dialect: str, columns: list, marks) -> set[int]:
+    """The columns whose name is a marked one of any table read, or an alias
+    over one anywhere in the query; and, when the SELECT list lines up with
+    the result, those whose expression mentions one. Coarser than `trace`
+    and independent of it: a column either of them finds is hidden."""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+        while isinstance(tree, exp.Subquery):
+            tree = tree.this
+        names: set = set()
+        for table in {t.name for t in tree.find_all(exp.Table) if t.name}:
+            names |= marks(table)
+    except (sqlglot.errors.SqlglotError, RecursionError, AttributeError,
+            TypeError):
+        return set(range(len(columns)))
+
+    def says(node) -> bool:
+        return any(c.name.lower() in names for c in node.find_all(exp.Column))
+    aliases = list(tree.find_all(exp.Alias)) if names else []
+    while True:
+        more = {a.alias.lower() for a in aliases if says(a.this)} - names
+        if not more:
+            break
+        names |= more
+    out = {i for i, c in enumerate(columns) if str(c).lower() in names}
+    items = tree.expressions if isinstance(tree, exp.Select) else []
+    if len(items) == len(columns) and not any(p.find(exp.Star) for p in items):
+        out |= {i for i, p in enumerate(items) if says(p)}
+    return out
 
 
 def feeds(sql: str, dialect: str, marked) -> frozenset:
