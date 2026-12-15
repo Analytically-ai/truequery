@@ -436,6 +436,22 @@ def test_a_torn_last_line_and_a_strange_file_are_dropped(tmp_path):
     assert "nothing measured yet" in F.status_lines("shop", store)[0]
 
 
+def test_the_file_is_written_piece_by_piece_and_whole_or_not_at_all(
+        tmp_path, monkeypatch):
+    store = filled(project(tmp_path))
+    path = Path(store.path(F.FACTS))
+    assert path.read_text() == json.dumps(
+        {**doc(), "missing": F.missing(doc())}, indent=1) + "\n"
+    before = path.read_bytes()
+    bad = doc()
+    bad["tables"]["main.orders"]["measured"]["columns"]["id"]["max"] = float("nan")
+    monkeypatch.setattr(F, "check", lambda *a: None)
+    with pytest.raises(ValueError):
+        store.write_facts(bad, NAMES)
+    assert path.read_bytes() == before
+    assert not [n for n in os.listdir(path.parent) if n.endswith(".tmp")]
+
+
 def test_one_build_at_a_time(tmp_path):
     root = project(tmp_path)
     store = filled(root)

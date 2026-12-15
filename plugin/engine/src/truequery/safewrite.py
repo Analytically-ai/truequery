@@ -32,6 +32,7 @@ import errno
 import os
 import re
 import stat
+from collections.abc import Iterable
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _BINARY = getattr(os, "O_BINARY", 0)  # Windows: no newline translation
@@ -194,11 +195,12 @@ def open_text(root: str, path: str, mode: str = "w", *,
     return os.fdopen(fd, mode, encoding=encoding, newline=newline)
 
 
-def replace_text(root: str, path: str, text: str, *,
+def replace_text(root: str, path: str, text: str | Iterable[str], *,
                  encoding: str = "utf-8", newline: str | None = None,
                  perm: int = 0o666) -> None:
-    """Write `text` to `path` atomically (a temp file beside it, then
-    `os.replace`). The temp file is made with `O_EXCL | O_NOFOLLOW`."""
+    """Write `text`, whole or in pieces, to `path` atomically (a temp file
+    beside it, then `os.replace`). The temp file is made with `O_EXCL |
+    O_NOFOLLOW`."""
     path = check(root, path)
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
@@ -212,7 +214,7 @@ def replace_text(root: str, path: str, text: str, *,
                            perm=perm)
     try:
         with handle:
-            handle.write(text)
+            handle.writelines([text] if isinstance(text, str) else text)
         os.replace(tmp, check(root, path))
     except BaseException:
         try:
