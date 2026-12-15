@@ -268,6 +268,41 @@ def test_another_schema_has_its_own_facts(server, shop_db, tmp_path, monkeypatch
     assert os.listdir(root)
 
 
+def test_the_output_says_which_database_was_measured(server, tmp_path, monkeypatch,
+                                                     capsys):
+    import test_facts_measure as T
+    main = server.database("mainone", ["CREATE TABLE a (id INT)"])
+    other = server.database("away", ["CREATE TABLE b (id INT)",
+                                     "CREATE TABLE c (id INT)"])
+    root = S.project(tmp_path / "proj", f"kind: mysql, dsn_env: {ENV}")
+    monkeypatch.setenv(ENV, dsn(server, main))
+    monkeypatch.chdir(root)
+    code, out, err = T.run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 0 and f"{other}.b" in out          # drafts for all, as before
+    assert f"measuring the tables of {main} only" in err
+    assert f"Only {main} was measured (1 table)" in out
+    assert f"measured shop, database {main}: 1 table" in out
+    _code, out, err = T.run(capsys, "init", "--from-db", "shop", "--measure",
+                            "--schema", main)
+    assert "other databases" not in out + err
+
+
+def test_computed_columns(server):
+    db = server.database("computed", [
+        "CREATE TABLE f (id INT, shade VARCHAR(20), norm VARCHAR(20) AS "
+        "(LOWER(shade)) STORED, twice INT AS (id * 2) VIRTUAL, kind VARCHAR(9))",
+        "INSERT INTO f (id, shade, kind) WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL "
+        "SELECT n + 1 FROM r WHERE n < 39) SELECT n, CONCAT('ZSH', n % 3), "
+        "CONCAT('k', n % 2) FROM r"])
+    col = columns(build(server, db), "f")
+    assert col["norm"]["values"] == ["zsh0", "zsh1", "zsh2"] and col["twice"]["max"] == 78
+    marked = build(server, db, private={"f": {"shade"}})
+    assert "zsh" not in Path(marked.path).read_text(encoding="utf-8").lower()
+    col = columns(marked, "f")
+    assert col["norm"]["personal"] == col["twice"]["personal"] == F.COMPUTED
+    assert col["kind"]["values"] == ["k0", "k1"] and col["id"]["max"] == 39
+
+
 @pytest.mark.parametrize("name,a_type,a_value,b_type,b_rows,want", [
     # 1 meets `1` and `001`: numbers and texts compare as numbers
     ("eqint", "INT", "i % 30 + 1", "VARCHAR(9)", [f"{z}{i}" for z in ("", "00")
@@ -336,9 +371,17 @@ def test_every_number_against_plain_sql(server, seed):
             def query(sql: str) -> list:
                 cur.execute(sql)
                 return list(cur.fetchall())
-            check = R.Check(build(server, db).doc, query, q,
-                            lambda x: f"CAST({x} AS BINARY)")
-            check.everything()
+
+            def check() -> R.Check:
+                one = R.Check(build(server, db).doc, query, q,
+                              lambda x: f"CAST({x} AS BINARY)")
+                one.everything()
+                return one
+            check()
+            for sql in R.changes(seed, made, q):
+                cur.execute(sql)
+            con.commit()
+            check = check()          # the second run: what changed, and no more
     finally:
         con.close()
     assert check.seen["rows"] > 1

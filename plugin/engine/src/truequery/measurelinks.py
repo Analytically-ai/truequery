@@ -63,6 +63,15 @@ COPY_SCORE = 0.65          # columns in common / columns in either: one of
                            # five renamed still counts
 COPY_COLUMNS = 3           # in common, at least
 COPIES_PER_TABLE = 5
+CONTAINED = 0.9            # of a smaller table's columns, in a larger one
+CONTAINED_COLUMNS = 8      # ... and at least so many: every table has an
+                           # id, a name and a date
+
+# A column unique apart from its empty cells is pointed at like a key, with
+# at most this share of them.
+MAX_EMPTY = 0.1
+
+KINDS = (F.NEAR_COPY, F.CUT_DOWN)
 
 # A column that points at its own table's key rarely says the table's name.
 SELF_WORDS = frozenset(map(_singular, (
@@ -78,7 +87,7 @@ WHEN_WORDS = frozenset({"date", "time", "day", "month", "year", "timestamp",
 PROBES = 8                 # hashes of a column looked up among the keys
 
 PART_WHY = "part of the name"
-FORMAT = 3                 # change it to work out the links again
+FORMAT = 4                 # change it to work out the links again
 LINK_WHATS = ("groups", "links", "link", "rows per value", "near-copies")
 
 
@@ -88,16 +97,27 @@ class Column:
     name: str
     family: str
     facts: dict
-    is_key: bool
+    is_key: bool                            # or unique where filled
     core: list[str]                         # the name's words without `id`
     low: float | None = None                # numbers: range, in memory only
     high: float | None = None
     sketch: array | None = None
     cut: bool = False                       # the sketch isn't every value
+    not_sketched: dict | None = None        # why
 
     @property
     def distinct(self) -> int:
         return self.facts["distinct"]
+
+    @property
+    def filled(self) -> int:
+        """Rows with a value."""
+        return self.table.rows - self.facts["nulls"]
+
+    @property
+    def alone(self) -> bool:
+        """No value twice, so far: in a small table that is no key yet."""
+        return self.is_key or self.distinct == self.filled
 
     @property
     def numeric(self) -> bool:
@@ -115,6 +135,8 @@ class Found:
     cant_tell_more: int = 0
     digest: str = ""
     reused: bool = False
+    # A limit was reached: the pieces the next run goes on from.
+    to_go_on: list[dict] = field(default_factory=list)
     # Tables whose rows aren't what their facts say: changed since.
     stale: list[Table] = field(default_factory=list)
 
@@ -225,8 +247,11 @@ def shared_part(x: Column, k: Column) -> int:
     best = 0
     for other in _key_words(k):
         n = _common(mine, other)
-        if mine[n:] in COUNT_WORDS or n == len(other) and \
-                mine[n:] not in ("", *ID_WORDS):
+        # What names the thing: `customer` in a key named `customerid` too.
+        full = max((s for s in (len(other), *(len(other) - len(w) for w in ID_WORDS
+                                              if other.endswith(w)))
+                    if s <= n and (s >= SHORT_WORD or s == len(other))), default=0)
+        if mine[n:] in COUNT_WORDS or full and mine[full:] not in ("", *ID_WORDS):
             continue                    # `custcount`; `customerage`
         if len(mine) >= SHORT_WORD and other.endswith(mine):
             n = len(mine)
@@ -390,6 +415,10 @@ class _Asker:
         self.reader, self.sql, self.found = reader, sql, found
         self.keep = SKETCH
 
+    def worked(self) -> None:
+        """One thing is finished: what doesn't fit now may the next run."""
+        self.reader.busy = True
+
     def ranges(self, columns: list[Column]) -> None:
         """Smallest and largest of the number columns, one scan a table."""
         for table, group in groupby([c for c in columns if c.numeric],
@@ -415,7 +444,8 @@ class _Asker:
             got = self.reader.rows(self.sql.sketch(
                 c.table.sql_name, c.name, c.family, c.family == TEXT and c.numeric,
                 self.keep), c.table.rows, max_rows=self.keep)
-        except _Failed:
+        except _Failed as exc:
+            c.not_sketched = exc.why
             return
         hashes = sorted({int(h) for (h,) in got if h is not None})
         c.sketch, c.cut = array("q", hashes), len(got) == self.keep
@@ -501,10 +531,12 @@ def _per_value(values: int, rows: int, most: int, repeated: int) -> dict:
 
 # -- near-copies ----------------------------------------------------------------------
 
-def _near_copies(tables: list[Table], ask: _Asker, missed: list) -> list[dict]:
-    """Pairs of tables with most of their columns in common, by name and
-    type, empty tables too: an empty twin is the easiest to pick by
-    mistake."""
+def _near_copies(tables: list[Table], ask: _Asker, missed: list, was: dict
+                 ) -> list[dict]:
+    """Pairs of tables with most of their columns in common, or most of the
+    smaller one's in the larger (a cut-down copy), by name and type, empty
+    tables too: an empty twin is the easiest to pick by mistake. `was`:
+    {the two tables: one an earlier build finished}."""
     shapes = [(t, {n.lower(): c["type"] for n, c in
                    t.entry["declared"]["columns"].items()})
               for t in tables if t.rows is not None]
@@ -513,17 +545,26 @@ def _near_copies(tables: list[Table], ask: _Asker, missed: list) -> list[dict]:
         for b, b_cols in shapes[i + 1:]:
             both = len(a_cols.items() & b_cols.items())
             score = both / (len(a_cols) + len(b_cols) - both)
+            part = both / max(1, min(len(a_cols), len(b_cols)))
             if both >= COPY_COLUMNS and score >= COPY_SCORE:
-                pairs.append((-score, a.name, b.name, a, b, b_cols))
-    pairs.sort(key=lambda p: p[:3])
+                pairs.append((0, -score, a.name, b.name, a, b, b_cols, part))
+            elif both >= CONTAINED_COLUMNS and part >= CONTAINED:
+                small, large, its = (a, b, b_cols) if len(a_cols) <= len(b_cols) \
+                    else (b, a, a_cols)
+                pairs.append((1, -score, small.name, large.name, small, large,
+                              its, part))
+    pairs.sort(key=lambda p: p[:4])
     out, count, more = [], {}, 0
-    for score, _a, _b, a, b, b_cols in pairs:
+    for contained, score, _a, _b, a, b, b_cols, part in pairs:
         if max(count.get(a.name, 0), count.get(b.name, 0)) >= COPIES_PER_TABLE:
             more += 1
             continue
         for t in (a, b):
             count[t.name] = count.get(t.name, 0) + 1
-        out.append(_copy(a, b, -score, b_cols, ask))
+        out.append(was.get((a.name, b.name)) or {
+            "kind": KINDS[contained], "contained": round(part, 3),
+            **_copy(a, b, -score, b_cols, ask)})
+        ask.worked()
     if more:
         missed.append({"what": "near-copies", "count": more, "reason": "too many"})
     return out
@@ -569,7 +610,9 @@ def _columns(tables: list[Table]) -> list[Column]:
             if t.entry["declared"]["columns"][name]["type"] not in (
                     "boolean", "timestamp") and joinable(t.families[name], col):
                 out.append(Column(t, name, t.families[name], col,
-                                  [name.lower()] in unique, core(name)))
+                                  [name.lower()] in unique or "unique_where_filled"
+                                  in col and col["nulls"] <= MAX_EMPTY * t.rows,
+                                  core(name)))
     return out
 
 
@@ -600,6 +643,18 @@ def _small_targets(cols: list[Column]) -> list[Column]:
             and (_own_id(c) or _first(c) or c.family == TEXT)]
 
 
+def _lists_of_one_thing(cols: list[Column], known: set[int]) -> list[Column]:
+    """Number columns unique in two tables under one name: a short and a
+    full list. Not when their values are dense: ranks and years are, too."""
+    by: dict[str, list[Column]] = {}
+    for c in cols:
+        if c.is_key and c.core and c.family == NUMBER:
+            by.setdefault(c.name.lower(), []).append(c)
+    return [c for same in by.values() if len(same) > 1 for c in same
+            if id(c) not in known and c.low is not None
+            and _thin(c, c.distinct / _room(c))]
+
+
 class _Others:
     """What each column could point at, worked out one column at a time. A
     schema of hundreds of tables has tens of millions of pairs: they are
@@ -610,6 +665,7 @@ class _Others:
     def __init__(self, cols: list[Column], is_open) -> None:
         self.cols, self.is_open = cols, is_open
         self.targets = [c for c in cols if _is_target(c)] + _small_targets(cols)
+        self.targets += _lists_of_one_thing(cols, {id(k) for k in self.targets})
         self.by_name: dict[tuple, list[int]] = {}
         self.pools: dict[object, list[int]] = {True: [], TEXT: []}
         self.enough: list[float] = []      # fewest values that are evidence
@@ -813,7 +869,9 @@ def _declared_link(a: Table, a_cols, b: Table, b_cols, ask: _Asker) -> dict:
         try:
             got = ask.match(a, a_cols, b, b_cols)
             if got.a.distinct and got.b.distinct:
-                return ask.link(a, a_cols, b, b_cols, got, **more)
+                link = ask.link(a, a_cols, b, b_cols, got, **more)
+                ask.worked()
+                return link
         except _Failed as exc:
             more["not_measured"] = exc.why
     elif a.rows is None or b.rows is None:
@@ -840,13 +898,15 @@ def _key_link(x: Column, k: Column, why: str | None, ask: _Asker) -> dict | None
         return None
     more["why"] = [why]
     # Both unique: one link, from the side that is contained in the other.
-    if x.is_key and _is_target(x) and (back, names_fit(k, x) == "named after the table") \
+    if x.is_key and (_is_target(x) or x.name.lower() == k.name.lower()) and \
+            (back, names_fit(k, x) == "named after the table") \
             > (share, why == "named after the table"):
         more["why"] = [names_fit(k, x) or why]
         x, k = k, x
         got = ask.match(x.table, [x.name], k.table, [k.name]) if TEXT in (
             x.family, k.family) else Match(got.b, got.a, got.pairs)
-    more["kind"] = "to a key" if k.is_key else "no key"
+    more["kind"] = "no key" if not k.is_key else \
+        "to a key" if k.filled == k.table.rows else "unique where filled"
     if k.table.rows < MIN_KEY_ROWS:
         more["small_table"] = True
     return ask.link(x.table, [x.name], k.table, [k.name], got, **more)
@@ -887,10 +947,18 @@ def _groupable(cols: list[Column]) -> bool:
     return len({id(c.table) for c in cols if c.is_key}) > 1
 
 
-def _groups(cols: list[Column], twins: set, ask: _Asker) -> list[dict]:
+def _groups(cols: list[Column], twins: set, ask: _Asker, was: list[dict]
+            ) -> list[dict]:
     """Columns holding exactly the same values: same sketch, then each
-    confirmed in the database against the first."""
-    out, taken = [], set()
+    confirmed in the database against the first. `was`: found before."""
+    for why in (*F.LIMITS, F.TOO_LARGE):
+        # Without its sketch a column is in no group.
+        n = sum((c.not_sketched or {}).get("reason") == why for c in cols)
+        if n:
+            ask.found.missed.append({"what": "groups", "count": n, "reason": why})
+    names = {(m["table"], m["column"]) for g in was for m in g["columns"]}
+    out = list(was)
+    taken = {id(c) for c in cols if (c.table.name, c.name) in names}
     for named, alike in _alike(cols):
         by: dict[bytes, list[Column]] = {}
         for c in alike:
@@ -921,6 +989,7 @@ def _groups(cols: list[Column], twins: set, ask: _Asker) -> list[dict]:
                 out.append({"columns": members, "distinct": sides[0].distinct,
                             "source": "measured", "at": _now(), "all_rows": True})
                 taken |= {id(c) for c in held}
+                ask.worked()
             except _Failed as exc:
                 ask.found.missed.append({"what": "groups", "table": first.table.name,
                                          "columns": [first.name], **exc.why})
@@ -950,6 +1019,25 @@ def _cant_tell(cols: list[Column], linked: set[int], found: Found) -> None:
         found.cant_tell += [{"table": x.table.name, "column": x.name,
                              "keys_that_fit": n} for _, x, n in rows[:CANT_TELL]]
         found.cant_tell_more += max(0, len(rows) - CANT_TELL)
+
+
+def _said_elsewhere(links: list[dict], groups: list[dict]) -> list[dict]:
+    """Without a pair found twice, one inside a group, and two of one name
+    that both point at the same key. A limit that puts some of the work off
+    to a later run can leave these."""
+    inside = [{(m["table"], m["column"]) for m in g["columns"]} for g in groups]
+    once = {_ends_of(link): link for link in reversed(links)
+            if link["source"] != "declared"}
+    links = [link for link in links if link["source"] == "declared" or
+             once[_ends_of(link)] is link and
+             not any(g.issuperset(_ends_of(link)) for g in inside)]
+    keys: dict[tuple, set] = {}
+    for link in links:
+        if link["kind"] != "no key":
+            a, b = _ends_of(link)
+            keys.setdefault(a, set()).add(b)
+    return [link for link in links if link["kind"] != "no key" or not
+            set.intersection(*(keys.get(e, set()) for e in _ends_of(link)))]
 
 
 def _without_detours(links: list[dict], groups: list[dict]) -> list[dict]:
@@ -987,9 +1075,11 @@ def _plain_link(a: Column, b: Column, why: str, ask: _Asker) -> dict | None:
                     kind="no key", why=[why])
 
 
-def _try(work: list[tuple], make, linked: set, ask: _Asker, tried: set) -> list[dict]:
+def _try(work: list[tuple], make, linked: set, ask: _Asker, tried: set,
+         compared: list) -> list[dict]:
     """The links of one table's columns, the likeliest others first. `work`:
-    [(column, its others)]; `tried`: pairs an earlier round did."""
+    [(column, its others)]; `tried`: pairs an earlier round or run did;
+    `compared` gets the names of this one's."""
     out = []
     for x, others in work:
         others = [o for o in others if (id(x), id(o[0])) in tried or
@@ -1002,7 +1092,7 @@ def _try(work: list[tuple], make, linked: set, ask: _Asker, tried: set) -> list[
                     raise _Failed("too many")
                 link = make(x, k, why, ask)
             except _Failed as exc:
-                stop = exc.why["reason"] in ("too many", "budget")
+                stop = exc.why["reason"] in ("too many", *F.LIMITS)
                 ask.found.missed.append(
                     {"what": "links", "table": x.table.name, "columns": [x.name],
                      "count": len(others) - n, **exc.why} if stop else
@@ -1010,10 +1100,35 @@ def _try(work: list[tuple], make, linked: set, ask: _Asker, tried: set) -> list[
                      "to": k.table.name, "to_columns": [k.name], **exc.why})
                 if stop:
                     break
-                continue
+                link = None
+            ask.worked()
+            compared.append([x.name, k.table.name, k.name])
             if link:
                 out.append(link)
                 linked.add(frozenset((id(x), id(k))))
+    return out
+
+
+def _ends_of(link: dict) -> tuple:
+    return tuple((link[e]["table"], *link[e]["columns"]) for e in ("from", "to"))
+
+
+def _keep_whole(piece: dict) -> dict:
+    """A piece a limit cut short, without what isn't whole: that is done
+    again."""
+    late = [m for m in piece["not_checked"] if m["reason"] in F.LIMITS]
+    again = {((m["table"], *m["columns"]), (m["to"], *m["to_columns"]))
+             for m in late if m["what"] == "rows per value"}
+    out = {**piece, "not_checked": [m for m in piece["not_checked"] if m not in late]}
+    for name in ("links", "near_copies"):
+        if name in piece:
+            out[name] = [x for x in piece[name] if not F.limited({name: [x]})
+                         and not (name == "links" and _ends_of(x) in again)]
+    if "tried" in piece:
+        # A link can be stored the other way round.
+        again = {frozenset(ends) for ends in again}
+        out["tried"] = [p for p in piece["tried"] if frozenset((
+            (piece["name"], p[0]), (p[1], p[2]))) not in again]
     return out
 
 
@@ -1024,30 +1139,40 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
         [t.digest, t.rows, [[n, c.get("nulls"), c.get("distinct")] for n, c in
                             ((t.entry.get("measured") or {}).get("columns")
                              or {}).items()]] for t in tables]))
-    if old.get("links_digest") == found.digest:
+    done = {(p["kind"], p["name"]): p for p in pieces
+            if p["piece"] == "links" and p["digest"] == found.digest}
+    if old.get("links_digest") == found.digest and not done and not F.limited(
+            {k: old[k] for k in ("links", "near_copies", "not_checked")}):
         for name in ("links", "groups", "near_copies", "cant_tell",
                      "cant_tell_more"):
             setattr(found, name, old[name])
         found.missed = [m for m in old["not_checked"] if m["what"] in LINK_WHATS]
-        reader.spent, found.reused = dict(old["read"]), True
+        found.reused = True
         return found
     ask = _Asker(reader, sql, found)
-    done = {(p["kind"], p["name"]): p for p in pieces
-            if p["piece"] == "links" and p["digest"] == found.digest}
+    # Cut short by a limit in an earlier build: this one goes on with them.
+    cut = {at: _keep_whole(done.pop(at)) for at in
+           [at for at, p in done.items() if p.get("go_on")]}
 
     def piece(kind: str, name: str, work) -> dict:
-        """One piece of work, or what a stopped run saved of it."""
+        """One piece of work, or what a stopped run saved of it. `work`
+        gets what is whole of one an earlier build had to cut."""
         saved = done.get((kind, name))
         before, missed = dict(reader.spent), len(found.missed)
         if saved is None:
+            was = cut.get((kind, name), {})
+            if was and "links" in was:
+                found.missed += was["not_checked"]
             saved = {"piece": "links", "kind": kind, "name": name,
-                     "digest": found.digest, **work()}
+                     "digest": found.digest, **work(was)}
             saved["not_checked"] = found.missed[missed:]
             saved["read"] = {k: reader.spent[k] - before[k] for k in before}
             store.add_piece(saved, names)
+            done[kind, name] = saved
+            reader.busy = reader.busy or bool(saved["read"]["queries"])
         else:
             found.missed += saved["not_checked"]
-            reader.charge(saved["read"]["rows"], saved["read"]["queries"])
+            reader.replay(saved["read"])
         found.links += saved.get("links", [])
         return saved
 
@@ -1066,23 +1191,32 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
                 points_at.setdefault(id(ends[0]), set()).add(id(ends[1]))
     note([{"from": {"table": a.name, "columns": f}, "to": {"table": b.name, "columns": k}}
           for each in declared.values() for a, f, b, k in each])
+
+    def was_link(was: dict, d: tuple) -> dict | None:
+        a, mine, b, theirs = d
+        return next((link for link in was.get("links", ()) if _ends_of(link) == (
+            (a.name, *mine), (b.name, *theirs))), None)
     # The surest links first, then what comparing columns takes, up to its
     # share: a limit that runs out must not leave a database without links.
     links_from: dict[str, int] = {}
     for t in tables:
         if t.name in declared:
-            got = piece("declared", t.name, lambda: {"links": [
-                _declared_link(*d, ask) for d in declared[t.name]]})
+            got = piece("declared", t.name, lambda was: {"links": [
+                was_link(was, d) or _declared_link(*d, ask)
+                for d in declared[t.name]]})
             links_from[t.name] = len(got["links"])
     reader.share = COMPARE_SHARE
-    found.near_copies = piece("near-copies", database, lambda: {
-        "near_copies": _near_copies(tables, ask, found.missed)})["near_copies"]
-    twins = {frozenset(c["tables"]) for c in found.near_copies}
+    found.near_copies = piece("near-copies", database, lambda was: {
+        "near_copies": _near_copies(tables, ask, found.missed, {
+            tuple(c["tables"]): c for c in was.get("near_copies", ())})})["near_copies"]
+    twins = {frozenset(c["tables"]) for c in found.near_copies
+             if c["kind"] == KINDS[0]}
 
     def is_open(a: Column, b: Column) -> bool:
-        """Not a link already, nor the same column of two twins."""
+        """Not a link already, nor the same column of two twins, unless
+        both are unique: a short and a full list of the same things."""
         return frozenset((id(a), id(b))) not in linked and not (
-            a.name.lower() == b.name.lower()
+            a.name.lower() == b.name.lower() and not (a.alone and b.alone)
             and frozenset((a.table.name, b.table.name)) in twins)
 
     sketched: set[int] = set()
@@ -1099,8 +1233,8 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
     ask.ranges(cols)
     alike = {id(c) for _named, g in _alike(cols) for c in g}
     sketch([c for c in cols if id(c) in alike])
-    found.groups = piece("groups", database, lambda: {
-        "groups": _groups(cols, twins, ask)})["groups"]
+    found.groups = piece("groups", database, lambda was: {
+        "groups": _groups(cols, twins, ask, was.get("groups", []))})["groups"]
     others = _Others(cols, is_open)
     others.set_groups([[at[(m["table"], m["column"])] for m in g["columns"]]
                        for g in found.groups])
@@ -1133,10 +1267,18 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
             best = kind == "best names"     # worked out again: fills `tried`
             work = [] if (kind, t.name) in done and not best else [
                 (x, keep) for x in of_table.get(t.name, ()) if (keep := what(x))]
-            if not work and (kind, t.name) not in done:
+            if not work and not {(kind, t.name)} & (done.keys() | cut.keys()):
                 continue
-            got = piece(kind, t.name, lambda: {
-                "links": _try(work, make, linked, ask, set() if best else tried)})
+            # Links found before it was cut: the rest goes on without them.
+            note(cut.get((kind, t.name), {}).get("links", []))
+
+            def more(was: dict) -> dict:
+                pairs = was.get("tried", [])
+                links = _try(work, make, linked, ask, (set() if best else tried) | {
+                    (id(at[t.name, a]), id(at[b, c])) for a, b, c in pairs},
+                    compared := list(pairs))
+                return {"links": was.get("links", []) + links, "tried": compared}
+            got = piece(kind, t.name, more)
             if best:
                 tried.update((id(x), id(k)) for x, [(k, *_)] in work)
             note(got["links"])
@@ -1151,12 +1293,22 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
     linked_before = found.links
     # What wasn't compared may have more than its values to go by.
     left = {id(at[(m["table"], m["columns"][0])]) for m in found.missed
-            if m["what"] == "links" and m["reason"] == "budget"}
-    found.links = _without_detours(found.links, found.groups)
+            if m["what"] == "links" and m["reason"] in F.LIMITS}
+    found.links = _without_detours(
+        _said_elsewhere(found.links, found.groups), found.groups)
     _cant_tell(cols, {id(at[(link[e]["table"], c)]) for link in linked_before
                       for e in ("from", "to") for c in link[e]["columns"]
                       if (link[e]["table"], c) in at} | others.group_of.keys() | left,
                found)
     found.links.sort(key=lambda x: (x["from"]["table"], x["from"]["columns"],
                                     x["to"]["table"], x["to"]["columns"]))
+    # All of a table's, when one was cut: what the first left for later, the
+    # others took as compared.
+    late_tables = {p["name"] for p in done.values() if F.limited(p)}
+    if late_tables:
+        for p in done.values():
+            late = p["name"] in late_tables
+            found.to_go_on.append({
+                **{k: v for k, v in p.items() if late or k != "tried"},
+                "go_on": late, "read": {"queries": 0, "rows": 0}})
     return found

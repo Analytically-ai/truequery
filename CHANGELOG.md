@@ -19,21 +19,25 @@
   one query at a time, and keeps facts in the folder above: rows, NULLs and
   different values per column, short value lists, unique columns and pairs,
   links between tables with how many rows each side has per value, groups
-  of columns that hold the same values, and near-copies of tables. A number
+  of columns that hold the same values, near-copies of tables, and tables
+  with most of their columns in a larger one. A number
   column that may be a link but can't be settled is listed as such. Each
   fact says whether it's declared or measured.
   Draft contracts get the measured key as a question; no value goes into a
   contract. It can take hours on a large database, goes on where it was
-  stopped, and lists what it didn't reach. `--no-values` keeps no value
-  from the data and is remembered; columns that look personal, or that a
-  contract marks `pii: true`, never get one. Without `--measure`, `init
+  stopped, by you or by a limit, and lists what it didn't reach.
+  `--no-values` keeps no value from the data and is remembered; columns that
+  look personal, or that a contract marks `pii: true`, never get one. Without `--measure`, `init
   --from-db` reads no rows, as before.
   [Databases →](docs/databases.md#measured-facts-sqlite-and-mysql)
 - **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
   too) with "stopped" and exit 130. On SQLite it was reported as a failed
   query.
 - **SQLite's generated columns** are listed by `context` and
-  `init --from-db`. They were left out.
+  `init --from-db`. They were left out. `verify --schema` sees them too, so
+  a contract that matched its table before can now fail: "column total is in
+  the table but not in the contract", exit 1 instead of 0. Add the column to
+  the contract.
 
 ## 0.4.0 (2026-12-16)
 

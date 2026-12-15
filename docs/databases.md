@@ -588,7 +588,9 @@ project is refused. The file holds:
   columns) that are unique, from 20 rows up;
 - per column: how many NULLs, how many different values, the smallest and
   largest of numbers and dates, and the list of values when there are at
-  most 50 (a longer cell is cut at 200 characters);
+  most 50 (a longer cell is cut at 200 characters). A column where no value
+  comes twice but some cells are empty is marked "unique where filled". It
+  isn't a key of the table, and no draft contract suggests it as one;
 - links: declared foreign keys, and columns whose values are found in
   another table's key, with the share found each way, why it counts as a
   link (the names, part of a name when the values also cover the key, or
@@ -598,15 +600,19 @@ project is refused. The file holds:
   columns are compared by the database, as a join would. Where they don't
   agree on which values are equal (`a` and `A`, or 1 and `001`), the rows
   per value are counted on the join itself, and the link says so. A link to
-  a table with fewer than 20 rows says the table is small;
+  a table with fewer than 20 rows says the table is small. A link can also
+  point at a column that is unique where filled, when at most one cell in
+  ten is empty, and says so;
 - groups: columns that hold exactly the same values, unique in two tables
   or more. Any two of them join, so they are stored once, not as a link
   for every two, and a link to one of them holds for the others;
 - number columns where it can't tell. Values 1 to 300 fit every key that
   counts 1, 2, 3, so when the names say nothing the column is listed with
   how many such keys it fits, at most 5 columns per table;
-- near-copies: pairs of tables with most of their columns in common, and
-  how they differ;
+- near-copies: pairs of tables with most of their columns in common (65% of
+  the columns in either), and how they differ. Also tables cut down from a
+  larger one: at least 8 columns in common, and 90% of the smaller table's.
+  At most 5 pairs per table;
 - what wasn't measured, and why, with one count of it (`missing`), which
   the summary and `truequery facts status` show too.
 
@@ -618,20 +624,33 @@ is a strong hint, not a rule of your business.
 time, through the same read-only checks as every other command. That can
 take hours on a large database, so run it when the database is quiet. It
 prints one line per table, and you can stop it with Ctrl-C: the same
-command (without `--fresh`) goes on with the next table. It stops by itself
-at 50,000 queries or 10 billion rows read, tables with few rows first. The
-last fifth of both is kept for links: declared ones first, then the key each
-column's name fits best. When pairs of columns are left, the summary and
-`truequery facts status` say that not all links were looked for. A query that takes over 5 minutes is stopped
-and listed as timed out.
+command (without `--fresh`) goes on with the next table. One run stops by
+itself at 50,000 queries or 10 billion rows read (counting each table's rows
+comes on top), tables with few rows first. The last fifth of both is kept
+for links: declared ones first, then the key each column's name fits best.
+When a limit was reached, the summary and `truequery facts status` say which
+one and what is missing. The same command (without `--fresh`) then goes on
+with that, with new limits, and keeps the rest. `--tables` names what to go
+on with first. What is too large for a whole run ("too many rows for one
+run") stays out. A query that takes over 5 minutes is stopped and listed as
+timed out.
 
 Running it again counts each table's rows, and measures again only the
 tables whose count, columns or keys changed. When there is one, it works out
 the links again; if their counts show that another table's rows were edited
 in place, that table is measured again too. When no count changed, the links
-stay as they were. Other edits in place go unnoticed, and a timed-out query isn't tried again: `--fresh` measures every table
-again (or those in `--tables`). `truequery facts status` says when the
-facts are from.
+stay as they were. Other edits in place go unnoticed, and a timed-out query
+isn't tried again: `--fresh` measures every table again (or those in
+`--tables`). `truequery facts status` says when the facts are from.
+
+In the file, `read` is what the build that wrote it read, with the parts a
+stopped run of it did. The summary's `read` line is this run alone. For a
+build done in one run they are the same.
+
+On MySQL only the connection's own database is measured, or the one in
+`--schema`. Without `--schema`, `init --from-db` still drafts contracts for
+every database the user can read. The output says how many tables that
+leaves without counts.
 
 **Values from your data.** The smallest and largest, and the short
 lists, are values from your tables. They are only in that file: no
@@ -642,6 +661,8 @@ receipt. These columns get none:
   identity number, by its name or by any of its values;
 - long text (a value over 40 characters with spaces), which can hold
   anything;
+- one the database computes from others (a generated column), in a table
+  with any column of this list;
 - one a contract marks `pii: true`, whatever the contract calls the
   connection, unless that is surely another database. Marking a column
   removes its stored values on the next run, before anything is read, and

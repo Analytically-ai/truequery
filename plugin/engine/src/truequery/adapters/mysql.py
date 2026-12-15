@@ -994,11 +994,16 @@ class MySQLAdapter:
         return out
 
     def catalog_details(self, *, schema: str | None = None) -> CatalogDetails:
-        """Views and declared foreign keys, from `information_schema`."""
+        """Views, declared foreign keys and generated columns, from
+        `information_schema`."""
         views = self._catalog(
             "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES "
             "WHERE TABLE_TYPE LIKE '%%VIEW' AND (%s IS NULL OR TABLE_SCHEMA = %s)",
             (schema, schema))
+        generated = self._catalog(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM "
+            "information_schema.COLUMNS WHERE GENERATION_EXPRESSION <> '' "
+            "AND (%s IS NULL OR TABLE_SCHEMA = %s)", (schema, schema))
         parts: dict[tuple, list] = {}
         for sch, tbl, name, col, to_sch, to_tbl, to_col in self._catalog(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, "
@@ -1012,6 +1017,7 @@ class MySQLAdapter:
                              []).append((str(col), str(to_col)))
         return CatalogDetails(
             views=frozenset(f"{s}.{t}" for s, t in views),
+            generated=frozenset((f"{s}.{t}", str(c)) for s, t, c in generated),
             foreign_keys=tuple(
                 ForeignKey(table, tuple(c for c, _ in cols), to,
                            tuple(c for _, c in cols))

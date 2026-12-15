@@ -1,6 +1,6 @@
 """More of a database's catalog than `TableMeta` carries, for measuring:
-which schema a bare name means, which relations are views, and the declared
-foreign keys. An optional method beside the frozen interface (`base.py`):
+which relations are views, the declared foreign keys, and which columns the
+database computes from others. An optional method beside the frozen interface (`base.py`):
 an adapter that has `catalog_details(schema=None)` returns this; only
 SQLite and MySQL do so far."""
 
@@ -21,3 +21,4 @@ class ForeignKey:
 class CatalogDetails:
     views: frozenset[str]         # relations that are views
     foreign_keys: tuple[ForeignKey, ...]
+    generated: frozenset[tuple[str, str]] = frozenset()     # (relation, column)

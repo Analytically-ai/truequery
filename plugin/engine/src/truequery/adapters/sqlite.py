@@ -152,15 +152,17 @@ class SQLiteAdapter:
                                      code=errors.error_code(exc)) from None
 
     def catalog_details(self, *, schema: str | None = None) -> CatalogDetails:
-        """Views and declared foreign keys (`PRAGMA foreign_key_list`)."""
+        """Views, declared foreign keys and generated columns, from PRAGMAs."""
         con = self._conn()
         try:
             kinds = con.execute("SELECT name, type FROM sqlite_master WHERE "
                                 "type IN ('table', 'view') ORDER BY name").fetchall()
-            keys = []
+            keys, generated = [], set()
             for name, kind in kinds:
                 if kind != "table":
                     continue
+                generated |= {(f"main.{name}", r[1]) for r in con.execute(
+                    f"PRAGMA table_xinfo({_quote_ident(name)})") if r[6] in (2, 3)}
                 parts: dict[int, list] = {}
                 for row in con.execute("PRAGMA foreign_key_list("
                                        f"{_quote_ident(name)})").fetchall():
@@ -176,7 +178,7 @@ class SQLiteAdapter:
                                      code=errors.error_code(exc)) from None
         return CatalogDetails(
             views=frozenset(f"main.{n}" for n, kind in kinds if kind == "view"),
-            foreign_keys=tuple(keys))
+            foreign_keys=tuple(keys), generated=frozenset(generated))
 
     def _table_meta(self, con, name: str, kind: str, ddl: str) -> TableMeta:
         q = _quote_ident(name)
