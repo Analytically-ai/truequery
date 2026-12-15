@@ -40,9 +40,17 @@
     `init --from-db` writes it;
   - a version 1 mark that isn't a plain list: `pii: email`, a map,
     `[{name: email}]`, `[person.email]`;
-  - the query renames the column in a CTE's or subquery's column list, or
-    it comes from a later branch of a `UNION`;
+  - the query renames the column in a CTE's or subquery's column list,
+    takes it from a later branch of a `UNION`, reads it in a CTE named like
+    its table (`with person as (select * from raw.person)`), or returns the
+    whole row as one value;
   - the query's file builds a dataset whose own contract marks the column.
+
+  Each output column is now traced back to the tables it comes from, also
+  for the values printed beside a finding and for `--reconcile`'s example
+  keys. Where a column can't be traced, it is hidden. This also shows
+  some columns that were hidden only because another table has a marked
+  column of the same name.
 
   Marks in a contract that isn't used (a mistake elsewhere in the file, a
   second file for the same table) count too. That includes `truequery
@@ -51,8 +59,8 @@
   value is hidden and the file is named. A view that renames a marked
   column still needs its own contract.
 
-  **Behaviour change:** a version 1 contract whose `pii` names no column
-  (`pii: true`, `pii: all`) is now an error: `contract validate` fails on
+  **Behaviour change:** a version 1 contract whose `pii` key names no
+  column (`pii: true`, `pii: all`, `pii: 3`) is now an error: `contract validate` fails on
   it, its checks don't run, and values stay hidden until it's fixed.
 - **The receipt names a change to your own config during an agent
   session:** `review`, `verify --query`, the end of the turn and the MCP

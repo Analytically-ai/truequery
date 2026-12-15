@@ -579,7 +579,8 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
             return EXIT_ERROR
     contracts, _ = P.load_contracts_reporting(root)
     pii_keys = bool(keys) and any(
-        RC.masked_columns(side.sql, dialect, keys, contracts)
+        RC.masked_keys(side.sql, dialect, keys, contracts,
+                       RC.builds(contracts, side.label))
         for side in (left, right))
     adapter, warnings, code = _connect_for_query(
         root, name, cfg.get("connections") or {}, timeout_ms)

@@ -554,8 +554,6 @@ def load_contract(path: str) -> dict:
         raise ContractError(f"{path}: keys must be a list")
     if contract_v2.pii_marks({"pii": raw.get("pii")})[1]:
         raise ContractError(f"{path}: pii must be a list of column names")
-    if contract_v2.pii_marks(raw)[1]:
-        raise ContractError(f"{path}: a pii mark names no column")
     return raw
 
 
@@ -693,6 +691,8 @@ def load_contracts_reporting(root: str, sources: dict | None = None
             continue
         seen_files[t_key] = rel_path
         out[t_key] = contract
+        if contract_v2.pii_marks(contract)[1]:
+            out.unreadable.append(rel_path)
     return out, problems
 
 

@@ -1429,6 +1429,12 @@ def check_metric_against_contracts(
 
 _PII_WORD = re.compile(r"(?:^|[^a-z0-9])pii(?:$|[^a-z0-9])")
 _PII_YES = frozenset({"true", "yes", "y", "on", "1", "all", "any", "*"})
+# Keys whose values are data, names or notes, not marks on a column.
+_PII_ELSEWHERE = frozenset({
+    "allowed_values", "values", "keys", "key", "table", "dataset", "grain",
+    "partition_key", "quirks", "exceptions", "description", "notes",
+    "built_by", "reconciles_with"})
+_PII_NOT = re.compile(r"(?:^|_)(?:no|non|not|without|safe|free)(?:$|_)")
 _PII_NO = frozenset({"", "false", "no", "n", "off", "0", "none", "null"})
 
 
@@ -1470,8 +1476,10 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
             for k, v in value.items():
                 if v is not False:
                     add(str(k))
-                if isinstance(v, (str, list, dict)) and not (
-                        isinstance(v, str) and v.strip().lower() in _PII_YES):
+                if isinstance(v, str) and str(k).strip().lower() != "name" and (
+                        len(v.split()) > 1 or v.strip().lower() in _PII_YES):
+                    continue                # {email: hash by id}
+                if isinstance(v, (str, list, dict)):
                     named(v)
         elif isinstance(value, (list, tuple)):
             for v in value:
@@ -1486,7 +1494,8 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
         names.update(path[1:])
 
     def says_pii(word: str) -> bool:
-        return bool(_PII_WORD.search(word.replace("_", " ")))
+        return bool(_PII_WORD.search(word.replace("_", " "))) and not (
+            _PII_NOT.search(word.replace("-", "_").replace(" ", "_")))
 
     def walk(node: dict, path: list[str]) -> None:
         for key, value in node.items():
@@ -1498,6 +1507,8 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                         walk(one, [])
             elif word == "pii" and not path:
                 named(value)
+            elif word in _PII_ELSEWHERE and path[-1:] != ["columns"]:
+                continue
             elif word == "pii" and isinstance(value, dict):   # a column's name
                 walk(value, [*path, word])
             elif word == "pii" and isinstance(value, list):

@@ -22,7 +22,9 @@ def shop(tmp_path, monkeypatch):
     db.executescript(
         "create table people(id integer primary key, shade text, town text);"
         "insert into people values (1,'Zsecret','Oslo'),(2,'Zother','Bergen');"
-        "create table towns(town text, shade text); insert into towns values ('Oslo','Zpublic');")
+        "create table towns(town text, shade text); insert into towns values ('Oslo','Zpublic');"
+        "create table three(u integer, v text, w text); insert into three values (1,'a','b');"
+        "create table other(id integer, shade text); insert into other values (1,'Yopen');")
     db.close()
     (tmp_path / "contracts").mkdir()
     (tmp_path / "q.sql").write_text("select id, shade, town from people\n")
@@ -177,11 +179,100 @@ def test_a_table_name_with_a_dot_or_a_space(shop, capsys):
     "with a(z) as (select * from (select shade from people)) select z from a",
     "select z.c from (select 'q' as c union all select shade from people) z",
     "select * from people union all select * from people",
+    "with people as (select * from main.people) select * from people",
+    "with people as (select id, shade as z from main.people) select z from people",
+    "with p as (select 1 as a), people as (select * from main.people) select q.* from p join people q on true",
+    "select * from three union all select * from people",
+    "with a as (select * from three union all select id, town, shade from people) select w from a",
+    "with a as (select * from three union all select * from people) select * from a",
+    "select *, upper(shade) from people",
+    "select three.*, (select shade from people where id = u) from three",
+    "select t.*, upper(p.shade), t.* from three t join people p on p.id = t.u",
+    "select a.*, b.* from people a join people b on a.id = b.id",
+    "with a as (select a.*, b.* from people a join people b on a.id = b.id) select * from a",
+    "select max(z) from (select shade || 'x' as z from people)",
+    "select case when id = 1 then shade end from people",
+    "with recursive a(z, y, n) as (select 'q', shade, 1 from people union all select y, y, n + 1 from a where n < 3) select z from a",
+    "select value from people, json_each(json_array(shade))",
+    "select min(shade) over (order by id) from people",
+    "select (select max(p.shade) from people p where p.id <= o.id) from people o",
+    "select x.* from (select a.town, b.shade as town from people a join people b on a.id = b.id) x join three on true",
+    "select x.* from (select id, upper(shade) from people) x join three on true",
+    "select shade from people intersect select shade from people",
 ])
 def test_a_column_under_another_name(shop, capsys, sql):
     (shop.root / "q.sql").write_text(sql + "\n")
     out = shop(HEAD + "pii: [shade]\n", capsys)
     assert "<pii>" in out and "Zsecret" not in out and "Zother" not in out
+
+
+@pytest.mark.parametrize("sql", [
+    "with people as (select id, town from main.people) select * from people",
+    "select p.town, t.shade from people p join other t on t.id = p.id",
+    "select town from people where shade = 'Zsecret'",
+    "select count(*) as n, town from people group by town",
+    "select id, town from people union all select id, shade from other",
+    "with a(i, t) as (select id, town from people) select * from a",
+    "select *, upper(town) from (select id, town from people)",
+])
+def test_columns_that_hold_no_marked_one_are_shown(shop, capsys, sql):
+    (shop.root / "q.sql").write_text(sql + "\n")
+    out = shop(HEAD + "pii: [shade]\n", capsys)
+    assert "<pii>" not in out and "Oslo" in out
+
+
+@pytest.mark.parametrize("sql,names,hidden", [
+    ("select p from people p", ["p"], {0}),
+    ("select people from people", ["people"], {0}),
+    ("select 1 as a, to_json(p) from people p", ["a", "to_json(p)"], {1}),
+    ("select x.p.shade from (select p from people p) x", ["shade"], {0}),
+    ("select columns('s.*') from people", ["shade"], {0}),
+    ("from people", ["id", "shade", "town"], {1}),
+    ("select * rename (shade as z) from people", ["id", "z"], {1}),
+    ("select * exclude (id) from people", ["shade", "town"], {0}),
+    ("select * replace (shade as town) from people", ["id", "shade", "town"], {1, 2}),
+    ("select z from people, lateral (select shade) t(z)", ["z"], {0}),
+    ("select u from people, unnest([shade]) t(u)", ["u"], {0}),
+    ("(select id, shade as k from people)", ["id", "k"], {1}),
+    ("select id, town as k from people union all by name select shade as k, id from people", ["id", "k"], {1}),
+    ("with a as (select a.*, b.* from people a join people b using (id)) select * from a",
+     ["id", "shade", "town", "shade_1", "town_1"], {1, 3}),
+])
+def test_shapes_only_some_databases_have(sql, names, hidden):
+    contracts = P.Contracts(people={"table": "people", "pii": ["shade"]})
+    assert RC.masked_columns(sql, "duckdb", names, contracts) == hidden
+
+
+def test_a_query_that_cant_be_read_shows_nothing():
+    contracts = P.Contracts(people={"table": "people", "pii": ["shade"]})
+    assert RC.masked_columns("select from where (", "sqlite", ["a", "b"], contracts) == {0, 1}
+    assert RC.masked_columns("select from where (", "sqlite", ["a", "b"], P.Contracts()) == set()
+
+
+def test_hints_and_example_keys_hide_it_too(shop, capsys):
+    (shop.root / "folk.sql").write_text("select id, shade as tone from people where shade = 'zsecret'\n")
+    (shop.root / "contracts" / "f.yaml").write_text(
+        "table: folk\ngrain: one row per id\nkeys: [id]\npii: [tone]\n")
+    cli.main(["verify", "--query", "folk.sql", "--connection", "shop"])
+    out = capsys.readouterr().out
+    assert "value-not-in-column" in out and "Zsecret" not in out
+    (shop.root / "folk.sql").write_text("select id, shade as tone from people\n")
+    (shop.root / "u.sql").write_text("select shade as id, 'q' as tone from other union all select id, shade from people\n")
+    (shop.root / "r.sql").write_text("select 'none' as tone, 5 as id\n")
+    for side, marked in (("folk.sql", None), ("u.sql", "shade")):
+        if marked:
+            (shop.root / "contracts" / "f.yaml").write_text(HEAD + "pii: [shade]\n")
+        cli.main(["verify", "--reconcile", side, "r.sql", "--keys", "tone", "--connection", "shop"])
+        out = capsys.readouterr().out
+        assert "examples not shown" in out and "Zsecret" not in out, side
+
+
+@pytest.mark.parametrize("extra", [
+    "allowed_values: {classification: [public, pii]}", "allowed_values: {pii: ['yes', 'no']}",
+    "partition_key: pii", "quirks: [late rows, pii]"])
+def test_the_word_elsewhere_is_no_mark(shop, capsys, extra):
+    assert "Zsecret" in shop(HEAD + extra + "\n", capsys)
+    assert cli.main(["contract", "validate"]) == 0
 
 
 def test_a_union_of_whole_tables_shows_the_rest(shop, capsys):
@@ -218,5 +309,7 @@ def test_the_data_check_uses_the_other_files_marks(shop, capsys):
 def test_notes_that_mention_pii_mark_nothing():
     for contract in ({"quirks": ["no pii here", "the pii flag moved"]}, {"grain": "one row per pii holder"},
                      {"columns": {"a": {"type": "string", "description": "not pii"}}},
+                     {"keys": ["pii"], "table": "pii", "quirks": {"no_pii": True}}, {"columns": {"a": {"non_pii": True}}},
+                     {"columns": {"a": {"values": ["public", "pii"]}}},
                      {"columns": {"pii_flag": {"type": "boolean"}}}, {"allowed_values": {"kind": ["a", "b"]}}):
         assert pii_marks(contract) == (frozenset(), False), contract
