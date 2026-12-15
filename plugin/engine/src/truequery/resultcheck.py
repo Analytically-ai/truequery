@@ -245,11 +245,21 @@ def _branches(node) -> tuple[list, list]:
     """The branches of a chain of UNION / INTERSECT / EXCEPT, in source
     order, and the operators that join them. A parenthesised set
     operation is one branch (its own branches are named inside it)."""
-    if isinstance(node, exp.SetOperation) and _arg(node, "with") is None:
-        left, lops = _branches(node.this)
-        right, rops = _branches(node.expression)
-        return left + right, lops + [type(node).__name__.upper()] + rops
-    return [node], []
+    branches, ops = [], []
+    # Iterative: a chain of thousands of branches mustn't hit the
+    # recursion limit. Items are nodes to open, or an operator word.
+    todo: list = [node]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, str):
+            ops.append(item)
+        elif (isinstance(item, exp.SetOperation) and item is not node
+              and _arg(item, "with") is None) or (
+                item is node and isinstance(item, exp.SetOperation)):
+            todo += [item.expression, type(item).__name__.upper(), item.this]
+        else:
+            branches.append(item)
+    return branches, ops
 
 
 def _walk(node, label: str, visible: list, recursive: bool, out: list,
@@ -277,9 +287,9 @@ def _walk(node, label: str, visible: list, recursive: bool, out: list,
         branches, ops = _branches(node)
         word = ops[0] if len(set(ops)) == 1 else "set-operation"
         for i, branch in enumerate(branches):
-            nth = _ORDINALS[i] if i < len(_ORDINALS) else f"number {i + 1}"
-            _walk(branch, _within(f"the {nth} {word} branch", label), seen,
-                  recursive, out)
+            name = (f"the {_ORDINALS[i]} {word} branch" if i < len(_ORDINALS)
+                    else f"{word} branch number {i + 1}")
+            _walk(branch, _within(name, label), seen, recursive, out)
         return
     from_ = _arg(node, "from")
     items = ([from_.this] if from_ is not None else []) + [
@@ -334,8 +344,31 @@ def _scope_shape(select, label, visible, recursive, cte_names) -> Shape:
         shape.unsupported = "it is part of or reads a recursive CTE"
     elif len(names) != len(set(names)):
         shape.unsupported = "a CTE name is defined twice in the query"
+    else:
+        later = _uncarried_cte(select, needed, cte_names)
+        if later:
+            # SQLite reads a CTE defined later in the same WITH; Postgres
+            # and DuckDB read a table of that name: no counting query can
+            # be sure to read what the query reads.
+            shape.unsupported = (f"it reads {later}, a CTE it can't carry "
+                                 "(defined after it), so it can't run on its "
+                                 "own")
     shape.ctes = [cte for _, cte, _ in needed]
     return shape
+
+
+def _uncarried_cte(select, needed: list, cte_names: set) -> str | None:
+    """A name the scope reads that is a CTE somewhere in the query but
+    neither carried nor defined inside the scope itself."""
+    inner = {c.alias_or_name.lower() for c in select.find_all(exp.CTE)}
+    carried = {n for n, _, _ in needed}
+    for node in [select] + [cte.this for _, cte, _ in needed]:
+        for t in node.find_all(exp.Table):
+            name = t.name.lower()
+            if t.args.get("db") is None and name in cte_names \
+                    and name not in carried and name not in inner:
+                return t.name
+    return None
 
 
 def _needed_ctes(select, visible: list) -> list:
@@ -380,6 +413,9 @@ GROUPED_WINDOW = ("a window aggregate over grouped rows adds up group rows, "
                   "not table rows, so it isn't measured")
 RUNNING_WINDOW = ("it has a running or framed window aggregate (ORDER BY or a "
                   "frame in OVER), which isn't measured")
+UNKNOWN_WINDOW = ("it has a function TrueQuery doesn't know, which may be an "
+                  "aggregate (then windows add up groups, not table rows), so "
+                  "its window aggregates aren't measured")
 UNNAMED_WINDOW = ("a window it names isn't defined in the query's WINDOW "
                   "clause, so that window aggregate isn't measured")
 
@@ -491,6 +527,8 @@ def _all_measures(shape: Shape):
     out, problem, distinct_only, notes = [], None, False, []
     select = shape.select
     grouped = shape.grouped or _plain_aggregates(select)
+    unknown = any(isinstance(n, exp.Anonymous)
+                  for p in select.expressions for n in p.walk())
     for proj in select.expressions:
         for agg in proj.find_all(*_MEASURES):
             arg = agg.this
@@ -503,7 +541,8 @@ def _all_measures(shape: Shape):
             win = _window_of(agg)
             if win is not None:
                 spec = _window_spec(win, select)
-                why = (GROUPED_WINDOW if grouped else UNNAMED_WINDOW
+                why = (GROUPED_WINDOW if grouped else UNKNOWN_WINDOW
+                       if unknown else UNNAMED_WINDOW
                        if spec is None else RUNNING_WINDOW
                        if spec[1] or spec[2] else None)
                 if why:
@@ -737,11 +776,16 @@ def _key_for(name: str, node, contract_keys: dict, adapter,
 
 
 def check_fanout(shape, runner, contract_keys, target, connection,
-                 cases: list | None = None) -> list:
+                 cases: list | None = None, deferred: list | None = None
+                 ) -> list:
     """One finding per measured table (per window partition, for a window
-    measure). A repeated table that is only counted is also added to
-    `cases`: run_checks has joinedrows.py settle, last, whether the COUNT
-    means the joined rows."""
+    measure), for each SELECT measured (`fanout_scopes`). A repeated table
+    that is only counted is also added to `cases`: run_checks has
+    joinedrows.py settle, last, whether the COUNT means the joined rows.
+    With `deferred`, only the main query runs now; the CTEs, derived
+    tables and branches are put in `deferred` for `check_deferred`, which
+    run_checks calls after the checks on the final result, so they can't
+    use up the budget before those run."""
     out: list = []
     tree = shape.tree
     if tree is None or (shape.unsupported and not isinstance(
@@ -751,7 +795,14 @@ def check_fanout(shape, runner, contract_keys, target, connection,
         _check_scope(shape, runner, contract_keys, target, connection, cases,
                      out)
         return out
-    scopes = fanout_scopes(shape, runner.dialect)
+    try:
+        scopes = fanout_scopes(shape, runner.dialect)
+    except RecursionError:
+        out.append(ResultFinding(
+            FANOUT, "warning", "not_applicable", target, connection,
+            "the query is nested too deeply to be read for the counting "
+            "query", "", {}))
+        return out
     if not scopes:
         if isinstance(tree, exp.SetOperation):
             out.append(ResultFinding(
@@ -762,10 +813,35 @@ def check_fanout(shape, runner, contract_keys, target, connection,
             _check_scope(shape, runner, contract_keys, target, connection,
                          cases, out)
         return out
+    later = []
     for scope in scopes[:MAX_SCOPES]:
-        _check_scope(scope, runner, contract_keys, target, connection, cases,
-                     out)
+        if scope is shape or deferred is None:
+            _check_scope(scope, runner, contract_keys, target, connection,
+                         cases, out)
+        else:
+            later.append(scope)
     rest = [s.label or "the main query" for s in scopes[MAX_SCOPES:]]
+    if deferred is not None:
+        deferred += later
+        deferred.append(rest)
+    else:
+        _too_many(rest, target, connection, out)
+    return out
+
+
+def check_deferred(deferred: list, runner, contract_keys, target, connection,
+                   cases: list | None, out: list) -> None:
+    """Run the scopes `check_fanout` put off, adding to `out` (the main
+    query's fan-out findings, so the order stays main query first)."""
+    for item in deferred:
+        if isinstance(item, Shape):
+            _check_scope(item, runner, contract_keys, target, connection,
+                         cases, out)
+        else:
+            _too_many(item, target, connection, out)
+
+
+def _too_many(rest: list, target, connection, out: list) -> None:
     if rest:
         n = len(rest)
         out.append(ResultFinding(
@@ -773,7 +849,6 @@ def check_fanout(shape, runner, contract_keys, target, connection,
             f"{n} more scope{'s' if n > 1 else ''} not checked: limit of "
             f"{MAX_SCOPES} ({', '.join(rest)})", "",
             {"scopes_not_checked": rest}))
-    return out
 
 
 def _check_scope(shape, runner, contract_keys, target, connection, cases,
@@ -834,6 +909,22 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
             failed_alias.add(alias)
             na(f"no confirmed key for {name}", name)
             continue
+        wtext = None if window is None else window_text(window)
+        written = aggs   # as the query has them, for joinedrows below
+        if _groups_hold_key(shape, alias, key, window):
+            # Each group holds one row of the table: its repeats all carry
+            # the same value, so an average of them is that value.
+            aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
+            if not aggs:
+                group = "group" if window is None else "partition"
+                out.append(ResultFinding(
+                    FANOUT, "warning", "pass", target, connection,
+                    f"no fan-out effect on {name}{at}: each {group} is one "
+                    f"{name} row, so AVG over it is that row's value",
+                    "", scoped({"table": name, "key": list(key),
+                                "avg_within_key": True,
+                                **({"window": wtext} if wtext else {})})))
+                continue
         sql = fanout_sql(shape, alias, key, runner.dialect, window)
         res, reason = runner.run(sql, f"{FANOUT} on {name}")
         if res is None:
@@ -844,7 +935,6 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         joined, distinct = (int(v or 0) for v in res.rows[0])
         metrics = scoped({"table": name, "key": list(key),
                           "joined_rows": joined, "distinct_keys": distinct})
-        wtext = None if window is None else window_text(window)
         if wtext:
             metrics["window"] = wtext
         if distinct > 0 and joined > distinct:
@@ -860,8 +950,10 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                    f"so they are counted {ratio:.2f} times each on average; "
                    + _agg_effect([(alias, a) for a in aggs], alias, name,
                                  wtext))
+            # A COUNT beside an AVG stays a finding (joinedrows settles a
+            # COUNT on its own), even when the AVG itself is exact.
             if cases is not None and all(isinstance(a, exp.Count)
-                                         for a in aggs):
+                                         for a in written):
                 from truequery import joinedrows
                 cases.append(joinedrows.Case(len(out), shape, alias, name, node,
                                              key, aggs, joined, distinct,
@@ -879,6 +971,28 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
     for note in notes:
         na(note)
     return None
+
+
+def _groups_hold_key(shape, alias, key, window) -> bool:
+    """The GROUP BY (or the window's PARTITION BY) has every column of the
+    table's key, written as its own columns."""
+    if window is None:
+        group = shape.select.args.get("group")
+        if group is None or any(v for k, v in group.args.items()
+                                if k != "expressions"):
+            return False   # ROLLUP / CUBE add rows over several keys
+        exprs, _ = _group_exprs(shape.select)
+    else:
+        exprs = window
+    held = set()
+    for e in exprs or []:
+        while isinstance(e, exp.Paren):
+            e = e.this
+        if isinstance(e, exp.Column) and (
+                (e.table and e.table.lower() == alias)
+                or (not e.table and len(shape.sources) == 1)):
+            held.add(e.name.lower())
+    return bool(key) and {k.lower() for k in key} <= held
 
 
 def _agg_effect(measures, alias, name, window: str | None = None) -> str:
@@ -1190,8 +1304,10 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
         metric_findings.append(replace(found, metrics={
             **found.metrics, "declaration": D.metric_id(name)}))
     counted: list = []
-    findings = check_fanout(shape, runner, contract_keys, target, connection,
-                            counted)
+    deferred: list = []
+    fanout = check_fanout(shape, runner, contract_keys, target, connection,
+                          counted, deferred)
+    findings: list = []
     if not grains:
         findings.append(check_grain(result, runner, sql, None, target,
                                     connection))
@@ -1226,6 +1342,11 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
             for f in [RN.check_declared(
                 runner, sql, plan, target=target, connection=connection,
                 contracts=contracts or {}, columns=result.columns)]])
+    # The CTEs, derived tables and set-operation branches are our own
+    # extra guesses: they run on what is left, after everything above.
+    check_deferred(deferred, runner, contract_keys, target, connection,
+                   counted, fanout)
+    findings = fanout + findings
     if counted:
         from truequery import joinedrows
         joinedrows.settle(findings, counted, runner, contract_keys, catalog)

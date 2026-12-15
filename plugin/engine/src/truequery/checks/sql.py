@@ -391,7 +391,7 @@ def accidental_cross_join(stmt, loc, ctx):
         others = _from_keys(sel, join, right_alias) if sel is not None else set()
         if _is_correlated(join.this, others, ctx.dialect):
             continue  # LATERAL / function over earlier columns: linked
-        if _one_row_side(join, sel):
+        if _one_row_side(join, sel, ctx.dialect):
             continue  # pairing with at most one row repeats no row
         constraint = join.args.get("on")
         if constraint is not None:
@@ -421,62 +421,63 @@ _SET_RETURNING = tuple(c for c in (
         "Unnest", "Explode", "ExplodeOuter", "Posexplode", "PosexplodeOuter",
         "Inline", "GenerateSeries", "ExplodingGenerateSeries", "Flatten"))
     if c is not None)
-_SET_RETURNING_FNS = frozenset({
-    "unnest", "generate_series", "generate_subscripts", "explode",
-    "posexplode", "inline", "flatten", "json_each", "json_tree",
-    "jsonb_each", "jsonb_each_text", "json_each_text",
-    "json_array_elements", "jsonb_array_elements",
-    "json_array_elements_text", "jsonb_array_elements_text",
-    "json_object_keys", "jsonb_object_keys", "json_to_recordset",
-    "jsonb_to_recordset", "regexp_split_to_table", "regexp_matches",
-    "string_to_table", "range"})
 
 
-def _one_row_side(join, sel) -> bool:
+def _one_row_side(join, sel, dialect=None) -> bool:
     """The joined item, or every other FROM item of the SELECT, yields at
     most one row (see `_at_most_one_row`)."""
-    if _at_most_one_row(join.this):
+    if _at_most_one_row(join.this, dialect=dialect):
         return True
     if not isinstance(sel, exp.Select):
         return False   # UPDATE / DELETE: the target is a table
     frm = sel.args.get("from_")
     items = ([frm.this] if frm is not None and frm.this is not None else [])
     items += [j.this for j in sel.args.get("joins") or [] if j is not join]
-    return bool(items) and all(_at_most_one_row(i) for i in items)
+    return bool(items) and all(_at_most_one_row(i, dialect=dialect)
+                               for i in items)
 
 
-def _at_most_one_row(item, seen=frozenset()) -> bool:
+def _at_most_one_row(item, seen=frozenset(), dialect=None) -> bool:
     """A FROM item that yields at most one row: a derived table or a CTE
     (not one of a WITH RECURSIVE) whose query does."""
     if isinstance(item, exp.Subquery):
-        return _query_one_row(item.this, seen)
+        return _query_one_row(item.this, seen, dialect)
     if isinstance(item, exp.Table) and item.args.get("db") is None \
             and item.name:
-        found = _cte_named(item, item.name.lower())
+        found = _cte_named(item, item.name.lower(), dialect)
         if found is None:
             return False   # a table
         cte, recursive = found
         if recursive or id(cte) in seen:
             return False
-        return _query_one_row(cte.this, seen | {id(cte)})
+        return _query_one_row(cte.this, seen | {id(cte)}, dialect)
     return False
 
 
-def _cte_named(node, name: str):
+def _cte_named(node, name: str, dialect=None):
     """(CTE, its WITH is recursive) for the nearest WITH above `node` that
-    defines `name`, or None."""
-    current = node.parent
+    defines `name`, or None. Inside a CTE, a CTE defined after it in the
+    same WITH counts only in SQLite: Postgres, DuckDB and the others read
+    a table of that name there."""
+    inside, current = None, node.parent
     while current is not None:
         with_ = current.args.get("with_") or current.args.get("with")
         if isinstance(with_, exp.With):
-            for cte in with_.expressions:
+            ctes = list(with_.expressions)
+            limit = len(ctes)
+            if dialect != "sqlite":
+                limit = next((i for i, c in enumerate(ctes) if c is inside),
+                             limit)
+            for cte in ctes[:limit]:
                 if cte.alias_or_name.lower() == name:
                     return cte, bool(with_.args.get("recursive"))
+        if isinstance(current, exp.CTE):
+            inside = current
         current = current.parent
     return None
 
 
-def _query_one_row(query, seen) -> bool:
+def _query_one_row(query, seen, dialect=None) -> bool:
     while isinstance(query, exp.Subquery):
         query = query.this
     if _limits_to_one(query):
@@ -484,9 +485,9 @@ def _query_one_row(query, seen) -> bool:
     if not isinstance(query, exp.Select):
         return False
     own = [n for p in query.expressions for n in _own_level(p)]
-    if any(isinstance(n, _SET_RETURNING) or (
-            isinstance(n, exp.Anonymous)
-            and str(n.this).lower() in _SET_RETURNING_FNS) for n in own):
+    # A function the parser doesn't know may return a set
+    # (json_populate_recordset, …): only known functions prove one row.
+    if any(isinstance(n, (_SET_RETURNING, exp.Anonymous)) for n in own):
         return False
     frm = query.args.get("from_")
     if frm is None and not query.args.get("joins"):
@@ -497,7 +498,8 @@ def _query_one_row(query, seen) -> bool:
         return True   # a total: one row (HAVING may leave none)
     items = ([frm.this] if frm is not None else []) + [
         j.this for j in query.args.get("joins") or []]
-    return bool(items) and all(_at_most_one_row(i, seen) for i in items)
+    return bool(items) and all(_at_most_one_row(i, seen, dialect)
+                               for i in items)
 
 
 def _is_aggregate(node) -> bool:
@@ -523,8 +525,9 @@ def _limits_to_one(query) -> bool:
     if options is not None and (options.args.get("percent")
                                 or options.args.get("with_ties")):
         return False
-    if limit.args.get("percent") or limit.args.get("with_ties"):
-        return False
+    if limit.args.get("percent") or limit.args.get("with_ties") \
+            or limit.args.get("expressions"):
+        return False   # ClickHouse LIMIT 1 BY x: one row per x
     count = limit.args.get("count") if isinstance(limit, exp.Fetch) \
         else limit.args.get("expression")
     return (isinstance(count, exp.Literal) and not count.is_string

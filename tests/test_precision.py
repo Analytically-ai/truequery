@@ -701,3 +701,23 @@ def test_unparseable_cross_join_input_does_not_crash():
 def test_two_argument_max_is_not_a_total(dialect):
     sql = "SELECT t.id, s.m FROM t, (SELECT MAX(u.a, u.b) AS m FROM u) s;"
     assert CROSS in _rules(sql, dialect)
+
+
+@pytest.mark.parametrize("dialect,fires", [
+    ("postgres", True), ("duckdb", True), (None, True), ("sqlite", False)])
+def test_a_cte_defined_later_is_a_table_outside_sqlite(dialect, fires):
+    # Inside a, `b` is the table b in Postgres and DuckDB; SQLite reads the
+    # CTE b defined after it.
+    sql = ("WITH a AS (SELECT t.id, b.c FROM t, b), "
+           "b AS (SELECT COUNT(*) AS c FROM u) SELECT a.id FROM a;")
+    assert (CROSS in _rules(sql, dialect)) is fires
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT t.id, s.x FROM t, (SELECT x FROM u LIMIT 1 BY x) s",
+    "SELECT t.id, s.r FROM t, (SELECT json_populate_recordset(NULL::r, "
+    "json_agg(u.x)) AS r FROM u) s",
+])
+def test_unknown_functions_and_limit_by_prove_nothing(sql):
+    dialect = "clickhouse" if "BY x" in sql else "postgres"
+    assert CROSS in _rules(sql + ";", dialect)

@@ -485,8 +485,11 @@ def test_budget_is_shared_across_scopes(monkeypatch, shop, conn):
            "SELECT st.rev, s2.a FROM st JOIN s2 ON s2.user_id = st.user_id")
     _, doc, _ = q(sql, monkeypatch, shop, conn)
     fs = by_rule(doc, "result/join-fanout")
-    assert [f["status"] for f in fs] == ["fail", "not_verified"]
-    assert "budget of 1 extra query" in fs[1]["why"]
+    # the final-result checks ran first and took the one query: both
+    # scopes say why they weren't measured, each naming itself
+    assert [f["status"] for f in fs] == ["not_verified", "not_verified"]
+    assert all("budget of 1 extra query" in f["why"] for f in fs)
+    assert fs[0]["why"].endswith("(in the CTE `st`)")
     assert fs[1]["why"].endswith("(in the CTE `s2`)")
     assert doc["evidence_record"]["probes"]["probes"] <= 1
 
@@ -576,3 +579,80 @@ def test_cli_prints_the_scope(monkeypatch, shop):
                             "lite"], monkeypatch, shop)
     assert code == 1
     assert "orders rows repeat after the join in the CTE `st`:" in out
+
+
+# -- review round 1 -------------------------------------------------------------------
+def test_cte_reading_a_later_cte_is_not_checked(monkeypatch, shop, conn):
+    # SQLite reads the later CTE order_items (one row per order); DuckDB
+    # reads the table. No counting query can be sure to match: not checked.
+    sql = ("WITH a AS (SELECT o.user_id, SUM(o.amount) AS s FROM orders o "
+           "JOIN order_items oi ON oi.order_id = o.id GROUP BY o.user_id), "
+           "order_items AS (SELECT order_id, MIN(sku) AS sku FROM "
+           "main.order_items GROUP BY order_id) SELECT * FROM a")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "not_applicable", f
+    assert f["why"] == ("it reads order_items, a CTE it can't carry (defined "
+                        "after it), so it can't run on its own (in the CTE `a`)")
+
+
+def test_scopes_run_after_the_final_result_checks(monkeypatch, shop, conn):
+    from truequery import resultcheck as RC
+    monkeypatch.setattr(RC.Runner.__init__, "__defaults__", (3,))
+    sql = ("WITH st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id), "
+           "s2 AS (SELECT o.user_id, AVG(o.amount) AS a FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id) "
+           "SELECT st.rev, s2.a FROM st JOIN s2 ON s2.user_id = st.user_id "
+           "WHERE st.rev < 0")
+    _, doc, _ = q(sql, monkeypatch, shop, conn)
+    (e,) = by_rule(doc, "result/empty-result")
+    assert e["status"] == "fail", e      # got its queries first
+    fs = by_rule(doc, "result/join-fanout")
+    assert [f["status"] for f in fs][-1] == "not_verified"
+    assert "budget of 3 extra queries" in fs[-1]["why"]
+    # the fan-out findings still come first, the main query's before the rest
+    assert doc["result_checks"][0]["rule"] == "result/join-fanout"
+
+
+def test_a_very_long_union_does_not_crash(monkeypatch, shop):
+    branch = ("SELECT o.user_id, SUM(o.amount) AS s FROM orders o "
+              "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id")
+    code, doc, err = q(" UNION ALL ".join([branch] * 1500), monkeypatch, shop,
+                       "duck")
+    assert code == 1, err
+    fs = by_rule(doc, "result/join-fanout")
+    assert [f["status"] for f in fs] == ["fail"] * 4 + ["not_applicable"]
+    assert fs[3]["metrics"]["scope"] == "the fourth UNION branch"
+    assert fs[4]["why"].startswith("1496 more scopes not checked: limit of 4 "
+                                   "(the fifth UNION branch, ")
+    assert "UNION branch number 1500" in fs[4]["why"]
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT o.id, i.sku, AVG(o.amount) OVER (PARTITION BY o.id) AS a "
+    "FROM orders o JOIN order_items i ON i.order_id = o.id",
+    "SELECT o.id, AVG(o.amount) AS a FROM orders o "
+    "JOIN order_items i ON i.order_id = o.id GROUP BY o.id",
+])
+def test_avg_within_one_row_of_the_table_passes(monkeypatch, shop, conn, sql):
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "pass", f
+    assert f["metrics"]["avg_within_key"] is True
+    assert "AVG over it is that row's value" in f["why"]
+
+
+def test_sum_within_one_row_of_the_table_still_fires(monkeypatch, shop, conn):
+    sql = ("SELECT o.id, SUM(o.amount) AS s, AVG(o.amount) AS a FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.id")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail"
+    assert "SUM over orders counts" in f["why"] and "AVG" not in f["why"]
+
+
+def test_unknown_function_keeps_windows_unmeasured(monkeypatch, shop):
+    # total() is SQLite's own aggregate: the query is one group
+    sql = ("SELECT total(s.k) AS t, SUM(i.mem) OVER () AS w FROM inst i "
+           "JOIN settings s ON s.inst_uuid = i.uuid")
+    fs = fanout(sql, monkeypatch, shop, "lite")
+    assert [f["status"] for f in fs] == ["not_applicable"], fs
+    assert "a function TrueQuery doesn't know" in fs[0]["why"]

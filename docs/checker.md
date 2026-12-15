@@ -237,7 +237,11 @@ Not checked, with the reason: a running or framed window aggregate (each
 row adds up a different set of rows), and a window aggregate in a query
 that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
 the table's rows; the grouped aggregates beside it are checked. `MIN`,
-`MAX` and `COUNT(*)` aren't measured, as a window or grouped.
+`MAX` and `COUNT(*)` aren't measured, as a window or grouped. An `AVG`
+over a table whose key is in the `GROUP BY` or `PARTITION BY` passes: each
+group holds one of its rows, so the average is that row's value. A window
+beside a function TrueQuery doesn't know isn't measured: the function may
+be an aggregate.
 
 **CTEs, derived tables and set operations.** Each `SELECT` with both a
 join and an aggregate is checked on its own: the main query first, then
@@ -253,9 +257,11 @@ At most 4 per query; the rest are named under "Not checked" (`2 more
 scopes not checked: limit of 4 (…)`). The CTEs a `SELECT` reads are
 carried into its counting query. Not checked, with the reason: a
 `SELECT` that reads a column of an outer query (a `LATERAL` join, or
-DuckDB's implicit one), one in or reading a recursive CTE, and one with a
-subquery in its `SELECT` list. Subqueries in `WHERE` aren't looked at. The
-budget of 40 extra queries and the time cap are shared by the whole query.
+DuckDB's implicit one), one in or reading a recursive CTE, one that reads
+a CTE defined after it, and one with a subquery in its `SELECT` list.
+Subqueries in `WHERE` aren't looked at. The budget of 40 extra queries
+and the time cap are shared by the whole query; the CTEs, derived tables
+and branches run after the checks on the final result.
 
 `result/value-not-in-column` looks at every comparison of a table's column
 with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a

@@ -219,6 +219,11 @@ there.
   up group rows, not table rows. The grouped aggregates beside it are
   checked as before. A `COUNT` of a table's key in a window partitioned by
   that key counts the joined rows, as it does with `GROUP BY` that key.
+  An `AVG` over a table whose key is in the `GROUP BY` or `PARTITION BY`
+  now passes, grouped or as a window: each group holds one of its rows,
+  so the repeats all carry the same value (`SUM` there is still a finding).
+  A window beside a function TrueQuery doesn't know isn't measured (the
+  function may be an aggregate).
 - **`result/join-fanout` checks aggregates in CTEs, derived tables and
   set-operation branches.** Before, it looked only at the main `SELECT`:
   an aggregate in a CTE whose outer query only joins or lists its results
@@ -230,10 +235,13 @@ there.
   ("orders rows repeat after the join in the CTE `st`: …"), and `--json`
   has it as `scope`. A `SELECT` that can't run on its own is named as not
   checked: one that reads a column of an outer query, or one in or
-  reading a recursive CTE. The CTEs it reads are carried into its
-  counting query. The 40-query budget and the time cap are shared by the
-  whole query. The empty-result, all-NULL, value and NULL-input checks are
-  about the final result and stay on the main query.
+  reading a recursive CTE, and one that reads a CTE defined after it
+  (SQLite reads that CTE; other databases read a table of that name). The
+  CTEs it reads are carried into its counting query. The 40-query budget
+  and the time cap are shared by the whole query; the CTEs, derived tables
+  and branches run last, after the checks on the final result, so they
+  can't use up the budget first. The empty-result, all-NULL, value and
+  NULL-input checks are about the final result and stay on the main query.
 - **`sql/accidental-cross-join` is quiet when one side is at most one
   row.** `WITH m AS (SELECT COUNT(*) c FROM a WHERE …), i AS (SELECT
   COUNT(*) c, AVG(x) v FROM b WHERE …) SELECT m.c, i.c, i.v FROM m, i`
@@ -243,8 +251,10 @@ there.
   `GROUP BY` (and no window or set-returning function in its `SELECT`
   list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW
   ONLY`), a `SELECT` with no `FROM`, or a CTE that only joins such sides.
-  Still flagged: a CTE with a `GROUP BY`, plain tables on both sides, and
-  any CTE of a `WITH RECURSIVE`. An explicit `CROSS JOIN` stays quiet, as
+  Still flagged: a CTE with a `GROUP BY`, plain tables on both sides, any
+  CTE of a `WITH RECURSIVE`, a side with a function TrueQuery doesn't know
+  in its `SELECT` list (it may return many rows), and, outside SQLite, a
+  name inside a CTE that only a later CTE defines (a table there). An explicit `CROSS JOIN` stays quiet, as
   before. The trade-off: a one-row side joined to many rows is repeated
   once per row, so a `SUM` over the one-row side's column beside it adds it
   up many times; that is no longer flagged here.
