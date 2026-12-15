@@ -394,7 +394,7 @@ def test_what_is_missing_is_counted_in_one_place(tmp_path, monkeypatch, capsys):
     out = said()                         # everything asked for was measured
     assert "missing   1 table (not asked for)" in out
     assert "build     finished\n" in out
-    some["tables"]["main.old"]["not_measured"] = {"reason": "budget"}
+    some["tables"]["main.old"]["not_measured"] = {"reason": "query limit"}
     some["tables"]["main.orders"]["measured"]["columns"]["status"] = {
         "not_measured": {"reason": "timed out"}}
     some["links"] = [{"from": {"table": "main.orders", "columns": ["id"]},
@@ -404,19 +404,48 @@ def test_what_is_missing_is_counted_in_one_place(tmp_path, monkeypatch, capsys):
                             "reason": "too many"}]
     store.write_facts(some, NAMES)
     assert "not all looked for" not in said()
-    assert store.facts()["missing"] == {"tables": {"budget": 1}, "other": 5}
+    assert store.facts()["missing"] == {"tables": {"query limit": 1}, "other": 5}
     out = said()
-    assert ("missing   1 table (the query limit was reached), 5 smaller things (listed in the file)"
+    assert ("missing   1 table (the limit on queries was reached), 5 smaller things (listed in the file)"
             in out)
     assert "build     finished, with 6 things not measured" in out
     some["not_checked"] = [{"what": "links", "table": "main.orders", "count": 1200,
-                            "reason": "budget"}]
+                            "reason": "query limit"}]
     store.write_facts(some, NAMES)
     out = said()
-    assert ("  links     not all looked for: the query limit was reached "
+    assert ("  links     not all looked for: the limit on queries was reached "
             "with 1,200 pairs of columns still to compare") in out
-    assert "1,200 pairs of columns not compared (the query limit was reached), 2 " \
-        in out
+    assert ("1,200 pairs of columns not compared (the limit on queries was "
+            "reached), 2 ") in out
+    # Which limit it was, or both.
+    some["not_checked"][0]["reason"] = "row limit"
+    store.write_facts(some, NAMES)
+    assert "looked for: the limit on rows read was reached with" in said()
+    some["not_checked"].append({"what": "links", "table": "main.orders",
+                                "reason": "query limit"})
+    store.write_facts(some, NAMES)
+    assert ("the limit on queries was reached and the limit on rows read was "
+            "reached with 1,201 pairs") in said()
+
+
+def test_a_mark_covers_columns_computed_from_others(tmp_path):
+    store = filled(project(tmp_path))
+    both = doc()
+    entry = both["tables"]["main.orders"]
+    entry["declared"]["columns"]["norm"] = {
+        "type": "string", "native": "TEXT", "nullable": True, "generated": True}
+    entry["measured"]["columns"]["norm"] = {
+        "nulls": 0, "distinct": 1, "max_length": 17, "digits": False,
+        "values": [SECRET]}
+    store.write_facts(both, NAMES | {"norm"})
+    store.mark({"elsewhere": {"status"}, "orders": {"not_there"}})
+    assert store.facts()["tables"]["main.orders"]["measured"]["columns"]["norm"][
+        "values"] == [SECRET]
+    store.mark({"orders": {"status"}})
+    columns = store.facts()["tables"]["main.orders"]["measured"]["columns"]
+    assert columns["norm"]["personal"] == F.COMPUTED
+    assert columns["id"]["max"] == 30          # not computed, not marked
+    assert SECRET not in Path(store.path(F.FACTS)).read_text(encoding="utf-8")
 
 
 def test_no_message_names_a_flag_there_isnt(tmp_path, monkeypatch, capsys):

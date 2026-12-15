@@ -120,13 +120,16 @@ _TIME = _pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
 _HEX = _pattern(r"[0-9a-f]{8,64}")
 # Why something isn't there. `code` is the database's error number.
 NOT_ASKED = "not asked for"
-LIMIT = "the query limit was reached"          # `budget`, in words
-REASONS = ("timed out", "skipped after timeouts", "query failed", "budget",
-           "too many", "no readable columns", NOT_ASKED, "other schema",
+# Where a run stops by itself, in words.
+LIMITS = {"query limit": "the limit on queries was reached",
+          "row limit": "the limit on rows read was reached"}
+REASONS = ("timed out", "skipped after timeouts", "query failed", *LIMITS,
+           "too many rows for one run", "too many", "no readable columns", NOT_ASKED, "other schema",
            "no such table", "no such key", "not text", "counts don't add up")
 _WHY_NOT = {"reason": _word(*REASONS), "code": _pattern(r"[A-Z0-9_]{1,40}")}
 # Why a personal column has no values.
 MARKED = "pii: true in a contract"
+COMPUTED = "computed by the database, in a table with a personal column"
 PERSONAL = ("by its name", "its values look like email addresses",
             "its values look like phone numbers",
             "its values look like people's names",
@@ -134,7 +137,7 @@ PERSONAL = ("by its name", "its values look like email addresses",
             "its values look like account or identity numbers",
             "its values look like network addresses",
             "its values look like passwords or keys",
-            "long text, which can hold anything", MARKED)
+            "long text, which can hold anything", COMPUTED, MARKED)
 _COST = {"queries": _is_count, "rows": _is_count}
 _ROWS_PER_VALUE = {"mean": _is_number, "max": _is_count, "repeated": _is_number}
 _COLUMN = {
@@ -146,7 +149,8 @@ _COLUMN = {
 _TABLE = {
     "type": _word("table", "view"),
     "declared": {
-        "columns": _Map({"type": _Name, "native": _Name, "nullable": _is_flag}),
+        "columns": _Map({"type": _Name, "native": _Name, "nullable": _is_flag,
+                         "generated": _is_flag}),     # the database computes it
         "keys": [[_Name]],
     },
     "measured": {
@@ -283,27 +287,36 @@ def missing(doc: dict) -> dict:
 
 
 def pairs_left(doc: dict) -> int:
-    """Pairs of columns that could be links, left when the limit came."""
-    return sum(m.get("count", 1) for m in doc.get("not_checked") or []
-               if m["what"] == "links" and m["reason"] == "budget")
+    """Pairs of columns that could be links, left when a limit came."""
+    return sum(m.get("count", 1) for m in _cut_links(doc))
+
+
+def _cut_links(doc: dict) -> list[dict]:
+    return [m for m in doc.get("not_checked") or []
+            if m["what"] == "links" and m["reason"] in LIMITS]
+
+
+def _limits(doc: dict) -> str:
+    reached = {m["reason"] for m in _cut_links(doc)}
+    return " and ".join(LIMITS[r] for r in LIMITS if r in reached)
 
 
 def links_left(doc: dict) -> str:
-    """In words, when the limit stopped the search for links; else ""."""
+    """In words, when a limit stopped the search for links; else ""."""
     n = pairs_left(doc)
     if not n:
         return ""
-    return (f"not all looked for: {LIMIT} with {_plural(n, 'pair')} of "
+    return (f"not all looked for: {_limits(doc)} with {_plural(n, 'pair')} of "
             "columns still to compare, so a link that isn't listed may exist")
 
 
 def missing_text(doc: dict) -> tuple[str, int]:
     """(`missing` in words, or "", and how many of them were asked for)."""
     found, pairs = missing(doc), pairs_left(doc)
-    parts = [f"{_plural(n, 'table')} ({LIMIT if why == 'budget' else why})"
+    parts = [f"{_plural(n, 'table')} ({LIMITS.get(why, why)})"
              for why, n in found["tables"].items()]
     if pairs:
-        parts.append(f"{_plural(pairs, 'pair')} of columns not compared ({LIMIT})")
+        parts.append(f"{_plural(pairs, 'pair')} of columns not compared ({_limits(doc)})")
     if found["other"] - pairs:
         parts.append(f"{_plural(found['other'] - pairs, 'smaller thing')} "
                      "(listed in the file)")
@@ -323,13 +336,18 @@ def marked_columns(marks: dict, relation: str) -> set[str]:
 
 
 def _hide_marked(tables: dict, marks: dict) -> bool:
-    """Remove the values of marked columns from {relation: its entry}."""
+    """Remove the values of marked columns from {relation: its entry}. And
+    of the columns the database computes there: from which others isn't
+    known."""
     found = False
     for relation, entry in tables.items():
         marked = marked_columns(marks, relation)
+        declared = entry["declared"]["columns"]
+        near = any(n.lower() in marked for n in declared)
         for name, col in ((entry.get("measured") or {}).get("columns") or {}).items():
-            if name.lower() in marked:
-                col.setdefault("personal", MARKED)
+            mine = name.lower() in marked
+            if mine or near and declared.get(name, {}).get("generated"):
+                col.setdefault("personal", MARKED if mine else COMPUTED)
                 for field in VALUE_FIELDS:
                     found = col.pop(field, None) is not None or found
     return found
