@@ -118,13 +118,16 @@ class _Name:
 
 _TIME = _pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
 _HEX = _pattern(r"[0-9a-f]{8,64}")
+GO_ON = "run the same command again to go on with the rest"
 # Why something isn't there. `code` is the database's error number.
 NOT_ASKED = "not asked for"
-# Where a run stops by itself, in words.
+# Where a run stops by itself, in words. The next run goes on from there,
+# except with what is too large for a whole run.
+TOO_LARGE = "too many rows for one run"
 LIMITS = {"query limit": "the limit on queries was reached",
           "row limit": "the limit on rows read was reached"}
 REASONS = ("timed out", "skipped after timeouts", "query failed", *LIMITS,
-           "too many rows for one run", "too many", "no readable columns", NOT_ASKED, "other schema",
+           TOO_LARGE, "too many", "no readable columns", NOT_ASKED, "other schema",
            "no such table", "no such key", "not text", "counts don't add up")
 _WHY_NOT = {"reason": _word(*REASONS), "code": _pattern(r"[A-Z0-9_]{1,40}")}
 # Why a personal column has no values.
@@ -144,6 +147,8 @@ _COLUMN = {
     "nulls": _is_count, "distinct": _is_count, "max_length": _is_count,
     "digits": _is_flag, "whole": _is_flag,
     "personal": _word(*PERSONAL),
+    # No value twice, but NULLs: others can point at it, it is no key.
+    "unique_where_filled": _is_flag,
     "not_measured": _WHY_NOT, **VALUE_FIELDS,
 }
 _TABLE = {
@@ -163,7 +168,7 @@ _END = {"table": _Name, "columns": [_Name]}
 _LINK = {
     "from": _END, "to": _END,
     "source": _word("declared", "measured"),
-    "kind": _word("to a key", "no key"),
+    "kind": _word("to a key", "unique where filled", "no key"),
     "why": [_word("same name", "named after the table", "refers to its own table",
                   "values")],
     "chance": _is_number,
@@ -173,7 +178,11 @@ _LINK = {
     "not_measured": _WHY_NOT,
 }
 _NEAR_COPY = {
-    "tables": [_Name], "score": _is_number, "columns": [_Name],
+    # Columns in common, of those in either (`score`) and of the smaller
+    # table's (`contained`). The second kind: first table in the second.
+    "kind": _word("near-copy", "most of its columns are in"),
+    "tables": [_Name], "score": _is_number, "contained": _is_number,
+    "columns": [_Name],
     "only_in": [[_Name]], "rows": [_is_count], "dates": [_Name],
     "key": {"columns": [_Name], "share": [_is_number]},
     "source": _word("measured"), "at": _TIME, "not_measured": _WHY_NOT,
@@ -200,6 +209,9 @@ _PIECE = {
     "kind": _word("to a key", "no key", "near-copies"), "digest": _HEX, "name": _Name,
     "values": _is_flag, "table": _TABLE, "links": [_LINK],
     "near_copies": [_NEAR_COPY], "not_checked": [_NOT_CHECKED], "read": _COST,
+    # A limit cut it short in an earlier build: the pairs of columns
+    # compared so far, as [column, other table, other column].
+    "go_on": _is_flag, "tried": [[_Name]],
 }
 
 
@@ -284,6 +296,26 @@ def missing(doc: dict) -> dict:
         # A declared link to a table nobody asked for: the table says it.
         other += thing.get("not_measured", {}).get("reason", NOT_ASKED) != NOT_ASKED
     return {"tables": dict(sorted(tables.items())), "other": other}
+
+
+NEAR_COPY, CUT_DOWN = "near-copy", "most of its columns are in"
+
+
+def copies(doc: dict) -> str:
+    """How many pairs of tables are near-copies, or one cut down."""
+    cut = sum(c.get("kind") == CUT_DOWN for c in doc["near_copies"])
+    return _plural(len(doc["near_copies"]) - cut, "near-copy pair") + (
+        f", {_plural(cut, 'table')} with most columns in a larger one" if cut else "")
+
+
+def limited(doc: dict) -> bool:
+    """Whether a limit stopped the build: the next run goes on from there.
+    `doc` is a facts file or a piece of a build."""
+    things = [*(doc.get("tables") or {}).values(), *_columns(doc),
+              *(doc.get("links") or []), *(doc.get("near_copies") or [])]
+    return any(why.get("reason") in LIMITS for why in (
+        *(doc.get("not_checked") or []),
+        *(t["not_measured"] for t in things if "not_measured" in t)))
 
 
 def pairs_left(doc: dict) -> int:
@@ -835,7 +867,7 @@ def status_lines(name: str, store: Store) -> list[str]:
         done = [t for t in doc["tables"].values() if "measured" in t]
         lines.append(f"  facts     {_plural(len(done), 'table')} measured, "
                      f"{_plural(len(doc['links']), 'link')}, "
-                     f"{_plural(len(doc['near_copies']), 'near-copy pair')}")
+                     f"{copies(doc)}")
         if links_left(doc):
             lines.append(f"  links     {links_left(doc)}")
         left, asked = missing_text(doc)
@@ -845,17 +877,21 @@ def status_lines(name: str, store: Store) -> list[str]:
     if unread:
         lines.append("  facts     not readable by this version of TrueQuery; "
                      "measure again")
-    if PROGRESS in ours:
-        n = sum(1 for p in store.pieces() if p["piece"] == "table")
+    pieces = store.pieces()
+    # What is kept for the run after a limit isn't a build that was stopped.
+    if PROGRESS in ours and not (pieces and limited(doc) and all(
+            p["digest"] == doc.get("links_digest") for p in pieces)):
+        n = sum(1 for p in pieces if p["piece"] == "table")
         of = f" of {meta['tables']:,}" if isinstance(meta.get("tables"), int) else ""
         lines.append(f"  build     not finished: {n:,}{of} tables done "
                      + ("(running now)" if store.locked() else
                         "(run the same command to go on)"))
     elif doc:
         lines.append("  build     finished" + (
-            f", with {_plural(asked, 'thing')} not measured" if asked else ""))
+            f", with {_plural(asked, 'thing')} not measured" if asked else "")
+            + (f" ({GO_ON})" if limited(doc) else ""))
     has = any(VALUE_FIELDS.keys() & c.keys()
-              for d in [doc, *store.pieces()] for c in _columns(d))
+              for d in [doc, *pieces] for c in _columns(d))
     lines.append("  values    " + (
         "stored (short lists of values, smallest and largest)" if has else
         "unknown: the facts can't be read" if unread else "none stored" + off))
