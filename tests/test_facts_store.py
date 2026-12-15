@@ -406,9 +406,10 @@ def test_what_is_missing_is_counted_in_one_place(tmp_path, monkeypatch, capsys):
     assert "not all looked for" not in said()
     assert store.facts()["missing"] == {"tables": {"query limit": 1}, "other": 5}
     out = said()
-    assert ("missing   1 table (the limit on queries was reached), 5 smaller things (listed in the file)"
-            in out)
-    assert "build     finished, with 6 things not measured" in out
+    assert ("missing   1 table (the limit on queries was reached), "
+            "2 smaller things (listed in the file)") in out
+    assert "left out  3 pairs of columns or tables by choice" in out
+    assert "build     finished, with 3 things not measured" in out
     some["not_checked"] = [{"what": "links", "table": "main.orders", "count": 1200,
                             "reason": "query limit"}]
     store.write_facts(some, NAMES)
@@ -448,8 +449,26 @@ def test_what_is_kept_for_the_run_after_a_limit_is_no_stopped_build(tmp_path):
          "contained": 1, "columns": ["id"]}
         for kind in (F.NEAR_COPY, F.CUT_DOWN, F.CUT_DOWN)]
     store.write_facts(cut, NAMES)
-    assert "1 near-copy pair, 2 tables with most columns in a larger one" in said()
+    assert ("1 near-copy pair, 2 pairs where most of the smaller table's columns "
+            "are in the larger one") in said()
     assert F.GO_ON not in said()
+
+
+def test_what_is_left_out_by_choice_isnt_missing(tmp_path):
+    store = filled(project(tmp_path))
+    said = lambda: "\n".join(F.status_lines("shop", store))     # noqa: E731
+    some = doc() | {"not_checked": [
+        {"what": "near-copies", "count": 178_200, "reason": "too many"}]}
+    store.write_facts(some, NAMES)
+    assert "left out  178,200 pairs of columns or tables by choice" in said()
+    assert "Running again won't change that" in said()
+    assert "missing " not in said() and "build     finished\n" in said()
+    some["not_checked"].append({"what": "columns", "table": "main.orders",
+                                "columns": ["id"], "reason": "timed out"})
+    store.write_facts(some, NAMES)
+    assert "missing   1 smaller thing (listed in the file)" in said()
+    assert "finished, with 1 thing not measured" in said()
+    assert "left out  178,200 pairs" in said()
 
 
 def test_a_mark_covers_columns_computed_from_others(tmp_path):
