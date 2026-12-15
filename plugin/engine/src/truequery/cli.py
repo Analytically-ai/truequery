@@ -2056,9 +2056,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_facts = sub.add_parser(
-        "facts", help="the facts `truequery init --from-db NAME --measure` "
-                      "keeps about a database, outside the project: what is "
-                      "stored, and how to remove it (never connects)")
+        "facts", help="measured facts about a database, kept outside the "
+                      "project: what is stored, and how to remove it "
+                      "(never connects)")
     p_facts_sub = p_facts.add_subparsers(dest="facts_command", required=True)
     p_fstat = p_facts_sub.add_parser(
         "status", help="what is stored, from when, with or without values, "

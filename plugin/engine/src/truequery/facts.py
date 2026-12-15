@@ -120,6 +120,7 @@ _TIME = _pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
 _HEX = _pattern(r"[0-9a-f]{8,64}")
 # Why something isn't there. `code` is the database's error number.
 NOT_ASKED = "not asked for"
+LIMIT = "the query limit was reached"          # `budget`, in words
 REASONS = ("timed out", "skipped after timeouts", "query failed", "budget",
            "too many", "no readable columns", NOT_ASKED, "other schema",
            "no such table", "no such key", "not text", "counts don't add up")
@@ -130,6 +131,7 @@ PERSONAL = ("by its name", "its values look like email addresses",
             "its values look like phone numbers",
             "its values look like people's names",
             "its values look like card numbers",
+            "its values look like account or identity numbers",
             "its values look like network addresses",
             "its values look like passwords or keys",
             "long text, which can hold anything", MARKED)
@@ -280,12 +282,30 @@ def missing(doc: dict) -> dict:
     return {"tables": dict(sorted(tables.items())), "other": other}
 
 
+def pairs_left(doc: dict) -> int:
+    """Pairs of columns that could be links, left when the limit came."""
+    return sum(m.get("count", 1) for m in doc.get("not_checked") or []
+               if m["what"] == "links" and m["reason"] == "budget")
+
+
+def links_left(doc: dict) -> str:
+    """In words, when the limit stopped the search for links; else ""."""
+    n = pairs_left(doc)
+    if not n:
+        return ""
+    return (f"not all looked for: {LIMIT} with {_plural(n, 'pair')} of "
+            "columns still to compare, so a link that isn't listed may exist")
+
+
 def missing_text(doc: dict) -> tuple[str, int]:
     """(`missing` in words, or "", and how many of them were asked for)."""
-    found = missing(doc)
-    parts = [f"{_plural(n, 'table')} ({why})" for why, n in found["tables"].items()]
-    if found["other"]:
-        parts.append(f"{_plural(found['other'], 'smaller thing')} "
+    found, pairs = missing(doc), pairs_left(doc)
+    parts = [f"{_plural(n, 'table')} ({LIMIT if why == 'budget' else why})"
+             for why, n in found["tables"].items()]
+    if pairs:
+        parts.append(f"{_plural(pairs, 'pair')} of columns not compared ({LIMIT})")
+    if found["other"] - pairs:
+        parts.append(f"{_plural(found['other'] - pairs, 'smaller thing')} "
                      "(listed in the file)")
     return ", ".join(parts), found["other"] + sum(
         n for why, n in found["tables"].items() if why != NOT_ASKED)
@@ -759,11 +779,10 @@ def choose_values(meta: dict, flag: bool | None, lost: bool = False
     if flag is None:
         if lost:
             return False, ("no values stored: the record of your choice about "
-                           "them can't be read, and it may have been "
-                           "--no-values (--values turns them on)")
+                           "them can't be read, and it may have been no")
         if meta.get("values") is False:
             return False, ("no values stored: they were turned off for this "
-                           "database before (--values turns them on)")
+                           "database before")
         return True, None
     return flag, None
 
@@ -789,17 +808,18 @@ def status_lines(name: str, store: Store) -> list[str]:
     head = f"connection {name}, {meta.get('kind', '?')} database " \
            f"{shown(meta.get('database', '?'))}"
     ours, _other = store.files()
-    off = " (--no-values)" if meta.get("values") is False else ""
+    off = ", as you chose" if meta.get("values") is False else ""
     if not {FACTS, PROGRESS} & set(ours):
-        return [f"connection {name}: nothing measured yet (truequery init "
-                f"--from-db {name} --measure)"
-                + (". No values will be stored (--no-values)" if off else "")]
+        return [f"connection {name}: nothing measured yet"
+                + (". No values will be stored, as you chose" if off else "")]
     lines, unread = [head], FACTS in ours and not doc
     if doc:
         done = [t for t in doc["tables"].values() if "measured" in t]
         lines.append(f"  facts     {_plural(len(done), 'table')} measured, "
                      f"{_plural(len(doc['links']), 'link')}, "
                      f"{_plural(len(doc['near_copies']), 'near-copy pair')}")
+        if links_left(doc):
+            lines.append(f"  links     {links_left(doc)}")
         left, asked = missing_text(doc)
         if left:
             lines.append(f"  missing   {left}")
@@ -843,8 +863,7 @@ def run_status(root: str, connections: dict, only: str | None) -> tuple[int, lis
         found = stores_for(target)
         mine.update(s.folder for s in found)
         if not found:
-            out.append(f"connection {name}: nothing measured yet (truequery "
-                       f"init --from-db {name} --measure)")
+            out.append(f"connection {name}: nothing measured yet")
         for store in found:
             out += status_lines(name, store)
     if not only:
