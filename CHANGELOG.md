@@ -218,6 +218,21 @@ there.
   `OVER`), and a window aggregate in a query that also groups, which adds
   up group rows, not table rows. The grouped aggregates beside it are
   checked as before.
+- **`result/join-fanout` checks aggregates in CTEs, derived tables and
+  set-operation branches.** Before, it looked only at the main `SELECT`:
+  an aggregate in a CTE whose outer query only joins or lists its results
+  said "no aggregate in the SELECT list", and any `UNION`, `INTERSECT` or
+  `EXCEPT` skipped the whole query. Now each `SELECT` with both a join
+  and an aggregate is checked on its own: the main query first, then each
+  CTE, derived table and branch in the order they are written, at most 4
+  per query (the rest are named under "Not checked"). Its line names it
+  ("orders rows repeat after the join in the CTE `st`: …"), and `--json`
+  has it as `scope`. A `SELECT` that can't run on its own is named as not
+  checked: one that reads a column of an outer query, or one in or
+  reading a recursive CTE. The CTEs it reads are carried into its
+  counting query. The 40-query budget and the time cap are shared by the
+  whole query. The empty-result, all-NULL, value and NULL-input checks are
+  about the final result and stay on the main query.
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is

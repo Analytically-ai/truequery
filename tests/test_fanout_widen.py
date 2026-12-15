@@ -281,3 +281,278 @@ def test_cli_prints_the_window_finding(monkeypatch, shop):
                             "lite"], monkeypatch, shop)
     assert code == 1
     assert "AVG over inst (a window, PARTITION BY m.status)" in out
+
+
+# -- 2. aggregates in CTEs, derived tables and set-operation branches -------------
+CTE_SQL = ("WITH st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id) "
+           "SELECT u.name, st.rev FROM users u JOIN st ON st.user_id = u.id")
+
+
+def test_aggregate_in_a_cte_is_measured(monkeypatch, shop, conn):
+    (f,) = fanout(CTE_SQL, monkeypatch, shop, conn)
+    assert f["status"] == "fail", f
+    assert f["metrics"]["scope"] == "the CTE `st`"
+    assert f["metrics"]["table"] == "orders"
+    assert f["metrics"]["joined_rows"] == 9 and f["metrics"]["distinct_keys"] == 6
+    assert f["why"].startswith("orders rows repeat after the join in the CTE "
+                               "`st`: 9 joined rows for 6 distinct orders (id) "
+                               "per group")
+
+
+def test_aggregate_in_a_derived_table_is_measured(monkeypatch, shop, conn):
+    sql = ("SELECT u.name, d.rev FROM users u JOIN (SELECT o.user_id, "
+           "SUM(o.amount) AS rev FROM orders o JOIN order_items i "
+           "ON i.order_id = o.id GROUP BY o.user_id) d ON d.user_id = u.id")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail"
+    assert f["metrics"]["scope"] == "the derived table `d`"
+    assert "after the join in the derived table `d`:" in f["why"]
+
+
+def test_fixed_cte_passes_and_names_its_scope(monkeypatch, shop, conn):
+    sql = ("WITH st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN users u ON u.id = o.user_id GROUP BY o.user_id) "
+           "SELECT st.rev FROM st")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "pass"
+    assert f["why"] == "no fan-out on orders in the CTE `st`"
+
+
+def test_union_all_one_branch_checkable_one_not(monkeypatch, shop, conn):
+    sql = ("SELECT 'paid' AS k, SUM(o.amount) AS v FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id WHERE o.status = 'paid' "
+           "UNION ALL SELECT 'clicks', COUNT(r.page) FROM users u "
+           "JOIN raw_clicks r ON r.user_id = u.id")
+    fs = fanout(sql, monkeypatch, shop, conn)
+    assert [(f["status"], f["metrics"]["scope"]) for f in fs] == [
+        ("fail", "the first UNION branch"),
+        ("not_applicable", "the second UNION branch")]
+    assert fs[1]["why"] == ("no confirmed key for raw_clicks (in the second "
+                            "UNION branch)")
+
+
+def test_set_operation_without_a_measured_branch(monkeypatch, shop, conn):
+    sql = ("SELECT o.id FROM orders o JOIN order_items i ON i.order_id = o.id "
+           "UNION SELECT id FROM users")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "not_applicable"
+    assert f["why"] == ("no SELECT in it (set-operation branch, CTE or derived "
+                        "table) has both a join and an aggregate")
+
+
+def test_cte_used_twice_is_one_scope(monkeypatch, shop, conn):
+    sql = ("WITH st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id) "
+           "SELECT a.user_id, b.rev FROM st a JOIN st b ON a.user_id = b.user_id")
+    fs = fanout(sql, monkeypatch, shop, conn)
+    assert [(f["status"], f["metrics"].get("scope")) for f in fs] == [
+        ("fail", "the CTE `st`")]
+
+
+def test_cte_reading_an_earlier_cte_carries_it(monkeypatch, shop, conn):
+    sql = ("WITH items AS (SELECT order_id, sku FROM order_items), "
+           "st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN items i ON i.order_id = o.id GROUP BY o.user_id) "
+           "SELECT u.name, st.rev FROM users u JOIN st ON st.user_id = u.id")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `st`"
+    assert f["metrics"]["joined_rows"] == 9
+
+
+def test_derived_table_inside_a_cte(monkeypatch, shop, conn):
+    sql = ("WITH st AS (SELECT d.user_id, d.rev FROM (SELECT o.user_id, "
+           "SUM(o.amount) AS rev FROM orders o JOIN order_items i "
+           "ON i.order_id = o.id GROUP BY o.user_id) d) SELECT * FROM st")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail"
+    assert f["metrics"]["scope"] == "the derived table `d` in the CTE `st`"
+
+
+def test_main_query_first_then_scopes(monkeypatch, shop, conn):
+    sql = ("WITH st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id) "
+           "SELECT u.country, SUM(st.rev) AS rev, COUNT(o.id) AS n "
+           "FROM users u JOIN st ON st.user_id = u.id "
+           "JOIN orders o ON o.user_id = u.id GROUP BY u.country")
+    fs = fanout(sql, monkeypatch, shop, conn)
+    scopes = [f["metrics"].get("scope") for f in fs]
+    assert scopes[-1] == "the CTE `st`" and None in scopes
+    assert scopes.index(None) < scopes.index("the CTE `st`")
+    main = [f for f in fs if "scope" not in f["metrics"]]
+    # st is a CTE, so the main query's SUM over it has no key
+    assert any(f["why"] == "st is a CTE or subquery, so it has no confirmed key"
+               for f in main)
+
+
+def test_at_most_four_scopes(monkeypatch, shop, conn):
+    cte = ("c{n} AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id)")
+    sql = ("WITH " + ", ".join(cte.format(n=n) for n in range(1, 7))
+           + " SELECT c1.rev FROM c1 JOIN c2 ON c2.user_id = c1.user_id")
+    fs = fanout(sql, monkeypatch, shop, conn)
+    assert [f["status"] for f in fs] == ["fail"] * 4 + ["not_applicable"]
+    assert [f["metrics"].get("scope") for f in fs[:4]] == [
+        "the CTE `c1`", "the CTE `c2`", "the CTE `c3`", "the CTE `c4`"]
+    assert fs[4]["why"] == ("2 more scopes not checked: limit of 4 (the CTE "
+                            "`c5`, the CTE `c6`)")
+    assert fs[4]["metrics"]["scopes_not_checked"] == ["the CTE `c5`",
+                                                      "the CTE `c6`"]
+
+
+def test_counted_rows_settled_inside_a_cte(monkeypatch, shop, conn):
+    sql = ("WITH c AS (SELECT u.id, COUNT(u.id) AS n FROM users u "
+           "JOIN orders o ON o.user_id = u.id GROUP BY u.id) SELECT c.n FROM c")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "pass", f
+    assert f["metrics"]["counts_joined_rows"] == "grouped by its key"
+    assert f["metrics"]["scope"] == "the CTE `c`"
+    assert f["why"].startswith("users rows repeat after the join in the CTE "
+                               "`c` (")
+
+
+def test_final_result_checks_stay_on_the_main_query(monkeypatch, shop, conn):
+    sql = CTE_SQL + " WHERE st.rev < 0"
+    _, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `st`"
+    (e,) = by_rule(doc, "result/empty-result")
+    assert e["status"] == "fail" and "scope" not in e["metrics"]
+
+
+def test_quoted_cte_name(monkeypatch, shop, conn):
+    sql = CTE_SQL.replace("WITH st AS", 'WITH "St" AS').replace(
+        "JOIN st ON st.user_id", 'JOIN "St" AS st ON st.user_id')
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `St`"
+
+
+def test_window_measure_inside_a_cte(monkeypatch, shop, conn):
+    sql = ("WITH w AS (" + WINDOW_SQL + ") SELECT DISTINCT status, avg_mem "
+           "FROM w")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `w`"
+    assert f["metrics"]["window"] == "PARTITION BY m.status"
+
+
+def test_correlated_derived_table_is_not_run_on_its_own(monkeypatch, shop):
+    # DuckDB reads a derived table beside u as a LATERAL one
+    sql = ("SELECT u.name, d.rev FROM users u, (SELECT SUM(o.amount) AS rev "
+           "FROM orders o JOIN order_items i ON i.order_id = o.id "
+           "WHERE o.user_id = u.id) d")
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "not_applicable"
+    assert f["why"] == ("it reads u.id, a column from outside it, so it can't "
+                        "run on its own (in the derived table `d`)")
+
+
+def test_lateral_join_is_not_a_scope(monkeypatch, shop):
+    sql = ("SELECT u.name, d.rev FROM users u JOIN LATERAL (SELECT "
+           "SUM(o.amount) AS rev FROM orders o JOIN order_items i "
+           "ON i.order_id = o.id WHERE o.user_id = u.id) d ON TRUE")
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "not_applicable"
+    assert "no aggregate in the SELECT list" in f["why"]
+
+
+def test_budget_is_shared_across_scopes(monkeypatch, shop, conn):
+    from truequery import resultcheck as RC
+    monkeypatch.setattr(RC.Runner.__init__, "__defaults__", (1,))
+    sql = ("WITH st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id), "
+           "s2 AS (SELECT o.user_id, AVG(o.amount) AS a FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id) "
+           "SELECT st.rev, s2.a FROM st JOIN s2 ON s2.user_id = st.user_id")
+    _, doc, _ = q(sql, monkeypatch, shop, conn)
+    fs = by_rule(doc, "result/join-fanout")
+    assert [f["status"] for f in fs] == ["fail", "not_verified"]
+    assert "budget of 1 extra query" in fs[1]["why"]
+    assert fs[1]["why"].endswith("(in the CTE `s2`)")
+    assert doc["evidence_record"]["probes"]["probes"] <= 1
+
+
+@pytest.mark.parametrize("sql,labels", [
+    ("SELECT a.k, COUNT(b.x) FROM a JOIN b ON b.id = a.id GROUP BY a.k "
+     "EXCEPT SELECT a.k, SUM(c.x) FROM a JOIN c ON c.id = a.id GROUP BY a.k",
+     ["the first EXCEPT branch", "the second EXCEPT branch"]),
+    ("SELECT SUM(b.x) FROM a JOIN b ON b.id = a.id UNION SELECT 1 FROM a "
+     "INTERSECT SELECT COUNT(c.x) FROM a JOIN c ON c.id = a.id",
+     ["the first set-operation branch", "the third set-operation branch"]),
+    ("SELECT * FROM (SELECT SUM(b.x) AS s FROM a JOIN b ON b.id = a.id "
+     "UNION ALL SELECT SUM(c.x) FROM a JOIN c ON c.id = a.id) u",
+     ["the first UNION branch in the derived table `u`",
+      "the second UNION branch in the derived table `u`"]),
+    ("WITH x AS (SELECT a.k, SUM(b.x) AS s FROM a JOIN b ON b.id = a.id "
+     "GROUP BY a.k), y AS (SELECT * FROM x) SELECT y.k, COUNT(b.x) FROM y "
+     "JOIN b ON b.k = y.k GROUP BY y.k",
+     ["", "the CTE `x`"]),
+    # subqueries in WHERE and in the SELECT list aren't scopes
+    ("SELECT a.k FROM a WHERE a.v > (SELECT SUM(b.x) FROM b JOIN c "
+     "ON c.id = b.id)", []),
+])
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "duckdb", "sqlite"])
+def test_scope_labels(sql, labels, dialect):
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(sql, dialect)
+    assert [s.label for s in RC.fanout_scopes(shape, dialect)] == labels
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "sqlite", "duckdb"])
+def test_scope_counting_query_carries_outer_ctes(dialect):
+    """A scope's counting query is read-only SQL in the dialect, with the
+    outer CTEs it reads (and only those) carried in its WITH."""
+    import sqlglot
+
+    from truequery import resultcheck as RC
+    from truequery.adapters import sql_gate
+    sql = ("WITH items AS (SELECT order_id, sku FROM order_items), "
+           "unused AS (SELECT 1 AS x), "
+           "st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+           "JOIN items i ON i.order_id = o.id GROUP BY o.user_id) "
+           "SELECT u.name, d.n FROM users u JOIN (SELECT st.user_id, "
+           "COUNT(o.id) AS n FROM st JOIN orders o ON o.user_id = st.user_id "
+           "GROUP BY st.user_id) d ON d.user_id = u.id")
+    shape = RC.parse_shape(sql, dialect)
+    scopes = RC.fanout_scopes(shape, dialect)
+    assert [s.label for s in scopes] == ["the CTE `st`",
+                                         "the derived table `d`"]
+    st, d = scopes
+    assert [c.alias_or_name for c in st.ctes] == ["items"]
+    # d reads st, which reads items: both, in order; never `unused`
+    assert [c.alias_or_name for c in d.ctes] == ["items", "st"]
+    for scope, alias in ((st, "o"), (d, "o")):
+        assert scope.unsupported is None
+        text = RC.fanout_sql(scope, alias, ("id",), dialect)
+        assert "unused" not in text
+        assert sql_gate.check_readonly(text, dialect).ok, text
+        sqlglot.parse_one(text, read=dialect)
+
+
+@pytest.mark.parametrize("sql,why", [
+    ("SELECT * FROM (WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 "
+     "FROM r WHERE n < 3) SELECT a.k, SUM(b.x) FROM a JOIN b ON b.id = a.id "
+     "JOIN r ON r.n = a.n GROUP BY a.k) d",
+     "it is part of or reads a recursive CTE"),
+    ("WITH x AS (SELECT 1 AS k) SELECT * FROM (WITH x AS (SELECT 2 AS k) "
+     "SELECT x.k, SUM(b.v) FROM x JOIN b ON b.k = x.k GROUP BY x.k) d",
+     "a CTE name is defined twice in the query"),
+    ("SELECT * FROM (SELECT a.k, (SELECT MAX(c.v) FROM c) AS m, SUM(b.x) "
+     "FROM a JOIN b ON b.id = a.id GROUP BY a.k) d",
+     "it has a subquery in the SELECT list"),
+])
+def test_scopes_that_cannot_run_on_their_own(sql, why):
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(sql, "postgres")
+    (scope,) = RC.fanout_scopes(shape, "postgres")
+    assert scope.unsupported == why
+    (f,) = RC.check_fanout(shape, type("R", (), {"dialect": "postgres"})(),
+                           {}, "t", "c")
+    assert f.status == "not_applicable"
+    assert f.why == f"{why} (in the derived table `d`)"
+
+
+def test_cli_prints_the_scope(monkeypatch, shop):
+    code, out, _ = run_cli(["verify", "--sql", CTE_SQL, "--connection",
+                            "lite"], monkeypatch, shop)
+    assert code == 1
+    assert "orders rows repeat after the join in the CTE `st`:" in out
