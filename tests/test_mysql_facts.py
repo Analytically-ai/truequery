@@ -1,0 +1,256 @@
+"""`truequery init --from-db NAME --measure` on a real MySQL
+(TRUEQUERY_TEST_MYSQL_DSN): the same shop as tests/test_facts_measure.py,
+then what only MySQL has (collations, zero dates, ENUM lists, unsigned
+numbers, several schemas)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import facts_shop as S
+import mysql_shop
+import pytest
+
+from truequery import facts as F, measure as M
+from truequery.adapters.mysql import MySQLAdapter, parse_dsn
+
+ENV = "TQ_FACTS_MYSQL_DSN"
+PASSWORDS: list[str] = []
+
+
+@pytest.fixture(scope="module")
+def server():
+    s = mysql_shop.Shop()
+    PASSWORDS[:] = [s._pw["ro"]]
+    made: list[str] = []
+
+    def database(name: str, statements) -> str:
+        name = f"tqfacts{name}{s.suffix}"
+        made.append(name)
+        s.run_admin([f"CREATE DATABASE {name}",
+                     f"GRANT SELECT, SHOW VIEW ON {name}.* TO '{s.user['ro']}'@'%'"])
+        # Zero dates need the strict modes off.
+        s.run_admin(["SET SESSION sql_mode = 'ANSI_QUOTES'", *statements], name)
+        return name
+    s.database = database
+    try:
+        yield s
+    finally:
+        s.run_admin([f"DROP DATABASE IF EXISTS {n}" for n in reversed(made)])
+        s.drop()
+
+
+def load(shop, name: str) -> str:
+    statements = [S.create(table, cols, '"') for table, (cols, _) in S.tables().items()]
+    db = shop.database(name, statements + [
+        "CREATE VIEW paid AS SELECT * FROM orders WHERE status = 'paid'"])
+    con = shop._admin(db)
+    try:
+        with con.cursor() as cur:
+            for table, (cols, rows) in S.tables().items():
+                if rows:
+                    cur.executemany(f"INSERT INTO {S.quote(table, '`')} VALUES "
+                                    f"({', '.join(['%s'] * len(cols))})", rows)
+    finally:
+        con.close()
+    return db
+
+
+@pytest.fixture(scope="module")
+def shop_db(server):
+    return load(server, "shop")
+
+
+def dsn(server, db: str) -> str:
+    return server.dsn("ro").rsplit("/", 1)[0] + "/" + db
+
+
+def build(server, db: str, adapter=MySQLAdapter, **kw) -> M.Result:
+    ident = F._hash(["test", db])
+    return M.build(F.Target("mysql", ident, ident, db),
+                   lambda: adapter(parse_dsn(dsn(server, db)), connection_name="x"), **kw)
+
+
+def columns(result, table):
+    return result.doc["tables"][f"{result.doc['database']}.{table}"][
+        "measured"]["columns"]
+
+
+def links(result):
+    return {(x["from"]["table"].split(".")[1], ",".join(x["from"]["columns"]),
+             x["to"]["table"].split(".")[1], ",".join(x["to"]["columns"]))
+            for x in result.doc["links"]}
+
+
+def test_the_shop(server, shop_db):
+    import test_facts_measure as T
+    result = build(server, shop_db)
+    T.check_shop(result.doc, shop_db)
+    status = columns(result, "orders")["status"]
+    # MySQL calls paid and PAID one value here
+    assert status["distinct"] == 3
+    assert status["values"][0] == "PAID" and len(status["values"]) == 3
+    assert columns(result, "orders")["note"]["personal"].startswith("its values")
+    assert columns(result, "orders")["order_date"]["max"] == "2025-12-28"
+    again = build(server, shop_db, fresh=True)
+    assert T.timeless(again.doc) == T.timeless(result.doc)
+    assert build(server, shop_db).unchanged
+
+
+def test_a_stopped_build_goes_on(server, shop_db):
+    import test_facts_measure as T
+    whole = build(server, shop_db, fresh=True)
+    count = iter(range(60))
+
+    class Stops(MySQLAdapter):
+        def execute_readonly(self, sql, **kw):
+            if next(count, None) is None:
+                raise KeyboardInterrupt
+            return super().execute_readonly(sql, **kw)
+    with pytest.raises(KeyboardInterrupt):
+        build(server, shop_db, Stops, fresh=True)
+    rest = build(server, shop_db)
+    assert rest.reused and T.timeless(rest.doc) == T.timeless(whole.doc)
+
+
+def test_odd_mysql_columns(server):
+    db = server.database("odd", [
+        "CREATE TABLE odd (id BIGINT UNSIGNED, d DATE, dt DATETIME, kind "
+        "ENUM('zz-secret-kind','zz-other'), flags SET('zz-flag-a','zz-flag-b'), "
+        "t TIME, y YEAR, raw VARBINARY(20), j JSON, b BIT(3), f DOUBLE, ok BOOLEAN, "
+        "pad CHAR(10), latin VARCHAR(20) CHARACTER SET latin1, blank TEXT, "
+        "ctl VARCHAR(20), big DECIMAL(40,3), \"group\" INT)",
+        "INSERT INTO odd WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT n + 1 "
+        "FROM r WHERE n < 39) SELECT 18446744073709551000 + n, "
+        "IF(n % 2, '0000-00-00', '2024-03-01'), IF(n % 2, '0000-00-00 00:00:00', "
+        "'2024-03-01 10:00:00'), 1 + n % 2, 1 + n % 3, '-12:30:00', 2000 + n % 3, "
+        "X'00FF', '{\"a\": 1}', n % 8, n / 3, n % 2, 'x ', IF(n % 2, 'café', "
+        "'cafe'), NULL, CONCAT('a', CHAR(27), CHAR(10), n % 2), "
+        "1234567890123456789012345678901234567.125, n FROM r"])
+    result = build(server, db)
+    col = columns(result, "odd")
+    assert not [c for c in col.values() if "not_measured" in c]
+    assert col["id"]["max"] == 18446744073709551039 and col["id"]["distinct"] == 40
+    assert col["d"]["min"] == "0000-00-00" and col["d"]["max"] == "2024-03-01"
+    assert len(col["d"]["values"]) == 2
+    # in the list of values, not in the column's type
+    assert col["kind"]["values"] == ["zz-other", "zz-secret-kind"]
+    declared = result.doc["tables"][f"{db}.odd"]["declared"]["columns"]
+    assert declared["kind"]["native"] == "enum" and declared["flags"]["native"] == "set"
+    for name in ("raw", "j", "b"):
+        assert col[name] == {"nulls": 0}
+    assert col["latin"]["distinct"] == 1       # its collation ignores accents
+    assert col["blank"]["nulls"] == 40
+    assert col["big"]["max"] == "1234567890123456789012345678901234567.125"
+    bare = build(server, db, values=False)
+    assert "zz-" not in Path(bare.path).read_text(encoding="utf-8")
+
+
+def test_the_collation_decides_what_matches(server):
+    db = server.database("case", [
+        "CREATE TABLE kits (kit_code VARCHAR(20), z INT)",
+        "CREATE TABLE uses (kit_code VARCHAR(20))",
+        "CREATE TABLE exact (kit_code VARCHAR(20) COLLATE utf8mb4_bin, n INT)",
+        "INSERT INTO kits WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT n + 1 "
+        "FROM r WHERE n < 39) SELECT CONCAT('AB', 100 + n), 1 FROM r",
+        "INSERT INTO uses SELECT LOWER(kit_code) FROM kits",
+        "INSERT INTO uses SELECT kit_code FROM kits",
+        "INSERT INTO exact SELECT LOWER(kit_code), 1 FROM kits",
+        "INSERT INTO exact SELECT kit_code, 1 FROM kits"])
+    result = build(server, db)
+    assert columns(result, "uses")["kit_code"]["distinct"] == 40
+    assert columns(result, "exact")["kit_code"]["distinct"] == 80
+    assert ("uses", "kit_code", "kits", "kit_code") in links(result)
+
+
+def test_declared_links_and_another_schema(server):
+    db = server.database("fk", [
+        "CREATE TABLE a (x INT, y INT, PRIMARY KEY (x, y))",
+        "CREATE TABLE b (id INT PRIMARY KEY, x INT, y INT, up INT, "
+        "FOREIGN KEY (x, y) REFERENCES a (x, y), FOREIGN KEY (up) REFERENCES b (id))",
+        "INSERT INTO a VALUES (1, 1), (1, 2)",
+        "INSERT INTO b VALUES (1, 1, 1, NULL), (2, 1, 1, 1), (3, 1, 2, 1)"])
+    far = server.database("far", [
+        f"CREATE TABLE c (id INT, b_id INT, FOREIGN KEY (b_id) REFERENCES {db}.b (id))",
+        "INSERT INTO c VALUES (1, 1)"])
+    result = build(server, db)
+    assert links(result) == {("b", "x,y", "a", "x,y"), ("b", "up", "b", "id")}
+    up = next(x for x in result.doc["links"] if x["from"]["columns"] == ["up"])
+    assert up["source"] == "declared" and up["measured"]["share"] == 1
+    assert up["rows_per_value"]["from"] == {"mean": 2, "max": 2, "repeated": 1}
+    [missed] = build(server, far).doc["not_checked"]
+    assert missed["reason"] == "other schema" and missed["columns"] == ["b_id"]
+
+
+def test_a_dropped_table_and_a_slow_one(server, monkeypatch):
+    db = server.database("drop", [
+        "CREATE TABLE gone (id INT)", "CREATE TABLE stays (id INT)",
+        "INSERT INTO gone VALUES (1)",
+        "INSERT INTO stays WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT "
+        "n + 1 FROM r WHERE n < 39) SELECT n FROM r"])
+
+    class Drops(MySQLAdapter):
+        def catalog_details(self, **kw):
+            out = super().catalog_details(**kw)
+            server.run_admin(["DROP TABLE gone"], db)
+            return out
+    result = build(server, db, Drops)
+    assert result.doc["tables"][f"{db}.gone"]["not_measured"] == {
+        "reason": "query failed", "code": "1146"}
+    assert result.doc["tables"][f"{db}.stays"]["measured"]["keys"] == [["id"]]
+
+    class Slow(MySQLAdapter):
+        def execute_readonly(self, sql, **kw):
+            if "COUNT(DISTINCT" in sql:
+                sql = ("SELECT COUNT(*) FROM stays a, stays b, stays c, stays d, "
+                       "stays e, stays f WHERE a.id + b.id * c.id - d.id >= e.id * f.id")
+                kw["timeout_ms"] = 300
+            return super().execute_readonly(sql, **kw)
+    slow = build(server, db, Slow, fresh=True)
+    assert columns(slow, "stays")["id"]["not_measured"]["reason"] == "timed out"
+
+
+def test_the_command(server, shop_db, tmp_path, monkeypatch, capsys, isolated_home):
+    import test_facts_measure as T
+    root = S.project(tmp_path / "proj", f"kind: mysql, dsn_env: {ENV}")
+    monkeypatch.setenv(ENV, dsn(server, shop_db))
+    monkeypatch.chdir(root)
+    code, out, err = T.run(capsys, "init", "--from-db", "shop", "--measure",
+                           "--schema", shop_db)
+    assert code == 0 and "14 tables (1 empty), 1 view" in out, err
+    printed = [(out, err), *T.every_command(capsys, root)]
+    for stdout, stderr in printed:
+        for secret in (*S.SECRETS, S.LONG[:40], *PASSWORDS):
+            assert secret not in stdout + stderr
+    assert T.files_holding(root, (*S.SECRETS, *PASSWORDS)) == set()
+    assert T.files_holding(isolated_home, S.LISTED) == {"facts.json"}
+    assert T.files_holding(isolated_home, (*S.PRIVATE, *PASSWORDS)) == set()
+    code, out, _err = T.run(capsys, "init", "--from-db", "shop", "--measure",
+                            "--no-values", "--json")
+    assert code == 0 and json.loads(out)["facts"]["values_stored"] is False
+    assert T.files_holding(isolated_home, (*S.SECRETS, S.LONG[:40])) == set()
+
+
+def test_another_schema_has_its_own_facts(server, shop_db, tmp_path, monkeypatch,
+                                          capsys):
+    import test_facts_measure as T
+    other = server.database("side", [
+        "CREATE TABLE only_here (id INT)", "INSERT INTO only_here VALUES (1)"])
+    root = S.project(tmp_path / "proj", f"kind: mysql, dsn_env: {ENV}")
+    monkeypatch.setenv(ENV, dsn(server, shop_db))
+    monkeypatch.chdir(root)
+    assert T.run(capsys, "init", "--from-db", "shop", "--measure",
+                 "--schema", other)[0] == 0
+    assert T.run(capsys, "init", "--from-db", "shop", "--measure",
+                 "--schema", shop_db)[0] == 0
+    connections = {"shop": {"kind": "mysql", "dsn_env": ENV}}
+    found = F.stores_for(F.resolve(str(root), "shop", connections))
+    assert [s.meta()["database"] for s in found] == [shop_db, other]
+    code, out, _err = T.run(capsys, "facts", "forget", "--connection", "shop")
+    assert code == 0 and F.stores() == []
+    code, _out, err = T.run(capsys, "init", "--from-db", "shop", "--measure",
+                            "--schema", "no_such_schema")
+    assert code == 2 and F.stores() == []
+    assert os.listdir(root)

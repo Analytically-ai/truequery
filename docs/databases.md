@@ -151,7 +151,8 @@ primary and unique keys, `nullable` from NOT NULL, `time_zone: UTC` for a
 `timestamptz`, and a question for a plain `timestamp` and for columns
 whose names look personal (`pii: true`). It reads no rows and never
 overwrites a contract. The questions go to the `/truequery init`
-interview.
+interview. On SQLite and MySQL, `--measure` also counts the rows: see
+[Measured facts](#measured-facts-sqlite-and-mysql).
 
 **Check the data:**
 
@@ -563,6 +564,72 @@ every bare number, and the `near '…'` echo of the query. The result rows
 themselves are printed (up to 20, `pii: true` columns as `<pii>`): the
 scrubbing keeps values out of errors, the evidence and logs, not out of
 a query written to show them.
+
+## Measured facts (SQLite and MySQL)
+
+**Not released yet:** this section describes the `next` branch.
+
+Many databases declare few keys and no links between tables. This command
+reads the tables and works them out:
+
+```
+truequery init --from-db shop --measure [--schema S] [--tables a,b]
+                              [--no-values | --values] [--fresh]
+```
+
+It drafts contracts as `init --from-db` does. A table with no declared key
+gets its measured one in the question ("one row per order_id? measured:
+unique over 1,000 rows"). Everything else goes into one file outside your
+project, `~/.cache/truequery/facts/<id>/facts.json` (or under
+`$XDG_CACHE_HOME`), that only you can read:
+
+- per table: how many rows, declared keys, and the columns (or pairs of
+  columns) that are unique, from 20 rows up;
+- per column: how many NULLs, how many different values, the smallest and
+  largest of numbers and dates, and the list of values when there are at
+  most 50 (a longer cell is cut at 200 characters);
+- links: declared foreign keys, and columns whose values are found in
+  another table's key, with the share found each way, why it counts as a
+  link (the names, or the values when accident is ruled out), and how many
+  rows each side has per value (mean, most, share with more than one);
+- near-copies: pairs of tables with most of their columns in common, and
+  how they differ;
+- what wasn't checked, and why.
+
+Each fact says whether the database declares it or it was measured, when,
+and over how many rows. Nobody has confirmed any of them: a measured link
+is a strong hint, not a rule of your business.
+
+**Time and load.** It reads every table several times, with one query at a
+time, through the same read-only checks as every other command. That can
+take hours on a large database, so run it when the database is quiet. It
+prints one line per table, and you can stop it: the same command
+(without `--fresh`) goes on with the next table. It stops by itself at 50,000 queries or 10 billion
+rows read, tables with few rows first, and lists what it didn't reach. A
+query that takes over 5 minutes is stopped and listed as timed out.
+
+Running it again measures only tables whose columns or keys changed. It
+doesn't notice new rows, nor try a timed-out query again: `--fresh`
+measures every table again (or those in `--tables`).
+
+**Values from your data.** The smallest and largest, and the short
+lists, are values from your tables. They are only in that file: no
+command prints them, and none goes into a contract, the evidence or a
+receipt. A column that looks personal or like a password or key, by its
+name or its values, gets none, nor does one a contract marks
+`pii: true`; a mark stays until `facts forget`. The check for such
+columns can miss one, so for a database where no value may be copied use
+`--no-values`: it removes the values stored before and is remembered for
+that database until `--values` (which measures the tables again).
+
+```
+truequery facts status                       # what is stored, and where
+truequery facts forget --connection shop     # remove it (or --all)
+```
+
+Views are listed with their columns, not measured. Links of two columns
+together are found only when declared. Postgres and DuckDB aren't
+supported here yet: the command says so and exits 2.
 
 ## 6. Not supported yet
 

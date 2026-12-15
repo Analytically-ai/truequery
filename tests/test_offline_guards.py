@@ -37,6 +37,8 @@ BANNED_IMPORT_PREFIXES = (
     "truequery.adapters",
     "truequery.facts",
     "truequery.measure",
+    "truequery.measurelinks",
+    "truequery.measuresql",
     "duckdb",
     "urllib.request",
     "http.client",
