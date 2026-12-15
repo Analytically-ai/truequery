@@ -265,11 +265,14 @@ at the end of the turn.
   then CTEs, derived tables and set-operation branches). It names as not
   checked: running or
   framed window aggregates, window aggregates over grouped rows or beside
-  a function it doesn't know, a `SELECT` that reads an outer query's
-  columns, a recursive CTE or a CTE defined after it, a
-  subquery in the `SELECT` list, a table with no declared or catalog key,
-  and the scopes past the limit of 4. Subqueries in `WHERE` aren't looked
-  at.
+  a function it doesn't know, a CTE, derived table or branch whose total
+  doesn't reach the answer over all its rows (an outer `WHERE`, `LIMIT`
+  or join on other columns, or a total nobody reads), a `SELECT` that
+  reads an outer query's columns, `LATERAL` subqueries, a CTE defined
+  after it, a subquery in the `SELECT` list, `ROLLUP`, `CUBE` and
+  `GROUPING SETS`, a table with no declared or catalog key, and the
+  scopes past the limit of 4. A query whose `WITH` is `RECURSIVE` isn't
+  checked at all. Subqueries in `WHERE` aren't looked at.
 - **SQL built at run time in Python.** SQL strings written in a `.py` file
   are checked; SQL the program assembles while it runs (in a loop, returned
   by a function, imported from another module) isn't in the file to read.

@@ -236,13 +236,28 @@ there.
   `EXCEPT` skipped the whole query. Now each `SELECT` with both a join
   and an aggregate is checked on its own: the main query first, then each
   CTE, derived table and branch in the order they are written, at most 4
-  per query (the rest are named under "Not checked"). Its line names it
-  ("orders rows repeat after the join in the CTE `st`: …"), and `--json`
-  has it as `scope`. A `SELECT` that can't run on its own is named as not
-  checked: one that reads a column of an outer query, or one in or
-  reading a recursive CTE, and one that reads a CTE defined after it
-  (SQLite reads that CTE; other databases read a table of that name). The
-  CTEs it reads are carried into its counting query. The 40-query budget
+  per query (the rest are named under "Not checked", the first 3 by name).
+  Its line names it ("orders rows repeat after the join in the CTE `st`:
+  …"), and `--json` has it as `scope` on every fan-out line ("the main
+  query" for the main one). A CTE, derived table or branch is measured
+  only when one of its totals reaches the answer over all of its rows;
+  otherwise it is named as not checked: "the outer query keeps only some
+  of its rows" (a `WHERE`, `HAVING`, `QUALIFY`, `LIMIT`, `OFFSET` or
+  `DISTINCT ON` in a `SELECT` on the way out, a join of it on anything but
+  equalities of its group columns, a `RIGHT` or `FULL` join, `INTERSECT`
+  or `EXCEPT`), or "its total isn't used in the answer" (an unused CTE, or
+  a total nobody reads). So `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu
+  WHERE id = 3` is not a finding, though `pu` repeats rows for other
+  users. Also named as not checked: one that reads a column of an outer
+  query, a `LATERAL` subquery (or `APPLY`), one that reads a CTE defined
+  after it (SQLite reads that CTE; other databases read a table of that
+  name) or a name that is a CTE elsewhere in the query. A query whose
+  `WITH` is `RECURSIVE` isn't checked at all (one line says so). The
+  CTEs it reads are carried into its counting query. `GROUP BY ALL` is
+  read as the `SELECT` list's other columns (before, the whole query was
+  one group, a false alarm); `ROLLUP`, `CUBE` and `GROUPING SETS` are
+  named as not checked. A window that partitions by a name from its own
+  `SELECT` list is named as not checked, not a database error. The 40-query budget
   and the time cap are shared by the whole query; the CTEs, derived tables
   and branches run last, after the checks on the final result, so they
   can't use up the budget first. The empty-result, all-NULL, value and
@@ -254,8 +269,11 @@ there.
   repeats nothing. The rule is now quiet when both sides are at most one
   row, or when one side is and no aggregate of that `SELECT` reads its
   columns (`SELECT o.*, m.c FROM orders o, m` and `COUNT(*)` are quiet;
-  `SELECT SUM(m.c) FROM m, orders` and `AVG(m.c)` still fire, because
-  `m.c` repeats once per order). A side is at most one row, from the SQL
+  any aggregate that reads the one-row side's columns still fires, as in
+  `SELECT SUM(m.c) FROM m, orders`, and says so: "m is at most one row,
+  but it has no join predicate: its value is repeated once per row of
+  orders, and SUM(m.c) adds up every copy", with the fix to aggregate
+  orders first). A side is at most one row, from the SQL
   alone, when it is a CTE or derived table whose `SELECT` has aggregates and no
   `GROUP BY` (and no window or set-returning function in its `SELECT`
   list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW
@@ -267,8 +285,10 @@ there.
   unqualified column in an aggregate counts as the one-row side's unless
   its column list shows otherwise. An explicit `CROSS JOIN` stays quiet,
   as before. Not seen: an outer query that adds up the repeated value
-  through a derived table (`SELECT SUM(x.c) FROM (SELECT m.c FROM orders,
-  m) x`).
+  through a derived table or CTE (`SELECT SUM(x.c) FROM (SELECT m.c FROM
+  orders, m) x`). Past 50 levels of CTEs or derived tables (or on a
+  `RecursionError`) the rule doesn't decide one row and fires as before;
+  a long chain of CTEs is read once each, not once per reference.
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is

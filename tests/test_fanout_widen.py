@@ -397,9 +397,9 @@ def test_main_query_first_then_scopes(monkeypatch, shop, conn):
            "JOIN orders o ON o.user_id = u.id GROUP BY u.country")
     fs = fanout(sql, monkeypatch, shop, conn)
     scopes = [f["metrics"].get("scope") for f in fs]
-    assert scopes[-1] == "the CTE `st`" and None in scopes
-    assert scopes.index(None) < scopes.index("the CTE `st`")
-    main = [f for f in fs if "scope" not in f["metrics"]]
+    assert scopes[-1] == "the CTE `st`" and "the main query" in scopes
+    assert scopes.index("the main query") < scopes.index("the CTE `st`")
+    main = [f for f in fs if f["metrics"]["scope"] == "the main query"]
     # st is a CTE, so the main query's SUM over it has no key
     # with other SELECTs measured too, the main query's lines say so
     assert any(f["why"] == "st is a CTE or subquery, so it has no confirmed "
@@ -412,7 +412,10 @@ def test_at_most_four_scopes(monkeypatch, shop, conn):
     cte = ("c{n} AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
            "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id)")
     sql = ("WITH " + ", ".join(cte.format(n=n) for n in range(1, 7))
-           + " SELECT c1.rev FROM c1 JOIN c2 ON c2.user_id = c1.user_id")
+           + " SELECT c1.user_id, " + ", ".join(
+               f"c{n}.rev AS r{n}" for n in range(1, 7)) + " FROM c1 "
+           + " ".join(f"JOIN c{n} ON c{n}.user_id = c1.user_id"
+                      for n in range(2, 7)))
     fs = fanout(sql, monkeypatch, shop, conn)
     assert [f["status"] for f in fs] == ["fail"] * 4 + ["not_applicable"]
     assert [f["metrics"].get("scope") for f in fs[:4]] == [
@@ -435,12 +438,24 @@ def test_counted_rows_settled_inside_a_cte(monkeypatch, shop, conn):
 
 
 def test_final_result_checks_stay_on_the_main_query(monkeypatch, shop, conn):
+    # an inner join that matches nothing empties the answer, without
+    # narrowing st (it joins on st's group column)
+    sql = CTE_SQL + " JOIN orders o ON o.id = -st.user_id"
+    _, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = [f for f in by_rule(doc, "result/join-fanout")
+            if f["metrics"]["scope"] == "the CTE `st`"]
+    assert f["status"] == "fail", f
+    (e,) = by_rule(doc, "result/empty-result")
+    assert e["status"] == "fail" and "scope" not in e["metrics"]
+
+
+def test_final_result_filter_leaves_the_cte_unchecked(monkeypatch, shop, conn):
     sql = CTE_SQL + " WHERE st.rev < 0"
     _, doc, _ = q(sql, monkeypatch, shop, conn)
     (f,) = by_rule(doc, "result/join-fanout")
-    assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `st`"
-    (e,) = by_rule(doc, "result/empty-result")
-    assert e["status"] == "fail" and "scope" not in e["metrics"]
+    assert f["status"] == "not_applicable"
+    assert f["why"] == ("the outer query keeps only some of its rows (in the "
+                        "CTE `st`)")
 
 
 def test_quoted_cte_name(monkeypatch, shop, conn):
@@ -469,13 +484,15 @@ def test_correlated_derived_table_is_not_run_on_its_own(monkeypatch, shop):
                         "run on its own (in the derived table `d`)")
 
 
-def test_lateral_join_is_not_a_scope(monkeypatch, shop):
+def test_lateral_join_is_named_as_not_checked(monkeypatch, shop):
     sql = ("SELECT u.name, d.rev FROM users u JOIN LATERAL (SELECT "
            "SUM(o.amount) AS rev FROM orders o JOIN order_items i "
            "ON i.order_id = o.id WHERE o.user_id = u.id) d ON TRUE")
-    (f,) = fanout(sql, monkeypatch, shop, "duck")
-    assert f["status"] == "not_applicable"
-    assert "no aggregate in the SELECT list" in f["why"]
+    fs = fanout(sql, monkeypatch, shop, "duck")
+    assert [f["status"] for f in fs] == ["not_applicable"]
+    assert fs[0]["why"] == ("it is a LATERAL subquery, which reads the outer "
+                            "query's rows, so it can't run on its own (in the "
+                            "LATERAL subquery `d`)")
 
 
 def test_budget_is_shared_across_scopes(monkeypatch, shop, conn):
@@ -535,9 +552,10 @@ def test_scope_counting_query_carries_outer_ctes(dialect):
            "unused AS (SELECT 1 AS x), "
            "st AS (SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
            "JOIN items i ON i.order_id = o.id GROUP BY o.user_id) "
-           "SELECT u.name, d.n FROM users u JOIN (SELECT st.user_id, "
-           "COUNT(o.id) AS n FROM st JOIN orders o ON o.user_id = st.user_id "
-           "GROUP BY st.user_id) d ON d.user_id = u.id")
+           "SELECT u.name, d.n, d.r FROM users u JOIN (SELECT st.user_id, "
+           "COUNT(o.id) AS n, SUM(st.rev) AS r FROM st JOIN orders o "
+           "ON o.user_id = st.user_id GROUP BY st.user_id) d "
+           "ON d.user_id = u.id")
     shape = RC.parse_shape(sql, dialect)
     scopes = RC.fanout_scopes(shape, dialect)
     assert [s.label for s in scopes] == ["the CTE `st`",
@@ -606,7 +624,7 @@ def test_scopes_run_after_the_final_result_checks(monkeypatch, shop, conn):
            "s2 AS (SELECT o.user_id, AVG(o.amount) AS a FROM orders o "
            "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id) "
            "SELECT st.rev, s2.a FROM st JOIN s2 ON s2.user_id = st.user_id "
-           "WHERE st.rev < 0")
+           "JOIN orders o ON o.id = -st.user_id")
     _, doc, _ = q(sql, monkeypatch, shop, conn)
     (e,) = by_rule(doc, "result/empty-result")
     assert e["status"] == "fail", e      # got its queries first
@@ -626,9 +644,11 @@ def test_a_very_long_union_does_not_crash(monkeypatch, shop):
     fs = by_rule(doc, "result/join-fanout")
     assert [f["status"] for f in fs] == ["fail"] * 4 + ["not_applicable"]
     assert fs[3]["metrics"]["scope"] == "the fourth UNION branch"
-    assert fs[4]["why"].startswith("1496 more scopes not checked: limit of 4 "
-                                   "(the fifth UNION branch, ")
-    assert "UNION branch number 1500" in fs[4]["why"]
+    assert fs[4]["why"] == ("1496 more scopes not checked: limit of 4 (the "
+                            "fifth UNION branch, the sixth UNION branch, the "
+                            "seventh UNION branch and 1493 more)")
+    assert fs[4]["metrics"]["scopes_not_checked"][-1] == \
+        "UNION branch number 1500"
 
 
 @pytest.mark.parametrize("sql", [
@@ -803,3 +823,299 @@ def test_mysql_std_counting_query_is_built():
         "GROUP BY m.status", "mysql")
     sql = RC.fanout_sql(shape, "i", ["uuid"], "mysql")
     assert "COUNT(" in sql and "STD(" not in sql
+
+
+# -- fix round 2 ---------------------------------------------------------------------
+NARROWED = "the outer query keeps only some of its rows"
+UNUSED = "its total isn't used in the answer"
+PER_USER = ("SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
+            "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id")
+
+
+def _reach(sql, dialect="duckdb"):
+    """(label, unsupported) for each scope but the main query."""
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(sql, dialect)
+    return [(s.label, s.unsupported) for s in RC.fanout_scopes(shape, dialect)
+            if s is not shape]
+
+
+# B2: a scope is measured only when its total reaches the answer over all
+# of its rows.
+def test_outer_filter_on_one_entity_is_not_a_finding(monkeypatch, shop, conn):
+    sql = ("WITH pu AS (SELECT u.id, SUM(o.amount) AS s FROM users u "
+           "JOIN orders o ON o.user_id = u.id JOIN order_items i "
+           "ON i.order_id = o.id GROUP BY u.id) SELECT s FROM pu WHERE id = 3")
+    code, doc, _ = q(sql, monkeypatch, shop, conn)
+    fs = by_rule(doc, "result/join-fanout")
+    assert [f["status"] for f in fs] == ["not_applicable"], fs
+    assert fs[0]["why"] == f"{NARROWED} (in the CTE `pu`)"
+    assert code == 0
+
+
+def test_aggregate_nobody_reads_is_not_a_finding(monkeypatch, shop, conn):
+    sql = f"SELECT x.user_id FROM ({PER_USER}) x"
+    code, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "not_applicable", f
+    assert f["why"] == f"{UNUSED} (in the derived table `x`)"
+    assert code == 0
+
+
+def test_unused_cte_is_not_a_finding(monkeypatch, shop, conn):
+    sql = f"WITH junk AS ({PER_USER}) SELECT COUNT(*) AS n FROM users"
+    code, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "not_applicable", f
+    assert f["why"] == f"{UNUSED} (in the CTE `junk`)"
+    assert code == 0
+
+
+def test_two_ctes_joined_on_their_group_still_fire(monkeypatch, shop, conn):
+    sql = (f"WITH a AS ({PER_USER}), b AS (SELECT o.user_id, AVG(o.amount) "
+           "AS av FROM orders o JOIN order_items i ON i.order_id = o.id "
+           "GROUP BY o.user_id) SELECT a.user_id, a.rev, b.av FROM a "
+           "JOIN b ON a.user_id = b.user_id")
+    fs = fanout(sql, monkeypatch, shop, conn)
+    assert [(f["status"], f["metrics"]["scope"]) for f in fs] == [
+        ("fail", "the CTE `a`"), ("fail", "the CTE `b`")], fs
+
+
+def test_left_join_on_the_group_and_a_cte_chain_still_fire(monkeypatch, shop,
+                                                            conn):
+    sql = (f"WITH st AS ({PER_USER}), s2 AS (SELECT st.user_id, st.rev * 2 "
+           "AS r2 FROM st) SELECT u.name, s2.r2 FROM users u "
+           "LEFT JOIN s2 ON s2.user_id = u.id")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `st`"
+
+
+@pytest.mark.parametrize("tail,why", [
+    (" ORDER BY st.rev DESC LIMIT 1", NARROWED),
+    (" WHERE u.name = 'Cy'", NARROWED),
+    (" ORDER BY st.rev OFFSET 2", NARROWED),
+])
+def test_main_query_narrowing_the_scope(tail, why):
+    sql = ("WITH st AS (" + PER_USER + ") SELECT u.name, st.rev FROM users u "
+           "JOIN st ON st.user_id = u.id" + tail)
+    assert _reach(sql) == [("the CTE `st`", why)]
+
+
+@pytest.mark.parametrize("sql,why", [
+    # an enclosing SELECT with HAVING, QUALIFY, DISTINCT ON, TOP
+    (f"SELECT d.user_id, SUM(d.rev) AS r FROM ({PER_USER}) d "
+     "GROUP BY d.user_id HAVING SUM(d.rev) > 0", NARROWED),
+    (f"SELECT d.user_id, d.rev FROM ({PER_USER}) d "
+     "QUALIFY ROW_NUMBER() OVER (ORDER BY d.rev) = 1", NARROWED),
+    (f"SELECT DISTINCT ON (d.user_id) d.user_id, d.rev FROM ({PER_USER}) d",
+     NARROWED),
+    # a join of the scope on something other than its group columns
+    (f"SELECT u.name, d.rev FROM users u JOIN ({PER_USER}) d "
+     "ON d.rev > u.id", NARROWED),
+    (f"SELECT u.name, d.rev FROM users u JOIN ({PER_USER}) d "
+     "ON d.user_id = u.id AND d.rev > 10", NARROWED),
+    (f"SELECT u.name, d.rev FROM users u RIGHT JOIN ({PER_USER}) d "
+     "ON d.user_id = u.id", NARROWED),
+    (f"SELECT u.name, d.rev FROM users u FULL JOIN ({PER_USER}) d "
+     "ON d.user_id = u.id", NARROWED),
+    (f"SELECT u.name, d.rev FROM users u, ({PER_USER}) d", NARROWED),
+    (f"SELECT d.rev FROM ({PER_USER}) d SEMI JOIN users u "
+     "ON u.id = d.user_id", NARROWED),
+    # a WHERE inside a CTE between the scope and the answer
+    (f"WITH st AS ({PER_USER}), s2 AS (SELECT st.rev FROM st "
+     "WHERE st.user_id = 3) SELECT s2.rev FROM s2", NARROWED),
+    # read only to filter, or not at all
+    (f"WITH st AS ({PER_USER}) SELECT u.name FROM users u "
+     "JOIN st ON st.user_id = u.id", UNUSED),
+    (f"WITH st AS ({PER_USER}) SELECT u.name FROM users u "
+     "WHERE u.id IN (SELECT st.user_id FROM st)", UNUSED),
+    (f"WITH st AS ({PER_USER}), s2 AS (SELECT st.user_id FROM st) "
+     "SELECT s2.user_id FROM s2", UNUSED),
+])
+def test_scopes_whose_total_does_not_reach_the_answer(sql, why):
+    ((_, got),) = _reach(sql)
+    assert got == why, sql
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT * FROM ({PER_USER}) d",
+    f"SELECT d.* FROM ({PER_USER}) d",
+    f"SELECT u.name, d.rev FROM users u JOIN ({PER_USER}) d "
+    "ON d.user_id = u.id",
+    f"SELECT u.name, d.rev FROM users u JOIN ({PER_USER}) d "
+    "USING (user_id)",
+    f"SELECT u.name, d.rev FROM users u LEFT JOIN ({PER_USER}) d "
+    "ON u.id = d.user_id",
+    # the scope is the FROM source; another table joins it
+    f"SELECT d.rev, u.name FROM ({PER_USER}) d JOIN users u "
+    "ON u.id = d.user_id",
+    # re-aggregated, or in an expression
+    f"SELECT SUM(d.rev) AS total FROM ({PER_USER}) d",
+    f"SELECT d.user_id, d.rev / 100.0 AS k FROM ({PER_USER}) d",
+    # a column list renames it
+    f"WITH st(uid, r) AS ({PER_USER}) SELECT u.name, st.r FROM users u "
+    "JOIN st ON st.uid = u.id",
+    # a CTE read through another, and through DISTINCT (not DISTINCT ON)
+    f"WITH st AS ({PER_USER}), s2 AS (SELECT * FROM st) "
+    "SELECT DISTINCT s2.rev FROM s2",
+    # a UNION ALL branch, and a UNION inside a derived table
+    f"{PER_USER} UNION ALL SELECT 0, 0",
+    f"SELECT * FROM ({PER_USER} UNION SELECT 0, 0) u",
+])
+def test_scopes_whose_total_reaches_the_answer(sql):
+    ((_, got),) = _reach(sql)
+    assert got is None, sql
+
+
+@pytest.mark.parametrize("sql", [
+    f"{PER_USER} INTERSECT SELECT 1, 1",
+    f"{PER_USER} EXCEPT SELECT 1, 1",
+    f"({PER_USER} UNION ALL SELECT 0, 0) LIMIT 3",
+])
+def test_set_operations_that_drop_rows(sql):
+    got = _reach(sql)
+    assert got[0][1] == NARROWED, got
+
+
+# F1: the not-checked line names at most 3 scopes, by their innermost name.
+def test_more_scopes_line_names_three(monkeypatch, shop, conn):
+    names = [f"c{n}" for n in range(1, 9)]
+    sql = ("WITH " + ", ".join(f"{n} AS ({PER_USER})" for n in names)
+           + " SELECT c1.user_id, " + ", ".join(f"{n}.rev AS {n}" for n in names)
+           + " FROM c1 " + " ".join(f"JOIN {n} ON {n}.user_id = c1.user_id"
+                                    for n in names[1:]))
+    fs = fanout(sql, monkeypatch, shop, conn)
+    assert [f["status"] for f in fs] == ["fail"] * 4 + ["not_applicable"]
+    assert fs[4]["why"] == ("4 more scopes not checked: limit of 4 (the CTE "
+                            "`c5`, the CTE `c6`, the CTE `c7` and 1 more)")
+    assert fs[4]["metrics"]["scopes_not_checked"] == [
+        "the CTE `c5`", "the CTE `c6`", "the CTE `c7`", "the CTE `c8`"]
+
+
+def test_nested_labels_in_the_more_line_are_innermost_only():
+    from truequery import resultcheck as RC
+    out: list = []
+    rest = ["the derived table `t1` in the derived table `t2` in the CTE `c`",
+            "the second UNION branch in the derived table `u`"]
+    RC._too_many(rest, "t", "c", out)
+    assert out[0].why == ("2 more scopes not checked: limit of 4 (the derived "
+                          "table `t1`, the second UNION branch)")
+
+
+def test_sixty_nested_derived_tables_keep_the_line_short():
+    from truequery import resultcheck as RC
+    sql = PER_USER
+    for k in range(1, 60):
+        sql = (f"SELECT t{k}.user_id, SUM(t{k}.rev) AS rev FROM ({sql}) t{k} "
+               f"JOIN users u{k} ON u{k}.id = t{k}.user_id GROUP BY t{k}.user_id")
+    shape = RC.parse_shape(sql, "duckdb")
+    deferred: list = []
+    RC.check_fanout(shape, type("R", (), {"dialect": "duckdb"})(), {}, "t",
+                    "c", deferred=deferred)
+    more: list = []
+    RC._too_many(deferred[-1], "t", "c", more)
+    assert more[0].why.startswith("56 more scopes not checked: limit of 4 "
+                                  "(the derived table `t56`, the derived "
+                                  "table `t55`, the derived table `t54` and "
+                                  "53 more)"), more[0].why
+    assert len(more[0].why) < 200
+
+
+# F2: GROUP BY ALL groups by the SELECT list's other columns.
+GROUP_ALL = ("SELECT s.k, SUM(i.mem) AS m FROM inst i JOIN settings s "
+             "ON s.inst_uuid = i.uuid GROUP BY ALL")
+
+
+def test_group_by_all_is_per_group_not_one_group(monkeypatch, shop):
+    (f,) = fanout(GROUP_ALL, monkeypatch, shop, "duck")
+    assert f["status"] == "pass", f
+
+
+def test_group_by_all_inside_a_cte(monkeypatch, shop):
+    sql = f"WITH g AS ({GROUP_ALL}) SELECT * FROM g"
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "pass" and f["metrics"]["scope"] == "the CTE `g`", f
+
+
+def test_group_by_all_still_finds_a_repeat(monkeypatch, shop):
+    sql = ("SELECT m.status, SUM(i.mem) AS t FROM machines m JOIN inst i "
+           "ON i.uuid = m.inst_uuid JOIN settings s ON s.inst_uuid = i.uuid "
+           "GROUP BY ALL")
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "fail" and f["metrics"]["joined_rows"] == 7, f
+
+
+@pytest.mark.parametrize("sql,dialect", [
+    ("SELECT s.k, SUM(i.mem) AS m, ROW_NUMBER() OVER () AS r FROM inst i "
+     "JOIN settings s ON s.inst_uuid = i.uuid GROUP BY ALL", "duckdb"),
+    ("SELECT s.k, SUM(i.mem) FROM inst i JOIN settings s "
+     "ON s.inst_uuid = i.uuid GROUP BY ROLLUP (s.k)", "postgres"),
+    ("SELECT s.k, SUM(i.mem) FROM inst i JOIN settings s "
+     "ON s.inst_uuid = i.uuid GROUP BY CUBE (s.k)", "postgres"),
+    ("SELECT s.k, SUM(i.mem) FROM inst i JOIN settings s "
+     "ON s.inst_uuid = i.uuid GROUP BY GROUPING SETS ((s.k), ())", "postgres"),
+])
+def test_groupings_not_read_are_not_checked(sql, dialect):
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(sql, dialect)
+    groups, problem = RC._group_exprs(shape.select)
+    assert groups is None and problem, problem
+
+
+def test_group_by_all_counting_query():
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(GROUP_ALL, "duckdb")
+    groups, problem = RC._group_exprs(shape.select)
+    assert problem is None and [g.sql() for g in groups] == ["s.k"]
+
+
+# F3: LATERAL and APPLY are named as not checked.
+LATERAL_WHY = ("it is a LATERAL subquery, which reads the outer query's rows, "
+               "so it can't run on its own")
+
+
+@pytest.mark.parametrize("sql,dialect,label", [
+    ("SELECT u.name, d.rev FROM users u JOIN LATERAL (SELECT SUM(o.amount) "
+     "AS rev FROM orders o JOIN order_items i ON i.order_id = o.id "
+     "WHERE o.user_id = u.id) d ON TRUE", "duckdb", "the LATERAL subquery `d`"),
+    ("SELECT u.name, d.rev FROM users u, LATERAL (SELECT SUM(o.amount) AS rev "
+     "FROM orders o JOIN order_items i ON i.order_id = o.id "
+     "WHERE o.user_id = u.id) d", "postgres", "the LATERAL subquery `d`"),
+    ("SELECT u.name, d.rev FROM users u CROSS APPLY (SELECT SUM(o.amount) AS "
+     "rev FROM orders o JOIN order_items i ON i.order_id = o.id "
+     "WHERE o.user_id = u.id) d", "tsql", "the LATERAL subquery `d`"),
+])
+def test_lateral_is_named_as_not_checked(sql, dialect, label):
+    assert _reach(sql, dialect) == [(label, LATERAL_WHY)]
+
+
+# Nits.
+def test_name_of_a_cte_elsewhere_gives_the_right_reason(monkeypatch, shop,
+                                                        conn):
+    sql = ("SELECT * FROM (WITH order_items AS (SELECT 1 AS order_id, 5 AS qty) "
+           "SELECT order_id, qty FROM order_items) a JOIN (" + PER_USER
+           + ") b ON 1 = 1")
+    fs = fanout(sql, monkeypatch, shop, conn)
+    whys = [f["why"] for f in fs if f["metrics"].get("scope")
+            == "the derived table `b`"]
+    assert whys == ["order_items is also the name of a CTE elsewhere in the "
+                    "query, so it can't run on its own (in the derived table "
+                    "`b`)"], fs
+
+
+def test_main_query_lines_carry_their_scope(monkeypatch, shop, conn):
+    sql = ("SELECT o.user_id, SUM(o.amount) AS s FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id")
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["metrics"]["scope"] == "the main query"
+    assert "in the main query" not in f["why"]
+
+
+def test_select_alias_in_partition_by_is_not_checked(monkeypatch, shop):
+    sql = ("SELECT o.user_id AS uid, SUM(o.amount) OVER (PARTITION BY uid) "
+           "AS s FROM orders o JOIN order_items i ON i.order_id = o.id")
+    fs = fanout(sql, monkeypatch, shop, "duck")
+    assert [f["status"] for f in fs] == ["not_applicable"], fs
+    assert fs[0]["why"] == ("its window partitions by uid, a name from its own "
+                            "SELECT list, which the counting query can't read, "
+                            "so that window aggregate isn't measured")

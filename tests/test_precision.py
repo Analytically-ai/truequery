@@ -733,10 +733,62 @@ def test_aggregate_over_the_one_row_side_still_fires(sql, dialect):
     "SELECT o.id, k.v FROM orders o, (SELECT 42 AS v) k",
     # The column list of the one-row side is named in its alias.
     "SELECT SUM(amount) FROM orders, (SELECT COUNT(*) FROM u) AS s(n)",
+    # Linked by a real predicate: not a cross join at all.
+    f"WITH {ONE_M} SELECT SUM(m.c) FROM orders o JOIN m ON m.c = o.id",
 ])
 @pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "sqlite"])
 def test_one_row_side_not_aggregated_stays_quiet(sql, dialect):
     assert CROSS not in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("join", ["orders o, m", "orders o JOIN m ON TRUE",
+                                  "orders o JOIN m ON o.id > 0"])
+def test_one_row_side_aggregated_says_which_side_and_the_fix(join):
+    sql = f"WITH {ONE_M} SELECT SUM(m.c) AS s FROM {join};"
+    [f] = [f for f in check_text(sql, dialect="postgres")["findings"]
+           if f["rule"] == CROSS]
+    assert f["why"] == ("m is at most one row, but it has no join predicate: "
+                        "its value is repeated once per row of o, and "
+                        "SUM(m.c) adds up every copy")
+    assert f["fix"] == ("aggregate o first and use m's value outside the "
+                        "aggregate (move m.c out of SUM(m.c)), or add the "
+                        "join predicate")
+
+
+# Review B1: CTE chains must not take exponential time or crash.
+def test_self_joined_cte_chain_is_fast():
+    import time
+    ctes = ["c0 AS (SELECT 1 AS x)"] + [
+        f"c{k} AS (SELECT a.x FROM c{k - 1} a, c{k - 1} b)" for k in range(1, 22)]
+    sql = "WITH " + ", ".join(ctes) + " SELECT o.id, c21.x FROM orders o, c21;"
+    start = time.perf_counter()
+    rules = _rules(sql, "postgres")
+    assert time.perf_counter() - start < 1.0
+    assert CROSS not in rules
+
+
+def test_long_cte_chain_falls_back_to_the_finding():
+    ctes = ["c0 AS (SELECT 1 AS x)"] + [
+        f"c{k} AS (SELECT x FROM c{k - 1})" for k in range(1, 400)]
+    sql = "WITH " + ", ".join(ctes) + " SELECT o.id, c399.x FROM orders o, c399;"
+    assert CROSS in _rules(sql, "postgres")
+
+
+def test_cte_chain_within_the_depth_bound_is_quiet():
+    ctes = ["c0 AS (SELECT 1 AS x)"] + [
+        f"c{k} AS (SELECT x FROM c{k - 1})" for k in range(1, 30)]
+    sql = "WITH " + ", ".join(ctes) + " SELECT o.id, c29.x FROM orders o, c29;"
+    assert CROSS not in _rules(sql, "postgres")
+
+
+def test_recursion_error_in_the_one_row_test_keeps_the_finding(monkeypatch):
+    from truequery.checks import sql as checks
+
+    def boom(*args, **kwargs):
+        raise RecursionError
+    monkeypatch.setattr(checks, "_query_one_row", boom)
+    sql = f"WITH {ONE_M} SELECT o.id, m.c FROM orders o, m;"
+    assert CROSS in _rules(sql, "postgres")
 
 
 def test_explicit_cross_join_with_a_one_row_side_stays_quiet():
