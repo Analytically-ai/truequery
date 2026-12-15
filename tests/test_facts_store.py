@@ -1,0 +1,364 @@
+"""The facts store: where it is, what may be in it, and how it goes away.
+Nothing here measures a database (tests/test_facts_measure.py does)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sqlite3
+import stat
+from pathlib import Path
+
+import pytest
+
+from truequery import cli, facts as F
+
+SECRET = "zebra-quartz-7731"
+NAMES = {"main", "main.orders", "main.old", "id", "status", "TEXT", "INTEGER",
+         "string", "integer"}
+AT = "2026-01-02T03:04:05+00:00"
+
+
+def doc(values=True):
+    columns = {"id": {"nulls": 0, "distinct": 30, "whole": True, "min": 1, "max": 30},
+               "status": {"nulls": 0, "distinct": 2, "max_length": 17,
+                          "digits": False, "values": [SECRET, "paid"]}}
+    out = {
+        "version": 1, "truequery": "0.0.0", "kind": "sqlite", "database": "main",
+        "started": AT, "finished": AT, "values": True,
+        "tables": {"main.orders": {
+            "type": "table",
+            "declared": {"columns": {
+                "id": {"type": "integer", "native": "INTEGER", "nullable": False},
+                "status": {"type": "string", "native": "TEXT", "nullable": True}},
+                "keys": []},
+            "measured": {"at": AT, "rows": 30, "all_rows": True,
+                         "columns": columns, "keys": [["id"]]}}},
+        "links": [], "near_copies": [], "not_checked": [],
+        "read": {"queries": 3, "rows": 90}, "digests": {},
+    }
+    if not values:
+        F.strip_values(out)
+    return out
+
+
+def project(tmp_path: Path, name="proj", db="shop.sqlite") -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    (root / "DATA.md").write_text(
+        "# DATA.md\n\n```tq-config\nconnections:\n"
+        f"  shop: {{kind: sqlite, path: {db}}}\n"
+        "  my: {kind: mysql, dsn_env: FACTS_MY}\n"
+        "  pg: {kind: postgres, dsn_env: FACTS_PG}\n"
+        "  duck: {kind: duckdb, path: x.duckdb}\n```\n", encoding="utf-8")
+    con = sqlite3.connect(root / "shop.sqlite")
+    con.execute("CREATE TABLE orders (id INTEGER, status TEXT)")
+    con.commit()
+    con.close()
+    return root
+
+
+def conns(root: Path) -> dict:
+    from truequery import project as P
+    return P.load_config(str(root))["connections"]
+
+
+def filled(root: Path, name="shop") -> F.Store:
+    target = F.resolve(str(root), name, conns(root))
+    store = F.Store(target.id)
+    store.set_meta(kind=target.kind, database=target.database, values=True,
+                   connection_id=target.connection_id)
+    store.write_facts(doc(), NAMES)
+    return store
+
+
+# -- where --------------------------------------------------------------------
+
+def test_outside_the_project_private_and_atomic(tmp_path, isolated_home):
+    root = project(tmp_path)
+    before = sorted(os.listdir(root))
+    store = filled(root)
+    store.add_piece({"piece": "table", "digest": "0" * 32, "name": "main.orders",
+                     "values": True}, NAMES)
+    assert Path(store.folder).parent == isolated_home / ".cache/truequery/facts"
+    assert sorted(os.listdir(root)) == before
+    assert not [n for n in os.listdir(store.folder) if n.endswith(".tmp")]
+    if os.name != "nt":
+        for folder in (store.folder, os.path.dirname(store.folder)):
+            assert stat.S_IMODE(os.stat(folder).st_mode) == 0o700
+        for name in os.listdir(store.folder):
+            assert stat.S_IMODE(os.stat(store.path(name)).st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_a_folder_others_could_read_is_closed(tmp_path, isolated_home):
+    (isolated_home / ".cache/truequery/facts").mkdir(parents=True, mode=0o755)
+    store = filled(project(tmp_path))
+    assert stat.S_IMODE(os.stat(os.path.dirname(store.folder)).st_mode) == 0o700
+
+
+def test_no_home_folder_is_refused(tmp_path, monkeypatch, capsys):
+    root = project(tmp_path)
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative")
+    monkeypatch.setattr(os.path, "expanduser", lambda p: p)
+    with pytest.raises(F.FactsError, match="no home folder"):
+        filled(root)
+    monkeypatch.chdir(root)
+    assert cli.main(["facts", "status"]) == 2
+    assert "no home folder" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("where", ["truequery", "truequery/facts", "id", "file"])
+def test_a_link_is_never_followed(tmp_path, isolated_home, monkeypatch, capsys, where):
+    root = project(tmp_path)
+    target = F.resolve(str(root), "shop", conns(root))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("mine", encoding="utf-8")
+    cache = isolated_home / ".cache"
+    spot = cache / {"id": f"truequery/facts/{target.id}",
+                    "file": f"truequery/facts/{target.id}/progress.jsonl"
+                    }.get(where, where)
+    spot.parent.mkdir(parents=True)
+    victim = outside / "keep.txt" if where == "file" else outside
+    try:
+        spot.symlink_to(victim, target_is_directory=where != "file")
+    except OSError:
+        pytest.skip("no symbolic links here")
+    store = F.Store(target.id)
+    with pytest.raises(F.FactsError, match="symbolic link"):
+        store.add_piece({"piece": "table"}, NAMES)
+    monkeypatch.chdir(root)
+    cli.main(["facts", "status", "--connection", "shop"])
+    cli.main(["facts", "forget", "--connection", "shop"])
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "mine"
+    assert os.listdir(outside) == ["keep.txt"]
+
+
+# -- which database -------------------------------------------------------------
+
+def test_identity_never_uses_the_password(tmp_path, monkeypatch):
+    root = project(tmp_path)
+
+    def ident(dsn, schema=None):
+        monkeypatch.setenv("FACTS_MY", dsn)
+        return F.resolve(str(root), "my", conns(root), schema)
+    seen = []
+    real = F._hash
+    monkeypatch.setattr(F, "_hash", lambda parts: seen.append(parts) or real(parts))
+    one = ident("mysql://ro:hunter2@DB.example:3306/shop")
+    assert one == ident("mysql://ro:other@db.example/shop")
+    assert "hunter2" not in json.dumps(seen)
+    for other in ("mysql://rw:hunter2@db.example/shop",
+                  "mysql://ro:hunter2@db2.example/shop",
+                  "mysql://ro:hunter2@db.example:3307/shop",
+                  "mysql://ro:hunter2@db.example/crm",
+                  "mysql://ro:hunter2@/shop?unix_socket=/tmp/my.sock"):
+        assert ident(other).id != one.id
+    assert ident("mysql://ro:x@db.example/shop", "shop") == one
+    crm = ident("mysql://ro:x@db.example/shop", "crm")
+    assert crm.id != one.id and crm.connection_id == one.id and crm.database == "crm"
+    with pytest.raises(F.FactsError, match="--schema"):
+        ident("mysql://ro:x@db.example/")
+
+
+def test_two_projects_share_a_database_and_a_third_cant_reach_it(tmp_path, monkeypatch):
+    a = project(tmp_path, "a")
+    b = project(tmp_path, "b")
+    monkeypatch.setenv("FACTS_MY", "mysql://ro:x@db.example/shop")
+    ids = {F.resolve(str(r), "my", conns(r)).id for r in (a, b)}
+    assert len(ids) == 1
+    assert F.resolve(str(a), "shop", conns(a)).id != F.resolve(str(b), "shop", conns(b)).id
+    monkeypatch.delenv("FACTS_MY")
+    with pytest.raises(F.FactsError, match="FACTS_MY isn't set"):
+        F.resolve(str(a), "my", conns(a))
+    (a / "shop.sqlite").unlink()
+    with pytest.raises(F.FactsError, match="isn't there"):
+        F.resolve(str(a), "shop", conns(a))
+
+
+# -- what may be in it -------------------------------------------------------------
+
+@pytest.mark.parametrize("change", [
+    lambda c: c.update(example=SECRET),                 # an unknown field
+    lambda c: c.update(sample=[SECRET]),
+    lambda c: c.update(nulls=SECRET),                   # text in a count
+    lambda c: c.update(personal=SECRET),                # text that isn't our word
+    lambda c: c.update(not_measured={"reason": SECRET}),
+    lambda c: c.update(not_measured={"reason": "query failed", "code": SECRET}),
+    lambda c: c.update(personal="by its name"),         # a value beside the reason
+    lambda c: c.update(values=[str(i) for i in range(51)]),
+    lambda c: c.update(values=["x" * 201]),
+])
+def test_the_writer_refuses_a_value_anywhere_else(tmp_path, change):
+    store = filled(project(tmp_path))
+    before = Path(store.path("facts.json")).read_bytes()
+    bad = doc()
+    change(bad["tables"]["main.orders"]["measured"]["columns"]["status"])
+    with pytest.raises(ValueError) as err:
+        store.write_facts(bad, NAMES)
+    assert SECRET not in str(err.value)
+    assert Path(store.path("facts.json")).read_bytes() == before
+
+
+def test_the_writer_refuses_names_the_catalog_doesnt_have(tmp_path):
+    store = filled(project(tmp_path))
+    for path in (["tables", "main.orders", "measured", "keys"], ["near_copies"]):
+        bad = doc()
+        node = bad
+        for part in path[:-1]:
+            node = node[part]
+        node[path[-1]] = [[SECRET]] if path[-1] == "keys" else [{"tables": [SECRET]}]
+        with pytest.raises(ValueError, match="catalog") as err:
+            store.write_facts(bad, NAMES)
+        assert SECRET not in str(err.value)
+
+
+def test_values_off_means_the_writer_refuses_one(tmp_path):
+    store = filled(project(tmp_path))
+    bad = doc()
+    bad["values"] = False
+    with pytest.raises(ValueError, match="values are off"):
+        store.write_facts(bad, NAMES)
+    piece = {"piece": "table", "values": False,
+             "table": copy.deepcopy(doc()["tables"]["main.orders"])}
+    with pytest.raises(ValueError, match="values are off"):
+        store.add_piece(piece, NAMES)
+
+
+def test_no_field_holds_text_unless_it_is_listed():
+    """Every leaf the format knows either refuses free text or is one of
+    VALUE_FIELDS."""
+    loose = []
+
+    def walk(spec, where):
+        if isinstance(spec, dict):
+            for k, v in spec.items():
+                walk(v, f"{where}.{k}")
+        elif isinstance(spec, list):
+            walk(spec[0], where)
+        elif isinstance(spec, F._Map):
+            walk(spec.of, where)
+        elif spec is not F._Name:
+            if spec(SECRET) or spec([SECRET]):
+                loose.append(where.rsplit(".", 1)[1])
+    walk(F._FACTS, "facts")
+    walk(F._PIECE, "piece")
+    assert set(loose) == {"min", "max", "values"} and set(loose) < set(F.VALUE_FIELDS)
+
+
+def test_drop_values_reaches_every_file(tmp_path):
+    store = filled(project(tmp_path))
+    store.add_piece({"piece": "table", "values": True, "name": "main.orders",
+                     "table": doc()["tables"]["main.orders"]}, NAMES)
+    Path(store.path("facts.json.123.tmp")).write_text(SECRET, encoding="utf-8")
+    with store.lock():
+        assert store.drop_values() is True
+        assert store.drop_values() is False
+    for name in os.listdir(store.folder):
+        assert SECRET not in Path(store.path(name)).read_text(encoding="utf-8")
+    assert store.facts()["tables"]["main.orders"]["measured"]["columns"][
+        "status"]["distinct"] == 2
+    assert len(store.pieces()) == 1
+
+
+def test_the_choice_is_remembered():
+    assert F.choose_values({}, None) == (True, None)
+    assert F.choose_values({"values": False}, None)[0] is False
+    assert "--values" in F.choose_values({"values": False}, None)[1]
+    assert F.choose_values({"values": False}, True) == (True, None)
+    assert F.choose_values({"values": True}, False) == (False, None)
+
+
+def test_a_torn_last_line_and_a_strange_file_are_dropped(tmp_path):
+    store = filled(project(tmp_path))
+    store.add_piece({"piece": "table", "name": "main.orders"}, NAMES)
+    with open(store.path("progress.jsonl"), "a", encoding="utf-8") as handle:
+        handle.write('{"piece": "table", "name": "main.ol')
+    assert [p["name"] for p in store.pieces()] == ["main.orders"]
+    for text in ("not json", "[]", '{"version": 2}', '{"version": 1, "x": 1}'):
+        Path(store.path("facts.json")).write_text(text, encoding="utf-8")
+        assert store.facts() == {}
+
+
+def test_one_build_at_a_time(tmp_path):
+    root = project(tmp_path)
+    store = filled(root)
+    with store.lock():
+        assert store.locked()
+        with pytest.raises(F.FactsError, match="another truequery"):
+            with F.Store(os.path.basename(store.folder)).lock():
+                pass
+        with pytest.raises(F.FactsError, match="another truequery"):
+            F.forget(store)
+    assert not store.locked()
+
+
+# -- the commands --------------------------------------------------------------------
+
+def test_status_and_forget(tmp_path, monkeypatch, capsys):
+    root = project(tmp_path)
+    other = filled(project(tmp_path, "elsewhere"))
+    monkeypatch.chdir(root)
+    assert cli.main(["facts", "status"]) == 0
+    out = capsys.readouterr()
+    assert "connection shop: nothing measured yet" in out.out
+    assert "measuring isn't supported on Postgres yet" in out.out
+    assert "FACTS_MY isn't set" in out.err
+    assert "1 other database measured on this machine" in out.out
+
+    store = filled(root)
+    stranger = Path(store.folder) / "notes.txt"
+    stranger.write_text("mine", encoding="utf-8")
+    assert cli.main(["facts", "status", "--connection", "shop"]) == 0
+    out = capsys.readouterr().out
+    for words in ("connection shop, sqlite database main", "1 table measured",
+                  AT, "stored (short lists", " KB", store.path("facts.json")):
+        assert words in out
+    assert SECRET not in out
+
+    assert cli.main(["facts", "forget"]) == 2
+    assert cli.main(["facts", "forget", "--all", "--connection", "shop"]) == 2
+    capsys.readouterr()
+    assert cli.main(["facts", "forget", "--connection", "shop"]) == 0
+    out = capsys.readouterr().out
+    assert "removed connection shop, database main: 2 files" in out
+    assert "1 file TrueQuery didn't write stayed" in out
+    assert os.listdir(store.folder) == ["notes.txt"] and other.facts()
+
+    assert cli.main(["facts", "forget", "--all"]) == 0
+    assert not os.path.exists(other.folder)
+    assert cli.main(["facts", "forget", "--connection", "shop"]) == 0
+    assert cli.main(["facts", "status", "--connection", "nope"]) == 2
+
+
+def test_status_and_forget_never_connect(tmp_path, monkeypatch, capsys):
+    root = project(tmp_path)
+    filled(root)
+    from truequery import adapters
+
+    def no(*a, **k):
+        raise AssertionError("connected")
+    monkeypatch.setattr(adapters, "connect", no)
+    monkeypatch.setattr(sqlite3, "connect", no)
+    monkeypatch.setenv("FACTS_MY", "mysql://ro:x@127.0.0.1:1/shop")
+    monkeypatch.chdir(root)
+    assert cli.main(["facts", "status"]) == 0
+    assert "connection my: nothing measured yet" in capsys.readouterr().out
+    assert cli.main(["facts", "forget", "--connection", "my"]) == 0
+
+
+def test_a_second_schema_belongs_to_its_connection(tmp_path, monkeypatch, capsys):
+    root = project(tmp_path)
+    monkeypatch.setenv("FACTS_MY", "mysql://ro:x@db.example/shop")
+    crm = F.resolve(str(root), "my", conns(root), "crm")
+    store = F.Store(crm.id)
+    store.set_meta(kind="mysql", database="crm", connection_id=crm.connection_id)
+    store.write_facts(doc(), NAMES)
+    monkeypatch.chdir(root)
+    cli.main(["facts", "status", "--connection", "my"])
+    assert "mysql database crm" in capsys.readouterr().out
+    cli.main(["facts", "forget", "--connection", "my"])
+    assert "database crm" in capsys.readouterr().out
+    assert not os.path.exists(store.folder)

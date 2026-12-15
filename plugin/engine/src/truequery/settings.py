@@ -38,6 +38,20 @@ def user_config_path(env: dict | None = None) -> str:
     return os.path.join(base, "truequery", "config.yaml")
 
 
+def cache_base(env: dict | None = None) -> str | None:
+    """$XDG_CACHE_HOME (only when absolute, as the XDG spec says), else
+    ~/.cache; None when neither is an absolute path (no home folder): then
+    nothing is cached, and nothing is ever written relative to the project.
+    The hook's session markers and the facts store (`facts.py`) live below
+    it."""
+    env = os.environ if env is None else env
+    xdg = env.get("XDG_CACHE_HOME")
+    if xdg and os.path.isabs(xdg):
+        return xdg
+    home = os.path.expanduser("~")
+    return os.path.join(home, ".cache") if os.path.isabs(home) else None
+
+
 def write_role_snippet(project_root: str, name: str) -> str:
     """`allow_write_role: {<project folder>: [<name>]}`, as one YAML line
     that a person can paste into their own config."""
