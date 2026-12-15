@@ -39,6 +39,9 @@ class Case:
     aggs: list
     joined: int
     distinct: int
+    # " per group", " per partition" (a window) or "": None reads the
+    # query's GROUP BY.
+    per: str | None = None
 
 
 class _Data:
@@ -76,13 +79,19 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
                 why=f"{found.why.partition(':')[0]} ({case.joined:,} joined "
                     f"rows for {case.distinct:,} distinct {case.name} "
                     f"({', '.join(case.key)})"
-                    f"{' per group' if case.shape.grouped else ''}) and "
+                    f"{_per(case)}) and "
                     f"{_counted(case)}, one per {source} row ({how})",
                 metrics={**found.metrics, "counts_joined_rows": kind})
         elif ratio:
             findings[case.index] = replace(found, fix=(
                 f"{found.fix}; or, if the ratio is about the joined rows and "
                 f"not about {case.name} rows, write COUNT(*)"))
+
+
+def _per(case: Case) -> str:
+    if case.per is not None:
+        return case.per
+    return " per group" if case.shape.grouped else ""
 
 
 # -- the sign in the query, and what the data has to confirm ----------------------
