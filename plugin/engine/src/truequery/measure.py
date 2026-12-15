@@ -18,6 +18,7 @@ again only the tables whose count, columns or keys changed.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -158,12 +159,13 @@ class Table:
 
 # -- names -----------------------------------------------------------------------
 
-def words(name: str) -> list[str]:
+@functools.lru_cache(maxsize=100_000)
+def words(name: str) -> tuple[str, ...]:
     """The name's words, lower case, singular: `OrderItems` and
     `order_items` both give order, item, and `SKUCode` gives sku, code."""
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
     spaced = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", spaced)
-    return [_singular(w) for w in re.findall(r"[^\W_]+", spaced.lower())]
+    return tuple(_singular(w) for w in re.findall(r"[^\W_]+", spaced.lower()))
 
 
 def _singular(word: str) -> str:
@@ -176,6 +178,7 @@ def _singular(word: str) -> str:
     return word
 
 
+@functools.lru_cache(maxsize=100_000)
 def counts(name: str) -> bool:
     """`num_orders`, `no_of_items`: a count, not a number that names one."""
     parts = words(name)

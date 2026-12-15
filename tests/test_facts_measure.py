@@ -381,6 +381,12 @@ def test_names(name, table, key, want):
     assert L.names_fit(x, k) == want
 
 
+@pytest.mark.parametrize("name", ["customer_id", "customerId", "customerid",
+                                  "CUSTOMERID", "customers"])
+def test_the_core_of_a_name(name):
+    assert L.core(name) == ["customer"]
+
+
 def test_a_pair_is_a_key_only_when_chance_would_repeat_it(tmp_path):
     db = database(tmp_path / "x.sqlite",
                   grades=("student INTEGER, course INTEGER, mark INTEGER",

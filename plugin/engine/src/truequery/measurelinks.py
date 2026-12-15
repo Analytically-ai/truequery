@@ -164,7 +164,7 @@ def core(name: str) -> list[str]:
     """`customer_id`, `customerId` and `customerid` all give `customer`."""
     every = words(name)
     kept = [w for w in every if w not in ID_WORDS]
-    if kept and kept == every and len(kept[-1]) >= 5:
+    if kept and len(kept) == len(every) and len(kept[-1]) >= 5:
         for end in ID_ENDS:
             if kept[-1].endswith(end):
                 kept[-1] = kept[-1][:-len(end)]
