@@ -569,6 +569,8 @@ def _load_contract(path: str) -> dict:
             from None
     except (OSError, UnicodeDecodeError) as exc:
         raise ContractError(f"{path}: cannot read file: {exc}") from None
+    except ValueError as exc:                       # a date such as 2024-02-30
+        raise ContractError(f"{path}: not valid YAML: {exc}") from None
     if not isinstance(raw, dict):
         raise ContractError(f"{path}: top level must be a mapping")
     version = raw.get("version")

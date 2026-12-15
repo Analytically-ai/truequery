@@ -21,7 +21,8 @@ import facts_shop as S
 import pytest
 import yaml
 
-from truequery import cli, facts as F, fromdb, measure as M, measurelinks as L
+from truequery import (adapters, cli, contract_v2, facts as F, fromdb, measure as M,
+                       measurelinks as L)
 from truequery.adapters import errors
 from truequery.adapters.base import ColumnMeta, TableMeta
 from truequery.adapters.sqlite import SQLiteAdapter
@@ -2323,3 +2324,19 @@ def test_a_wrong_connection_name_is_answered_with_the_right_ones():
         F.require_supported(both, "people")
     with pytest.raises(F.FactsError, match="declare it under"):
         F.require_supported({}, "people")
+    with pytest.raises(errors.AdapterError, match=r"\(it has: crm, shop\)"):
+        adapters.connect(".", "people", both)
+
+
+def test_a_day_that_doesnt_exist_is_reported_with_its_file(proj, capsys):
+    bad = proj / "contracts/sales.yaml"
+    bad.parent.mkdir(exist_ok=True)
+    bad.write_text("table: sales\nupdated: 2026-02-31\n", encoding="utf-8")
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2
+    assert "nothing was measured: contracts/sales.yaml: not valid YAML: day is" in err
+    metric = proj / "metrics/m.yaml"
+    metric.parent.mkdir()
+    metric.write_text("name: m\nupdated: 2026-02-31\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="m.yaml: not valid YAML: day is"):
+        contract_v2.load_metric(str(metric))
