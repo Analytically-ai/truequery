@@ -204,11 +204,79 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     with_ = _arg(tree, "with")
     if with_ is not None and with_.args.get("recursive"):
         shape.unsupported = "it has a recursive CTE"
-    elif any(p.find(exp.Window) for p in projections):
-        shape.unsupported = "it uses window functions"
     elif any(p.find(exp.Subquery, exp.Select) for p in projections):
         shape.unsupported = "it has a subquery in the SELECT list"
     return shape
+
+
+# -- window functions ------------------------------------------------------------
+# Ranking and navigation functions (ROW_NUMBER, RANK, LAG, FIRST_VALUE, …)
+# add nothing up, so they are never measured. SUM, AVG or COUNT used as a
+# window over a whole partition is a measure, like a grouped aggregate.
+GROUPED_WINDOW = ("a window aggregate over grouped rows adds up group rows, "
+                  "not table rows, so it isn't measured")
+RUNNING_WINDOW = ("it has a running or framed window aggregate (ORDER BY or a "
+                  "frame in OVER), which isn't measured")
+UNNAMED_WINDOW = ("a window it names isn't defined in the query's WINDOW "
+                  "clause, so that window aggregate isn't measured")
+
+
+def _window_of(agg):
+    """The Window whose function `agg` is (through FILTER, IGNORE NULLS),
+    or None. An aggregate inside a window's argument or ORDER BY
+    (SUM(SUM(x)) OVER (), RANK() OVER (ORDER BY SUM(x))) is a grouped one."""
+    node = agg
+    while isinstance(node.parent, (exp.Filter, exp.IgnoreNulls,
+                                   exp.RespectNulls)) \
+            and node.parent.this is node:
+        node = node.parent
+    parent = node.parent
+    return parent if isinstance(parent, exp.Window) and parent.this is node \
+        else None
+
+
+def _window_spec(win, select):
+    """(PARTITION BY expressions, has ORDER BY, has a frame) with a named
+    window (`OVER w`, `WINDOW w AS (…)`) resolved; None when a name isn't
+    defined."""
+    partition = list(win.args.get("partition_by") or [])
+    order, frame = win.args.get("order"), win.args.get("spec")
+    name, seen = win.args.get("alias"), set()
+    while name is not None:
+        key = name.name.lower()
+        if key in seen:
+            return None
+        seen.add(key)
+        named = next((w for w in select.args.get("windows") or []
+                      if isinstance(w.this, exp.Identifier)
+                      and w.this.name.lower() == key), None)
+        if named is None:
+            return None
+        partition = partition or list(named.args.get("partition_by") or [])
+        order = order or named.args.get("order")
+        frame = frame or named.args.get("spec")
+        name = named.args.get("alias")
+    return partition, order is not None, frame is not None
+
+
+def _plain_aggregates(select) -> bool:
+    """An aggregate that isn't itself a window function: the query is
+    grouped (one group without GROUP BY), and windows run on its groups."""
+    nodes = list(select.expressions)
+    if select.args.get("having") is not None:
+        nodes.append(select.args["having"])
+    return any(_window_of(agg) is None
+               for node in nodes for agg in node.find_all(exp.AggFunc))
+
+
+def window_text(partition) -> str:
+    """`PARTITION BY m.status`, or `OVER ()`; `PARTITION BY …` when an
+    expression is more than a column (it may hold a literal)."""
+    if not partition:
+        return "OVER ()"
+    if all(isinstance(e, exp.Column) for e in partition):
+        return "PARTITION BY " + ", ".join(e.sql() for e in partition)
+    return "PARTITION BY …"
 
 
 def _value_columns(node) -> list:
@@ -237,14 +305,30 @@ def _value_columns(node) -> list:
 
 
 def _measures(shape: Shape):
-    """(alias or None, aggregate) for SUM/AVG/COUNT(x) in the SELECT list,
-    DISTINCT aggregates and COUNT(*) left out; plus a reason when one
-    can't be tied to a single table. Only the columns an aggregate adds up
-    or counts tie it to a table (see _value_columns); one whose value is a
-    constant, like COUNT(CASE WHEN … THEN 1 END), counts rows, as COUNT(*)
-    does, and is left out too."""
-    out, problem, distinct_only = [], None, False
-    for proj in shape.select.expressions:
+    """(alias, aggregate) for each grouped SUM/AVG/COUNT(x) in the SELECT
+    list, and a reason when one can't be tied to a single table (see
+    `_all_measures`; window measures are left out here)."""
+    found, problem, _ = _all_measures(shape)
+    return [(alias, agg) for alias, agg, window in found
+            if window is None], problem
+
+
+def _all_measures(shape: Shape):
+    """(measures, problem, notes). Each measure is (alias, aggregate,
+    window): window is None for a grouped SUM/AVG/COUNT(x), or the
+    PARTITION BY list of a SUM/AVG/COUNT(x) used as a window over its
+    whole partition (no ORDER BY, no frame). DISTINCT aggregates and
+    COUNT(*) are left out. `problem` says when one can't be tied to a
+    single table. Only the columns an aggregate adds up or counts tie it
+    to a table (see _value_columns); one whose value is a constant, like
+    COUNT(CASE WHEN … THEN 1 END), counts rows, as COUNT(*) does, and is
+    left out too. `notes` are why window aggregates weren't measured:
+    after grouping they add up groups, not table rows; a running or
+    framed window adds up a different set for each row."""
+    out, problem, distinct_only, notes = [], None, False, []
+    select = shape.select
+    grouped = shape.grouped or _plain_aggregates(select)
+    for proj in select.expressions:
         for agg in proj.find_all(*_MEASURES):
             arg = agg.this
             if isinstance(arg, exp.Distinct):
@@ -252,6 +336,18 @@ def _measures(shape: Shape):
                 continue
             if isinstance(arg, exp.Star) or arg is None:
                 continue
+            window = None
+            win = _window_of(agg)
+            if win is not None:
+                spec = _window_spec(win, select)
+                why = (GROUPED_WINDOW if grouped else UNNAMED_WINDOW
+                       if spec is None else RUNNING_WINDOW
+                       if spec[1] or spec[2] else None)
+                if why:
+                    if why not in notes:
+                        notes.append(why)
+                    continue
+                window = spec[0]
             aliases = set()
             for col in _value_columns(arg):
                 if col.table:
@@ -266,11 +362,11 @@ def _measures(shape: Shape):
             if len(aliases) > 1:
                 problem = "an aggregate's expression spans tables"
             elif aliases:
-                out.append((aliases.pop(), agg))
+                out.append((aliases.pop(), agg, window))
     if not out and distinct_only and problem is None:
         problem = ("its only aggregates are DISTINCT ones, which repeated rows "
                    "don't change")
-    return out, problem
+    return out, problem, notes
 
 
 def _group_exprs(select: exp.Select):
@@ -298,15 +394,18 @@ def _group_exprs(select: exp.Select):
 
 
 def fanout_sql(shape: Shape, alias: str, key: tuple[str, ...],
-               dialect: str) -> str:
+               dialect: str, groups=None) -> str:
     """The counting query: the original's CTEs, FROM, JOINs and WHERE,
-    projecting the GROUP BY values and T's key. `joined_rows` counts rows
-    whose key is non-NULL (an outer join's NULL-extended rows aren't T's
-    rows); `distinct_keys` counts distinct (group, key) pairs among them.
-    joined_rows > distinct_keys means a row of T is counted twice in the
-    same group."""
+    projecting the GROUP BY values (or `groups`: a window's PARTITION BY
+    list) and T's key. `joined_rows` counts rows whose key is non-NULL (an
+    outer join's NULL-extended rows aren't T's rows); `distinct_keys`
+    counts distinct (group, key) pairs among them. joined_rows >
+    distinct_keys means a row of T is counted twice in the same group."""
     select = shape.select
-    groups, _ = _group_exprs(select)
+    if groups is None:
+        groups, _ = _group_exprs(select)
+    else:
+        groups = [g.copy() for g in groups]
     base = select.copy()
     with_ = _arg(base, "with")
     for arg in ("with", "with_", "group", "having", "order", "limit", "offset",
@@ -475,44 +574,65 @@ def _key_for(name: str, node, contract_keys: dict, adapter,
 
 def check_fanout(shape, runner, contract_keys, target, connection,
                  cases: list | None = None) -> list:
-    """One finding per measured table. A repeated table that is only counted
-    is also added to `cases`: run_checks has joinedrows.py settle, last,
-    whether the COUNT means the joined rows."""
+    """One finding per measured table (per window partition, for a window
+    measure). A repeated table that is only counted is also added to
+    `cases`: run_checks has joinedrows.py settle, last, whether the COUNT
+    means the joined rows."""
+    out: list = []
+    _check_scope(shape, runner, contract_keys, target, connection, cases, out)
+    return out
+
+
+def _check_scope(shape, runner, contract_keys, target, connection, cases,
+                 out: list) -> None:
+    """The fan-out check on one SELECT, its findings added to `out`."""
     def na(why, table=None):
         metrics = {"table": table} if table else {}
-        return ResultFinding(FANOUT, "warning", "not_applicable", target,
-                             connection, why, "", metrics)
+        out.append(ResultFinding(FANOUT, "warning", "not_applicable", target,
+                                 connection, why, "", metrics))
     if shape.unsupported:
-        return [na(shape.unsupported)]
+        return na(shape.unsupported)
     if not shape.has_join:
-        return [na("the query has no join")]
+        return na("the query has no join")
     if not shape.aggregate:
-        return [na("no aggregate in the SELECT list (row-level duplicates "
-                   "are the grain check's job: pass --grain)")]
-    measures, problem = _measures(shape)
+        return na("no aggregate in the SELECT list (row-level duplicates "
+                  "are the grain check's job: pass --grain)")
+    measures, problem, notes = _all_measures(shape)
     _, gproblem = _group_exprs(shape.select)
     problem = problem or gproblem
     if problem:
-        return [na(problem)]
+        return na(problem)
     if not measures:
-        return [na("no SUM, AVG or COUNT over a table's column")]
-    out = []
-    seen = []
-    for alias, agg in measures:
-        if alias in seen:
-            continue
-        seen.append(alias)
+        for note in notes:
+            na(note)
+        return None if notes else na(
+            "no SUM, AVG or COUNT over a table's column")
+    units: dict = {}
+    for alias, agg, window in measures:
+        wkey = None if window is None else tuple(
+            e.sql(dialect=runner.dialect) for e in window)
+        units.setdefault((alias, wkey), (window, []))[1].append(agg)
+    flat = [(alias, agg) for alias, agg, _ in measures]
+    failed_alias: set = set()
+    keys: dict = {}
+    for (alias, wkey), (window, aggs) in units.items():
         name, node = shape.sources.get(alias, (None, None))
+        if alias in failed_alias:
+            continue
         if name is None:
-            out.append(na(f"{alias} is a CTE or subquery, so it has no "
-                          "confirmed key", alias))
+            failed_alias.add(alias)
+            na(f"{alias} is a CTE or subquery, so it has no confirmed key",
+               alias)
             continue
-        key = _key_for(name, node, contract_keys, runner.adapter,
-                       runner.dialect)
+        if alias not in keys:
+            keys[alias] = _key_for(name, node, contract_keys, runner.adapter,
+                                   runner.dialect)
+        key = keys[alias]
         if not key:
-            out.append(na(f"no confirmed key for {name}", name))
+            failed_alias.add(alias)
+            na(f"no confirmed key for {name}", name)
             continue
-        sql = fanout_sql(shape, alias, key, runner.dialect)
+        sql = fanout_sql(shape, alias, key, runner.dialect, window)
         res, reason = runner.run(sql, f"{FANOUT} on {name}")
         if res is None:
             out.append(ResultFinding(FANOUT, "warning", "not_verified", target,
@@ -521,8 +641,12 @@ def check_fanout(shape, runner, contract_keys, target, connection,
         joined, distinct = (int(v or 0) for v in res.rows[0])
         metrics = {"table": name, "key": list(key), "joined_rows": joined,
                    "distinct_keys": distinct}
+        wtext = None if window is None else window_text(window)
+        if wtext:
+            metrics["window"] = wtext
         if distinct > 0 and joined > distinct:
-            per = " per group" if shape.grouped else ""
+            per = ((" per group" if shape.grouped else "") if window is None
+                   else " per partition" if window else "")
             ratio = joined / distinct
             metrics["rows_per_key"] = round(ratio, 2)
             keyname = ", ".join(key)
@@ -531,39 +655,45 @@ def check_fanout(shape, runner, contract_keys, target, connection,
             why = (f"{name} rows repeat after the join: {_n(joined)} joined "
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
                    f"so they are counted {ratio:.2f} times each on average; "
-                   + _agg_effect(measures, alias, name))
-            aggs = [a for al, a in measures if al == alias]
+                   + _agg_effect([(alias, a) for a in aggs], alias, name,
+                                 wtext))
             if cases is not None and all(isinstance(a, exp.Count)
                                          for a in aggs):
                 from truequery import joinedrows
                 cases.append(joinedrows.Case(len(out), shape, alias, name, node,
-                                             key, aggs, joined, distinct))
+                                             key, aggs, joined, distinct,
+                                             per=per))
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
-                                                 measures), metrics))
+                                                 flat, window is not None),
+                                     metrics))
         else:
             out.append(ResultFinding(FANOUT, "warning", "pass", target,
-                                     connection, f"no fan-out on {name}", "",
-                                     metrics))
-    return out
+                                     connection, f"no fan-out on {name}"
+                                     + (f" ({wtext} window)" if wtext else ""),
+                                     "", metrics))
+    for note in notes:
+        na(note)
+    return None
 
 
-def _agg_effect(measures, alias, name) -> str:
+def _agg_effect(measures, alias, name, window: str | None = None) -> str:
     """What repeated rows do to each aggregate kind, as a fact, not a size."""
     kinds = {type(a).__name__.upper() for al, a in measures if al == alias}
+    over = f"{name} (a window, {window})" if window else name
     bits = []
     counting = [k for k in ("SUM", "COUNT") if k in kinds]
     if counting:
         verb = "count" if len(counting) > 1 else "counts"
-        bits.append(f"{' and '.join(counting)} over {name} {verb} some {name} "
+        bits.append(f"{' and '.join(counting)} over {over} {verb} some {name} "
                     "more than once")
     if "AVG" in kinds:
-        bits.append(f"AVG over {name} is weighted toward the repeated rows")
+        bits.append(f"AVG over {over} is weighted toward the repeated rows")
     return "; ".join(bits)
 
 
-def _fanout_fix(shape, alias, name, key, measures) -> str:
+def _fanout_fix(shape, alias, name, key, measures, window=False) -> str:
     others = [a for a in shape.sources if a != alias]
     used = set()
     select = shape.select
@@ -576,7 +706,8 @@ def _fanout_fix(shape, alias, name, key, measures) -> str:
     names = [shape.sources[a][0] or a for a in filtering]
     kinds = {type(a).__name__ for al, a in measures if al == alias}
     keytext = ", ".join(f"{alias}.{k}" for k in key)
-    if kinds == {"Count"}:
+    # Most databases have no COUNT(DISTINCT …) as a window.
+    if kinds == {"Count"} and not window:
         return f"count each {name} row once: COUNT(DISTINCT {keytext})"
     if filtering and len(filtering) == len(others):
         return (f"the join only filters {name}: use WHERE EXISTS (SELECT 1 "

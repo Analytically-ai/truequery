@@ -206,6 +206,18 @@ there.
   table joined on the key, its fix now names both readings, a share of users
   and a share of the joined rows.
   [What this can hide](docs/checker.md#checks-on-a-querys-result).
+- **`result/join-fanout` checks window functions.** A query with
+  `ROW_NUMBER`, `RANK`, `LAG` or another ranking or navigation function
+  used to be skipped whole ("it uses window functions"). Those add nothing
+  up, so they no longer stop the check. `SUM`, `AVG` or `COUNT` used as a
+  window over a whole partition (`AVG(i.mem) OVER (PARTITION BY m.status)`,
+  or `OVER ()`) is now checked like a grouped aggregate, with the partition
+  as the group: a join that repeats a table's rows inside a partition is a
+  finding that says it is a window. Not checked, and named under "Not
+  checked": a running or framed window aggregate (`ORDER BY` or a frame in
+  `OVER`), and a window aggregate in a query that also groups, which adds
+  up group rows, not table rows. The grouped aggregates beside it are
+  checked as before.
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is

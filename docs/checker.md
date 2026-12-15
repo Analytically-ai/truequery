@@ -221,6 +221,23 @@ doesn't. A view counts as a table here: if the view itself repeats orders,
 Result       ann.sql on shop (sqlite): users rows repeat after the join (2 joined rows for 1 distinct users (id)) and COUNT(u.id) counts joined rows, one per orders row (the WHERE picks one users row), the total covers rows, …
 ```
 
+**Window functions.** Ranking and navigation functions (`ROW_NUMBER`,
+`RANK`, `LAG`, `FIRST_VALUE`, …) add nothing up, so the check ignores
+them. `SUM`, `AVG` or `COUNT` used as a window over a whole partition
+(`OVER (PARTITION BY …)` or `OVER ()`, no `ORDER BY`, no frame; a named
+`WINDOW` too) is checked like a grouped aggregate, with the partition as
+the group:
+
+```
+w.sql [result/join-fanout] inst rows repeat after the join: 7 joined rows for 3 distinct inst (uuid) per partition, so they are counted 2.33 times each on average; AVG over inst (a window, PARTITION BY m.status) is weighted toward the repeated rows (fix: pre-aggregate the joined table to one row per inst key (i.uuid) in a CTE or subquery before the join)
+```
+
+Not checked, with the reason: a running or framed window aggregate (each
+row adds up a different set of rows), and a window aggregate in a query
+that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
+the table's rows; the grouped aggregates beside it are checked. `MIN`,
+`MAX` and `COUNT(*)` aren't measured, as a window or grouped.
+
 `result/value-not-in-column` looks at every comparison of a table's column
 with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a
 FILTER clause), even when the query returned rows. If no row holds the
