@@ -945,13 +945,36 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
     target = None
     if args.measure:
         from truequery import facts
+        turned_off = False
+        keep = flag = True if args.values else False if args.no_values else None
         try:
-            config = P.load_config(root) or {}
+            connections = (P.load_config(root) or {}).get("connections") or {}
             # Refuses a kind it can't measure before anything is opened.
-            target = facts.resolve(root, args.from_db,
-                                   config.get("connections") or {}, args.db_schema)
+            target = facts.resolve(root, args.from_db, connections,
+                                   args.db_schema, must_exist=False)
+            facts.require_outside(root)
+            if args.no_values:
+                # First: nothing after this can leave a value behind.
+                if facts.turn_values_off(target):
+                    print("truequery: removed the values stored before",
+                          file=sys.stderr)
+                turned_off = True
+            private = measure.private_columns(root, connections, target)
+            store = facts.Store(target.id, root)
+            if store.files()[0]:     # before the database is even opened
+                with store.lock():
+                    keep, _marks = measure.prepare(
+                        store, target, flag, private,
+                        lambda line: print(f"truequery: {line}", file=sys.stderr))
+            facts.resolve(root, args.from_db, connections, args.db_schema)
         except (P.ContextError, ValueError, facts.FactsError) as exc:
-            print(f"truequery: init --from-db --measure: {exc}", file=sys.stderr)
+            print("truequery: init --from-db --measure: "
+                  f"{facts.shown(exc)}", file=sys.stderr)
+            if args.no_values and not turned_off:
+                print("truequery: --no-values couldn't reach the facts stored "
+                      "before, so any values in them are still there. "
+                      "truequery facts status says what is stored; truequery "
+                      "facts forget removes it", file=sys.stderr)
             return EXIT_ERROR
     adapter, code = _open_connection(root, args.from_db)
     if adapter is None:
@@ -984,7 +1007,14 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return EXIT_ERROR
     if target:
-        built, code = _measure(root, args, target, tables)
+        for meta in metas:
+            why = meta.relation.startswith(f"{target.database}.") and \
+                fromdb.no_draft(meta)
+            if why:
+                print(facts.shown(f"truequery: {meta.relation} gets no draft "
+                                  f"contract: {why}. It is measured"),
+                      file=sys.stderr)
+        built, code = _measure(root, args, target, tables, private, keep)
         if built is None:
             return code
     try:
@@ -993,11 +1023,16 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
             for name, t in built.doc["tables"].items() if "measured" in t
         } if built else None)
         written = fromdb.write(root, result)
-    except safewrite.UnsafePathError as exc:
-        print(f"truequery: init: nothing written: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    except (P.ContextError, ValueError) as exc:
-        print(f"truequery: init --from-db: {exc}", file=sys.stderr)
+    except (safewrite.UnsafePathError, P.ContextError, ValueError, OSError) as exc:
+        unsafe = isinstance(exc, safewrite.UnsafePathError)
+        if isinstance(exc, OSError) and not unsafe and not built:
+            raise
+        head = "init: nothing written" if unsafe else "init --from-db"
+        print(f"truequery: {head}: {exc}", file=sys.stderr)
+        if built:      # hours of work: say that the facts are stored
+            print(json.dumps({"facts": measure.summary(built)}, indent=2,
+                             sort_keys=True) if args.json else
+                  "\n".join(measure.summary_lines(args.from_db, built)))
         return EXIT_ERROR
     if args.json:
         out = fromdb.public(result, written)
@@ -1017,24 +1052,24 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
     return EXIT_CLEAN
 
 
-def _measure(root: str, args, target, tables: list[str] | None):
+def _measure(root: str, args, target, tables: list[str] | None, private: dict,
+             values: bool | None):
     """`--measure`: (the result, None) or (None, exit code) after saying
     why. Progress on stderr, names and counts only."""
     from truequery import adapters, facts, measure
     connections = P.load_config(root)["connections"]
-    flag = True if args.values else False if args.no_values else None
     go_on = ("The tables finished so far are kept: run the same command "
              + ("without --fresh " if args.fresh else "") + "to go on")
 
     def say(line: str) -> None:
-        print(f"truequery: {line}", file=sys.stderr, flush=True)
+        print(f"truequery: {facts.shown(line)}", file=sys.stderr, flush=True)
 
     try:
         built = measure.build(
             target, lambda: adapters.connect(root, args.from_db, connections,
                                              timeout_ms=measure.TIMEOUT_MS),
-            wanted=tables, values=flag, fresh=args.fresh,
-            private=measure.private_columns(root, args.from_db), say=say)
+            wanted=tables, values=values, fresh=args.fresh,
+            private=private, say=say)
     except KeyboardInterrupt:
         say(f"stopped. {go_on}")
         return None, 130

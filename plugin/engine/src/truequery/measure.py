@@ -219,33 +219,79 @@ def _edge(value):
     return plain
 
 
-# Secrets get the same treatment as personal data.
+# What `initfrom` looks for in a new contract, and more: here a miss is
+# kept on disk. Secrets get the same treatment as personal data.
 _SECRET_WORDS = frozenset({"password", "passwd", "pwd", "passphrase", "passcode",
                            "secret", "token", "credential", "salt", "otp", "pin",
-                           "cvv", "cvc", "apikey"})
+                           "cvv", "cvc", "apikey", "pw", "cookie"})
 _SECRET_KEYS = frozenset({"api", "private", "access", "auth", "encryption",
                           "signing"})
+_PRIVATE_WORDS = frozenset({"ip", "mrn", "nino", "sin", "born", "nickname"})
+_PRIVATE_ALONE = frozenset({"first", "last", "middle", "maiden", "given",
+                            "session", "pass", "auth"})
+_ACCOUNT_WORDS = frozenset({"card", "cc", "account", "acct", "pan"})
+_NUMBER_WORDS = frozenset({"no", "nr", "num", "number"})
+
+# Anywhere in a cell.
+_EMAIL = re.compile(r"[^\s@<>\"'(),;:=]+@[^\s@]+\.[A-Za-z]{2,}")
 _SECRET_VALUE = re.compile(
-    r"(?:sk|pk|rk)[-_](?:live|test|proj|ant)[-_]\w|gh[pousr]_\w|github_pat_|xox[a-z]-|AKIA\w|AIza\w|"
-    r"eyJ[\w-]+\.|glpat-|-----BEGIN |\w+://[^/\s:@]*:[^@\s]+@|\$2[aby]\$")
+    r"(?<![A-Za-z0-9])(?:(?:sk|pk|rk)[-_](?:live|test|proj|ant)[-_]\w|"
+    r"gh[pousr]_\w|github_pat_|xox[a-z]-|AKIA\w|ASIA[A-Z0-9]{12}|AIza\w|"
+    r"hf_[A-Za-z0-9]{16}|eyJ[\w-]+\.|glpat-|ssh-(?:rsa|dss|ed25519)\s|"
+    r"\$2[aby]\$)|-----BEGIN |\w+://[^/\s:@]*:[^@\s]+@|hooks\.slack\.com/|"
+    r"(?i:\bbearer\s+\S{6}|(?:password|passwd|pwd|passphrase|secret|token|"
+    r"api_?key|access_?key)[\"']?\s*[=:]\s*\S)")
+_ADDRESS = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+_PHONE = re.compile(r"(?<![\w.])\+?\d[\d\s().-]{7,}\d(?![\w.])")
+_CARD = re.compile(r"(?<!\d)[2-6](?:[ -]?\d){13,18}(?!\d)")
+PROSE = 40                        # a longer cell with spaces is prose
 
 
 def personal_by_name(column) -> str | None:
     parts = words(column.name)
-    secret = _SECRET_WORDS & set(parts) or (
-        "key" in parts and _SECRET_KEYS & set(parts))
+    has = set(parts)
+    secret = _SECRET_WORDS & has or (
+        {"key", "code"} & has and _SECRET_KEYS & has)
+    private = _PRIVATE_WORDS & has or len(parts) == 1 and _PRIVATE_ALONE & has \
+        or _ACCOUNT_WORDS & has and _NUMBER_WORDS & has
+    if private and not IF.NOT_PERSONAL_LAST & {parts[-1]}:
+        return "by its name"
     return "by its name" if secret or IF.is_pii_name(column.name) else \
         IF.personal_data_reason(column.name, "string", [])
 
 
 def _personal_by_values(column, values: list) -> str | None:
+    """One email address among status words is one too many."""
     texts = [v for v in values if isinstance(v, str)]
-    # One email address among status words is one too many.
-    if any(IF._EMAIL_RE.match(v.strip()) for v in texts):
-        return "its values look like email addresses"
-    if any(_SECRET_VALUE.match(v.strip()) for v in texts):
-        return "its values look like passwords or keys"
-    return IF.personal_data_reason(column.name, "string", texts)
+    for why, found in (
+            ("its values look like email addresses", _EMAIL.search),
+            ("its values look like passwords or keys", _SECRET_VALUE.search),
+            ("its values look like network addresses", _ADDRESS.search),
+            ("its values look like phone numbers", _phone_inside)):
+        if any(map(found, texts)):
+            return why
+    if any(map(_card_inside, values)):
+        return "its values look like card numbers"
+    why = IF.personal_data_reason(column.name, "string", texts)
+    if not why and any(len(v) > PROSE and " " in v.strip() for v in texts):
+        why = "long text, which can hold anything"
+    return why
+
+
+def _phone_inside(text: str) -> bool:
+    return any(9 <= sum(c.isdigit() for c in m) <= 15
+               and not re.search(r"\d{4}-\d\d-\d\d", m)
+               for m in _PHONE.findall(text)) and any(c.isalpha() for c in text)
+
+
+def _card_inside(value) -> bool:
+    """A payment card's length, first digit and check digit."""
+    for m in _CARD.findall(str(value)):
+        digits = [int(c) for c in reversed(m) if c.isdigit()]
+        if not (sum(digits[::2]) + sum(sum(divmod(2 * d, 10))
+                                       for d in digits[1::2])) % 10:
+            return True
+    return False
 
 
 def _native(column) -> str:
@@ -277,8 +323,11 @@ def measure_table(t: Table, rows: int, reader: Reader, sql, values: bool,
         _column_facts(t, rows, reader, sql, columns)
         timeouts = 0
         for name, col in columns.items():
-            why = personal_by_name(by_name[name]) or (
-                "pii: true in a contract" if name.lower() in private else None)
+            why = (F.MARKED if name.lower() in private else None) or \
+                personal_by_name(by_name[name]) or (
+                    "its values look like card numbers" if any(
+                        _card_inside(col[e]) for e in ("min", "max") if e in col)
+                    else None)
             if why:
                 col["personal"] = why
                 _drop_values(col)
@@ -290,15 +339,14 @@ def measure_table(t: Table, rows: int, reader: Reader, sql, values: bool,
                 continue
             try:
                 if timeouts >= GIVE_UP_AFTER:
-                    raise _Failed("timed out")
+                    raise _Failed("skipped after timeouts")
                 got = reader.rows(sql.values(t.sql_name, name, t.families[name]),
                                   rows, max_rows=F.MAX_VALUES + 1)
+                _keep_values(col, by_name[name], [r[0] for r in got])
             except _Failed as exc:
                 timeouts += exc.why["reason"] == "timed out"
                 t.missed.append({"what": "columns", "table": t.name,
                                  "columns": [name], **exc.why})
-                continue
-            _keep_values(col, by_name[name], [r[0] for r in got])
         measured["keys"] = _keys(t, rows, reader, sql, columns)
     t.entry["read"] = {k: reader.spent[k] - before[k] for k in before}
 
@@ -310,8 +358,10 @@ def _drop_values(col: dict) -> None:
 
 def _keep_values(col: dict, column, cells: list) -> None:
     listed = [_plain(v) for v in cells]
-    if len(listed) != col["distinct"] or any(v is None for v in listed):
-        return   # the table changed meanwhile, or bytes: no list
+    if any(v is None for v in listed):
+        raise _Failed("not text")                    # bytes
+    if len(listed) != col["distinct"]:
+        raise _Failed("counts don't add up")         # the table changed meanwhile
     why = _personal_by_values(column, listed)
     if why:
         col["personal"] = why
@@ -319,7 +369,7 @@ def _keep_values(col: dict, column, cells: list) -> None:
         return
     cut = [v for v in listed if isinstance(v, str) and len(v) > F.MAX_VALUE_CHARS]
     if len(set(listed)) < len(listed) - len(cut):
-        return   # cut at a NUL character: two values would read as one
+        raise _Failed("not text")    # cut at a NUL character: two read as one
     col["values"] = [v[:F.MAX_VALUE_CHARS] if isinstance(v, str) else v
                      for v in listed]
     if cut:
@@ -337,7 +387,7 @@ def _column_facts(t: Table, rows: int, reader: Reader, sql, columns: dict) -> No
             part = todo.pop(0)
             try:
                 if timeouts >= GIVE_UP_AFTER:
-                    raise _Failed("timed out")
+                    raise _Failed("skipped after timeouts")
                 cells = reader.one(sql.column_facts(t.sql_name, part), rows)
             except _Failed as exc:
                 timeouts += exc.why["reason"] == "timed out"
@@ -437,10 +487,12 @@ class Result:
     unchanged: bool              # nothing had to be measured
 
 
-def private_columns(root: str, connection: str) -> dict[str, set[str]]:
-    """{table name, lower case: columns} a contract marks `pii: true`, for
-    this connection or none. A contract that can't be read could have
-    marked any column, so it stops the build."""
+def private_columns(root: str, connections: dict, target: F.Target
+                    ) -> dict[str, set[str]]:
+    """{table name, lower case: columns} a contract marks `pii: true`,
+    whatever it calls the connection, unless that surely is another
+    database. A contract that can't be read could have marked any column,
+    so it stops the build."""
     contracts, problems = P.load_contracts_reporting(root)
     if problems:
         raise F.FactsError(
@@ -449,28 +501,34 @@ def private_columns(root: str, connection: str) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for contract in contracts.values():
         loc = contract.get("location") if isinstance(contract.get("location"), dict) else {}
-        if loc.get("connection") not in (None, connection):
+        if _elsewhere(root, connections, loc.get("connection"), target):
             continue
         marked = {str(n).lower() for n, spec in (contract.get("columns") or {}).items()
                   if isinstance(spec, dict) and spec.get("pii")}
         pii = contract.get("pii")   # version 1: a list of columns
         marked |= {str(n).lower() for n in pii} if isinstance(pii, list) else set()
         for name in (loc.get("relation"), contract.get("dataset"), contract.get("table")):
-            if name:
-                out.setdefault(str(name).split(".")[-1].lower(), set()).update(marked)
+            if name and marked:
+                for spelled in (str(name), str(name).split(".")[-1]):
+                    out.setdefault(spelled.lower(), set()).update(marked)
     return out
 
 
-def _marked(before, private: dict[str, set[str]]) -> dict[str, set[str]]:
-    """`private` and every column marked in an earlier build: another
-    project on this database, whose contracts don't mark them, must not
-    bring their values back. `facts forget` clears the marks."""
-    out = {k: set(v) for k, v in private.items()}
-    if isinstance(before, dict):
-        for table, cols in before.items():
-            if isinstance(cols, list):
-                out.setdefault(table, set()).update(map(str, cols))
-    return out
+def _elsewhere(root: str, connections: dict, name, target: F.Target) -> bool:
+    """Whether connection `name` surely is another database than `target`.
+    Two MySQL connections can reach one database under another host name or
+    user, so there the table and column names decide."""
+    spec = connections.get(name)
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("kind") != target.kind:
+        return True
+    if target.kind != "sqlite":
+        return False
+    try:
+        return F.resolve(root, name, connections, must_exist=False).id != target.id
+    except F.FactsError:
+        return False
 
 
 def _tables(metas, details, sql, schema: str) -> list[Table]:
@@ -500,33 +558,42 @@ def _names(tables: list[Table], database: str) -> set[str]:
     return names
 
 
+def prepare(store: F.Store, target: F.Target, values: bool | None,
+            private: dict, say) -> tuple[bool, dict]:
+    """(store values?, every marked column), after removing what may not
+    stay. With the lock held."""
+    store.remove_leftovers()
+    keep, note = F.choose_values(store.meta(), values, store.meta_lost())
+    if note:
+        say(note)
+    if not keep and store.drop_values():
+        say("removed the values stored before")
+    store.set_meta(kind=target.kind, database=target.database, values=keep,
+                   connection_id=target.connection_id)
+    return keep, store.mark(private)
+
+
 def build(target: F.Target, connect, *, wanted: list[str] | None = None,
           values: bool | None = None, fresh: bool = False,
           private: dict[str, set[str]] | None = None, say=lambda line: None
           ) -> Result:
     """Measure and store. `connect()` opens the adapter; `wanted` are the
     `--tables` (None: all); `say` gets one line per table."""
-    store = F.Store(target.id)
+    store = F.Store(target.id, target.root)
     with store.lock():
-        store.remove_leftovers()
-        keep, note = F.choose_values(store.meta(), values)
-        if note:
-            say(note)
-        if not keep and store.drop_values():
-            say("removed the values stored before")
-        store.set_meta(kind=target.kind, database=target.database, values=keep,
-                       connection_id=target.connection_id)
+        keep, private = prepare(store, target, values, private or {}, say)
         if fresh:
             store.remove(F.PROGRESS)
-            # Kept, so a stopped --fresh build doesn't go on from the old
-            # facts of these tables.
-            store.set_meta(fresh=["*"] if wanted is None else
-                           sorted(w.lower() for w in wanted))
+            # Kept until each is measured, so a stopped --fresh build
+            # doesn't go on from the old facts of these tables.
+            again = set(store.meta().get("fresh") or ())
+            store.set_meta(fresh=["*"] if wanted is None or "*" in again else
+                           sorted(again | {w.lower() for w in wanted}))
         started = time.monotonic()
         reader = Reader(connect)
         try:
-            return _build(store, target, reader, wanted, keep, private or {},
-                          say, started)
+            return _build(store, target, reader, wanted, keep, private, say,
+                          started)
         finally:
             reader.close()
 
@@ -539,14 +606,17 @@ def _build(store, target, reader, wanted, values, private, say, started):
     details = adapter.catalog_details(schema=target.database)
     tables = _tables(metas, details, sql, target.database)
     names = _names(tables, target.database)
-    private = _marked(store.meta().get("marked"), private)
-    store.set_meta(tables=sum(not t.is_view for t in tables),
-                   marked={k: sorted(v) for k, v in sorted(private.items()) if v})
+    store.set_meta(tables=sum(not t.is_view for t in tables))
     asked = None if wanted is None else {w.lower() for w in wanted}
     redo = set(store.meta().get("fresh") or ())
     old, pieces, began = store.facts(), store.pieces(), _now()
-    reused = _reuse(tables, pieces, old, values, private, lambda t: bool(
+    renewed = {p["name"] for p in pieces if p["piece"] == "table"}
+    reused = _reuse(tables, pieces, old, values, lambda t: bool(
         redo & {"*", *t.spelled}) and (asked is None or bool(asked & t.spelled)))
+    # --fresh tables this run wasn't asked for: still to be done.
+    later = sorted(t.name.lower() for t in tables
+                   if redo & {"*", *t.spelled} and t.name not in renewed
+                   and not t.is_view and not (asked is None or asked & t.spelled))
 
     # Rows first: tables with few rows go first, so a budget that runs out
     # has covered the most tables.
@@ -588,7 +658,7 @@ def _build(store, target, reader, wanted, values, private, say, started):
             say(f"[{n}/{len(counted)}] {F.shown(t.name)}: not measured (budget)")
             continue
         measure_table(t, rows, reader, sql, values,
-                      private.get(t.bare.lower(), set()))
+                      F.marked_columns(private, t.name))
         store.add_piece({"piece": "table", "digest": t.digest, "name": t.name,
                          "values": values, "table": t.entry,
                          "not_checked": t.missed}, names)
@@ -617,13 +687,13 @@ def _build(store, target, reader, wanted, values, private, say, started):
         doc["started"], doc["finished"] = old["started"], old["finished"]
     store.write_facts(doc, names)
     store.remove(F.PROGRESS)
-    store.set_meta(fresh=[])
+    store.set_meta(fresh=later)
     return Result(doc=doc, path=store.path(F.FACTS), ran=dict(reader.ran),
                   seconds=time.monotonic() - started, reused=len(reused),
                   changed=changed, unchanged=unchanged)
 
 
-def _reuse(tables, pieces, old, values, private, redo) -> list[Table]:
+def _reuse(tables, pieces, old, values, redo) -> list[Table]:
     """Take finished tables from a stopped build, then from the last
     facts file (not one to `redo`: --fresh). Not when the columns, the keys or the limits changed, nor
     for a table measured without values when they are wanted."""
@@ -649,12 +719,6 @@ def _reuse(tables, pieces, old, values, private, redo) -> list[Table]:
             continue
         t.entry, t.missed = entry, missed
         out.append(t)
-        # A contract may have marked a column since.
-        marked = private.get(t.bare.lower(), set())
-        for name, col in entry["measured"]["columns"].items():
-            if name.lower() in marked:
-                col.setdefault("personal", "pii: true in a contract")
-                _drop_values(col)
     return out
 
 
@@ -664,7 +728,7 @@ def summary(result: Result) -> dict:
     entries = list(doc["tables"].values())
     measured = [e for e in entries if "measured" in e]
     keys = [e for e in measured if e["measured"]["keys"] and not e["declared"]["keys"]]
-    skipped = [e["not_measured"]["reason"] for e in entries if "not_measured" in e]
+    missing = F.missing(doc)
     return {
         "tables": len(measured), "views": sum(e["type"] == "view" for e in entries),
         "empty_tables": sum(not e["measured"]["rows"] for e in measured),
@@ -675,8 +739,7 @@ def summary(result: Result) -> dict:
         "groups": len(doc["groups"]),
         "cant_tell": len(doc["cant_tell"]) + doc["cant_tell_more"],
         "near_copies": len(doc["near_copies"]),
-        "tables_not_measured": {r: skipped.count(r) for r in sorted(set(skipped))},
-        "not_checked": sum(m.get("count", 1) for m in doc["not_checked"]),
+        "tables_not_measured": missing["tables"], "not_checked": missing["other"],
         "values_stored": doc["values"],
         "seconds": round(result.seconds, 1), "queries": result.ran["queries"],
         "rows_read": result.ran["rows"], "tables_reused": result.reused,
@@ -704,10 +767,7 @@ def summary_lines(name: str, result: Result) -> list[str]:
                      "at a key that counts 1, 2, 3, but only the values say so "
                      "(listed in the file)")
     lines.append(f"  near-copies  {n(s['near_copies'], 'pair')} of tables")
-    missed = [f"{n(c, 'table')} ({r})" for r, c in s["tables_not_measured"].items()]
-    if s["not_checked"]:
-        missed.append(f"{s['not_checked']:,} smaller things (listed in the file)")
-    lines.append(f"  not checked  {', '.join(missed) if missed else 'nothing left out'}")
+    lines.append(f"  missing      {F.missing_text(result.doc)[0] or 'nothing'}")
     lines.append(
         f"  read         only the row counts: they and the columns are the same "
         f"as in the build of {result.doc['finished']} (--fresh measures again)"
