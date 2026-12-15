@@ -12,7 +12,8 @@ store is outside every project, in the user's cache folder:
 `<id>` is a hash of what the connection resolves to (kind, host, port, user
 and database, or a SQLite file's real path), never of the password. So two
 projects on one database share facts, and a project reaches only the facts
-of a connection it can itself resolve.
+of a connection it can itself resolve. A cache folder inside the project
+is refused.
 
 A fact is `declared` (the catalog says so) or `measured` (from rows: when,
 over how many, all of them or not). Nothing here is ever confirmed: only a
@@ -34,6 +35,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 
 from truequery import safewrite
@@ -115,14 +117,20 @@ class _Name:
 _TIME = _pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
 _HEX = _pattern(r"[0-9a-f]{8,64}")
 # Why something isn't there. `code` is the database's error number.
-REASONS = ("timed out", "query failed", "budget", "too many",
-           "no readable columns", "not asked for", "other schema")
+NOT_ASKED = "not asked for"
+REASONS = ("timed out", "skipped after timeouts", "query failed", "budget",
+           "too many", "no readable columns", NOT_ASKED, "other schema",
+           "no such table", "no such key", "not text", "counts don't add up")
 _WHY_NOT = {"reason": _word(*REASONS), "code": _pattern(r"[A-Z0-9_]{1,40}")}
 # Why a personal column has no values.
+MARKED = "pii: true in a contract"
 PERSONAL = ("by its name", "its values look like email addresses",
             "its values look like phone numbers",
             "its values look like people's names",
-            "its values look like passwords or keys", "pii: true in a contract")
+            "its values look like card numbers",
+            "its values look like network addresses",
+            "its values look like passwords or keys",
+            "long text, which can hold anything", MARKED)
 _COST = {"queries": _is_count, "rows": _is_count}
 _ROWS_PER_VALUE = {"mean": _is_number, "max": _is_count, "repeated": _is_number}
 _COLUMN = {
@@ -175,6 +183,8 @@ _FACTS = {
     "tables": _Map(_TABLE), "links": [_LINK], "near_copies": [_NEAR_COPY],
     "not_checked": [_NOT_CHECKED], "read": _COST, "links_digest": _HEX,
     "digests": _Map(_HEX),
+    # `missing`, counted as the file is written
+    "missing": {"tables": {r: _is_count for r in REASONS}, "other": _is_count},
 }
 # One finished piece of a build (a line of progress.jsonl).
 _PIECE = {
@@ -251,20 +261,94 @@ def strip_values(doc: dict) -> bool:
     return found
 
 
+def missing(doc: dict) -> dict:
+    """What a build didn't measure: tables by reason, and how many smaller
+    things (a column, a list of values, a link, a count). The one place it
+    is worked out, for the file, `init --measure` and `facts status`."""
+    tables: dict[str, int] = {}
+    other = sum(m.get("count", 1) for m in doc.get("not_checked") or [])
+    for table in (doc.get("tables") or {}).values():
+        if "not_measured" in table:
+            why = table["not_measured"]["reason"]
+            tables[why] = tables.get(why, 0) + 1
+    for thing in [*_columns(doc), *(doc.get("links") or []),
+                  *(doc.get("near_copies") or [])]:
+        # A declared link to a table nobody asked for: the table says it.
+        other += thing.get("not_measured", {}).get("reason", NOT_ASKED) != NOT_ASKED
+    return {"tables": dict(sorted(tables.items())), "other": other}
+
+
+def missing_text(doc: dict) -> tuple[str, int]:
+    """(`missing` in words, or "", and how many of them were asked for)."""
+    found = missing(doc)
+    parts = [f"{_plural(n, 'table')} ({why})" for why, n in found["tables"].items()]
+    if found["other"]:
+        parts.append(f"{_plural(found['other'], 'smaller thing')} "
+                     "(listed in the file)")
+    return ", ".join(parts), found["other"] + sum(
+        n for why, n in found["tables"].items() if why != NOT_ASKED)
+
+
+# -- which columns a contract marks --------------------------------------------------
+
+def marked_columns(marks: dict, relation: str) -> set[str]:
+    """The columns (lower case) `marks` has for a table, however it is
+    spelled there: `main.people`, `people`. A name that could also be
+    another table's counts: more private, never less."""
+    parts = relation.lower().split(".")
+    return {str(c) for i in range(len(parts))
+            for c in marks.get(".".join(parts[i:])) or ()}
+
+
+def _hide_marked(tables: dict, marks: dict) -> bool:
+    """Remove the values of marked columns from {relation: its entry}."""
+    found = False
+    for relation, entry in tables.items():
+        marked = marked_columns(marks, relation)
+        for name, col in ((entry.get("measured") or {}).get("columns") or {}).items():
+            if name.lower() in marked:
+                col.setdefault("personal", MARKED)
+                for field in VALUE_FIELDS:
+                    found = col.pop(field, None) is not None or found
+    return found
+
+
 # -- which database ---------------------------------------------------------------
 
 @dataclass(frozen=True)
 class Target:
     """The database a connection points at. `id` names its store's folder;
-    `connection_id` is the same for every schema of the connection."""
+    `connection_id` is the same for every schema of the connection. `root`
+    is the project asking: its facts are never stored inside it."""
     kind: str
     id: str
     connection_id: str
     database: str
+    root: str | None = None
 
 
 def _hash(parts: list) -> str:
     return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def _as_on_disk(path: str) -> str:
+    """The path as its folders spell it: where the disk ignores case,
+    `Shop.db` and `shop.db` are one file."""
+    head, tail = os.path.split(path)
+    if not tail:
+        return path
+    head = _as_on_disk(head)
+
+    def fold(name: str) -> str:
+        return unicodedata.normalize("NFC", name).casefold()
+    try:
+        names = os.listdir(head)
+        if tail not in names:
+            tail = next((n for n in sorted(names) if fold(n) == fold(tail)
+                         and os.path.samefile(os.path.join(head, n), path)), tail)
+    except OSError:
+        pass
+    return os.path.join(head, tail)
 
 
 def require_supported(connections: dict, name: str) -> str:
@@ -282,19 +366,21 @@ def require_supported(connections: dict, name: str) -> str:
 
 
 def resolve(root: str, name: str, connections: dict,
-            schema: str | None = None, *, any_schema: bool = False) -> Target:
+            schema: str | None = None, *, any_schema: bool = False,
+            must_exist: bool = True) -> Target:
     """The database connection `name` points at, without connecting.
-    `any_schema`: the caller only needs `connection_id`."""
+    `any_schema`: the caller only needs `connection_id`. `must_exist=False`:
+    only its facts matter, so a SQLite file may be gone."""
     from truequery import adapters
     kind = require_supported(connections, name)
     spec = connections[name]
     try:
         if kind == "sqlite":
             path = adapters.resolve_local_path(root, spec["path"])
-            if not os.path.isfile(path):
+            if must_exist and not os.path.isfile(path):
                 raise FactsError(f"connection {name}: the database file isn't "
                                  "there")
-            what, database = ["sqlite", os.path.normcase(path)], "main"
+            what, database = ["sqlite", os.path.normcase(_as_on_disk(path))], "main"
         else:
             from truequery.adapters.mysql import dsn_for
             # Only these four fields: never the password, not even hashed.
@@ -312,8 +398,8 @@ def resolve(root: str, name: str, connections: dict,
                          "database, so add one to it or pass --schema")
     conn_id = _hash(what)
     if kind == "sqlite" or not schema or schema == database:
-        return Target(kind, conn_id, conn_id, database)
-    return Target(kind, _hash(what + ["schema", schema]), conn_id, schema)
+        return Target(kind, conn_id, conn_id, database, root)
+    return Target(kind, _hash(what + ["schema", schema]), conn_id, schema, root)
 
 
 # -- the store ----------------------------------------------------------------------
@@ -330,6 +416,32 @@ def _root() -> str:
     return os.path.join(_base(), "truequery", "facts")
 
 
+def require_outside(root: str) -> None:
+    """Refuse a facts folder inside the project `root`, links followed:
+    what is in a project gets committed, copied and shared."""
+    folder, root = os.path.realpath(_root()), os.path.realpath(root)
+    at, above = folder, os.path.dirname(folder)
+    while at != root and not _same_folder(at, root):
+        if at == above:
+            return
+        at, above = above, os.path.dirname(above)
+    raise FactsError(
+        f"facts can hold values from your data, so they can't be kept inside "
+        f"the project, and {shown(folder)} is in it. "
+        + ("XDG_CACHE_HOME says so: set it to a folder outside the project"
+           if os.path.isabs(os.environ.get("XDG_CACHE_HOME") or "") else
+           "That is your home folder's cache: set XDG_CACHE_HOME to a full "
+           "path outside the project")
+        + ". Nothing was stored")
+
+
+def _same_folder(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def _plain_errors():
     try:
@@ -343,12 +455,13 @@ def _plain_errors():
 
 class Store:
     """One database's folder. Only the files named at the top of this
-    module are ever written or removed, never through a link."""
+    module are ever written or removed, never through a link, and nothing
+    is written inside the project `root`."""
 
-    def __init__(self, store_id: str) -> None:
+    def __init__(self, store_id: str, root: str | None = None) -> None:
         if not _ID.fullmatch(store_id):
             raise ValueError("not a store id")
-        self.base = _base()
+        self.base, self.root = _base(), root
         self.folder = os.path.join(_root(), store_id)
         self._lock = None
 
@@ -356,6 +469,8 @@ class Store:
         return os.path.join(self.folder, name)
 
     def _make_folder(self) -> None:
+        if self.root is not None:
+            require_outside(self.root)
         os.makedirs(self.base, exist_ok=True)
         safewrite.makedirs(self.base, self.folder, perm=0o700)
         if os.name != "nt":
@@ -395,6 +510,11 @@ class Store:
     def meta(self) -> dict:
         return self._read_json(STORE)
 
+    def meta_lost(self) -> bool:
+        """Something is stored, but store.json is gone, damaged or another
+        version's: the choice about values can't be read."""
+        return not self.meta() and bool(set(self.files()[0]) - {LOCK})
+
     def set_meta(self, **changes) -> dict:
         meta = {**self.meta(), "version": VERSION, **changes}
         self._write(STORE, json.dumps(meta, indent=1, sort_keys=True) + "\n")
@@ -413,6 +533,7 @@ class Store:
 
     def write_facts(self, doc: dict, names: set[str] | None) -> None:
         check(doc, names)
+        doc["missing"] = missing(doc)
         # ASCII only: a value with control characters or half a character
         # is escaped, and the file prints safely.
         self._write(FACTS, json.dumps(doc, indent=1, allow_nan=False) + "\n")
@@ -493,6 +614,39 @@ class Store:
         if self._read_text(PROGRESS) is not None:
             self.write_pieces(pieces)
         return found
+
+    def mark(self, private: dict) -> dict[str, list[str]]:
+        """Add {table: columns} a contract marks `pii: true` to the marks
+        kept here, remove what is stored of their values now, and return
+        them all. A mark stays until `forget`: another project on this
+        database, whose contracts don't have it, must not bring the values
+        back. Call with the lock held."""
+        before = self.meta().get("marked")
+        marks = {str(t).lower(): set(map(str, cols)) for t, cols in (
+            before.items() if isinstance(before, dict) else ())
+            if isinstance(cols, list)}
+        for table, cols in private.items():
+            marks.setdefault(table.lower(), set()).update(c.lower() for c in cols)
+        doc, pieces = self.facts(), self.pieces()
+        for tables in [doc.get("tables") or {}, *(
+                {p["name"]: p["table"]} for p in pieces if "table" in p)]:
+            for relation, entry in tables.items():   # store.json was lost
+                for name, col in ((entry.get("measured") or {}).get("columns")
+                                  or {}).items():
+                    if col.get("personal") == MARKED:
+                        marks.setdefault(relation.lower(), set()).add(name.lower())
+        kept = {t: sorted(c) for t, c in sorted(marks.items()) if c}
+        self.set_meta(marked=kept)
+        if not doc:
+            self.remove(FACTS)       # unreadable: it could hold anything
+        elif _hide_marked(doc["tables"], kept):
+            self.write_facts(doc, None)
+        for p in pieces:
+            if "table" in p:
+                _hide_marked({p["name"]: p["table"]}, kept)
+        if self._read_text(PROGRESS) is not None:
+            self.write_pieces(pieces)
+        return kept
 
     def locked(self) -> bool:
         try:
@@ -583,13 +737,28 @@ def forget(store: Store) -> dict:
     return {"files": removed, "bytes": size, "left": len(other)}
 
 
-def choose_values(meta: dict, flag: bool | None) -> tuple[bool, str | None]:
+def turn_values_off(target: Target) -> bool:
+    """`--no-values`: remove what is stored and remember the choice, before
+    anything else can fail. True when there was a value."""
+    store = Store(target.id, target.root)
+    with store.lock():
+        found = store.drop_values()
+        store.set_meta(kind=target.kind, database=target.database, values=False,
+                       connection_id=target.connection_id)
+    return found
+
+
+def choose_values(meta: dict, flag: bool | None, lost: bool = False
+                  ) -> tuple[bool, str | None]:
     """(store values?, a line to say) from the flag and the choice the
-    store remembers."""
-    before = meta.get("values")
+    store remembers. `lost`: it can't be read, so it could have been no."""
     if flag is None:
-        if before is False:
-            return False, ("no values stored: --no-values was chosen for this "
+        if lost:
+            return False, ("no values stored: the record of your choice about "
+                           "them can't be read, and it may have been "
+                           "--no-values (--values turns them on)")
+        if meta.get("values") is False:
+            return False, ("no values stored: they were turned off for this "
                            "database before (--values turns them on)")
         return True, None
     return flag, None
@@ -616,36 +785,40 @@ def status_lines(name: str, store: Store) -> list[str]:
     head = f"connection {name}, {meta.get('kind', '?')} database " \
            f"{shown(meta.get('database', '?'))}"
     ours, _other = store.files()
-    if not (set(ours) - {LOCK}):
+    off = " (--no-values)" if meta.get("values") is False else ""
+    if not {FACTS, PROGRESS} & set(ours):
         return [f"connection {name}: nothing measured yet (truequery init "
-                f"--from-db {name} --measure)"]
-    lines = [head]
+                f"--from-db {name} --measure)"
+                + (". No values will be stored (--no-values)" if off else "")]
+    lines, unread = [head], FACTS in ours and not doc
     if doc:
         done = [t for t in doc["tables"].values() if "measured" in t]
-        left = sum(c.get("count", 1) for c in doc["not_checked"])
         lines.append(f"  facts     {_plural(len(done), 'table')} measured, "
                      f"{_plural(len(doc['links']), 'link')}, "
-                     f"{_plural(len(doc['near_copies']), 'near-copy pair')}"
-                     + (f"; {left:,} not checked" if left else ""))
+                     f"{_plural(len(doc['near_copies']), 'near-copy pair')}")
+        left, asked = missing_text(doc)
+        if left:
+            lines.append(f"  missing   {left}")
         lines.append(f"  measured  {doc['started']} to {doc['finished']}")
+    if unread:
+        lines.append("  facts     not readable by this version of TrueQuery; "
+                     "measure again")
     if PROGRESS in ours:
         n = sum(1 for p in store.pieces() if p["piece"] == "table")
         of = f" of {meta['tables']:,}" if isinstance(meta.get("tables"), int) else ""
         lines.append(f"  build     not finished: {n:,}{of} tables done "
                      + ("(running now)" if store.locked() else
                         "(run the same command to go on)"))
-    elif not doc:
-        lines.append("  facts     not readable by this version of TrueQuery; "
-                     "measure again")
-    else:
-        lines.append("  build     finished")
+    elif doc:
+        lines.append("  build     finished" + (
+            f", with {_plural(asked, 'thing')} not measured" if asked else ""))
     has = any(VALUE_FIELDS.keys() & c.keys()
               for d in [doc, *store.pieces()] for c in _columns(d))
     lines.append("  values    " + (
         "stored (short lists of values, smallest and largest)" if has else
-        "none stored" + (" (--no-values)" if meta.get("values") is False else "")))
+        "unknown: the facts can't be read" if unread else "none stored" + off))
     lines.append(f"  size      {_size(store.size())}")
-    lines.append(f"  where     {store.path(FACTS if doc else PROGRESS)}")
+    lines.append(f"  where     {store.path(FACTS if FACTS in ours else PROGRESS)}")
     return lines
 
 
@@ -654,7 +827,8 @@ def run_status(root: str, connections: dict, only: str | None) -> tuple[int, lis
     out, err, mine, code = [], [], set(), 0
     for name in ([only] if only else sorted(connections)):
         try:
-            target = resolve(root, name, connections, any_schema=True)
+            target = resolve(root, name, connections, any_schema=True,
+                             must_exist=False)
         except NotSupported as exc:
             out.append(str(exc))
             continue
@@ -685,7 +859,8 @@ def run_forget(root: str, connections: dict, only: str | None
     """Remove one connection's facts, or everyone's (`only=None`)."""
     if only:
         try:
-            targets = stores_for(resolve(root, only, connections, any_schema=True))
+            targets = stores_for(resolve(root, only, connections,
+                                         any_schema=True, must_exist=False))
         except NotSupported as exc:
             return 0, [f"{exc}: nothing to remove"], []
         except FactsError as exc:
