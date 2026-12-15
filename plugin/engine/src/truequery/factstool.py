@@ -1765,8 +1765,12 @@ def path(facts: Facts, one: str, two: str) -> list[list[str]]:
     shared = [w for w in shared if w not in worse]
     if strong or shared:
         blocks += _ways_blocks(a, b, [*strong, *shared], paths)
+    elif nothing and (paths or weak):
+        # Said first: what follows can fill a page.
+        blocks.append([f"{a.shown} to {b.shown}: {_some([w.on() for w in nothing], BEST)} "
+                       f"return{'s' if len(nothing) == 1 else ''} no rows (why: at the end)."])
     if paths:
-        blocks += _paths_blocks(a, b, paths, count, bool(strong or shared))
+        blocks += _paths_blocks(a, b, paths, count, bool(strong or shared or nothing))
     if worse:
         blocks.append(["Both tables also have a column for the same key, which repeats "
                        "rows on both sides: " + _some([w.on() for w in worse], BEST)
