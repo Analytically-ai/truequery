@@ -259,7 +259,8 @@ at the end of the turn.
   `pd.DataFrame` annotation, or built in another module, isn't followed,
   and what a column means (money, units, time zones) needs contracts.
 - **Join fan-out in some query shapes.** `result/join-fanout` measures
-  `SUM`, `AVG` and `COUNT` over a joined table, grouped or as a window over
+  `SUM`, `AVG`, `COUNT`, `STDDEV` and `VARIANCE` over a joined table,
+  grouped or as a window over
   a whole partition, in up to 4 `SELECT`s per query (the main query first,
   then CTEs, derived tables and set-operation branches). It names as not
   checked: running or

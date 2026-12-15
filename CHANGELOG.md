@@ -228,9 +228,14 @@ there.
   up group rows, not table rows. The grouped aggregates beside it are
   checked as before. A `COUNT` of a table's key in a window partitioned by
   that key counts the joined rows, as it does with `GROUP BY` that key.
+  `STDDEV`, `VARIANCE` and their `_SAMP`/`_POP` forms (MySQL's `STD`,
+  T-SQL's `STDEV`, `STDEVP`, `VAR`, `VARP`) are now measured like `AVG`,
+  grouped or as a window: repeated rows weight them the same way.
   An `AVG` over a table whose database key (primary or unique, not only
-  a contract's) is in the `GROUP BY` or `PARTITION BY` now passes, grouped or as a window: each group holds one of its rows,
-  so the repeats all carry the same value (`SUM` there is still a finding).
+  a contract's) is in the `GROUP BY` or `PARTITION BY` now passes, grouped
+  or as a window: each group holds one of its rows, so the repeats all
+  carry the same value (`SUM` there is still a finding, and so is
+  `STDDEV_SAMP`: one row gives NULL, its repeats 0).
   A window beside a function TrueQuery doesn't know isn't measured (the
   function may be an aggregate).
 - **`result/join-fanout` checks aggregates in CTEs, derived tables and
@@ -251,22 +256,28 @@ there.
   and branches run last, after the checks on the final result, so they
   can't use up the budget first. The empty-result, all-NULL, value and
   NULL-input checks are about the final result and stay on the main query.
-- **`sql/accidental-cross-join` is quiet when one side is at most one
-  row.** `WITH m AS (SELECT COUNT(*) c FROM a WHERE …), i AS (SELECT
-  COUNT(*) c, AVG(x) v FROM b WHERE …) SELECT m.c, i.c, i.v FROM m, i`
-  puts two totals side by side, and pairing with one row repeats nothing.
-  The rule is now quiet when either side is, from the SQL alone, at most
-  one row: a CTE or derived table whose `SELECT` has aggregates and no
+- **`sql/accidental-cross-join` is quiet when a side is at most one row
+  and nothing adds it up.** `WITH m AS (SELECT COUNT(*) c FROM a WHERE …),
+  i AS (SELECT COUNT(*) c, AVG(x) v FROM b WHERE …) SELECT m.c, i.c, i.v
+  FROM m, i` puts two totals side by side, and pairing with one row
+  repeats nothing. The rule is now quiet when both sides are at most one
+  row, or when one side is and no aggregate of that `SELECT` reads its
+  columns (`SELECT o.*, m.c FROM orders o, m` and `COUNT(*)` are quiet;
+  `SELECT SUM(m.c) FROM m, orders` and `AVG(m.c)` still fire, because
+  `m.c` repeats once per order). A side is at most one row, from the SQL
+  alone, when it is a CTE or derived table whose `SELECT` has aggregates and no
   `GROUP BY` (and no window or set-returning function in its `SELECT`
   list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW
   ONLY`), a `SELECT` with no `FROM`, or a CTE that only joins such sides.
   Still flagged: a CTE with a `GROUP BY`, plain tables on both sides, any
   CTE of a `WITH RECURSIVE`, a side with a function TrueQuery doesn't know
   in its `SELECT` list (it may return many rows), and, outside SQLite, a
-  name inside a CTE that only a later CTE defines (a table there). An explicit `CROSS JOIN` stays quiet, as
-  before. The trade-off: a one-row side joined to many rows is repeated
-  once per row, so a `SUM` over the one-row side's column beside it adds it
-  up many times; that is no longer flagged here.
+  name inside a CTE that only a later CTE defines (a table there). An
+  unqualified column in an aggregate counts as the one-row side's unless
+  its column list shows otherwise. An explicit `CROSS JOIN` stays quiet,
+  as before. Not seen: an outer query that adds up the repeated value
+  through a derived table (`SELECT SUM(x.c) FROM (SELECT m.c FROM orders,
+  m) x`).
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is

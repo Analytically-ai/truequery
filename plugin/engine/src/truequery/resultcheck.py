@@ -158,8 +158,49 @@ def _arg(node, name):
     return value if value is not None else node.args.get(name + "_")
 
 
-_AGGS = (exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max)
-_MEASURES = (exp.Sum, exp.Avg, exp.Count)
+# Spread: repeated rows weight STDDEV and VARIANCE as they weight AVG.
+_SPREAD = (exp.Stddev, exp.StddevSamp, exp.StddevPop, exp.Variance,
+           exp.VariancePop)
+_SPREAD_NAMES = {"Stddev": "STDDEV", "StddevSamp": "STDDEV_SAMP",
+                 "StddevPop": "STDDEV_POP", "Variance": "VARIANCE",
+                 "VariancePop": "VAR_POP"}
+# Spellings sqlglot leaves as unknown functions (it reads STDEV as STDDEV),
+# only in the dialect that has them built in: elsewhere the name may be a
+# user's own scalar function.
+_SPREAD_FNS = {"mysql": frozenset({"std"}),
+               "tsql": frozenset({"stdevp", "var", "varp"})}
+_AGGS = (exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max) + _SPREAD
+_MEASURES = (exp.Sum, exp.Avg, exp.Count) + _SPREAD
+
+
+def _mark_spread(tree, dialect) -> None:
+    names = _SPREAD_FNS.get((dialect or "").lower(), frozenset())
+    if not names:
+        return
+    for node in tree.find_all(exp.Anonymous):
+        if str(node.this).lower() in names and len(node.expressions) == 1:
+            node.meta["spread"] = True
+
+
+def _spread_fn(node) -> bool:
+    """MySQL's STD(x), T-SQL's STDEV(x), VAR(x), … (marked at parse)."""
+    return isinstance(node, exp.Anonymous) and bool(node.meta.get("spread"))
+
+
+def _has_agg(node) -> bool:
+    return node.find(*_AGGS) is not None or any(
+        _spread_fn(n) for n in node.find_all(exp.Anonymous))
+
+
+def _agg_name(agg) -> str:
+    """The function as the finding names it: SUM, AVG, STDDEV_SAMP, …"""
+    if isinstance(agg, exp.Anonymous):
+        return str(agg.this).upper()
+    return _SPREAD_NAMES.get(type(agg).__name__, type(agg).__name__.upper())
+
+
+def _measure_arg(agg):
+    return agg.expressions[0] if isinstance(agg, exp.Anonymous) else agg.this
 
 
 def table_label(node) -> str:
@@ -186,6 +227,7 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     while isinstance(tree, exp.Subquery):
         tree = tree.this
     shape.tree = tree
+    _mark_spread(tree, dialect)
     cte_names = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
     shape.cte_names = cte_names
     for t in tree.find_all(exp.Table):
@@ -211,7 +253,7 @@ def _fill(shape: Shape, select: exp.Select, cte_names: set) -> None:
     """The SELECT's own facts: aggregates, GROUP BY, joins, FROM items."""
     shape.select = select
     projections = select.expressions
-    shape.aggregate = any(p.find(*_AGGS) for p in projections)
+    shape.aggregate = any(_has_agg(p) for p in projections)
     shape.grouped = select.args.get("group") is not None
     shape.has_join = bool(select.args.get("joins"))
     from_ = _arg(select, "from")
@@ -304,7 +346,7 @@ def _walk(node, label: str, visible: list, recursive: bool, out: list,
 
 def _is_candidate(select) -> bool:
     return bool(select.args.get("joins")) and any(
-        p.find(*_AGGS) for p in select.expressions)
+        _has_agg(p) for p in select.expressions)
 
 
 def fanout_scopes(shape: Shape, dialect: str) -> list:
@@ -466,7 +508,9 @@ def _plain_aggregates(select) -> bool:
     if select.args.get("having") is not None:
         nodes.append(select.args["having"])
     return any(_window_of(agg) is None
-               for node in nodes for agg in node.find_all(exp.AggFunc))
+               for node in nodes for agg in node.find_all(exp.AggFunc,
+                                                          exp.Anonymous)
+               if not isinstance(agg, exp.Anonymous) or _spread_fn(agg))
 
 
 def window_text(partition) -> str:
@@ -529,13 +573,15 @@ def _all_measures(shape: Shape):
     select = shape.select
     grouped = shape.grouped or _plain_aggregates(select)
     having = select.args.get("having")
-    unknown = any(isinstance(n, exp.Anonymous)
+    unknown = any(isinstance(n, exp.Anonymous) and not _spread_fn(n)
                   for p in list(select.expressions)
                   + ([having] if having is not None else [])
                   for n in p.walk())
     for proj in select.expressions:
-        for agg in proj.find_all(*_MEASURES):
-            arg = agg.this
+        for agg in proj.find_all(*_MEASURES, exp.Anonymous):
+            if isinstance(agg, exp.Anonymous) and not _spread_fn(agg):
+                continue
+            arg = _measure_arg(agg)
             if isinstance(arg, exp.Distinct):
                 distinct_only = True
                 continue
@@ -593,7 +639,7 @@ def _group_exprs(select: exp.Select):
         elif isinstance(g, exp.Column) and not g.table and \
                 g.name.lower() in by_alias:
             g = by_alias[g.name.lower()]
-        if g.find(*_AGGS):
+        if _has_agg(g):
             return None, "GROUP BY has an aggregate in it"
         out.append(g.copy())
     return out, None
@@ -1012,7 +1058,7 @@ def _groups_hold_key(shape, alias, key, window) -> bool:
 
 def _agg_effect(measures, alias, name, window: str | None = None) -> str:
     """What repeated rows do to each aggregate kind, as a fact, not a size."""
-    kinds = {type(a).__name__.upper() for al, a in measures if al == alias}
+    kinds = {_agg_name(a) for al, a in measures if al == alias}
     over = f"{name} (a window, {window})" if window else name
     bits = []
     counting = [k for k in ("SUM", "COUNT") if k in kinds]
@@ -1020,8 +1066,12 @@ def _agg_effect(measures, alias, name, window: str | None = None) -> str:
         verb = "count" if len(counting) > 1 else "counts"
         bits.append(f"{' and '.join(counting)} over {over} {verb} some {name} "
                     "more than once")
-    if "AVG" in kinds:
-        bits.append(f"AVG over {over} is weighted toward the repeated rows")
+    weighted = [k for k in ["AVG"] + sorted(kinds - {"SUM", "COUNT", "AVG"})
+                if k in kinds]
+    if weighted:
+        verb = "are" if len(weighted) > 1 else "is"
+        bits.append(f"{' and '.join(weighted)} over {over} {verb} weighted "
+                    "toward the repeated rows")
     return "; ".join(bits)
 
 

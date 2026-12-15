@@ -224,7 +224,9 @@ Result       ann.sql on shop (sqlite): users rows repeat after the join (2 joine
 
 **Window functions.** Ranking and navigation functions (`ROW_NUMBER`,
 `RANK`, `LAG`, `FIRST_VALUE`, …) add nothing up, so the check ignores
-them. `SUM`, `AVG` or `COUNT` used as a window over a whole partition
+them. `SUM`, `AVG`, `COUNT`, `STDDEV` or `VARIANCE` (and their
+`_SAMP`/`_POP` forms, MySQL's `STD`, T-SQL's `STDEV`, `STDEVP`, `VAR`,
+`VARP`) used as a window over a whole partition
 (`OVER (PARTITION BY …)` or `OVER ()`, no `ORDER BY`, no frame; a named
 `WINDOW` too) is checked like a grouped aggregate, with the partition as
 the group:
@@ -236,11 +238,14 @@ w.sql [result/join-fanout] inst rows repeat after the join: 7 joined rows for 3 
 Not checked, with the reason: a running or framed window aggregate (each
 row adds up a different set of rows), and a window aggregate in a query
 that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
-the table's rows; the grouped aggregates beside it are checked. `MIN`,
+the table's rows; the grouped aggregates beside it are checked. `STDDEV`
+and `VARIANCE` are weighted by repeated rows as `AVG` is, and say so. `MIN`,
 `MAX` and `COUNT(*)` aren't measured, as a window or grouped. An `AVG`
 over a table whose key (from the database: a primary or unique key) is in
 the `GROUP BY` or `PARTITION BY` passes: each group holds one of its rows,
-so the average is that row's value. A key from a contract alone isn't
+so the average is that row's value (not `STDDEV` or `VARIANCE`: the
+sample forms give NULL for one row and 0 for its repeats). A key from a
+contract alone isn't
 enough there: the database doesn't enforce it. A window
 beside a function TrueQuery doesn't know isn't measured: the function may
 be an aggregate.
