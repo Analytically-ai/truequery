@@ -736,21 +736,31 @@ def _narrows(select, ref, holder, alias: str, groups: set, totals: set,
     """`select` keeps only some of the scope's rows. A condition or an
     ordering on its totals alone doesn't count: every group's total
     decides the answer then."""
-    def on_totals(node) -> bool:
+    # An output alias of a total counts in a WHERE, HAVING or QUALIFY only
+    # when no FROM item has a column of that name: databases that accept
+    # the alias there read the column first (`SELECT pu.s AS id FROM pu
+    # WHERE id = 3` filters on pu.id). ORDER BY reads the alias first.
+    shown = _visible_columns(ref, holder, memo) \
+        if not select.args.get("joins") else None
+    safe_aliases = {n for n in out_totals
+                    if shown is not None and n not in shown}
+
+    def on_totals(node, aliases) -> bool:
         cols = list(node.find_all(exp.Column))
         return bool(cols) and not node.find(exp.Select) and all(
             (c.table.lower() == alias and c.name.lower() in totals)
             or (not c.table and (c.name.lower() in totals
-                                 or c.name.lower() in out_totals))
+                                 or c.name.lower() in aliases))
             for c in cols)
     for key in ("where", "having", "qualify"):
         cond = select.args.get(key)
-        if cond is not None and not on_totals(cond):
+        if cond is not None and not on_totals(cond, safe_aliases):
             return True
     if select.args.get("limit") is not None \
             or select.args.get("offset") is not None:
         order = select.args.get("order")
-        if order is None or not all(on_totals(o) for o in order.expressions):
+        if order is None or not all(on_totals(o, out_totals)
+                                    for o in order.expressions):
             return True
     distinct = select.args.get("distinct")
     if distinct is not None and distinct.args.get("on") is not None:
@@ -789,6 +799,31 @@ def _narrows(select, ref, holder, alias: str, groups: set, totals: set,
             return True   # an inner or right join to a filtered side
         before.append(join.this)
     return False
+
+
+def _visible_columns(ref, holder, memo: dict) -> set | None:
+    """The column names a scope reference shows in its SELECT (renamed by
+    a column list on its alias), or None when unknown (a `*`)."""
+    if not isinstance(holder, exp.From):
+        return None
+    if isinstance(ref, exp.Subquery):
+        body = ref.this
+    else:
+        cte = _cte_for(ref, memo) if isinstance(ref, exp.Table) else None
+        if cte is None:
+            return None
+        carried = _carry(_out_names(cte.this), cte, set(), set())
+        if carried is None or carried[0] is None:
+            return None
+        body, names = None, carried[0]
+    if body is not None:
+        names = _out_names(body)
+        if names is None:
+            return None
+    carried = _carry(names, ref, set(), set())
+    if carried is None or carried[0] is None:
+        return None
+    return set(carried[0])
 
 
 def _on_filters(on, alias: str, groups: set) -> bool:

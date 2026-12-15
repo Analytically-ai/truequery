@@ -244,7 +244,10 @@ there.
   otherwise it is named as not checked: "the outer query keeps only some
   of its rows" (a `WHERE`, `HAVING`, `QUALIFY`, `LIMIT`, `OFFSET` or
   `DISTINCT ON` in a `SELECT` on the way out, unless it reads only the
-  totals (`WHERE s > 100`, `ORDER BY s DESC LIMIT 1` stay measured); a
+  totals and the totals are in the output (`SELECT id, s … WHERE s > 100`
+  and `SELECT id, s … ORDER BY s DESC LIMIT 1` stay measured; such a
+  condition keeps the check on even when it happens to keep only groups
+  without repeats); a
   join of it on anything but equalities of its group columns; an inner
   join to a filtered side, such as `JOIN vip ON vip.id = pu.id` with `vip`
   a CTE with a `WHERE`, unless it is the preserved side of an outer join;
