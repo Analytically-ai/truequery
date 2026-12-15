@@ -428,6 +428,30 @@ def test_what_is_missing_is_counted_in_one_place(tmp_path, monkeypatch, capsys):
             "reached with 1,201 pairs") in said()
 
 
+def test_what_is_kept_for_the_run_after_a_limit_is_no_stopped_build(tmp_path):
+    store = filled(project(tmp_path))
+    said = lambda: "\n".join(F.status_lines("shop", store))     # noqa: E731
+    cut = doc() | {"links_digest": "a" * 32, "not_checked": [
+        {"what": "links", "table": "main.orders", "count": 3, "reason": "row limit"}]}
+    store.write_facts(cut, NAMES)
+    piece = {"piece": "links", "kind": "to a key", "digest": "a" * 32,
+             "name": "main.orders", "go_on": True, "links": [],
+             "tried": [["id", "main.orders", "status"]],
+             "not_checked": cut["not_checked"], "read": {"queries": 0, "rows": 0}}
+    store.write_pieces([piece])
+    assert store.pieces() == [piece]
+    assert f"finished, with 3 things not measured ({F.GO_ON})" in said()
+    store.write_pieces([piece, {**piece, "digest": "b" * 32}])
+    assert "not finished" in said()
+    cut["not_checked"], cut["near_copies"] = [], [
+        {"kind": kind, "tables": ["main.orders", "main.orders"], "score": 1,
+         "contained": 1, "columns": ["id"]}
+        for kind in (F.NEAR_COPY, F.CUT_DOWN, F.CUT_DOWN)]
+    store.write_facts(cut, NAMES)
+    assert "1 near-copy pair, 2 tables with most columns in a larger one" in said()
+    assert F.GO_ON not in said()
+
+
 def test_a_mark_covers_columns_computed_from_others(tmp_path):
     store = filled(project(tmp_path))
     both = doc()
