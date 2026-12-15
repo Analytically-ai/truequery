@@ -33,6 +33,16 @@
    quiet no. Runs and receipts still say when a user that can write was
    used.
 
+- **A column marked `pii` stays hidden however the mark is written.** In a
+  version 1 contract, `pii: email` (one word) or a map was accepted but
+  hid nothing: `verify --query` printed the column. It now means the same
+  as `pii: [email]`. A contract with a mistake in it (an unknown key, a
+  second file for the same table) still isn't used for its checks, but the
+  columns it marks are hidden now too; before, one typo showed them. When
+  its marks can't be read at all, every value is shown as `<pii>` and the
+  result's title names the file to fix. `pii: true` at the top of a
+  version 1 contract, which names no column, is now an error in
+  `contract validate`.
 - **The receipt names a change to your own config during an agent
   session:** `review`, `verify --query`, the end of the turn and the MCP
   tools' first line name the settings (never values) changed in

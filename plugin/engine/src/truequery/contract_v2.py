@@ -1425,3 +1425,56 @@ def check_metric_against_contracts(
         except ValueError as exc:
             problems.append(str(exc))
     return problems
+
+
+def pii_marks(contract) -> tuple[frozenset[str], bool]:
+    """(lowercased names of the columns a contract marks `pii`, whether it
+    also has a mark that names no column).
+
+    Read from the file's own data, so it works for a contract that isn't
+    valid too: one mistake in a file must not show the columns it marks. The
+    v1 `pii` key holds names as a list, one word (`pii: email`) or a map;
+    in v2, and anywhere else in the file, `pii: true` belongs to the key
+    it sits under."""
+    names: set[str] = set()
+    unclear = False
+
+    def entry(value) -> None:
+        nonlocal unclear
+        if isinstance(value, str) and value.strip():
+            names.add(value.strip().lower())
+            names.update(p.strip().lower() for p in value.split(",") if p.strip())
+        elif isinstance(value, dict) and isinstance(value.get("column"), str):
+            names.add(value["column"].strip().lower())
+        elif isinstance(value, dict) and value:
+            names.update(str(k).strip().lower() for k in value)
+        elif value not in (None, False, "", {}):
+            unclear = True
+
+    def walk(node: dict, owner: str | None, depth: int) -> None:
+        nonlocal unclear
+        for key, value in node.items():
+            if str(key).strip().lower() == "pii":
+                if owner is None:
+                    for one in value if isinstance(value, list) else [value]:
+                        entry(one)
+                elif isinstance(value, dict):      # a column called `pii`
+                    walk(value, "pii", depth + 1)
+                elif isinstance(value, list) or value in (None, False) or (
+                        str(value).strip().lower() in ("", "false", "no", "off", "0")):
+                    pass
+                elif owner == "columns":
+                    unclear = True
+                else:
+                    names.add(owner)
+            elif isinstance(value, dict) and depth < 8:
+                walk(value, str(key).strip().lower(), depth + 1)
+            elif isinstance(value, list) and depth < 8:
+                for one in value:    # `columns` written as a list
+                    if isinstance(one, dict):
+                        name = one.get("name", one.get("column"))
+                        walk(one, str(name if name is not None else key)
+                             .strip().lower(), depth + 1)
+    if isinstance(contract, dict):
+        walk(contract, None, 0)
+    return frozenset(names), unclear

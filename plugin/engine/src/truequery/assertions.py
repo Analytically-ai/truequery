@@ -148,21 +148,9 @@ def _render_select(select_node: exp.Select, dialect: str) -> str:
 
 
 def _pii_columns(contract: dict) -> frozenset[str]:
-    """Return lowercased column names marked `pii: true` in v2 or listed in v1 `pii`."""
-    pii: set[str] = set()
-    cols = contract.get("columns")
-    if isinstance(cols, dict):
-        for cname, spec in cols.items():
-            if isinstance(spec, dict) and spec.get("pii") is True:
-                pii.add(str(cname).lower())
-    v1_pii = contract.get("pii")
-    if isinstance(v1_pii, list):
-        for entry in v1_pii:
-            if isinstance(entry, str):
-                pii.add(entry.lower())
-            elif isinstance(entry, dict) and isinstance(entry.get("column"), str):
-                pii.add(entry["column"].lower())
-    return frozenset(pii)
+    """Lowercased names of the columns a contract marks `pii`."""
+    from truequery.contract_v2 import pii_marks
+    return pii_marks(contract)[0]
 
 
 def _primary_key_columns(contract: dict) -> tuple[str, ...]:

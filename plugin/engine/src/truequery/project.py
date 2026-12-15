@@ -552,7 +552,50 @@ def load_contract(path: str) -> dict:
         raise ContractError(f"{path}: table must be a non-empty string")
     if not isinstance(raw["keys"], list):
         raise ContractError(f"{path}: keys must be a list")
+    if contract_v2.pii_marks({"pii": raw.get("pii")})[1]:
+        raise ContractError(f"{path}: pii must be a list of column names")
     return raw
+
+
+class Contracts(dict):
+    """{lower(table): contract}, plus what the files that were left out
+    (invalid, or a second one for a table) say about personal columns: their
+    keys and checks aren't used, their `pii` marks are.
+
+    `left_out`: the data of each such file. `unreadable`: the files that
+    can't be read, or mark something without saying which column, so no one
+    can tell what they want hidden."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.left_out: list[dict] = []
+        self.unreadable: list[str] = []
+
+    def leave_out(self, root: str, rel: str) -> None:
+        """Remember what `rel`, a contract that isn't used, marks. A link
+        that leaves the project isn't followed."""
+        path = os.path.join(root, rel)
+        real_root, real = os.path.realpath(root), os.path.realpath(path)
+        if not real.startswith(real_root.rstrip(os.sep) + os.sep):
+            self.unreadable.append(rel)
+            return
+        try:
+            with open(path, "rb") as handle:
+                text = handle.read()
+        except OSError:
+            self.unreadable.append(rel)
+            return
+        if b"pii" not in text.lower():
+            return
+        try:
+            raw = yaml.safe_load(text)
+        except (yaml.YAMLError, ValueError, RecursionError):
+            self.unreadable.append(rel)
+            return
+        if not isinstance(raw, dict) or contract_v2.pii_marks(raw)[1]:
+            self.unreadable.append(rel)
+        if isinstance(raw, dict):
+            self.left_out.append(raw)
 
 
 def _format_keys(keys: list) -> str:
@@ -605,7 +648,7 @@ def load_contracts_reporting(root: str, sources: dict | None = None
     later duplicate for the same table is left out and named in problems,
     which the receipt prints under "not checked". `sources`, when given,
     is filled with {lower(table): "contracts/<file>"}."""
-    out: dict[str, dict] = {}
+    out = Contracts()
     seen_files: dict[str, str] = {} if sources is None else sources
     problems: list[str] = []
     cdir = os.path.join(root, "contracts")
@@ -629,11 +672,13 @@ def load_contracts_reporting(root: str, sources: dict | None = None
             contract = load_contract(os.path.join(cdir, name))
         except (OSError, ValueError) as exc:
             problems.append(str(exc).replace(cdir + os.sep, "contracts/"))
+            out.leave_out(root, rel_path)
             continue
         base_problems = contract_v2.check_contract_bases(
             contract, bases, rel_path)
         if base_problems:
             problems.extend(base_problems)
+            out.leave_out(root, rel_path)
             continue
         t_key = contract["table"].lower()
         if t_key in seen_files:
@@ -641,6 +686,7 @@ def load_contracts_reporting(root: str, sources: dict | None = None
             problems.append(
                 f"{rel_path}: duplicate contract for dataset "
                 f"{contract['table']!r} (already defined in {prev})")
+            out.leave_out(root, rel_path)
             continue
         seen_files[t_key] = rel_path
         out[t_key] = contract

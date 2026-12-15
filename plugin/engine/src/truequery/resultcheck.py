@@ -825,8 +825,10 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     def pii(label: str) -> set[str]:
         bare = label.rpartition(".")[2]
         if bare.lower() not in pii_cache:
-            pii_cache[bare.lower()] = (contract_pii(contracts, [label, bare])
-                                       if contracts else set())
+            pii_cache[bare.lower()] = (
+                EVERY_NAME if marks_unreadable(contracts)
+                else set() if contracts is None
+                else contract_pii(contracts, [label, bare]))
         return pii_cache[bare.lower()]
     catalog = AC.catalog_for(adapter, shape.tables)
     plan = AC.plan_query(sql, dialect, catalog)
@@ -1238,7 +1240,8 @@ def shown_attempt(attempts) -> int:
 # -- the result table (stdout only) and the catalog list -------------------------
 def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
     """Lowercase column names marked pii in the contracts for `tables`
-    (every contract when the tables aren't known)."""
+    (every contract when the tables aren't known). A contract that isn't
+    valid counts too, and for every table when it names none."""
     from truequery.assertions import _pii_columns
     wanted = None if tables is None else {t.lower() for t in tables}
     out: set[str] = set()
@@ -1247,7 +1250,25 @@ def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
                  str(contract.get("table") or "").lower()}
         if wanted is None or names & wanted:
             out |= _pii_columns(contract)
+    for raw in getattr(contracts, "left_out", ()):
+        names = {str(raw[k]).lower() for k in ("table", "dataset") if raw.get(k)}
+        if wanted is None or not names or names & wanted:
+            out |= _pii_columns(raw)
     return out
+
+
+def marks_unreadable(contracts) -> list[str]:
+    """The contracts that mark personal columns in a way that can't be
+    read. When there is one, every value is treated as marked."""
+    return getattr(contracts, "unreadable", [])
+
+
+class _EveryName(frozenset):
+    def __contains__(self, name) -> bool:
+        return True
+
+
+EVERY_NAME = _EveryName()
 
 
 def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]:
@@ -1255,7 +1276,10 @@ def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]
     equals a pii column of the tables read (or an alias anywhere in the
     query over one), or (when the SELECT list lines up with the result)
     whose expression mentions one. Conservative: an
-    unreadable query is checked against every contract's pii columns."""
+    unreadable query is checked against every contract's pii columns, and
+    with a contract whose marks can't be read every column is masked."""
+    if marks_unreadable(contracts):
+        return set(range(len(columns)))
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
         while isinstance(tree, exp.Subquery):
@@ -1304,7 +1328,7 @@ def shown_rows(result, masked: set[int]) -> list[list]:
             for row in result.rows[:RESULT_ROWS]]
 
 
-def render_result_table(result, masked: set[int]) -> str:
+def render_result_table(result, masked: set[int], contracts=None) -> str:
     """A plain-text table of what the query returned: the column names,
     then at most RESULT_ROWS rows."""
     n = result.row_count
@@ -1315,7 +1339,12 @@ def render_result_table(result, masked: set[int]) -> str:
         title = f"Result: {n:,} row" + ("" if n == 1 else "s")
     if result.truncated:
         title += " (truncated at max_rows)"
-    if masked:
+    unreadable = marks_unreadable(contracts)
+    if masked and unreadable:
+        title += (f"; {PII_MASK} = hidden, all of them: the pii marks of "
+                  f"{', '.join(unreadable)} can't be read. Fix that file to "
+                  "see the rest")
+    elif masked:
         title += f"; {PII_MASK} = a column a contract marks pii"
     header = [str(c) for c in result.columns]
     body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]

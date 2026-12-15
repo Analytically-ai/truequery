@@ -212,6 +212,9 @@ comparison is the owner's: an agent can't ignore it, only file a request,
 and the owner waives it with `exceptions:` in the contract or metric (see
 [Who can waive a finding](checker.md#who-can-waive-a-finding)). It prints
 up to 20 result rows, `pii: true` columns as `<pii>`.
+A contract with a mistake in it isn't used for its checks, but the columns
+it marks stay hidden. When its marks can't be read at all, every value is
+hidden, and the result's title names the file to fix.
 
 With `--metric revenue`, or with no flag when a plain aggregate output
 column is named after a metric declared on a table the query reads

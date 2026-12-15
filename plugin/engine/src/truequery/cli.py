@@ -872,7 +872,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         print(f"note: {line}")
     if static or failing or notes:
         print()
-    print(RC.render_result_table(result, masked))
+    print(RC.render_result_table(result, masked, contracts))
     print()
     counts = {}
     for f in static:
