@@ -261,13 +261,37 @@ inline query [result/join-fanout] orders rows repeat after the join in the CTE `
 ```
 
 When other `SELECT`s are measured too, the main query's lines say "in
-the main query". At most 4 per query; the rest are named under "Not checked" (`2 more
-scopes not checked: limit of 4 (…)`). The CTEs a `SELECT` reads are
-carried into its counting query. Not checked, with the reason: a
-`SELECT` that reads a column of an outer query (a `LATERAL` join, or
-DuckDB's implicit one), one in or reading a recursive CTE, one that reads
-a CTE defined after it, and one with a subquery in its `SELECT` list.
-Subqueries in `WHERE` aren't looked at. The budget of 40 extra queries
+the main query"; `--json` has `scope` on every line ("the main query"
+for the main one). At most 4 per query; the rest are named under "Not
+checked", the first 3 by name (`6 more scopes not checked: limit of 4
+(the CTE `c5`, the CTE `c6`, the CTE `c7` and 3 more)`). The CTEs a
+`SELECT` reads are carried into its counting query.
+
+A CTE, derived table or branch is measured only when one of its totals
+reaches the answer over all of its rows. Otherwise it is named as not
+checked, with the reason:
+
+- "the outer query keeps only some of its rows": a `SELECT` between it
+  and the answer has a `WHERE`, `HAVING`, `QUALIFY`, `LIMIT`, `TOP`,
+  `FETCH`, `OFFSET` or `DISTINCT ON`; or it is joined on anything but
+  equalities of its group (or partition) columns, or by a `RIGHT`,
+  `FULL`, `SEMI` or comma join; or it is an `INTERSECT` or `EXCEPT`
+  branch. `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu WHERE id = 3` is
+  this case: `pu` may repeat rows for other users, and the answer is still
+  right.
+- "its total isn't used in the answer": an unused CTE, or one whose total
+  the outer query doesn't read (or reads only in `WHERE`).
+
+Also not checked, with the reason: a `SELECT` that reads a column of an
+outer query (DuckDB's implicit `LATERAL`), a `LATERAL` subquery or
+`APPLY`, one that reads a CTE defined after it, one that reads a name
+that is a CTE elsewhere in the query, and one with a subquery in its
+`SELECT` list. A query whose `WITH` is `RECURSIVE` isn't checked at all.
+Subqueries in `WHERE` aren't looked at.
+
+`GROUP BY ALL` is read as the `SELECT` list's other columns. `ROLLUP`,
+`CUBE` and `GROUPING SETS`, and a window that partitions by a name from
+its own `SELECT` list, are named as not checked. The budget of 40 extra queries
 and the time cap are shared by the whole query; the CTEs, derived tables
 and branches run after the checks on the final result.
 

@@ -372,6 +372,7 @@ def _same_column_eq(cond):
 
 def accidental_cross_join(stmt, loc, ctx):
     out = []
+    memo: dict = {}   # one-row answers per CTE and derived table
     for join in stmt.find_all(exp.Join):
         if _is_generator(join.this):
             continue
@@ -391,25 +392,33 @@ def accidental_cross_join(stmt, loc, ctx):
         others = _from_keys(sel, join, right_alias) if sel is not None else set()
         if _is_correlated(join.this, others, ctx.dialect):
             continue  # LATERAL / function over earlier columns: linked
-        if _one_row_side(join, sel, ctx.dialect):
+        try:
+            quiet, repeated = _one_row_side(join, sel, ctx.dialect, memo)
+        except (RecursionError, _TooDeep):
+            quiet, repeated = False, None   # can't tell: the finding stands
+        if quiet:
             continue  # pairing with at most one row repeats no row
+
+        def emit(why, fix):
+            # a one-row side added up across the other: say so instead
+            out.append((join, *(repeated or (why, fix))))
         constraint = join.args.get("on")
         if constraint is not None:
             if _is_tautology(constraint) or _same_column_eq(constraint):
-                out.append((join, "join condition is always true",
-                            "add the real join predicate or use CROSS JOIN explicitly"))
+                emit("join condition is always true",
+                     "add the real join predicate or use CROSS JOIN explicitly")
                 continue
             if _on_links_both_sides(join, _alias_key(join.this)):
                 continue
-            out.append((join, "join predicate references only one side: "
-                              "no linking predicate (cartesian)",
-                        "link both sides with ON <keys>, or use CROSS JOIN explicitly"))
+            emit("join predicate references only one side: "
+                 "no linking predicate (cartesian)",
+                 "link both sides with ON <keys>, or use CROSS JOIN explicitly")
             continue
         this_alias = _alias_key(join.this)
         if not _joined_on_ast(join, this_alias):
-            out.append((join, f"no predicate links {_alias_display(join.this)}: "
-                              "every row pairs with every row on the other side",
-                        "add ON <keys>, or CROSS JOIN if cartesian is intended"))
+            emit(f"no predicate links {_alias_display(join.this)}: "
+                 "every row pairs with every row on the other side",
+                 "add ON <keys>, or CROSS JOIN if cartesian is intended")
     return out
 
 
@@ -423,31 +432,55 @@ _SET_RETURNING = tuple(c for c in (
     if c is not None)
 
 
-def _one_row_side(join, sel, dialect=None) -> bool:
-    """The cross join repeats nothing that is added up: both sides yield at
-    most one row (see `_at_most_one_row`), or one side does and no aggregate
-    of the SELECT reads it (the one-row side's values repeat once per row of
-    the other side, so SUM(m.c) or AVG(m.c) would count them that often)."""
-    joined = _at_most_one_row(join.this, dialect=dialect)
+class _TooDeep(Exception):
+    """CTEs or derived tables nested past ONE_ROW_DEPTH: not provably one
+    row, so the finding stands."""
+
+
+ONE_ROW_DEPTH = 50
+
+
+def _one_row_side(join, sel, dialect=None, memo=None):
+    """(quiet, repeated). Quiet: the cross join repeats nothing that is
+    added up: both sides yield at most one row (see `_at_most_one_row`),
+    or one side does and no aggregate of the SELECT reads it. `repeated`
+    is (why, fix) when one side is one row but an aggregate reads its
+    value, which the join repeats once per row of the other side."""
+    memo = {} if memo is None else memo
+    joined = _at_most_one_row(join.this, memo, dialect)
     if not isinstance(sel, exp.Select):
-        return joined   # UPDATE / DELETE: the target is a table
+        return joined, None   # UPDATE / DELETE: the target is a table
     frm = sel.args.get("from_")
     items = ([frm.this] if frm is not None and frm.this is not None else [])
     items += [j.this for j in sel.args.get("joins") or [] if j is not join]
-    others = bool(items) and all(_at_most_one_row(i, dialect=dialect)
+    others = bool(items) and all(_at_most_one_row(i, memo, dialect)
                                  for i in items)
     if joined and others:
-        return True
-    if joined:
-        return not _aggregate_reads(sel, [join.this], dialect)
-    if others:
-        return not _aggregate_reads(sel, items, dialect)
-    return False
+        return True, None
+    if not (joined or others):
+        return False, None
+    one, many = ([join.this], items) if joined else (items, [join.this])
+    reader = _aggregate_reads(sel, one, dialect)
+    if reader is None:
+        return True, None
+    agg, col = reader
+    one_name = ", ".join(_alias_display(i) for i in one)
+    many_name = ", ".join(_alias_display(i) for i in many)
+    agg_sql, col_sql = agg.sql(dialect=dialect), col.sql(dialect=dialect)
+    verb = "is" if len(one) == 1 else "are"
+    return False, (
+        f"{one_name} {verb} at most one row, but it has no join predicate: "
+        f"its value is repeated once per row of {many_name}, and {agg_sql} "
+        "adds up every copy",
+        f"aggregate {many_name} first and use {one_name}'s value outside the "
+        f"aggregate (move {col_sql} out of {agg_sql}), or add the join "
+        "predicate")
 
 
-def _aggregate_reads(sel, side, dialect=None) -> bool:
-    """An aggregate of `sel` (its own level) reads a column of `side`: one
-    qualified with its name, or an unqualified one it may provide."""
+def _aggregate_reads(sel, side, dialect=None):
+    """(aggregate, column) for an aggregate of `sel` (its own level) that
+    reads a column of `side`: one qualified with its name, or an
+    unqualified one it may provide; None when none does."""
     names = {i.alias_or_name.lower() for i in side if i.alias_or_name}
     outputs: set | None = set()
     for item in side:
@@ -468,10 +501,10 @@ def _aggregate_reads(sel, side, dialect=None) -> bool:
                 table = col.table.lower() if col.table else ""
                 if table:
                     if table in names:
-                        return True
+                        return agg, col
                 elif outputs is None or col.name.lower() in outputs:
-                    return True
-    return False
+                    return agg, col
+    return None
 
 
 def _side_columns(item, dialect=None) -> set | None:
@@ -500,21 +533,44 @@ def _side_columns(item, dialect=None) -> set | None:
     return {n.lower() for n in query.named_selects}
 
 
-def _at_most_one_row(item, seen=frozenset(), dialect=None) -> bool:
+_BUSY = object()
+
+
+def _at_most_one_row(item, memo=None, dialect=None, depth=0) -> bool:
     """A FROM item that yields at most one row: a derived table or a CTE
-    (not one of a WITH RECURSIVE) whose query does."""
+    (not one of a WITH RECURSIVE) whose query does. `memo` keeps each
+    CTE's and derived table's answer, so a chain of CTEs that each read
+    the one before twice takes linear time; past ONE_ROW_DEPTH levels it
+    raises _TooDeep."""
+    memo = {} if memo is None else memo
+    if depth > ONE_ROW_DEPTH:
+        raise _TooDeep
     if isinstance(item, exp.Subquery):
-        return _query_one_row(item.this, seen, dialect)
-    if isinstance(item, exp.Table) and item.args.get("db") is None \
+        node, query = item, item.this
+    elif isinstance(item, exp.Table) and item.args.get("db") is None \
             and item.name:
         found = _cte_named(item, item.name.lower(), dialect)
         if found is None:
             return False   # a table
-        cte, recursive = found
-        if recursive or id(cte) in seen:
+        node, recursive = found
+        if recursive:
             return False
-        return _query_one_row(cte.this, seen | {id(cte)}, dialect)
-    return False
+        query = node.this
+    else:
+        return False
+    known = memo.get(id(node))
+    if known is _BUSY:
+        return False   # a CTE that reads itself (SQLite's later CTE)
+    if known is not None:
+        return known
+    memo[id(node)] = _BUSY
+    try:
+        answer = _query_one_row(query, memo, dialect, depth + 1)
+    except BaseException:
+        memo.pop(id(node), None)
+        raise
+    memo[id(node)] = answer
+    return answer
 
 
 def _cte_named(node, name: str, dialect=None):
@@ -540,7 +596,7 @@ def _cte_named(node, name: str, dialect=None):
     return None
 
 
-def _query_one_row(query, seen, dialect=None) -> bool:
+def _query_one_row(query, memo, dialect=None, depth=0) -> bool:
     while isinstance(query, exp.Subquery):
         query = query.this
     if _limits_to_one(query):
@@ -561,7 +617,7 @@ def _query_one_row(query, seen, dialect=None) -> bool:
         return True   # a total: one row (HAVING may leave none)
     items = ([frm.this] if frm is not None else []) + [
         j.this for j in query.args.get("joins") or []]
-    return bool(items) and all(_at_most_one_row(i, seen, dialect)
+    return bool(items) and all(_at_most_one_row(i, memo, dialect, depth)
                                for i in items)
 
 
