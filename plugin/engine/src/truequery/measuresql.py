@@ -197,6 +197,11 @@ class Sql:
         return _one_row({(c, f.lower()): f"{f}({n})" for c, n in nums.items()
                          for f in ("MIN", "MAX")}, f"FROM {table}")
 
+    def first_numbers(self, table: str, num: str, limit: int) -> str:
+        """A column's smallest distinct numbers."""
+        return (f"SELECT DISTINCT {num} AS v FROM {table} WHERE {num} IS NOT NULL "
+                f"ORDER BY 1 LIMIT {limit}")
+
     def sketch(self, table: str, name: str, family: str, digits: bool,
                limit: int) -> str:
         """The smallest hashes of a column's distinct values."""

@@ -591,7 +591,12 @@ def private_columns(root: str, connections: dict, target: F.Target
     whatever it calls the connection, unless that surely is another
     database. A contract that can't be read could have marked any column,
     so it stops the build."""
-    contracts, problems = P.load_contracts_reporting(root)
+    sources: dict[str, str] = {}
+    contracts, problems = P.load_contracts_reporting(root, sources)
+    for table, contract in contracts.items():
+        if _listed(contract) is None:
+            problems.append(f"{sources[table]}: pii must be a list of column "
+                            "names, such as [email, phone] (or [] for none)")
     if problems:
         raise F.FactsError(
             "a contract can't be read, so TrueQuery can't tell which columns "
@@ -603,13 +608,26 @@ def private_columns(root: str, connections: dict, target: F.Target
             continue
         marked = {str(n).lower() for n, spec in (contract.get("columns") or {}).items()
                   if isinstance(spec, dict) and spec.get("pii")}
-        pii = contract.get("pii")   # version 1: a list of columns
-        marked |= {str(n).lower() for n in pii} if isinstance(pii, list) else set()
+        marked |= _listed(contract)
         for name in (loc.get("relation"), contract.get("dataset"), contract.get("table")):
             if name and marked:
                 for spelled in (str(name), str(name).split(".")[-1]):
                     out.setdefault(spelled.lower(), set()).update(marked)
     return out
+
+
+def _listed(contract: dict) -> set[str] | None:
+    """The columns a version 1 contract lists under `pii`, lower case: names
+    or `{column: name}`; one word alone is a list of one. None when it can't
+    be told which columns are meant (`email, phone` isn't a list in YAML)."""
+    pii = contract.get("pii", [])
+    if isinstance(pii, str) and len(pii.replace(",", " , ").split()) == 1:
+        pii = [pii]
+    names = [n.get("column") if isinstance(n, dict) else n for n in pii] \
+        if isinstance(pii, list) else [None]
+    if not all(isinstance(n, str) and n.strip() for n in names):
+        return None
+    return {n.strip().lower() for n in names}
 
 
 def _elsewhere(root: str, connections: dict, name, target: F.Target) -> bool:
@@ -885,7 +903,8 @@ def summary(result: Result) -> dict:
         "near_copies": sum(c["kind"] == F.NEAR_COPY for c in doc["near_copies"]),
         "cut_down_copies": sum(c["kind"] == F.CUT_DOWN for c in doc["near_copies"]),
         "limit_reached": F.limited(doc),
-        "tables_not_measured": missing["tables"], "not_checked": missing["other"],
+        "tables_not_measured": missing["tables"],
+        "not_checked": missing["other"] - F.left_out(doc), "left_out": F.left_out(doc),
         "values_stored": doc["values"],
         "seconds": round(result.seconds, 1), "queries": result.ran["queries"],
         "rows_read": result.ran["rows"], "tables_reused": result.reused,
@@ -918,6 +937,8 @@ def summary_lines(name: str, result: Result) -> list[str]:
                      "(listed in the file)")
     lines.append(f"  near-copies  {F.copies(doc=result.doc)}")
     lines.append(f"  missing      {F.missing_text(result.doc)[0] or 'nothing'}")
+    if s["left_out"]:
+        lines.append(f"  left out     {F.left_out_text(result.doc)}")
     if s["limit_reached"]:
         lines.append(f"               {F.GO_ON} (without --fresh)")
     lines.append(
