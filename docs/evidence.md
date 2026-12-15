@@ -263,8 +263,9 @@ at the end of the turn.
   a whole partition, in up to 4 `SELECT`s per query (the main query first,
   then CTEs, derived tables and set-operation branches). It names as not
   checked: running or
-  framed window aggregates, window aggregates over grouped rows, a
-  `SELECT` that reads an outer query's columns or a recursive CTE, a
+  framed window aggregates, window aggregates over grouped rows or beside
+  a function it doesn't know, a `SELECT` that reads an outer query's
+  columns, a recursive CTE or a CTE defined after it, a
   subquery in the `SELECT` list, a table with no declared or catalog key,
   and the scopes past the limit of 4. Subqueries in `WHERE` aren't looked
   at.
