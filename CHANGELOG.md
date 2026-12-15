@@ -18,8 +18,9 @@
   doesn't declare (SQLite and MySQL).** It reads the tables, read-only and
   one query at a time, and keeps facts in the folder above: rows, NULLs and
   different values per column, short value lists, unique columns and pairs,
-  links between tables with how many rows each side has per value, and
-  near-copies of tables. Each fact says whether it's declared or measured.
+  links between tables with how many rows each side has per value, groups
+  of columns that hold the same values, and near-copies of tables. A number
+  column that may be a link but can't be settled is listed as such. Each fact says whether it's declared or measured.
   Draft contracts get the measured key as a question; no value goes into a
   contract. It can take hours on a large database, goes on where it was
   stopped, and lists what it didn't reach. `--no-values` keeps no value

@@ -163,6 +163,14 @@ def test_the_collation_decides_what_matches(server):
     assert columns(result, "uses")["kit_code"]["distinct"] == 40
     assert columns(result, "exact")["kit_code"]["distinct"] == 80
     assert ("uses", "kit_code", "kits", "kit_code") in links(result)
+    assert result.doc["groups"] == []
+    # a second table with each code once, in lower case: one group
+    server.run_admin(["CREATE TABLE bins (kit_code VARCHAR(30), n INT)",
+                      "INSERT INTO bins SELECT LOWER(kit_code), 1 FROM kits"], db)
+    [group] = build(server, db).doc["groups"]
+    assert {m["table"].split(".")[1] for m in group["columns"]} >= {
+        "kits", "bins", "uses"}
+    assert group["distinct"] == 40
 
 
 def test_declared_links_and_another_schema(server):

@@ -181,8 +181,9 @@ _LINK = {
     "source": _word("declared", "measured"),
     "kind": _word("to a key", "unique where filled", "no key"),
     "why": [_word("same name", "named after the table", "refers to its own table",
-                  "values")],
+                  "part of the name", "values")],
     "chance": _is_number,
+    "small_table": _is_flag,     # `to` has too few rows to prove a key
     "measured": {"at": _TIME, "all_rows": _is_flag, "share": _is_number,
                  "share_back": _is_number},
     "rows_per_value": {"from": _ROWS_PER_VALUE, "to": _ROWS_PER_VALUE},
@@ -198,9 +199,21 @@ _NEAR_COPY = {
     "key": {"columns": [_Name], "share": [_is_number]},
     "source": _word("measured"), "at": _TIME, "not_measured": _WHY_NOT,
 }
+# Columns holding exactly the same values, unique in at least two tables: any
+# two of them join. A link from or to one of them holds for the others.
+_GROUP = {
+    "columns": [{"table": _Name, "column": _Name,
+                 "rows_per_value": _ROWS_PER_VALUE}],
+    "distinct": _is_count, "source": _word("measured"), "at": _TIME,
+    "all_rows": _is_flag,
+}
+# A number column that may point at a key. Its values would fit this many
+# keys that count 1, 2, 3, and any column of small numbers fits those, so
+# whether it points at one, or which, can't be told.
+_CANT_TELL = {"table": _Name, "column": _Name, "keys_that_fit": _is_count}
 _NOT_CHECKED = {
     "what": _word("columns", "two-column keys", "links", "link", "rows per value",
-                  "near-copies"),
+                  "near-copies", "groups"),
     "table": _Name, "columns": [_Name], "to": _Name, "to_columns": [_Name],
     "count": _is_count, **_WHY_NOT,
 }
@@ -208,7 +221,9 @@ _FACTS = {
     "version": _word(VERSION), "truequery": _pattern(r"[0-9a-z.+]{1,30}"),
     "kind": _word("sqlite", "mysql"), "database": _Name,
     "started": _TIME, "finished": _TIME, "values": _is_flag,
-    "tables": _Map(_TABLE), "links": [_LINK], "near_copies": [_NEAR_COPY],
+    "tables": _Map(_TABLE), "links": [_LINK], "groups": [_GROUP],
+    "cant_tell": [_CANT_TELL], "cant_tell_more": _is_count,
+    "near_copies": [_NEAR_COPY],
     "not_checked": [_NOT_CHECKED], "read": _COST, "links_digest": _HEX,
     "digests": _Map(_HEX),
     # `missing`, counted as the file is written
@@ -217,9 +232,10 @@ _FACTS = {
 # One finished piece of a build (a line of progress.jsonl).
 _PIECE = {
     "piece": _word("table", "links"),
-    "kind": _word("to a key", "no key", "near-copies"), "digest": _HEX, "name": _Name,
+    "kind": _word("to a key", "no key", "near-copies", "groups"), "digest": _HEX, "name": _Name,
     "values": _is_flag, "table": _TABLE, "links": [_LINK],
-    "near_copies": [_NEAR_COPY], "not_checked": [_NOT_CHECKED], "read": _COST,
+    "near_copies": [_NEAR_COPY], "groups": [_GROUP],
+    "not_checked": [_NOT_CHECKED], "read": _COST,
     # A limit cut it short in an earlier build: the pairs of columns
     # compared so far, as [column, other table, other column].
     "go_on": _is_flag, "tried": [[_Name]],

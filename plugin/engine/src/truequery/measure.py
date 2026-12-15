@@ -56,6 +56,7 @@ FORMAT = 1                        # change it to measure everything again
 ID_WORDS = frozenset({"id", "ids", "key", "code", "no", "nr", "num", "number",
                       "uuid", "guid", "ref", "reference", "identifier", "ident",
                       "pk", "fk", "sk"})
+ID_ENDS = ("id", "key", "ref")    # also run together: `customerid`
 
 
 class Stopped(Exception):
@@ -178,7 +179,7 @@ def _singular(word: str) -> str:
 def idish(name: str) -> bool:
     parts = words(name)
     return bool(ID_WORDS & set(parts)) or bool(parts) and (
-        len(parts[-1]) >= 5 and parts[-1].endswith(("id", "key")))
+        len(parts[-1]) >= 5 and parts[-1].endswith(ID_ENDS))
 
 
 # -- one table ---------------------------------------------------------------------
@@ -604,7 +605,9 @@ def _build(store, target, reader, wanted, values, private, say, started):
         "version": F.VERSION, "truequery": __version__, "kind": target.kind,
         "database": target.database, "started": began, "finished": _now(),
         "values": values, "tables": {t.name: t.entry for t in tables},
-        "links": links.links, "near_copies": links.near_copies,
+        "links": links.links, "groups": links.groups,
+        "cant_tell": links.cant_tell, "cant_tell_more": links.cant_tell_more,
+        "near_copies": links.near_copies,
         "not_checked": [m for t in tables for m in t.missed] + links.missed,
         "read": dict(reader.spent), "links_digest": links.digest,
         "digests": {t.name: t.digest for t in tables if t.rows is not None},
@@ -669,6 +672,8 @@ def summary(result: Result) -> dict:
         "tables_with_a_measured_key": len(keys),
         "links": len(doc["links"]),
         "links_declared": sum(x["source"] == "declared" for x in doc["links"]),
+        "groups": len(doc["groups"]),
+        "cant_tell": len(doc["cant_tell"]) + doc["cant_tell_more"],
         "near_copies": len(doc["near_copies"]),
         "tables_not_measured": {r: skipped.count(r) for r in sorted(set(skipped))},
         "not_checked": sum(m.get("count", 1) for m in doc["not_checked"]),
@@ -691,6 +696,13 @@ def summary_lines(name: str, result: Result) -> list[str]:
                  "measured one")
     lines.append(f"  links        {s['links']:,} ({s['links_declared']:,} declared, "
                  f"{s['links'] - s['links_declared']:,} measured)")
+    if s["groups"]:
+        lines.append(f"  same values  {n(s['groups'], 'group')} of columns "
+                     "holding the same values (any two join)")
+    if s["cant_tell"]:
+        lines.append(f"  can't tell   {n(s['cant_tell'], 'number column')} may point "
+                     "at a key that counts 1, 2, 3, but only the values say so "
+                     "(listed in the file)")
     lines.append(f"  near-copies  {n(s['near_copies'], 'pair')} of tables")
     missed = [f"{n(c, 'table')} ({r})" for r, c in s["tables_not_measured"].items()]
     if s["not_checked"]:
