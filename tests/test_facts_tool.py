@@ -629,7 +629,7 @@ def test_no_path_names_what_was_not_measured_anywhere(tmp_path):
     assert "No path from left_side to right_side was found" in out
     assert "That doesn't mean there is none, because not everything was measured:" in out
     assert "middle (not asked for)" in out and "both_sides (a view)" in out
-    assert "Every pair" not in out and "Nothing was left out" not in out
+    assert "Every pair" not in out and "Everything was measured" not in out
     alone = p.ask("table", "left_side")
     assert "No links found" in alone and "middle (not asked for)" in alone
 
@@ -665,7 +665,7 @@ def test_a_link_search_cut_short_elsewhere_is_said(tmp_path, cut):
     F.check(doc, None)
     facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
     said = "\n".join(x for b in T.path(facts, "left_side", "right_side") for x in b)
-    assert "because not everything was measured" in said and "Nothing was left" not in said
+    assert "because not everything was measured" in said and "Everything was measured" not in said
     assert "pairs of columns still to compare" in said or \
         "middle.left_id" in said and "timed out" in said
 
@@ -782,7 +782,7 @@ def test_run_together_names_are_found_by_the_starts_of_words(tmp_path):
         "credit": ("ref INTEGER, latepaycount INTEGER", rows(40, lambda i: i, lambda i: i % 9)),
         "people": ("ref INTEGER, paygrade INTEGER", rows(40, lambda i: i, lambda i: i % 9))})
     out = p.ask("search", "customers with late payments")
-    assert "credit: " in out and "matches: column latepaycount" in out
+    assert "credit: " in out and "matches: part of column latepaycount" in out
     assert "Nothing matches customers." in out                   # `payments` was found
     assert T._spelled_by(["latepaycount", "paygrade", "compliance"],
                          ["payment", "late", "grid"]) == {
@@ -901,6 +901,105 @@ def test_about_the_same_things_only_when_names_support_it(tmp_path):
     out = p.ask("search", "cooled")
     assert "the same key values as vaccine" in out or "the same key values as vehicle" in out
     assert "about the same things" not in out
+
+
+# -- review round 2 ------------------------------------------------------------------------
+
+def _order(out: str, *names: str) -> list[str]:
+    found = re.findall(r'^(?:- )?"?(\w+)"?: [\d,]+ rows', out, re.M)
+    return [n for n in found if n in names]
+
+
+def test_a_small_word_never_lifts_a_table_over_a_real_match(tmp_path):
+    p = made(tmp_path, {
+        "heater": ("id INTEGER, mode TEXT, switch TEXT",
+                   rows(100, lambda i: i, lambda i: ("on", "off", "by", "all")[i % 4],
+                        lambda i: ("on", "or")[i % 2])),
+        "payment": ("id INTEGER, customer_id INTEGER, amt REAL",
+                    rows(100, lambda i: i + 900, lambda i: i % 40 + 7, lambda i: i / 7)),
+        "region": ("rid INTEGER, state TEXT",
+                   rows(60, lambda i: i + 5000, lambda i: ("OR", "CA")[i % 2]))})
+    for text in ("payments on hold by customer", "all payments on file",
+                 "PAYMENTS ON HOLD BY CUSTOMER", "paymen or lion"):
+        out = p.ask("search", text)
+        assert _order(out, "heater", "payment")[0] == "payment", text
+    # in capitals among other words, or on its own, it is meant
+    assert _order(p.ask("search", "amounts OR"), "region", "payment")[0] == "region"
+    assert _order(p.ask("search", "amounts or"), "region", "payment")[0] == "payment"
+    assert _order(p.ask("search", "by"), "heater") == ["heater"]
+    # still found, and named
+    assert "mode = 'by'" in p.ask("search", "payments by")
+
+
+def test_a_pair_that_was_not_compared_is_not_called_no_link(tmp_path):
+    p = made(tmp_path, {
+        "m": ("m_ref INTEGER, b_id INTEGER, z_id INTEGER",
+              [(i + 90_000, i * 3 + 500, i % 9) for i in range(60)]),
+        "b": ("b_id INTEGER, z_id INTEGER, v TEXT",
+              [(i * 3 + 500, -i, f"w{i}") for i in range(60)])})
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    cut = {"what": "links", "table": "main.m", "columns": ["b_id"], "count": 2,
+           "reason": "query limit"}
+    doc.update(links=[], groups=[], cant_tell=[], not_checked=[cut])
+    F.check(doc, None)
+    facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
+    said = "\n".join(x for b in T.path(facts, "m", "b") for x in b)
+    assert "In both tables by name, not checked as a link: b_id." in said
+    assert "In both tables by name, but not found to be a link: z_id." in said
+    for name in ("m", "b"):
+        alone = "\n".join(x for b in T.table(facts, name) for x in b)
+        assert "No links found to or from this table. That doesn't mean there are none" \
+            in alone
+
+
+def test_two_columns_that_share_a_key_never_claim_once_each(tmp_path):
+    """Text can be compared by two rules, and the two weren't compared."""
+    def tables(kind, cell):
+        return {"hub": (f"code {kind}, label TEXT", [(cell(i), f"h{i}") for i in range(60)]),
+                "evr": (f"evr_code {kind}, n INTEGER",
+                        [(cell(i % 40), i % 5) for i in range(200)]),
+                "odd": (f"odd_code {kind}, w REAL", [(cell(i), i / 7) for i in range(30, 60)])}
+    p = made(tmp_path / "t", tables("TEXT", lambda i: f"k{i:03d}x"))
+    out = p.ask("path", "odd", "evr")
+    assert "Both point at hub.code" in out and "odd rows are REPEATED" in out
+    assert "Whether evr rows repeat too wasn't measured" in out
+    assert "evr rows aren't" not in out and "once each" not in out
+    assert "Don't sum or count odd rows after this join" in out.replace("don't", "Don't")
+    # whole numbers are equal or not, by any rule
+    p = made(tmp_path / "n", tables("INTEGER", lambda i: i * 7 + 900))
+    out = p.ask("path", "odd", "evr")
+    assert "Both point at hub.code" in out and "evr rows aren't" in out
+
+
+def test_search_says_when_only_a_part_of_a_name_matched(tmp_path):
+    p = made(tmp_path, {
+        "contact": ("cref INTEGER, phone_no TEXT", rows(40, lambda i: i, lambda i: f"p{i}")),
+        "credit": ("cref INTEGER, latepaycount INTEGER", rows(40, lambda i: i, lambda i: i % 9))})
+    out = p.ask("search", "contract action")
+    assert "matches: part of the table name" in out
+    assert "Found only as a part of a name: contract, action." in out
+    out = p.ask("search", "late payments contact")
+    assert "part of column latepaycount" in out and "table name" in out
+    assert "Found only as a part of a name: late, payments." in out
+
+
+def test_many_words_alike_take_no_time(tmp_path):
+    asked = ["aaa" + chr(97 + i % 26) * (i // 26 + 1) for i in range(60)] + ["aaa", "aaaa"]
+    started = time.perf_counter()
+    T._spelled_by(["a" * 40] * 20, asked)
+    assert time.perf_counter() - started < 2
+
+
+def test_a_cut_between_two_quotes_is_still_marked():
+    for pad in range(12):
+        parts = T._wrapped("x" * pad + " 'a" + "''" * 400 + "'", width=100)
+        assert all(x.startswith("    (quoted text goes on) ") for x in parts[1:]), pad
+
+
+def test_context_says_how_many_of_the_tables(tmp_path):
+    p = made(tmp_path, HUB, views=["CREATE VIEW v AS SELECT * FROM middle"],
+             measure=("--measure", "--tables", "left_side,middle"))
+    assert "FACTS: shop: 2 of 3 tables measured on" in p.run(None, "context")[1]
 
 
 # -- `truequery context` ------------------------------------------------------------------------------

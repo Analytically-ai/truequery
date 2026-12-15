@@ -744,9 +744,11 @@ truequery facts name custmer_id                  # the closest real names
 - `search` lists the best tables first (at most 25) and puts tables that
   look alike next to each other, with what tells them apart. It matches
   words and parts of words, not meanings: a search for "women" won't find a
-  `gender` column. It names every word it didn't find. A small word ("in",
+  `gender` column. It names every word it didn't find, and those it found
+  only as a part of a name. A small word ("in",
   "or", "show") counts only when it is a whole table, column or value name;
-  otherwise the answer lists it as ignored. It never says which of two
+  otherwise the answer lists it as ignored. In small letters it never puts a
+  table before one that matches another word. It never says which of two
   similar tables is right.
 - `table` shows keys, look-alikes and joins first, then every column. "One
   row per X" is said only of a key with no empty cells. A unique column with
