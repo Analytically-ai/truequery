@@ -149,6 +149,7 @@ class Shape:
     ctes: list = field(default_factory=list)
     tree: exp.Expression | None = None
     cte_names: set = field(default_factory=set)
+    named_main: bool = False   # other SELECTs are measured too: say "main"
 
 
 def _arg(node, name):
@@ -527,8 +528,11 @@ def _all_measures(shape: Shape):
     out, problem, distinct_only, notes = [], None, False, []
     select = shape.select
     grouped = shape.grouped or _plain_aggregates(select)
+    having = select.args.get("having")
     unknown = any(isinstance(n, exp.Anonymous)
-                  for p in select.expressions for n in p.walk())
+                  for p in list(select.expressions)
+                  + ([having] if having is not None else [])
+                  for n in p.walk())
     for proj in select.expressions:
         for agg in proj.find_all(*_MEASURES):
             arg = agg.this
@@ -814,6 +818,7 @@ def check_fanout(shape, runner, contract_keys, target, connection,
                          cases, out)
         return out
     later = []
+    shape.named_main = len(scopes) > 1
     for scope in scopes[:MAX_SCOPES]:
         if scope is shape or deferred is None:
             _check_scope(scope, runner, contract_keys, target, connection,
@@ -857,8 +862,9 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
     CTE's, derived table's or branch's findings name it, in their text and
     as `scope` in their metrics."""
     label = shape.label
-    at = f" in {label}" if label else ""
-    tag = f" (in {label})" if label else ""
+    shown = label or ("the main query" if shape.named_main else "")
+    at = f" in {shown}" if shown else ""
+    tag = f" (in {shown})" if shown else ""
 
     def scoped(metrics: dict) -> dict:
         return {**metrics, "scope": label} if label else metrics
@@ -911,7 +917,8 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
             continue
         wtext = None if window is None else window_text(window)
         written = aggs   # as the query has them, for joinedrows below
-        if _groups_hold_key(shape, alias, key, window):
+        if _groups_hold_key(shape, alias, key, window) and not _declared_key(
+                name, contract_keys):
             # Each group holds one row of the table: its repeats all carry
             # the same value, so an average of them is that value.
             aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
@@ -971,6 +978,14 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
     for note in notes:
         na(note)
     return None
+
+
+def _declared_key(name: str, contract_keys: dict) -> bool:
+    """The key comes from a contract, which the database doesn't enforce:
+    it may repeat in the data, so it proves no group is one row."""
+    bare = name.rpartition(".")[2]
+    return bool(contract_keys.get(name.lower())
+                or contract_keys.get(bare.lower()))
 
 
 def _groups_hold_key(shape, alias, key, window) -> bool:
