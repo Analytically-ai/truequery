@@ -783,7 +783,8 @@ def test_a_facts_file_that_does_not_hang_together_is_no_traceback(tmp_path):
     p = made(tmp_path, {"orders": ("id INTEGER, at TEXT", rows(30, lambda i: i, "x"))})
     file = p.facts_file()
     doc = json.loads(file.read_text(encoding="utf-8"))
-    doc["cant_tell"] = [{"table": "main.orders", "column": "gone", "keys_that_fit": 2}]
+    doc["cant_tell"] = [{"table": "main.orders", "column": "gone", "keys_that_fit": 2,
+                         "why": F.VALUES_ONLY}]
     doc["near_copies"] = [{
         "kind": F.NEAR_COPY, "tables": ["main.orders", "main.gone"], "score": 0.9,
         "contained": 0.9, "columns": ["id"], "only_in": [[], []], "rows": [1, 1],
@@ -1012,6 +1013,7 @@ def test_two_columns_that_share_a_key_never_claim_once_each(tmp_path):
     p = made(tmp_path / "t", tables("TEXT", lambda i: f"k{i:03d}x"))
     out = p.ask("path", "odd", "evr")
     assert "Both point at hub.code" in out and "odd rows are REPEATED" in out
+    assert "so check how many rows match.\n" in out
     assert "Whether evr rows repeat too wasn't measured" in out
     assert "evr rows aren't" not in out and "once each" not in out
     assert "Don't sum or count odd rows after this join" in out.replace("don't", "Don't")
@@ -1019,6 +1021,109 @@ def test_two_columns_that_share_a_key_never_claim_once_each(tmp_path):
     p = made(tmp_path / "n", tables("INTEGER", lambda i: i * 7 + 900))
     out = p.ask("path", "odd", "evr")
     assert "Both point at hub.code" in out and "evr rows aren't" in out
+
+
+def _accounts(n: int, of: int) -> list[tuple]:
+    return [(f"t{of}-{i}", 1000 + 10 * (i % n)) for i in range(of)]
+
+
+def _ledgers(**more) -> dict:
+    return {"chart": ("title TEXT, gl INTEGER", _accounts(40, 40)),
+            "budget": ("memo TEXT, gl INTEGER", _accounts(30, 30)),
+            "ledger": ("entry TEXT, gl INTEGER", _accounts(25, 300)), **more}
+
+
+def test_a_name_that_fits_a_count_of_rows_is_a_guess(tmp_path):
+    p = made(tmp_path, _ledgers())
+    out = p.ask("table", "ledger")
+    assert "- ledger.gl (1000 to 1240) fits budget.gl (1000 to 1290), chart.gl " \
+        "(1000 to 1390) by name. But the numbers in those only count rows (like 1, 2, 3 " \
+        "or 10, 20, 30)" in out
+    assert "Joining on it is a guess: check first that both columns mean the same" in out
+    assert "nothing says which" not in out and "only number the rows of" not in out
+    # unique in its own table too
+    out = p.ask("table", "budget")
+    assert "fits chart.gl (1000 to 1390) by name. But the numbers there only" in out
+    assert "so it may only number the rows of budget" in out
+    out = p.ask("path", "chart", "budget")
+    assert "but one that only counts rows, so a link is a guess: ledger.gl." in out
+    assert "not found to be a link: gl" not in out
+
+
+def test_a_number_that_only_its_values_tie_to_a_key_says_so(tmp_path):
+    """The other reason keeps its words."""
+    p = made(tmp_path, _ledgers())
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    for c in doc["cant_tell"]:
+        c["why"] = F.VALUES_ONLY
+    p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+    out = p.ask("table", "ledger")
+    assert "Its values fit 2 keys, and nothing says which" in out and "guess" not in out
+
+
+def test_the_columns_a_name_fits_are_listed_only_when_they_are_surely_those(tmp_path):
+    p = made(tmp_path, _ledgers())
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    for c in doc["cant_tell"]:
+        c["keys_that_fit"] = 1
+    p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+    out = p.ask("table", "ledger")
+    assert "- ledger.gl (1000 to 1240) fits 1 column elsewhere by name." in out
+
+
+def test_a_lookup_tables_own_sort_order_and_those_only_counted(tmp_path):
+    p = made(tmp_path, {w: (f"{w}_code TEXT, sort_order INTEGER", [
+        (f"{w}{i:03d}", i + 1) for i in range(20 + 3 * j)])
+        for j, w in enumerate(("red", "blue", "teal", "pink", "grey", "gold", "lime"))})
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    listed = {c["table"].partition(".")[2] for c in doc["cant_tell"]}
+    assert len(listed) == 5 and doc["cant_tell_more"] == 1
+    out = p.ask("table", min(listed))
+    assert f"so it may only number the rows of {min(listed)}" in out
+    said = "1 more number column that may point at a key is only counted in the facts"
+    left = min({"red", "blue", "teal", "pink", "grey", "gold"} - listed)
+    assert said in p.ask("table", left) and said in p.ask("path", left, "lime")
+
+
+def test_a_guess_is_said_next_to_a_weaker_join(tmp_path):
+    chart = [(a, f"kind{i % 25:02d}", b) for i, (a, b) in enumerate(_accounts(40, 40))]
+    p = made(tmp_path, _ledgers(
+        chart=("title TEXT, kind_code TEXT, gl INTEGER", chart),
+        kind=("kind_code TEXT, label TEXT", [(f"kind{i:02d}", f"x{i}") for i in range(25)]),
+        ledger=("entry TEXT, gl INTEGER, kind_code TEXT", [
+            (e, gl, f"kind{i % 25:02d}") for i, (e, gl) in enumerate(_accounts(25, 300))])))
+    for ends in (("ledger", "chart"), ("chart", "ledger")):
+        out = p.ask("path", *ends)
+        assert "Both point at kind.kind_code" in out
+        assert "A guess, not a link: ledger.gl = chart.gl." in out
+    # a link that was measured needs no guess next to it
+    assert "guess" not in p.ask("path", "ledger", "kind")
+
+
+def test_one_code_written_in_three_ways_is_joined_where_it_is_equal(tmp_path):
+    """The texts '01001' and '1001' both equal the number 1001, not each
+    other: nothing says they hold the same values."""
+    codes = [1001 + i * 37 for i in range(60)]
+    p = made(tmp_path, {
+        "office": ("post_code INTEGER, boss TEXT", [(c, f"b{c}") for c in codes]),
+        "region": ("post_code TEXT, label TEXT", [(f"{c:05d}", f"r{c}") for c in codes]),
+        "orders": ("post_code TEXT, cost REAL", [(str(c), i / 7) for i, c in
+                                                enumerate(codes * 5)]),
+        "visits": ("post_code TEXT, mood TEXT", [(f"{c:05d}", f"m{c % 4}")
+                                                for c in codes[:50] * 4])})
+    out = p.ask("path", "orders", "region")
+    assert "hold the same" not in out and "through office" in out
+    con = sqlite3.connect(p.root / "data" / "shop.sqlite")
+    sql = " ".join(x.strip() for x in re.findall(r"^ +((?:FROM|JOIN) .*)$", out, re.M))
+    assert con.execute(f"SELECT COUNT(*) {sql}").fetchone() == (300,)
+    assert "hold the same" not in p.ask("table", "orders")
+    # two that both point at it: how to join when they don't meet
+    out = p.ask("path", "orders", "visits")
+    assert "so they may write one value in two ways: if few match, join each to " \
+        "office.post_code instead." in out
+    assert con.execute("SELECT COUNT(*) FROM orders JOIN visits ON orders.post_code = "
+                       "visits.post_code").fetchone() == (0,)
+    con.close()
 
 
 def test_search_says_when_only_a_part_of_a_name_matched(tmp_path):

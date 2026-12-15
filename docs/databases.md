@@ -758,7 +758,9 @@ truequery facts name custmer_id                  # the closest real names
   measured, or columns that hold the same values. A join that returns no
   rows, such as a declared link nobody filled, says so and comes last. When
   it finds none it says what wasn't measured anywhere in the database. "No
-  path" never means there is none.
+  path" never means there is none. A column that fits another by name only,
+  where the other just counts rows (a `sort_order`), is named as a guess to
+  check, not as a link; `table` lists it under "Can't tell".
 - `name` finds the real name behind a wrong one.
 
 `path` lists links in one step first. When each of them repeats rows of
