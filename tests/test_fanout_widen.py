@@ -1226,6 +1226,14 @@ def test_filtered_join_is_not_a_finding_live(monkeypatch, shop, conn):
     (f"WITH {PU} SELECT id, s FROM pu ORDER BY s, id LIMIT 1", NARROWED),
     (f"WITH {PU} SELECT id, s FROM pu WHERE s > (SELECT AVG(o.amount) "
      "FROM orders o)", NARROWED),
+    # an alias of the total that a column of the FROM item shadows: the
+    # WHERE reads the column (fix round 5, F7)
+    (f"WITH {PU} SELECT pu.s AS id FROM pu WHERE id = 3", NARROWED),
+    (f"WITH {PU} SELECT p.s AS id FROM pu AS p(id, s) WHERE id = 3", NARROWED),
+    (f"WITH {PU} SELECT d.s AS id FROM (SELECT * FROM pu) d WHERE id = 3",
+     NARROWED),
+    (f"WITH {PU} SELECT pu.s AS total FROM pu WHERE total > 100", None),
+    (f"WITH {PU} SELECT pu.s AS id FROM pu ORDER BY id DESC LIMIT 1", None),
     # a scalar subquery over the total: not followed (a follow-up)
     (f"WITH {PU} SELECT (SELECT MAX(s) FROM pu) AS m", RC_UNFOLLOWED),
 ])
@@ -1237,3 +1245,12 @@ def test_top_customer_by_revenue_fires_live(monkeypatch, shop, conn):
     sql = f"WITH {PU} SELECT id, s FROM pu ORDER BY s DESC LIMIT 1"
     (f,) = fanout(sql, monkeypatch, shop, conn)
     assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `pu`"
+
+
+def test_shadowed_alias_filter_is_not_checked_live(monkeypatch, shop, conn):
+    sql = f"WITH {PU} SELECT pu.s AS id FROM pu WHERE id = 3"
+    code, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "not_applicable", f
+    assert f["why"] == f"{NARROWED} (in the CTE `pu`)"
+    assert code == 0

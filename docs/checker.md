@@ -291,10 +291,23 @@ checked, with the reason:
   some of the scope's keys also keeps only some of its rows, and isn't
   detected.
 - A condition or an ordering on the totals themselves keeps the scope
-  measured: `… WHERE s > 100`, `… ORDER BY s DESC LIMIT 1` (every group's
-  total decides the answer).
+  measured when the totals are also in the output:
+  `SELECT id, s … WHERE s > 100`, `SELECT id, s … ORDER BY s DESC LIMIT 1`
+  (every group's total decides the answer). An output alias of a total
+  counts in a `WHERE`, `HAVING` or `QUALIFY` only when no column of the
+  `FROM` item has the same name (`SELECT pu.s AS id FROM pu WHERE id = 3`
+  filters on `pu.id`). Such a condition keeps the check on even when it
+  happens to keep only groups without repeats (`WHERE s < 100` can leave
+  out exactly the user whose orders repeat): the check measures every
+  group, as it does on the main query, whose `HAVING` the counting query
+  doesn't apply. Likewise a `HAVING` in a measured CTE or derived table
+  itself isn't applied to its counting query (`… GROUP BY u.id HAVING
+  COUNT(*) = 1` is still measured over every group).
 - "its total isn't used in the answer": an unused CTE, or one whose total
-  the outer query doesn't read (or reads only in `WHERE`).
+  the outer query doesn't read (or reads only in `WHERE`). A total that
+  only chooses the rows without being selected is this case today:
+  `SELECT id FROM pu ORDER BY s DESC LIMIT 1` and
+  `SELECT id FROM pu WHERE s = (SELECT MAX(s) FROM pu)`.
 
 Also not checked, with the reason: a `SELECT` that reads a column of an
 outer query (DuckDB's implicit `LATERAL`), a `LATERAL` subquery or
