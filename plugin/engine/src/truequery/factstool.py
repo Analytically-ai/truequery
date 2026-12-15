@@ -1507,10 +1507,13 @@ def _with_range(t: Table, column: str) -> str:
     return t.dot(column) + (f" ({_range(t, column)})" if "min" in t.facts(column) else "")
 
 
-def _cant_tell(t: Table) -> list[str]:
+def _cant_tell(t: Table, only: str | None = None) -> list[str]:
+    """What can't be told of `t`'s columns, or of `only` one."""
     out = []
     for c in (c for c in t.db.doc["cant_tell"] if c["table"] == t.name):
         column, n = c["column"], c["keys_that_fit"]
+        if only not in (None, column):
+            continue
         if c["why"] == F.ROW_NUMBERS:
             fits = [_with_range(k, key) for k, key in _row_numbers(t, c)]
             out.append(
@@ -1692,7 +1695,7 @@ def _one_column(t: Table, column: str) -> list[str]:
            *_wrapped(_column_line(t, column, 10 ** 6), "  ")]
     ways = [w for each in _ways(t).values() for w in each
             if column in w.a_cols and w.rank != SAME]
-    return out + ["- " + _join_line(w) for w in ways[:20]]
+    return out + ["- " + _join_line(w) for w in ways[:20]] + _cant_tell(t, column)
 
 
 def _several(found: list[Table]) -> list[str]:
@@ -1890,9 +1893,12 @@ def _no_path(a: Table, b: Table, missing: list[str], nothing: list[Way]) -> list
     out += filter(None, [_uncounted(a.db)])
     out += [line for t in dict.fromkeys((a, b)) for line in _cant_tell(t)]
     if a is not b:
+        # A guess for these two, or one that may be, isn't said to be no link.
         known = {c for w in nothing for c in w.a_cols} | {
-            x.column(c["column"]) for x in (a, b) for c in a.db.doc["cant_tell"]
-            if c["table"] in (a.name, b.name) and c["why"] == F.ROW_NUMBERS}
+            a.column(c["column"]) for t, other in ((a, b), (b, a))
+            for c in a.db.doc["cant_tell"]
+            if c["table"] == t.name and c["why"] == F.ROW_NUMBERS
+            and (not (fits := _row_numbers(t, c)) or other in [k for k, _ in fits])}
         linked = [c for c in a.columns if b.column(c) and c not in known]
         left = _uncompared(a.db)
         ready = all(t.rows and not t.db.unfinished for t in (a, b))

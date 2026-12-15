@@ -1050,6 +1050,17 @@ def test_a_name_that_fits_a_count_of_rows_is_a_guess(tmp_path):
     assert "not found to be a link: gl" not in out
 
 
+def test_a_guess_is_said_of_one_column_and_only_of_the_table_it_fits(tmp_path):
+    """`plan.gl` repeats, so `ledger.gl` fits `chart` and `budget` alone."""
+    p = made(tmp_path, _ledgers(plan=("aim TEXT, gl INTEGER", [
+        (f"p{i}", 1003 + 7 * (i % 29)) for i in range(200)])))
+    assert "Joining on it is a guess" in p.ask("table", "ledger.gl")
+    assert "guess" not in p.ask("table", "ledger.entry")
+    out = p.ask("path", "ledger", "plan")
+    assert "In both tables by name, but not found to be a link: gl." in out
+    assert "not found to be a link: gl" not in p.ask("path", "ledger", "chart")
+
+
 def test_a_number_that_only_its_values_tie_to_a_key_says_so(tmp_path):
     """The other reason keeps its words."""
     p = made(tmp_path, _ledgers())
