@@ -163,8 +163,11 @@ def test_right_full_quiet_duckdb(monkeypatch, shop, kind):
     ("SELECT COUNT(DISTINCT o.id) AS n FROM orders o JOIN order_items i "
      "ON i.order_id = o.id",
      "its only aggregates are DISTINCT ones, which repeated rows don't change"),
+    # Set-operation branches are checked now (tests/test_fanout_widen.py);
+    # here no branch has an aggregate.
     ("SELECT o.id FROM orders o JOIN order_items i ON i.order_id = o.id UNION "
-     "SELECT id FROM users", "set operations"),
+     "SELECT id FROM users", "no SELECT in it (set-operation branch, CTE or "
+     "derived table) has both a join and an aggregate"),
     ("SELECT u.id, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS n, "
      "SUM(i.qty) AS q FROM users u JOIN order_items i ON 1 = 1 GROUP BY u.id",
      "subquery in the SELECT list"),

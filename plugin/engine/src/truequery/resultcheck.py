@@ -141,6 +141,14 @@ class Shape:
     table_sql: dict = field(default_factory=dict)     # label -> its SQL name
     sources: dict = field(default_factory=dict)       # alias -> (name|None, node)
     has_join: bool = False
+    # The fan-out check also runs on CTEs, derived tables and set-operation
+    # branches (`fanout_scopes`): each is a Shape with a label ("the CTE
+    # `st`"; "" for the main query) and the outer CTEs it reads, carried
+    # into its counting query.
+    label: str = ""
+    ctes: list = field(default_factory=list)
+    tree: exp.Expression | None = None
+    cte_names: set = field(default_factory=set)
 
 
 def _arg(node, name):
@@ -176,7 +184,9 @@ def parse_shape(sql: str, dialect: str) -> Shape:
         return shape
     while isinstance(tree, exp.Subquery):
         tree = tree.this
+    shape.tree = tree
     cte_names = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    shape.cte_names = cte_names
     for t in tree.find_all(exp.Table):
         if t.name and t.name.lower() not in cte_names:
             shape.table_sql[table_label(t)] = relation_sql(t, dialect)
@@ -187,26 +197,179 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     if not isinstance(tree, exp.Select):
         shape.unsupported = "it isn't a plain SELECT"
         return shape
-    shape.select = tree
-    projections = tree.expressions
+    _fill(shape, tree, cte_names)
+    with_ = _arg(tree, "with")
+    if with_ is not None and with_.args.get("recursive"):
+        shape.unsupported = "it has a recursive CTE"
+    elif any(p.find(exp.Subquery, exp.Select) for p in tree.expressions):
+        shape.unsupported = "it has a subquery in the SELECT list"
+    return shape
+
+
+def _fill(shape: Shape, select: exp.Select, cte_names: set) -> None:
+    """The SELECT's own facts: aggregates, GROUP BY, joins, FROM items."""
+    shape.select = select
+    projections = select.expressions
     shape.aggregate = any(p.find(*_AGGS) for p in projections)
-    shape.grouped = tree.args.get("group") is not None
-    shape.has_join = bool(tree.args.get("joins"))
-    from_ = _arg(tree, "from")
+    shape.grouped = select.args.get("group") is not None
+    shape.has_join = bool(select.args.get("joins"))
+    from_ = _arg(select, "from")
     nodes = ([from_.this] if from_ is not None else []) + [
-        j.this for j in tree.args.get("joins") or []]
+        j.this for j in select.args.get("joins") or []]
     for node in nodes:
         alias = node.alias_or_name
         if isinstance(node, exp.Table) and node.name.lower() not in cte_names:
             shape.sources[alias.lower()] = (table_label(node), node)
         else:
             shape.sources[alias.lower()] = (None, node)
-    with_ = _arg(tree, "with")
-    if with_ is not None and with_.args.get("recursive"):
-        shape.unsupported = "it has a recursive CTE"
-    elif any(p.find(exp.Subquery, exp.Select) for p in projections):
+
+
+# -- CTEs, derived tables and set-operation branches ------------------------------
+MAX_SCOPES = 4   # SELECTs the fan-out check measures per query
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth",
+             "seventh", "eighth", "ninth", "tenth")
+
+
+def _within(inner: str, outer: str) -> str:
+    return f"{inner} in {outer}" if outer else inner
+
+
+def _ctes_of(node) -> tuple[list, bool]:
+    with_ = _arg(node, "with")
+    if with_ is None:
+        return [], False
+    return list(with_.expressions), bool(with_.args.get("recursive"))
+
+
+def _branches(node) -> tuple[list, list]:
+    """The branches of a chain of UNION / INTERSECT / EXCEPT, in source
+    order, and the operators that join them. A parenthesised set
+    operation is one branch (its own branches are named inside it)."""
+    if isinstance(node, exp.SetOperation) and _arg(node, "with") is None:
+        left, lops = _branches(node.this)
+        right, rops = _branches(node.expression)
+        return left + right, lops + [type(node).__name__.upper()] + rops
+    return [node], []
+
+
+def _walk(node, label: str, visible: list, recursive: bool, out: list,
+          top: bool = False) -> None:
+    """Every SELECT the fan-out check may measure, in source order, as
+    (select, label, the CTEs it can see, whether one of them is recursive).
+    `visible` is [(name, CTE, recursive)] from the enclosing WITH clauses:
+    only the CTEs before it, for a CTE. Subqueries in WHERE or the SELECT list
+    aren't scopes."""
+    while isinstance(node, exp.Subquery):
+        node = node.this
+    if not isinstance(node, (exp.Select, exp.SetOperation)):
+        return
+    ctes, rec = _ctes_of(node)
+    if isinstance(node, exp.Select):
+        out.append((node, label, list(visible), recursive, top))
+    seen = list(visible)
+    for cte in ctes:
+        name = cte.alias_or_name
+        _walk(cte.this, _within(f"the CTE `{name}`", label), seen,
+              recursive or rec, out)
+        seen.append((name.lower(), cte, rec))
+    recursive = recursive or rec
+    if isinstance(node, exp.SetOperation):
+        branches, ops = _branches(node)
+        word = ops[0] if len(set(ops)) == 1 else "set-operation"
+        for i, branch in enumerate(branches):
+            nth = _ORDINALS[i] if i < len(_ORDINALS) else f"number {i + 1}"
+            _walk(branch, _within(f"the {nth} {word} branch", label), seen,
+                  recursive, out)
+        return
+    from_ = _arg(node, "from")
+    items = ([from_.this] if from_ is not None else []) + [
+        j.this for j in node.args.get("joins") or []]
+    for item in items:
+        if isinstance(item, exp.Subquery):   # not LATERAL, not APPLY
+            alias = item.alias_or_name
+            name = f"the derived table `{alias}`" if alias else "a derived table"
+            _walk(item.this, _within(name, label), seen, recursive, out)
+
+
+def _is_candidate(select) -> bool:
+    return bool(select.args.get("joins")) and any(
+        p.find(*_AGGS) for p in select.expressions)
+
+
+def fanout_scopes(shape: Shape, dialect: str) -> list:
+    """The SELECTs with both a join and an aggregate: the main query first,
+    then each CTE, derived table (in FROM or JOIN) and set-operation
+    branch, in source order. Each is a Shape the fan-out check can run
+    on its own."""
+    found: list = []
+    _walk(shape.tree, "", [], False, found, top=True)
+    out = []
+    for select, label, visible, recursive, top in found:
+        if not _is_candidate(select):
+            continue
+        if top:
+            out.append(shape)
+            continue
+        out.append(_scope_shape(select, label, visible, recursive,
+                                shape.cte_names))
+    return out
+
+
+def _scope_shape(select, label, visible, recursive, cte_names) -> Shape:
+    """A Shape for a CTE, derived table or set-operation branch. It is
+    measured only when its SQL runs on its own: no column of an outer
+    query, the outer CTEs it reads carried along, none recursive."""
+    shape = Shape(label=label, cte_names=cte_names)
+    _fill(shape, select, cte_names)
+    own, own_rec = _ctes_of(select)
+    needed = _needed_ctes(select, visible)
+    names = [n for n, _, _ in visible] + [c.alias_or_name.lower() for c in own]
+    outer = _outer_column(select)
+    if any(p.find(exp.Subquery, exp.Select) for p in select.expressions):
         shape.unsupported = "it has a subquery in the SELECT list"
+    elif outer:
+        shape.unsupported = (f"it reads {outer}, a column from outside it, so "
+                             "it can't run on its own")
+    elif own_rec or recursive or any(rec for _, _, rec in needed):
+        shape.unsupported = "it is part of or reads a recursive CTE"
+    elif len(names) != len(set(names)):
+        shape.unsupported = "a CTE name is defined twice in the query"
+    shape.ctes = [cte for _, cte, _ in needed]
     return shape
+
+
+def _needed_ctes(select, visible: list) -> list:
+    """The visible CTEs `select` reads, directly or through each other, in
+    their order of definition."""
+    by_name = {n: (n, cte, rec) for n, cte, rec in visible}
+    wanted: set = set()
+    todo = [select]
+    while todo:
+        node = todo.pop()
+        for t in node.find_all(exp.Table):
+            name = t.name.lower()
+            if t.args.get("db") is None and name in by_name \
+                    and name not in wanted:
+                wanted.add(name)
+                todo.append(by_name[name][1].this)
+    return [v for v in visible if v[0] in wanted]
+
+
+def _outer_column(select) -> str | None:
+    """A qualified column whose table isn't defined inside `select` (a
+    correlated reference), as `alias.column`; None when there is none."""
+    defined: set = set()
+    for node in select.walk():
+        if isinstance(node, (exp.Table, exp.Subquery, exp.Lateral,
+                             exp.Unnest, exp.CTE, exp.TableAlias)):
+            if node.alias_or_name:
+                defined.add(node.alias_or_name.lower())
+            if isinstance(node, exp.Table) and node.name:
+                defined.add(node.name.lower())
+    for col in select.find_all(exp.Column):
+        if col.table and col.table.lower() not in defined:
+            return f"{col.table}.{col.name}"
+    return None
 
 
 # -- window functions ------------------------------------------------------------
@@ -417,7 +580,8 @@ def fanout_sql(shape: Shape, alias: str, key: tuple[str, ...],
                                    table=exp.to_identifier(alias)), name)
              for k, name in zip(key, keys)]
     base.set("expressions", cols)
-    ctes = [c.sql(dialect=dialect) for c in (with_.expressions if with_ else [])]
+    ctes = [c.sql(dialect=dialect) for c in shape.ctes]
+    ctes += [c.sql(dialect=dialect) for c in (with_.expressions if with_ else [])]
     ctes.append(f"_tq_base AS ({base.sql(dialect=dialect)})")
     not_null = " AND ".join(f"{k} IS NOT NULL" for k in keys)
     every = ", ".join([f"_tq_g{i}" for i in range(len(groups))] + keys)
@@ -579,17 +743,55 @@ def check_fanout(shape, runner, contract_keys, target, connection,
     `cases`: run_checks has joinedrows.py settle, last, whether the COUNT
     means the joined rows."""
     out: list = []
-    _check_scope(shape, runner, contract_keys, target, connection, cases, out)
+    tree = shape.tree
+    if tree is None or (shape.unsupported and not isinstance(
+            tree, exp.SetOperation)
+            and shape.unsupported != "it has a subquery in the SELECT list"):
+        # unparseable, not a SELECT, or a recursive CTE: nothing to measure
+        _check_scope(shape, runner, contract_keys, target, connection, cases,
+                     out)
+        return out
+    scopes = fanout_scopes(shape, runner.dialect)
+    if not scopes:
+        if isinstance(tree, exp.SetOperation):
+            out.append(ResultFinding(
+                FANOUT, "warning", "not_applicable", target, connection,
+                "no SELECT in it (set-operation branch, CTE or derived table) "
+                "has both a join and an aggregate", "", {}))
+        else:
+            _check_scope(shape, runner, contract_keys, target, connection,
+                         cases, out)
+        return out
+    for scope in scopes[:MAX_SCOPES]:
+        _check_scope(scope, runner, contract_keys, target, connection, cases,
+                     out)
+    rest = [s.label or "the main query" for s in scopes[MAX_SCOPES:]]
+    if rest:
+        n = len(rest)
+        out.append(ResultFinding(
+            FANOUT, "warning", "not_applicable", target, connection,
+            f"{n} more scope{'s' if n > 1 else ''} not checked: limit of "
+            f"{MAX_SCOPES} ({', '.join(rest)})", "",
+            {"scopes_not_checked": rest}))
     return out
 
 
 def _check_scope(shape, runner, contract_keys, target, connection, cases,
                  out: list) -> None:
-    """The fan-out check on one SELECT, its findings added to `out`."""
+    """The fan-out check on one SELECT, its findings added to `out`. A
+    CTE's, derived table's or branch's findings name it, in their text and
+    as `scope` in their metrics."""
+    label = shape.label
+    at = f" in {label}" if label else ""
+    tag = f" (in {label})" if label else ""
+
+    def scoped(metrics: dict) -> dict:
+        return {**metrics, "scope": label} if label else metrics
+
     def na(why, table=None):
         metrics = {"table": table} if table else {}
         out.append(ResultFinding(FANOUT, "warning", "not_applicable", target,
-                                 connection, why, "", metrics))
+                                 connection, why + tag, "", scoped(metrics)))
     if shape.unsupported:
         return na(shape.unsupported)
     if not shape.has_join:
@@ -636,11 +838,12 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         res, reason = runner.run(sql, f"{FANOUT} on {name}")
         if res is None:
             out.append(ResultFinding(FANOUT, "warning", "not_verified", target,
-                                     connection, reason, "", {"table": name}))
+                                     connection, reason + tag, "",
+                                     scoped({"table": name})))
             continue
         joined, distinct = (int(v or 0) for v in res.rows[0])
-        metrics = {"table": name, "key": list(key), "joined_rows": joined,
-                   "distinct_keys": distinct}
+        metrics = scoped({"table": name, "key": list(key),
+                          "joined_rows": joined, "distinct_keys": distinct})
         wtext = None if window is None else window_text(window)
         if wtext:
             metrics["window"] = wtext
@@ -652,7 +855,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
             keyname = ", ".join(key)
             # Only the row ratio is measured: never a size or direction for
             # the value (larger rows may repeat more; AVG can go either way).
-            why = (f"{name} rows repeat after the join: {_n(joined)} joined "
+            why = (f"{name} rows repeat after the join{at}: {_n(joined)} joined "
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
                    f"so they are counted {ratio:.2f} times each on average; "
                    + _agg_effect([(alias, a) for a in aggs], alias, name,
@@ -670,7 +873,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                                      metrics))
         else:
             out.append(ResultFinding(FANOUT, "warning", "pass", target,
-                                     connection, f"no fan-out on {name}"
+                                     connection, f"no fan-out on {name}{at}"
                                      + (f" ({wtext} window)" if wtext else ""),
                                      "", metrics))
     for note in notes:

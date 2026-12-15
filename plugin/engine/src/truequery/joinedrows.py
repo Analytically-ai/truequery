@@ -8,8 +8,10 @@ joined rows": the usual fix, COUNT(DISTINCT u.id), could only answer 1.
 
 `settle` turns such a finding into a pass that says what was counted, when
 the query and the data both show it. It runs after every other check, asks
-at most MAX_QUERIES extra queries per verify, and leaves the finding as it
-was when one can't run. Its queries return counts only.
+at most MAX_QUERIES extra queries for each SELECT the fan-out check
+measured (the main query, a CTE, a derived table, a set-operation branch),
+all within the result checks' budget, and leaves the finding as it was
+when one can't run. Its queries return counts only.
 """
 
 from __future__ import annotations
@@ -49,14 +51,17 @@ class _Data:
 
     def __init__(self, runner, contract_keys: dict, catalog: dict):
         self.runner, self.contract_keys = runner, contract_keys
-        self.catalog, self.left = catalog, MAX_QUERIES
+        self.catalog = catalog
+        self.spent: dict = {}   # queries asked per scope (one SELECT)
+        self.scope = None
 
     def counts(self, sql: str, name: str) -> tuple[int, ...] | None:
         runner = self.runner
-        if self.left < 1 or runner.attempts >= runner.max_probes \
+        spent = self.spent.get(self.scope, 0)
+        if spent >= MAX_QUERIES or runner.attempts >= runner.max_probes \
                 or runner.left_ms() < 1:
             return None
-        self.left -= 1
+        self.spent[self.scope] = spent + 1
         res, _ = runner.run(sql, f"{RC.FANOUT} on {name}: what COUNT counts")
         return None if res is None else tuple(int(v or 0) for v in res.rows[0])
 
@@ -65,6 +70,7 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
            catalog: dict) -> None:
     data = _Data(runner, contract_keys, catalog)
     for case in cases:
+        data.scope = id(case.shape)   # MAX_QUERIES per SELECT measured
         found = findings[case.index]
         kind = _sign(case, data)
         ratio = _under_conditional_count(case, data)

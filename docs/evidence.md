@@ -258,6 +258,16 @@ at the end of the turn.
   builds or annotates itself. A DataFrame passed in without a
   `pd.DataFrame` annotation, or built in another module, isn't followed,
   and what a column means (money, units, time zones) needs contracts.
+- **Join fan-out in some query shapes.** `result/join-fanout` measures
+  `SUM`, `AVG` and `COUNT` over a joined table, grouped or as a window over
+  a whole partition, in up to 4 `SELECT`s per query (the main query first,
+  then CTEs, derived tables and set-operation branches). It names as not
+  checked: running or
+  framed window aggregates, window aggregates over grouped rows, a
+  `SELECT` that reads an outer query's columns or a recursive CTE, a
+  subquery in the `SELECT` list, a table with no declared or catalog key,
+  and the scopes past the limit of 4. Subqueries in `WHERE` aren't looked
+  at.
 - **SQL built at run time in Python.** SQL strings written in a `.py` file
   are checked; SQL the program assembles while it runs (in a loop, returned
   by a function, imported from another module) isn't in the file to read.

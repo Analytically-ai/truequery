@@ -238,6 +238,24 @@ that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
 the table's rows; the grouped aggregates beside it are checked. `MIN`,
 `MAX` and `COUNT(*)` aren't measured, as a window or grouped.
 
+**CTEs, derived tables and set operations.** Each `SELECT` with both a
+join and an aggregate is checked on its own: the main query first, then
+each CTE, derived table (in `FROM` or `JOIN`) and `UNION`, `INTERSECT` or
+`EXCEPT` branch, in the order they are written. The line and `--json`
+(`scope`) name it:
+
+```
+inline query [result/join-fanout] orders rows repeat after the join in the CTE `st`: 9 joined rows for 6 distinct orders (id) per group, so they are counted 1.50 times each on average; SUM over orders counts some orders more than once (fix: the join only filters orders: use WHERE EXISTS (SELECT 1 FROM order_items …) instead of the join)
+```
+
+At most 4 per query; the rest are named under "Not checked" (`2 more
+scopes not checked: limit of 4 (…)`). The CTEs a `SELECT` reads are
+carried into its counting query. Not checked, with the reason: a
+`SELECT` that reads a column of an outer query (a `LATERAL` join, or
+DuckDB's implicit one), one in or reading a recursive CTE, and one with a
+subquery in its `SELECT` list. Subqueries in `WHERE` aren't looked at. The
+budget of 40 extra queries and the time cap are shared by the whole query.
+
 `result/value-not-in-column` looks at every comparison of a table's column
 with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a
 FILTER clause), even when the query returned rows. If no row holds the
