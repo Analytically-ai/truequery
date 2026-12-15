@@ -21,8 +21,9 @@ import facts_shop as S
 import pytest
 import yaml
 
-from truequery import cli, facts as F, measure as M, measurelinks as L
+from truequery import cli, facts as F, fromdb, measure as M, measurelinks as L
 from truequery.adapters import errors
+from truequery.adapters.base import ColumnMeta, TableMeta
 from truequery.adapters.sqlite import SQLiteAdapter
 
 SRC = str(Path(__file__).resolve().parent.parent / "plugin" / "engine" / "src")
@@ -1959,6 +1960,12 @@ def test_a_version_1_contract_lists_its_pii_columns(tmp_path, capsys, monkeypatc
     "version: 2\nlocation: {connection: shop, relation: main.people}\n",
     "version: 2\nlocation:\n  connection: shop\n  relation: 'main.people'  # crm\nx: [\n",
     "dataset: people\ncolumns:\n\t- id\n",
+    # The first name counts, not one in a note or a rule further down.
+    "table: people\nnote: [\n  table: fees\n",
+    "dataset: crm\nlocation:\n  relation: \"main.people\"\n"
+    "reconciles_with:\n  - against: fees\n    relation: equal\nx: [\n",
+    # A file's contract takes the name.
+    "version: 2\ndataset: people\nlocation: {path: x/people.csv}\n",
 ))
 def test_no_second_draft_for_a_table_a_contract_describes(
         tmp_path, capsys, monkeypatch, text):
@@ -1973,7 +1980,9 @@ def test_no_second_draft_for_a_table_a_contract_describes(
     code, out, _err = run(capsys, "init", "--from-db", "shop")
     assert code == 0 and sorted(os.listdir(root / "contracts")) == [
         "crm_people.yaml", "fees.yaml"]
-    assert "kept: main.people: already has a contract (contracts/crm_people.yaml)" in out
+    reason = "a contract for a dataset of that name exists" if \
+        "connection: other" in text or "path: " in text else "already has a contract"
+    assert f"kept: main.people: {reason} (contracts/crm_people.yaml)" in out
     assert "1 draft contract written, 1 kept" in out
 
 
@@ -1986,11 +1995,29 @@ def test_a_contract_of_another_table_stops_no_draft(tmp_path, capsys, monkeypatc
         "  other: {kind: sqlite, path: y.sqlite}\n```\n", encoding="utf-8")
     for name, text in (
             ("a", CONTRACT.format(dataset="a", connection="other", relation="main.people")),
-            ("b", "x: [people\n"), ("c", "- people\n"), ("d", "location: people\n")):
+            ("b", "x: [people\n"), ("c", "- people\n"), ("d", "location: people\n"),
+            # No such day: YAML's reader raises a plain ValueError.
+            ("e", "dataset: e\nreviewed: 2024-02-30\n")):
         (root / f"contracts/{name}.yaml").write_text(text, encoding="utf-8")
     monkeypatch.chdir(root)
     assert run(capsys, "init", "--from-db", "shop")[0] == 0
     assert (root / "contracts/people.yaml").exists()
+
+
+def test_a_files_contract_takes_only_its_own_name(tmp_path):
+    """`orders.csv` clashes with neither draft of two tables `orders`."""
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: sqlite, path: x.sqlite}\n```\n",
+        encoding="utf-8")
+    (tmp_path / "contracts/orders.yaml").write_text(
+        "version: 2\ndataset: orders\nlocation: {path: x/orders.csv}\n", encoding="utf-8")
+    tables = [TableMeta(relation=f"{s}.orders", columns=(
+        ColumnMeta("id", "integer", "integer", False, None),), primary_key=("id",),
+        unique_keys=(), approx_rows=None) for s in ("sales", "hr")]
+    got = fromdb.plan(str(tmp_path), "shop", tables)
+    assert [d["name"] for d in got["drafts"]] == ["sales_orders", "hr_orders"]
+    assert got["kept"] == []
 
 
 def test_mysql_marks_count_by_name_whatever_the_host(tmp_path, monkeypatch):
@@ -2288,3 +2315,11 @@ def test_every_number_against_plain_sql(tmp_path):
         "values", "keys", "unique where filled", "columns in common", "kept",
         "changed", "link share", "rows per value",
         "rows per value on the join", "near-copy key", "group"}, dict(seen)
+
+
+def test_a_wrong_connection_name_is_answered_with_the_right_ones():
+    both = {"shop": {"kind": "sqlite"}, "crm": {"kind": "sqlite"}}
+    with pytest.raises(F.FactsError, match=r"no such connection in DATA.md \(it has: crm, shop\)"):
+        F.require_supported(both, "people")
+    with pytest.raises(F.FactsError, match="declare it under"):
+        F.require_supported({}, "people")
