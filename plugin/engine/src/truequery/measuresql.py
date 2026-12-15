@@ -50,6 +50,11 @@ class Sql:
         return {"integer": NUMBER, "number": NUMBER, "boolean": NUMBER,
                 "date": DATE, "timestamp": DATE}.get(col.logical_type, TEXT)
 
+    def compares_as(self, col) -> str:
+        """Columns of one family can still compare in different ways: those
+        with the same word here, and the same `text_rule`, don't."""
+        return ""
+
     # dialect pieces
     def not_digits(self, x: str) -> str:
         raise NotImplementedError
@@ -72,6 +77,12 @@ class Sql:
         raise NotImplementedError
 
     def as_number(self, x: str) -> str:
+        raise NotImplementedError
+
+    def text_rule(self, table: str, name: str) -> Query:
+        """What decides which texts a column calls equal, and its first and
+        last spelling: columns that agree on all three hold the same texts
+        when a join says they do."""
         raise NotImplementedError
 
     # queries
@@ -224,6 +235,24 @@ class SQLiteSql(Sql):
                 573_259_391, 982_451_653)
     _PLACES = (1, 2, 3, 4, -1, -2, -3, -4, -5, -6, -7, -8)
 
+    def compares_as(self, col):
+        # The affinity. No type at all still holds numbers as numbers.
+        native = col.native_type.upper()
+        return "" if self.family(col) != TEXT else \
+            "text" if any(w in native for w in ("CHAR", "CLOB", "TEXT")) else \
+            "number" if native else "any"
+
+    def text_rule(self, table, name):
+        # No catalog says a column's collation, its own values do: whether
+        # one equals itself in capitals, or with a space after it.
+        x = self.ident(name)
+        return _one_row({"rule": " + ".join((
+            f"MAX(({x} = UPPER({x}) AND {x} COLLATE BINARY <> UPPER({x})) OR "
+            f"({x} = LOWER({x}) AND {x} COLLATE BINARY <> LOWER({x})))",
+            f"2 * MAX({x} = {x} || ' ')")),
+            "first": f"MIN({x} COLLATE BINARY)", "last": f"MAX({x} COLLATE BINARY)"},
+            f"FROM {table} WHERE {x} IS NOT NULL")
+
     def not_digits(self, x):
         return f"{x} GLOB '*[^0-9]*' OR {x} = ''"
 
@@ -254,6 +283,17 @@ class MySQLSql(Sql):
     binary = ("blob", "tinyblob", "mediumblob", "longblob", "binary",
               "varbinary", "bit", "json", "geometry", "point", "linestring",
               "polygon", "multi", "geomcollection", "vector")
+
+    def compares_as(self, col):
+        return "float" if col.native_type.lower().startswith(
+            ("float", "double", "real")) else ""
+
+    def text_rule(self, table, name):
+        x = self.ident(name)
+        return _one_row({"rule": f"MIN(COLLATION({x}))", **{
+            what: f"HEX({f}(CAST({x} AS BINARY)))" for what, f in (
+                ("first", "MIN"), ("last", "MAX"))}},
+            f"FROM {table} WHERE {x} IS NOT NULL")
 
     def _text(self, x):
         return f"CONVERT({x} USING utf8mb4)"

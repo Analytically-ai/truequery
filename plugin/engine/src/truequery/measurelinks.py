@@ -20,8 +20,8 @@ it as `why`:
 
 Columns that hold the same values, unique in two tables or more, are
 stored once as a group, not as a link for every two of them. A
-number column that nothing but its values ties to a key counting 1, 2, 3
-is listed as `cant_tell`.
+number column that nothing but its values ties to a key counting 1, 2, 3,
+or that only a name ties to one numbering its rows, is listed as `cant_tell`.
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ SMALL_VALUES = 3           # distinct texts, for a link to a small table
 DENSE = 0.95               # a key this full of its range counts 1, 2, 3
 ON_STEP = 0.9              # of a counting column's numbers are on its step
 STEPS = 1_000              # numbers read to see whether a column counts 10, 20, 30
-CANT_TELL = 5              # columns listed per table
+CANT_TELL = 5              # columns listed per table, and per key name
 
 COPY_SCORE = 0.65          # columns in common / columns in either: one of
                            # five renamed still counts
@@ -90,7 +90,7 @@ WHEN_WORDS = frozenset({"date", "time", "day", "month", "year", "timestamp",
 PROBES = 8                 # hashes of a column looked up among the keys
 
 PART_WHY = "part of the name"
-FORMAT = 5                 # change it to work out the links again
+FORMAT = 6                 # change it to work out the links again
 LINK_WHATS = ("groups", "links", "link", "rows per value", "near-copies")
 
 
@@ -464,7 +464,7 @@ class _Asker:
                 got = self.reader.rows(self.sql.first_numbers(
                     c.table.sql_name, self.number(c), STEPS), c.table.rows,
                     max_rows=STEPS)
-                c.counts_on = _counts_on([int(v) for (v,) in got])
+                c.counts_on = _counts_on(c, [int(v) for (v,) in got])
             except _Failed as exc:
                 c.counts_on = True
                 self._unread(c, exc)
@@ -503,6 +503,20 @@ class _Asker:
                     and table not in self.found.stale:
                 self.found.stale.append(table)
         return got
+
+    def kinds(self, cols: list[Column]) -> list[list[Column]]:
+        """Split into columns that compare in one way and spell their values
+        alike. Two texts can each equal a third column's number (`01001`,
+        `1001`), or its text under another rule, and not each other."""
+        by: dict[tuple, list[Column]] = {}
+        for c in cols:
+            [meta] = [m for m in c.table.meta.columns if m.name == c.name]
+            kind = (self.sql.compares_as(meta),)
+            if c.family == TEXT:
+                kind += tuple(self.reader.one(self.sql.text_rule(
+                    c.table.sql_name, c.name), c.table.rows).values())
+            by.setdefault(kind, []).append(c)
+        return list(by.values())
 
     def chance(self, x: Column, k: Column, distinct: int) -> float:
         """The share of x's `distinct` values still found after shifting
@@ -662,9 +676,10 @@ def _named_key(k: Column) -> bool:
                                 k.table.declared_keys] or _own_id(k) or _first(k)
 
 
-def _counts_on(values: list[int]) -> bool:
-    """Whether sorted numbers fill their range once it is divided by their
-    step: 10, 20, 30, with a gap or an odd one too."""
+def _counts_on(c: Column, values: list[int]) -> bool:
+    """Whether a column's numbers fill their range once it is divided by
+    their step: 10, 20, 30, with a gap or an odd one too. `values` are the
+    smallest, sorted; what they say must hold for all of them."""
     gaps = Counter(b - a for a, b in zip(values, values[1:]))
     if not gaps:
         return False
@@ -674,7 +689,9 @@ def _counts_on(values: list[int]) -> bool:
         on = [v for v in values if v % step == rest]
         chance = len(on) / ((on[-1] - on[0]) / step + 1)
         if len(on) >= ON_STEP * len(values) and (
-                chance > MAX_CHANCE or _evidence(len(on), 1.0, chance) < EVIDENCE):
+                chance > MAX_CHANCE or _evidence(len(on), 1.0, chance) < EVIDENCE) \
+                and (len(values) == c.distinct or not _thin(
+                    c, min(c.distinct / ((c.high - c.low) / step + 1), 1.0))):
             return True
     return False
 
@@ -1009,6 +1026,17 @@ def _groupable(cols: list[Column]) -> bool:
     return len({id(c.table) for c in cols if c.is_key}) > 1
 
 
+def _of_one_kind(found, ask: _Asker):
+    """Each of `found` in parts of one kind."""
+    for same in found:
+        if _groupable(same):
+            try:
+                yield from ask.kinds(same)
+            except _Failed as exc:
+                ask.found.missed.append({"what": "groups", "table": same[0].table.name,
+                                         "columns": [same[0].name], **exc.why})
+
+
 def _groups(cols: list[Column], twins: set, ask: _Asker, was: list[dict]
             ) -> list[dict]:
     """Columns holding exactly the same values: same sketch, then each
@@ -1026,7 +1054,7 @@ def _groups(cols: list[Column], twins: set, ask: _Asker, was: list[dict]
         for c in alike:
             if c.sketch and id(c) not in taken:
                 by.setdefault(c.sketch.tobytes(), []).append(c)
-        for same in by.values():
+        for same in _of_one_kind(by.values(), ask):
             if not _groupable(same) or len({c.name.lower() for c in same}) == 1 \
                     and all(frozenset((a.table.name, b.table.name)) in twins
                             for a in same for b in same if a is not b):
@@ -1058,15 +1086,33 @@ def _groups(cols: list[Column], twins: set, ask: _Asker, was: list[dict]
     return out
 
 
-def _cant_tell(cols: list[Column], linked: set[int], found: Found) -> None:
+def _cant_tell(cols: list[Column], linked: set[int], unread: set[int],
+               found: Found) -> None:
     """Number columns with no link whose values would fit keys that count
-    1, 2, 3: named like an id, or covering much of such a key."""
+    1, 2, 3: named like an id, or covering much of such a key. Then those
+    whose name fits a key that only numbers its rows: a `sort_order`, or an
+    account number. Not `unread`, whose pairs weren't all looked at."""
+    linked = linked | unread
     keys = [k for k in cols if k.numeric and k.low is not None and k.is_key
             and _is_target(k) and k.distinct >= DENSE * _room(k)]
     by_table: dict[str, list] = {}
+    counting: dict[tuple, list[Column]] = {}
+    for k in cols:
+        if k.counts_on and id(k) not in unread:
+            counting.setdefault(tuple(k.core), []).append(k)
+    rows_of: dict[tuple, list] = {}        # a key's name: the columns it fits
     for x in cols:
         if not x.numeric or x.low is None or x.distinct < MIN_VALUES or \
-                id(x) in linked or _own_key(x) or x.counts_on:
+                id(x) in linked:
+            continue
+        named = [k for i in range(len(x.core))
+                 for k in counting.get(tuple(x.core[i:]), ())
+                 if k.table is not x.table and k.low <= x.low and x.high <= k.high
+                 and x.distinct <= k.distinct and names_fit(x, k)]
+        if named:
+            rows_of.setdefault(tuple(named[0].core), []).append(
+                (x.is_key, x, len(named), F.ROW_NUMBERS))
+        if named or _own_key(x) or x.counts_on:
             continue
         named = idish(x.name)
         if not named and _plural_name(x.name):
@@ -1075,11 +1121,13 @@ def _cant_tell(cols: list[Column], linked: set[int], found: Found) -> None:
                 and x.high <= k.high
                 and (named or x.distinct >= PART_COVERS * k.distinct)]
         if fits:
-            by_table.setdefault(x.table.name, []).append((not named, x, len(fits)))
-    for rows in by_table.values():
+            by_table.setdefault(x.table.name, []).append(
+                (not named, x, len(fits), F.VALUES_ONLY))
+    for rows in (*by_table.values(), *rows_of.values()):
         rows.sort(key=lambda r: r[0])
         found.cant_tell += [{"table": x.table.name, "column": x.name,
-                             "keys_that_fit": n} for _, x, n in rows[:CANT_TELL]]
+                             "keys_that_fit": n, "why": why}
+                            for _, x, n, why in rows[:CANT_TELL]]
         found.cant_tell_more += max(0, len(rows) - CANT_TELL)
 
 
@@ -1364,12 +1412,12 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
     linked_before = found.links
     # What wasn't compared may have more than its values to go by.
     left = {id(at[(m["table"], m["columns"][0])]) for m in found.missed
-            if m["what"] == "links" and m["reason"] in F.LIMITS}
+            if m["what"] == "links" and m["reason"] != "too many"}
     found.links = _without_detours(_said_elsewhere(found.links), found.groups)
     _cant_tell(cols, {id(at[(link[e]["table"], c)]) for link in linked_before
                       for e in ("from", "to") for c in link[e]["columns"]
-                      if (link[e]["table"], c) in at} | others.group_of.keys() | left,
-               found)
+                      if (link[e]["table"], c) in at} | others.group_of.keys(),
+               left, found)
     found.links.sort(key=lambda x: (x["from"]["table"], x["from"]["columns"],
                                     x["to"]["table"], x["to"]["columns"]))
     # All of a table's, when one was cut: what the first left for later, the

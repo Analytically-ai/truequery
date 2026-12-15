@@ -129,6 +129,8 @@ class _Name:
 _TIME = _pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
 _HEX = _pattern(r"[0-9a-f]{8,64}")
 GO_ON = "run the same command again to go on with the rest"
+ADDED_NOTHING = ("the last run added nothing: what is left doesn't fit in one "
+                 "run, so running again won't help")
 # Why something isn't there. `code` is the database's error number.
 NOT_ASKED = "not asked for"
 # Where a run stops by itself, in words. The next run goes on from there,
@@ -202,8 +204,9 @@ _NEAR_COPY = {
     "key": {"columns": [_Name], "share": [_is_number]},
     "source": _word("measured"), "at": _TIME, "not_measured": _WHY_NOT,
 }
-# Columns holding exactly the same values, unique in at least two tables: any
-# two of them join. A link from or to one of them holds for the others.
+# Columns holding exactly the same values, unique in at least two tables, of
+# one type, one text rule and one spelling: any two of them join. A link from
+# or to one of them holds for the others.
 _GROUP = {
     "columns": [{"table": _Name, "column": _Name,
                  "rows_per_value": _ROWS_PER_VALUE}],
@@ -211,9 +214,14 @@ _GROUP = {
     "all_rows": _is_flag,
 }
 # A number column that may point at a key. Its values would fit this many
-# keys that count 1, 2, 3, and any column of small numbers fits those, so
-# whether it points at one, or which, can't be told.
-_CANT_TELL = {"table": _Name, "column": _Name, "keys_that_fit": _is_count}
+# keys whose numbers only count, and any such column fits those, so whether it
+# points at one, or which, can't be told. `why`: the keys count 1, 2, 3 and
+# the name of the column says nothing; or it fits, but the keys aren't ids,
+# and number their rows (a `sort_order` of 1, 2, 3 or 10, 20, 30).
+VALUES_ONLY = "only its values say so"
+ROW_NUMBERS = "the name fits, but the keys only number their rows"
+_CANT_TELL = {"table": _Name, "column": _Name, "keys_that_fit": _is_count,
+              "why": _word(VALUES_ONLY, ROW_NUMBERS)}
 _NOT_CHECKED = {
     "what": _word("columns", "two-column keys", "links", "link", "rows per value",
                   "near-copies", "groups"),
@@ -1070,7 +1078,8 @@ def status_lines(name: str, store: Store) -> list[str]:
     elif doc:
         lines.append("  build     finished" + (
             f", with {_plural(asked, 'thing')} not measured" if asked else "")
-            + (f" ({GO_ON})" if limited(doc) else ""))
+            + (f" ({ADDED_NOTHING if meta.get('stuck') else GO_ON})"
+               if limited(doc) else ""))
     tables = {**(doc.get("tables") or {}), **{
         p["name"]: p["table"] for p in pieces if "table" in p}}
     older, kept = strip_ranges({"tables": tables}), values_kept(tables.values())

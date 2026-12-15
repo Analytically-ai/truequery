@@ -12,6 +12,7 @@ runs in a hook, and the adapters are imported only by the caller.
 from __future__ import annotations
 
 import os
+import re
 
 import yaml
 
@@ -142,6 +143,41 @@ def no_draft(table) -> str | None:
     return None
 
 
+def _described(root: str, connection: str) -> tuple[dict, dict]:
+    """({dataset: file}, {table of `connection`: file}), lower case, from
+    every contract file: one that isn't valid describes its table too."""
+    datasets, tables = {}, {}
+    cdir = os.path.join(root, "contracts")
+    for name in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else ():
+        stem, ext = os.path.splitext(name)
+        if ext not in (".yaml", ".yml"):
+            continue
+        try:
+            with open(os.path.join(cdir, name), encoding="utf-8",
+                      errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        try:
+            raw = yaml.safe_load(text)
+        except yaml.YAMLError:
+            found = dict(_NAMES.findall(text))
+            raw = {**found, "location": found}
+        if not isinstance(raw, dict):
+            continue
+        loc = raw.get("location") if isinstance(raw.get("location"), dict) else {}
+        dataset = str(raw.get("dataset") or raw.get("table") or "").lower()
+        datasets.setdefault(dataset, stem)
+        if loc.get("connection") in (None, connection):
+            tables.setdefault(str(loc.get("relation") or dataset).lower(), stem)
+    return datasets, tables
+
+
+# In a file that isn't YAML, a name is still on a line of its own.
+_NAMES = re.compile(r"^\s*(dataset|table|connection|relation):\s*[\"']?([\w.$-]+)",
+                    re.MULTILINE)
+
+
 def plan(root: str, connection: str, tables: list,
          measured: dict | None = None) -> dict:
     """Drafts for `tables` (TableMeta), with the ones already covered by a
@@ -150,27 +186,23 @@ def plan(root: str, connection: str, tables: list,
     contract can hold is set aside too, instead of stopping a run that may
     have taken hours."""
     config = P.load_config(root) or {}
-    existing, files, _locs = IF._existing(root)
-    covered = {}
-    for key, c in existing.items():
-        loc = c.get("location") if isinstance(c.get("location"), dict) else {}
-        if loc.get("connection") == connection:
-            covered[str(loc.get("relation") or c.get("dataset") or "").lower()] = key
+    _valid, files, _locs = IF._existing(root)
+    datasets, covered = _described(root, connection)
     by_name: dict[str, int] = {}
     for t in tables:
         name = t.relation.split(".")[-1].lower()
         by_name[name] = by_name.get(name, 0) + 1
     drafts, kept = [], []
     for t in tables:
-        if t.relation.lower() in covered or \
-                t.relation.split(".")[-1].lower() in covered:
-            kept.append({"table": t.relation, "reason": "already has a contract",
-                         "contract": covered.get(t.relation.lower()) or
-                         covered.get(t.relation.split(".")[-1].lower())})
-            continue
         bare = t.relation.split(".")[-1]
         raw = bare if by_name[bare.lower()] == 1 else t.relation.replace(".", "_")
         dataset = IF._safe_name(raw)
+        by = covered.get(t.relation.lower()) or covered.get(bare.lower()) or \
+            datasets.get(dataset.lower())
+        if by:
+            kept.append({"table": t.relation, "reason": "already has a contract",
+                         "contract": by})
+            continue
         if dataset.lower() in files:
             kept.append({"table": t.relation, "contract": dataset,
                          "reason": "a contract file with that name exists"})

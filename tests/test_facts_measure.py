@@ -576,6 +576,9 @@ SORT_ORDERS = {
     "from 1000": ("INTEGER", lambda i: 1000 + 10 * i),
     "one gap": ("INTEGER", lambda i: 10 * (i + 1 + (i > 8))),
     "many gaps": ("INTEGER", lambda i: 10 * (i + 1 + i // 3)),
+    # most gaps are 20, but only tens hold them all
+    "uneven gaps": ("INTEGER", lambda i: 10 * (i + 1 + 2 * i // 3)),
+    "9999 for other": ("INTEGER", lambda i: 10 * (i + 1) if i != 3 else 9999),
     "one put between": ("INTEGER", lambda i: 10 * (i + 1) if i != 7 else 83),
     "text 01": ("TEXT", lambda i: f"{i + 1:02d}"),
     "text 010": ("TEXT", lambda i: f"{10 * (i + 1):03d}"),
@@ -605,7 +608,73 @@ def test_a_sort_order_in_every_lookup_table_links_nothing(tmp_path, kind):
     found = links(result)
     assert len(found) == many and {x[1] for x in found} == {
         cols.split()[0] for _t, (cols, _r) in lookups}
-    assert result.doc["groups"] == result.doc["cant_tell"] == []
+    assert result.doc["groups"] == []
+    # Said, but not once for every table.
+    maybe = result.doc["cant_tell"]
+    assert {(c["column"], c["why"]) for c in maybe} == {("sort_order", F.ROW_NUMBERS)}
+    assert len(maybe) == L.CANT_TELL < result.doc["cant_tell_more"] < many
+
+
+def test_a_plain_name_that_counts_in_tens_is_said(tmp_path):
+    """An account number from 1000 in tens is no different from a
+    `sort_order`: not a link, but not left out without a word."""
+    def accounts(n, rows):
+        return [(f"t{rows}-{i}", 1000 + 10 * (i % n)) for i in range(rows)]
+    db = database(tmp_path / "x.sqlite",
+                  chart=("title TEXT, gl INTEGER", accounts(40, 40)),
+                  budget=("memo TEXT, gl INTEGER", accounts(30, 30)),
+                  ledger=("entry TEXT, gl INTEGER, old_gl INTEGER, half_gl INTEGER",
+                          [(e, gl, gl + 150, 1000 + 5 * (i % 60))
+                           for i, (e, gl) in enumerate(accounts(25, 300))]))
+    result = build(db)
+    assert links(result) == set()
+    assert result.doc["cant_tell"] == [
+        {"table": f"main.{t}", "column": c, "keys_that_fit": n, "why": F.ROW_NUMBERS}
+        for t, c, n in (("ledger", "gl", 2), ("ledger", "old_gl", 1), ("budget", "gl", 1))]
+    assert result.doc["cant_tell_more"] == 0
+    assert "can't tell   3 number columns may point" in "\n".join(
+        M.summary_lines("x", result))
+
+
+def test_a_number_that_says_how_many_isnt_listed(tmp_path):
+    db = database(tmp_path / "x.sqlite", **{
+        w: (f"{w}_code TEXT, points INTEGER",
+            [(f"{w}{i:03d}", 10 * (i + 1)) for i in range(n)])
+        for w, n in (("red", 30), ("blue", 40))})
+    doc = build(db).doc
+    assert doc["links"] == doc["cant_tell"] == []
+
+
+def test_a_key_that_starts_by_counting_is_still_a_key(tmp_path):
+    """Its smallest numbers count in tens, all of them don't."""
+    rng = random.Random(3)
+    numbers = [10 * (i + 1) for i in range(1199)] + sorted(
+        rng.sample(range(12_000, 900_000), 1500))
+    db = database(tmp_path / "x.sqlite",
+                  full=("title TEXT, gl INTEGER",
+                        [(f"t{i}", n) for i, n in enumerate(numbers)]),
+                  short=("memo TEXT, gl INTEGER",
+                         [(f"m{i}", n) for i, n in enumerate(
+                             numbers[:1199] + rng.sample(numbers[1199:], 800))]))
+    assert links(build(db)) == {("short", "gl", "full", "gl")}
+
+
+@pytest.mark.parametrize("unread", (["red"], ["blue"], ["blue", "red"]))
+def test_numbers_that_cant_be_read_link_nothing_by_name(tmp_path, unread):
+    """Whether they only count isn't known then: no link, no claim that they
+    do, and the column is named as not looked at."""
+    db = database(tmp_path / "x.sqlite", **{
+        w: (f"{w}_code TEXT, place INTEGER",
+            [(f"{w}{i:03d}", 10 * (i + 1)) for i in range(n)])
+        for w, n in (("red", 30), ("blue", 40))})
+    result = build(db, failing(
+        lambda sql: sql.endswith(f"LIMIT {L.STEPS}") and any(
+            f'"{t}"' in sql for t in unread),
+        errors.QueryTimeout("x")))
+    assert links(result) == set() and result.doc["cant_tell"] == []
+    assert sorted((m["table"], m["columns"], m["reason"])
+                  for m in result.doc["not_checked"]) == [
+        (f"main.{t}", ["place"], "timed out") for t in unread]
 
 
 def test_a_sort_order_copied_into_a_fact_links_nothing(tmp_path):
@@ -629,6 +698,41 @@ def test_a_fact_still_points_at_a_lookup_numbered_in_text(tmp_path):
                          [(i, f"{i % 30 + 1:02d}") for i in range(300)]))
     assert links(build(db)) == {("sales", "band", "regions", "band"),
                                 ("sales", "band", "levels", "band")}
+
+
+def test_a_group_holds_only_columns_that_compare_equal(tmp_path):
+    """'01001' and '1001' both equal the number 1001, not each other. Nor do
+    two texts that each equal a third under its own rule."""
+    n = range(1001, 1061)
+    words_ = [f"Ab{i}x" for i in n]
+    db = database(
+        tmp_path / "x.sqlite",
+        region=("zip TEXT, label TEXT", [(f"0{i}", f"r{i}") for i in n]),
+        area=("zip TEXT, title TEXT", [(f"0{i}", f"a{i}") for i in n]),
+        office=("zip INTEGER, boss TEXT", [(i, f"b{i}") for i in n]),
+        orders=("zip TEXT, buyer TEXT", [(f"{i}", f"o{i}") for i in n]),
+        raw=("zip, n6 REAL", [(i, .5) for i in n]),             # no type: as it comes
+        typed=("zip, n7 REAL", [(f"{i}", .5) for i in n]),
+        loose=("word TEXT COLLATE NOCASE, n1 REAL", [(w, .5) for w in words_]),
+        lower=("word TEXT, n2 REAL", [(w.lower(), .5) for w in words_]),
+        upper=("word TEXT, n3 REAL", [(w.upper(), .5) for w in words_]),
+        again=("word TEXT, n4 REAL", [(w.upper(), .5) for w in words_]),
+        ends=("word TEXT COLLATE RTRIM, n5 REAL", [(w.upper(), .5) for w in words_]))
+    result = build(db)
+    groups = [{m["table"][5:] for m in g["columns"]} for g in result.doc["groups"]]
+    assert sorted(map(sorted, groups)) == [["again", "upper"], ["area", "region"]]
+    direct = {frozenset((a, b)) for a, _c, b, _d in links(result)}
+    assert {frozenset(p) for p in (("office", "orders"), ("loose", "lower"))} <= direct
+    # A group is still linked to the others, and what a link says is true.
+    for one, group in (("office", {"area", "region"}), ("loose", {"again", "upper"})):
+        assert any(one in pair and pair & group for pair in direct)
+    con = sqlite3.connect(db)
+    for link in result.doc["links"]:
+        a, b = link["from"], link["to"]
+        assert con.execute(
+            f"SELECT COUNT(DISTINCT a.{a['columns'][0]}) FROM {a['table']} a JOIN "
+            f"{b['table']} b ON a.{a['columns'][0]} = b.{b['columns'][0]}"
+        ).fetchone()[0] == 60 * link["measured"]["share"]
 
 
 def test_a_group_is_one_set_for_all_its_columns():
@@ -870,7 +974,8 @@ def test_a_shared_part_of_a_name(tmp_path):
     # 30 days aren't articles: they cover a tenth of them. Nor is a name
     # that says nothing a link: the file says it can't tell.
     assert result.doc["cant_tell"] == [
-        {"table": "main.views", "column": "zzlink", "keys_that_fit": 3}]
+        {"table": "main.views", "column": "zzlink", "keys_that_fit": 3,
+         "why": F.VALUES_ONLY}]
     assert "1 number column may point at a key" in "\n".join(M.summary_lines("x", result))
     # two keys share the part: no guess
     con = sqlite3.connect(db)
@@ -1351,6 +1456,93 @@ def test_the_run_after_a_limit_goes_on(tmp_path, shop_db, monkeypatch):
         assert most > 3             # and the tables were cut too, not only the links
 
 
+def coded(path: Path, more: int, **tables) -> Path:
+    """Four lists of codes, each `more` longer than the one before, and a
+    column that only counts."""
+    return database(path, **tables, **{
+        f"t{chr(97 + t)}": ("title TEXT, code INTEGER, place INTEGER", [
+            (f"l{t}-{i}", 1000 + (i * i * 7 + i * 3) % 9973, 10 * (i + 1))
+            for i in range(40 + more * t)]) for t in range(4)})
+
+
+def test_what_a_limit_left_is_never_called_a_choice(tmp_path, monkeypatch):
+    db = coded(tmp_path / "x.sqlite", 10, sales=(
+        "id INTEGER, code INTEGER",
+        [(i, 1000 + (i % 40) * (i % 40 * 7 + 3) % 9973) for i in range(300)]))
+    whole, without = build(db), 0
+    assert F.left_out(whole.doc) == 0 and len(links(whole)) == 4
+    for limit in range(6, whole.doc["read"]["queries"], 4):
+        monkeypatch.setattr(M, "MAX_QUERIES", limit)
+        result = build(db, fresh=True)
+        while F.limited(result.doc) and not result.stuck:
+            result = build(db)
+        assert F.left_out(result.doc) == 0
+        if links(result) != links(whole):
+            without += 1
+            assert F.missing_text(result.doc)[1], limit
+            assert any(m["reason"] == F.TOO_LARGE for m in result.doc["not_checked"])
+    assert without
+
+
+def test_a_declared_link_is_measured_once_whatever_the_limit_hit(tmp_path, monkeypatch):
+    """Also when only the look at which columns count was cut short."""
+    db = database(
+        tmp_path / "x.sqlite",
+        **{f"t{n}": ("day DATE, place INTEGER",
+                     [("2024-01-01", 10 * (i + 1)) for i in range(n)])
+           for n in (30, 33, 36, 39)},
+        homes=("home TEXT PRIMARY KEY", [(f"h{i}",) for i in range(50)]),
+        people=("home TEXT REFERENCES homes(home)",
+                [(f"h{i % 50}",) for i in range(200)]))
+    queries, went_on = build(db).doc["read"]["queries"], 0
+    for limit in range(20, queries):
+        monkeypatch.setattr(M, "MAX_QUERIES", limit)
+        first = build(db, fresh=True)
+        if not F.limited(first.doc) or F.limited({"tables": first.doc["tables"]}):
+            continue                # else the links are worked out again
+        asked: list[str] = []
+        build(db, failing(asked.append, None))
+        assert not [q for q in asked if "JOIN" in q and '"people"' in q
+                    and '"homes"' in q], limit
+        went_on += 1
+    assert went_on > 4
+
+
+def test_a_run_that_adds_nothing_says_so(tmp_path, monkeypatch):
+    """Not "run the same command again", run after run."""
+    db = coded(tmp_path / "x.sqlite", 0)
+    whole, stuck = build(db), 0
+
+    def said(result):
+        status = F.status_lines("x", F.Store(target(db).id))
+        return "\n".join(M.summary_lines("x", result)), "\n".join(status)
+    for limit in (6, 12, 18, 24, 40):
+        monkeypatch.setattr(M, "MAX_QUERIES", limit)
+        result = build(db, fresh=True)
+        assert not result.stuck         # the next run may go on
+        while F.limited(result.doc) and not result.stuck:
+            assert all(F.GO_ON in text for text in said(result))
+            before = timeless(result.doc)
+            result = build(db)
+            assert result.stuck == (F.limited(result.doc) and before == {
+                **timeless(result.doc), "read": before["read"]})
+        if not result.stuck:
+            continue
+        stuck += 1
+        assert M.summary(result)["added_nothing"]
+        assert all(F.ADDED_NOTHING in text and F.GO_ON not in text
+                   for text in said(result))
+        same = timeless(result.doc)
+        for _run in range(3):           # and it is true
+            again = build(db)
+            assert again.stuck and timeless(again.doc) == same
+    assert stuck == 3
+    monkeypatch.undo()
+    result = build(db)
+    assert links(result) == links(whole) and not result.stuck
+    assert F.ADDED_NOTHING not in "".join(said(result))
+
+
 def ends_the_same(db: Path, whole, what: str, limit: int, monkeypatch) -> list:
     """Run until no limit is left; the same facts as `whole`. Every run."""
     def same(doc):
@@ -1754,6 +1946,51 @@ def test_a_version_1_contract_lists_its_pii_columns(tmp_path, capsys, monkeypatc
     shade = doc["tables"]["main.people"]["measured"]["columns"]["shade"]
     assert (shade.get("personal") == F.MARKED and "values" not in shade) is hidden
     assert (files_holding(isolated_home, ["teal"]) == set()) is hidden
+
+
+@pytest.mark.parametrize("text", (
+    CONTRACT.format(dataset="crm", connection="shop", relation="main.people"),
+    CONTRACT.format(dataset="crm", connection="shop", relation="People"),
+    CONTRACT.format(dataset="people", connection="other", relation="x"),
+    "table: people\ngrain: one row per id\nkeys: [id]\n",
+    "table: main.People\ngrain: one row per id\nkeys: [id]\n",
+    # Not valid, but they name it.
+    "version: 2\ndataset: People\ncolums: {}\n",
+    "version: 2\nlocation: {connection: shop, relation: main.people}\n",
+    "version: 2\nlocation:\n  connection: shop\n  relation: 'main.people'  # crm\nx: [\n",
+    "dataset: people\ncolumns:\n\t- id\n",
+))
+def test_no_second_draft_for_a_table_a_contract_describes(
+        tmp_path, capsys, monkeypatch, text):
+    root = tmp_path / "project"
+    (root / "contracts").mkdir(parents=True)
+    database(root / "x.sqlite", people=("id INTEGER", [(1,)]), fees=("id INTEGER", [(1,)]))
+    (root / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: sqlite, path: x.sqlite}\n"
+        "  other: {kind: sqlite, path: y.sqlite}\n```\n", encoding="utf-8")
+    (root / "contracts/crm_people.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.chdir(root)
+    code, out, _err = run(capsys, "init", "--from-db", "shop")
+    assert code == 0 and sorted(os.listdir(root / "contracts")) == [
+        "crm_people.yaml", "fees.yaml"]
+    assert "kept: main.people: already has a contract (contracts/crm_people.yaml)" in out
+    assert "1 draft contract written, 1 kept" in out
+
+
+def test_a_contract_of_another_table_stops_no_draft(tmp_path, capsys, monkeypatch):
+    root = tmp_path / "project"
+    (root / "contracts").mkdir(parents=True)
+    database(root / "x.sqlite", people=("id INTEGER", [(1,)]))
+    (root / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: sqlite, path: x.sqlite}\n"
+        "  other: {kind: sqlite, path: y.sqlite}\n```\n", encoding="utf-8")
+    for name, text in (
+            ("a", CONTRACT.format(dataset="a", connection="other", relation="main.people")),
+            ("b", "x: [people\n"), ("c", "- people\n"), ("d", "location: people\n")):
+        (root / f"contracts/{name}.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.chdir(root)
+    assert run(capsys, "init", "--from-db", "shop")[0] == 0
+    assert (root / "contracts/people.yaml").exists()
 
 
 def test_mysql_marks_count_by_name_whatever_the_host(tmp_path, monkeypatch):
