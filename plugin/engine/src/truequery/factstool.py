@@ -547,7 +547,7 @@ def _shared(a: Table, b: Table, known: Iterable[Way]) -> list[Way]:
     seen = {(w.a_cols[0], w.b_cols[0]) for w in known}
     mine, theirs = _points_at(a), _points_at(b)
     out = []
-    for key in mine.keys() & theirs.keys():
+    for key in (k for k in mine if k in theirs):      # never in the order of a set
         spelled = sorted(a.db.members(key), key=lambda m: (m["table"], m["column"]))
         at = next((t for m in spelled for t in a.db.tables if t.name == m["table"]), None)
         if at is None:
