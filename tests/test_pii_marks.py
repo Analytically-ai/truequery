@@ -240,6 +240,11 @@ def test_columns_that_hold_no_marked_one_are_shown(shop, capsys, sql):
     ("select z: shade, y: z, town from people", ["z", "y", "town"], {0, 1}),
     ("select * from (select shade as m, m || 'x' as n, town from people)", ["m", "n", "town"], {0, 1}),
     ("select #2 from people", ["shade"], {0}),
+    ("with o as (select id, 1 as n from other) select c.*, lower(c.shade), o.* exclude (id) from people c join o on true",
+     ["id", "shade", "town", "lower(c.shade)", "n"], {0, 1, 2, 3, 4}),   # no telling where it is
+    ("with f as (select town, count(distinct shade) from people group by 1) select f.town, count(*) as n from f group by 1",
+     ["town", "n"], set()),
+    ("with f as (select town, upper(shade) from people) select * from f", ["town", "upper(shade)"], {1}),
     ("select shade.lower() as m, town from people", ["m", "town"], {0}),
     ("select people.shade.upper() u from people", ["u"], {0}),
     ("select s.a from (select {'a': shade} as s from people)", ["a"], {0}),

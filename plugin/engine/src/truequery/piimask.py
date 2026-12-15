@@ -41,8 +41,8 @@ class Column:
     def says(self, name: str) -> bool:
         if not self.marked:
             return False
-        if self.names is None:     # no name of its own: the engine makes one up
-            return self.name in ("", name, _NUMBERED.sub("", name))
+        if self.names is None:
+            return self.name in (name, _NUMBERED.sub("", name))
         return name in self.names or _NUMBERED.sub("", name) in self.names
 
     def key(self):
@@ -69,6 +69,16 @@ def _own_name(node) -> str:
     """The name an output column has for sure; the engine makes up others."""
     return node.alias_or_name.lower() if isinstance(
         node, (exp.Alias, exp.Column)) else ""
+
+
+def says(columns: list, name: str) -> bool:
+    """Whether `name`, read from `columns`, may be a marked one. An
+    expression without an alias answers to every name no other column has:
+    the engine makes one up for it."""
+    if any(c.says(name) for c in columns):
+        return True
+    return any(c.marked and c.names is None and not c.name for c in columns) and (
+        not any(c.names is None and c.name == name for c in columns))
 
 
 def _any(columns: list) -> bool:
@@ -257,7 +267,7 @@ class _Trace:
                 _any(c) for _, c in scopes[0]):
             out = [_star(EVERY_NAME)]
         changed = [*(_arg(inner, "replace") or []), *(inner.args.get("rename") or [])]
-        if not (changed or _arg(inner, "except")) or not changed and not _any(out):
+        if not (changed or _arg(inner, "except")):
             return out
         # EXCLUDE, REPLACE, RENAME: the same columns by name, no longer by place.
         return _unplaced(out + [Column(_own_name(c), self.expression(c, env, scopes))
@@ -287,8 +297,7 @@ class _Trace:
     @staticmethod
     def named(name: str, scopes: list) -> bool:
         """Whether a bare `name` is a marked column, or a table that has one."""
-        return any(source == name and _any(columns) or any(
-            c.says(name) for c in columns)
+        return any(source == name and _any(columns) or says(columns, name)
             for scope in scopes for source, columns in scope)
 
     def column(self, node, scopes: list) -> bool:
@@ -301,8 +310,8 @@ class _Trace:
                 if of and source != of:
                     continue
                 known = known or bool(of)
-                if isinstance(node.this, exp.Star) and _any(columns) or any(
-                        c.says(name) for c in columns):
+                if isinstance(node.this, exp.Star) and _any(columns) or says(
+                        columns, name):
                     return True
         # `row.email`, a field of a column, or a source that isn't here.
         return not known and bool(of) and any(
@@ -362,18 +371,18 @@ def by_name(sql: str, dialect: str, columns: list, marks) -> set[int]:
             TypeError):
         return set(range(len(columns)))
 
-    def says(node) -> bool:
+    def mentions(node) -> bool:
         return any(c.name.lower() in names for c in node.find_all(exp.Column))
     aliases = list(tree.find_all(exp.Alias)) if names else []
     while True:
-        more = {a.alias.lower() for a in aliases if says(a.this)} - names
+        more = {a.alias.lower() for a in aliases if mentions(a.this)} - names
         if not more:
             break
         names |= more
     out = {i for i, c in enumerate(columns) if str(c).lower() in names}
     items = tree.expressions if isinstance(tree, exp.Select) else []
     if len(items) == len(columns) and not any(p.find(exp.Star) for p in items):
-        out |= {i for i, p in enumerate(items) if says(p)}
+        out |= {i for i, p in enumerate(items) if mentions(p)}
     return out
 
 

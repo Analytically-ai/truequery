@@ -1329,7 +1329,7 @@ def masked_keys(sql: str, dialect: str, keys, contracts: dict,
     traced, built = _traced(sql, dialect, contracts, building)
     return traced is None or bool(piimask.by_name(
         sql, dialect, keys, lambda name: contract_pii(contracts, [name]))) or any(
-        k in built or any(c.says(k) for c in traced)
+        k in built or piimask.says(traced, k)
         for k in (str(key).lower() for key in keys))
 
 

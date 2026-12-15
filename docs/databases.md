@@ -215,8 +215,9 @@ up to 20 result rows, `pii: true` columns as `<pii>`.
 A contract with a mistake in it isn't used for its checks, but the columns
 it marks stay hidden. When its marks can't be read at all, every value is
 hidden, and the result's title names the file. A view that renames a
-marked column needs a contract of its own. Not covered either: a `UNION` of `SELECT *` from
-two tables that list the same columns in a different order.
+marked column needs a contract of its own. A `UNION` of `SELECT *` from two
+tables that list the same columns in a different order can show a marked
+one: name the columns there.
 
 With `--metric revenue`, or with no flag when a plain aggregate output
 column is named after a metric declared on a table the query reads
