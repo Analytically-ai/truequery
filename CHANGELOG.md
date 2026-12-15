@@ -242,6 +242,20 @@ there.
   counting query. The 40-query budget and the time cap are shared by the
   whole query. The empty-result, all-NULL, value and NULL-input checks are
   about the final result and stay on the main query.
+- **`sql/accidental-cross-join` is quiet when one side is at most one
+  row.** `WITH m AS (SELECT COUNT(*) c FROM a WHERE …), i AS (SELECT
+  COUNT(*) c, AVG(x) v FROM b WHERE …) SELECT m.c, i.c, i.v FROM m, i`
+  puts two totals side by side, and pairing with one row repeats nothing.
+  The rule is now quiet when either side is, from the SQL alone, at most
+  one row: a CTE or derived table whose `SELECT` has aggregates and no
+  `GROUP BY` (and no window or set-returning function in its `SELECT`
+  list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW
+  ONLY`), a `SELECT` with no `FROM`, or a CTE that only joins such sides.
+  Still flagged: a CTE with a `GROUP BY`, plain tables on both sides, and
+  any CTE of a `WITH RECURSIVE`. An explicit `CROSS JOIN` stays quiet, as
+  before. The trade-off: a one-row side joined to many rows is repeated
+  once per row, so a `SUM` over the one-row side's column beside it adds it
+  up many times; that is no longer flagged here.
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is

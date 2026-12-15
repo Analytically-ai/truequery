@@ -391,6 +391,8 @@ def accidental_cross_join(stmt, loc, ctx):
         others = _from_keys(sel, join, right_alias) if sel is not None else set()
         if _is_correlated(join.this, others, ctx.dialect):
             continue  # LATERAL / function over earlier columns: linked
+        if _one_row_side(join, sel):
+            continue  # pairing with at most one row repeats no row
         constraint = join.args.get("on")
         if constraint is not None:
             if _is_tautology(constraint) or _same_column_eq(constraint):
@@ -409,6 +411,124 @@ def accidental_cross_join(stmt, loc, ctx):
                               "every row pairs with every row on the other side",
                         "add ON <keys>, or CROSS JOIN if cartesian is intended"))
     return out
+
+
+# A side that is at most one row, from the SQL alone: a total (aggregates,
+# no GROUP BY), LIMIT 0 or 1, a SELECT with no FROM, or a join of such
+# sides. Pairing with it can't repeat the other side's rows.
+_SET_RETURNING = tuple(c for c in (
+    getattr(exp, name, None) for name in (
+        "Unnest", "Explode", "ExplodeOuter", "Posexplode", "PosexplodeOuter",
+        "Inline", "GenerateSeries", "ExplodingGenerateSeries", "Flatten"))
+    if c is not None)
+_SET_RETURNING_FNS = frozenset({
+    "unnest", "generate_series", "generate_subscripts", "explode",
+    "posexplode", "inline", "flatten", "json_each", "json_tree",
+    "jsonb_each", "jsonb_each_text", "json_each_text",
+    "json_array_elements", "jsonb_array_elements",
+    "json_array_elements_text", "jsonb_array_elements_text",
+    "json_object_keys", "jsonb_object_keys", "json_to_recordset",
+    "jsonb_to_recordset", "regexp_split_to_table", "regexp_matches",
+    "string_to_table", "range"})
+
+
+def _one_row_side(join, sel) -> bool:
+    """The joined item, or every other FROM item of the SELECT, yields at
+    most one row (see `_at_most_one_row`)."""
+    if _at_most_one_row(join.this):
+        return True
+    if not isinstance(sel, exp.Select):
+        return False   # UPDATE / DELETE: the target is a table
+    frm = sel.args.get("from_")
+    items = ([frm.this] if frm is not None and frm.this is not None else [])
+    items += [j.this for j in sel.args.get("joins") or [] if j is not join]
+    return bool(items) and all(_at_most_one_row(i) for i in items)
+
+
+def _at_most_one_row(item, seen=frozenset()) -> bool:
+    """A FROM item that yields at most one row: a derived table or a CTE
+    (not one of a WITH RECURSIVE) whose query does."""
+    if isinstance(item, exp.Subquery):
+        return _query_one_row(item.this, seen)
+    if isinstance(item, exp.Table) and item.args.get("db") is None \
+            and item.name:
+        found = _cte_named(item, item.name.lower())
+        if found is None:
+            return False   # a table
+        cte, recursive = found
+        if recursive or id(cte) in seen:
+            return False
+        return _query_one_row(cte.this, seen | {id(cte)})
+    return False
+
+
+def _cte_named(node, name: str):
+    """(CTE, its WITH is recursive) for the nearest WITH above `node` that
+    defines `name`, or None."""
+    current = node.parent
+    while current is not None:
+        with_ = current.args.get("with_") or current.args.get("with")
+        if isinstance(with_, exp.With):
+            for cte in with_.expressions:
+                if cte.alias_or_name.lower() == name:
+                    return cte, bool(with_.args.get("recursive"))
+        current = current.parent
+    return None
+
+
+def _query_one_row(query, seen) -> bool:
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if _limits_to_one(query):
+        return True
+    if not isinstance(query, exp.Select):
+        return False
+    own = [n for p in query.expressions for n in _own_level(p)]
+    if any(isinstance(n, _SET_RETURNING) or (
+            isinstance(n, exp.Anonymous)
+            and str(n.this).lower() in _SET_RETURNING_FNS) for n in own):
+        return False
+    frm = query.args.get("from_")
+    if frm is None and not query.args.get("joins"):
+        return True   # SELECT 42 AS v
+    if query.args.get("group") is None and not any(
+            isinstance(n, exp.Window) for n in own) and any(
+            _is_aggregate(n) for n in own):
+        return True   # a total: one row (HAVING may leave none)
+    items = ([frm.this] if frm is not None else []) + [
+        j.this for j in query.args.get("joins") or []]
+    return bool(items) and all(_at_most_one_row(i, seen) for i in items)
+
+
+def _is_aggregate(node) -> bool:
+    """An aggregate function; MAX(a, b) and MIN(a, b) with two arguments
+    are SQLite's and MySQL's row-by-row ones."""
+    return isinstance(node, exp.AggFunc) and not (
+        isinstance(node, (exp.Max, exp.Min)) and node.args.get("expressions"))
+
+
+def _own_level(node):
+    """`node` and what's under it, not inside a nested query."""
+    return node.walk(prune=lambda n: n is not node and isinstance(
+        n, (exp.Select, exp.Subquery, exp.SetOperation)))
+
+
+def _limits_to_one(query) -> bool:
+    """LIMIT 0 or 1 (FETCH FIRST 1 ROW ONLY, TOP 1), without WITH TIES or
+    PERCENT."""
+    limit = query.args.get("limit")
+    if limit is None:
+        return False
+    options = limit.args.get("limit_options")
+    if options is not None and (options.args.get("percent")
+                                or options.args.get("with_ties")):
+        return False
+    if limit.args.get("percent") or limit.args.get("with_ties"):
+        return False
+    count = limit.args.get("count") if isinstance(limit, exp.Fetch) \
+        else limit.args.get("expression")
+    return (isinstance(count, exp.Literal) and not count.is_string
+            and count.this.isdigit() and int(count.this) <= 1)
 
 
 _JOIN_WORD = re.compile(r",|\bJOIN\b", re.IGNORECASE)
