@@ -302,10 +302,11 @@ NEAR_COPY, CUT_DOWN = "near-copy", "most of its columns are in"
 
 
 def copies(doc: dict) -> str:
-    """How many pairs of tables are near-copies, or one cut down."""
+    """How many pairs of tables are near-copies, or cut down."""
     cut = sum(c.get("kind") == CUT_DOWN for c in doc["near_copies"])
     return _plural(len(doc["near_copies"]) - cut, "near-copy pair") + (
-        f", {_plural(cut, 'table')} with most columns in a larger one" if cut else "")
+        f", {_plural(cut, 'pair')} where most of the smaller table's columns "
+        "are in the larger one" if cut else "")
 
 
 def limited(doc: dict) -> bool:
@@ -342,9 +343,24 @@ def links_left(doc: dict) -> str:
             "columns still to compare, so a link that isn't listed may exist")
 
 
+def left_out(doc: dict) -> int:
+    """Pairs a build doesn't look at by choice, however often it runs."""
+    return sum(m.get("count", 1) for m in doc.get("not_checked") or []
+               if m["reason"] == "too many")
+
+
+def left_out_text(doc: dict) -> str:
+    n = left_out(doc)
+    return (f"{_plural(n, 'pair')} of columns or tables by choice: only the "
+            "likeliest few of each are looked at. Running again won't "
+            "change that") if n else ""
+
+
 def missing_text(doc: dict) -> tuple[str, int]:
-    """(`missing` in words, or "", and how many of them were asked for)."""
+    """(`missing` in words, or "", and how many of them were asked for),
+    without what is left out by choice."""
     found, pairs = missing(doc), pairs_left(doc)
+    found["other"] -= left_out(doc)
     parts = [f"{_plural(n, 'table')} ({LIMITS.get(why, why)})"
              for why, n in found["tables"].items()]
     if pairs:
@@ -873,6 +889,8 @@ def status_lines(name: str, store: Store) -> list[str]:
         left, asked = missing_text(doc)
         if left:
             lines.append(f"  missing   {left}")
+        if left_out(doc):
+            lines.append(f"  left out  {left_out_text(doc)}")
         lines.append(f"  measured  {doc['started']} to {doc['finished']}")
     if unread:
         lines.append("  facts     not readable by this version of TrueQuery; "
