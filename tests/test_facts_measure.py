@@ -213,11 +213,11 @@ def test_columns_that_count_from_one_dont_match_by_accident(tmp_path):
 def test_sparse_values_are_evidence_and_holes_are_tolerated(tmp_path):
     ids = [i * i * 7 + 1000 for i in range(400)]
     db = database(tmp_path / "x.sqlite",
-                  parcels=("tracking INTEGER, w INTEGER", [(i, 0) for i in ids]),
-                  scans=("item INTEGER", [(i,) for i in ids[:100]] + [(3,), (4,)]),
-                  strays=("item INTEGER", [(i,) for i in ids[:100]]
-                          + [(i,) for i in range(60)]))
-    # `tracking` isn't named as an id and nobody declared it
+                  parcels=("w INTEGER, tracking INTEGER", [(0, i) for i in ids]),
+                  scans=("item INTEGER", [(i,) for i in ids[:100] * 2] + [(3,), (4,)]),
+                  strays=("w INTEGER, item INTEGER", [(0, i) for i in ids[:100]]
+                          + [(0, i) for i in range(60)]))
+    # `tracking` isn't first, nor named as an id, and nobody declared it
     assert links(build(db)) == set()
     con = sqlite3.connect(db)
     con.execute("ALTER TABLE parcels RENAME COLUMN tracking TO tracking_no")
@@ -353,12 +353,117 @@ def test_the_database_decides_what_is_equal(tmp_path):
                   uses=("kit_code TEXT COLLATE NOCASE, how TEXT COLLATE NOCASE",
                         [(c if i % 2 else c.upper(), "Cut" if i % 2 else "cut")
                          for i, c in enumerate(codes * 3)]),
-                  exact=("kit_code TEXT", [(c,) for c in codes]))
+                  exact=("kit_code TEXT, n INTEGER", [(c, 1) for c in codes * 2]))
     result = build(db)
     assert column(result, "uses", "kit_code")["distinct"] == 40
     assert column(result, "uses", "how")["values"] == ["Cut"]   # one, spelled once
-    got = {x["from"]["table"]: x for x in result.doc["links"]}
-    assert got["main.uses"]["measured"]["share"] == 1
+    [link] = result.doc["links"]
+    assert link["from"]["table"] == "main.uses" and link["measured"]["share"] == 1
+
+
+def groups(result) -> list[set[str]]:
+    return [{f"{m['table'][5:]}.{m['column']}" for m in g["columns"]}
+            for g in result.doc["groups"]]
+
+
+def test_columns_with_the_same_values_are_one_group(tmp_path):
+    codes = [f"RX-{i * i:06d}" for i in range(300)]
+    tables = {f"part{n:02d}": (f"p{n}link TEXT, v{n} INTEGER", [(c, 7) for c in codes])
+              for n in range(12)}
+    tables["scans"] = ("p3code TEXT, n INTEGER", [(c, 1) for c in codes[:200] * 3])
+    tables["repeats"] = ("thing TEXT, n INTEGER", [(c, 1) for c in codes * 2])
+    result = build(database(tmp_path / "x.sqlite", **tables))
+    [group] = result.doc["groups"]
+    assert groups(result) == [{f"part{n:02d}.p{n}link" for n in range(12)}
+                              | {"repeats.thing"}]
+    assert group["distinct"] == 300 and group["source"] == "measured"
+    assert group["columns"][0]["rows_per_value"] == {"mean": 1, "max": 1, "repeated": 0}
+    assert group["columns"][-1]["rows_per_value"]["max"] == 2     # repeats, last
+    # a smaller column gets one link, not twelve, and nothing hits the limit
+    [link] = result.doc["links"]
+    assert link["from"]["table"] == "main.scans"
+    assert link["to"]["columns"] == ["p3link"]              # the closest name
+    assert result.doc["not_checked"] == []
+
+
+def test_counted_numbers_need_a_name_to_be_a_group(tmp_path):
+    n = [(i, i) for i in range(1, 301)]
+    holes = [(i, i) for i in range(1, 320) if i % 17]
+    db = database(tmp_path / "x.sqlite",
+                  a=("seq INTEGER, x INTEGER", n), b=("pos INTEGER, y INTEGER", n),
+                  c=("serial INTEGER, z INTEGER", holes),
+                  d=("turn INTEGER, w INTEGER", holes),
+                  trip=("trip_no INTEGER, f REAL", [(i, i / 3) for i, _ in n]),
+                  fare=("fare_no INTEGER, trip_no INTEGER", n),
+                  stop=("trip_no INTEGER, g REAL", [(i, i / 7) for i, _ in n]))
+    result = build(db)
+    assert groups(result) == [{"fare.trip_no", "stop.trip_no", "trip.trip_no"}]
+    assert links(result) == set()
+
+
+def test_a_shared_part_of_a_name(tmp_path):
+    n = range(1, 301)
+    db = database(tmp_path / "x.sqlite",
+                  recommendations=("reckey INTEGER, score REAL", [(i, i / 3) for i in n]),
+                  articles=("artkey INTEGER, title TEXT", [(i, f"t{i}") for i in n]),
+                  superhero=("id INTEGER, pw INTEGER", [(i, 1) for i in n]),
+                  views=("reclink INTEGER, hero_id INTEGER, artdays INTEGER, "
+                         "zzlink INTEGER",
+                         [(1 + i % 290, 1 + i % 280, 1 + i % 30, 1 + i % 299)
+                          for i in range(900)]))
+    result = build(db)
+    found = {x["from"]["columns"][0]: x for x in result.doc["links"]}
+    assert links(result) == {("views", "reclink", "recommendations", "reckey"),
+                             ("views", "hero_id", "superhero", "id")}
+    assert found["reclink"]["why"] == ["part of the name"]
+    # 30 days aren't articles: they cover a tenth of them. Nor is a name
+    # that says nothing a link: the file says it can't tell.
+    assert result.doc["cant_tell"] == [
+        {"table": "main.views", "column": "zzlink", "keys_that_fit": 3}]
+    assert "1 number column may point at a key" in "\n".join(M.summary_lines("x", result))
+    # two keys share the part: no guess
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE records AS SELECT reckey AS recnum, score FROM recommendations")
+    con.close()
+    result = build(db)
+    assert "reclink" not in {x["from"]["columns"][0] for x in result.doc["links"]}
+    assert "reclink" in {c["column"] for c in result.doc["cant_tell"]}
+
+
+def test_small_lists_of_labels(tmp_path):
+    venues = ["BTS", "NMS", "NYQ", "PCX"]
+    db = database(tmp_path / "x.sqlite",
+                  venues=("market TEXT, size INTEGER", [(v, 1) for v in venues]),
+                  flags=("flag TEXT, size INTEGER", [("Y", 1), ("N", 1), ("U", 1)]),
+                  answers=("answer TEXT, size INTEGER", [("yes", 1), ("no", 1)]),
+                  levels=("pos INTEGER, size INTEGER", [(i, 1) for i in range(1, 6)]),
+                  trades=("listed TEXT, f TEXT, a TEXT, grade INTEGER, odd TEXT",
+                          [(venues[i % 4], "YNU"[i % 3], ("yes", "no")[i % 2],
+                            1 + i % 5, (venues + ["XXX"])[i % 5]) for i in range(100)]))
+    result = build(db)
+    assert links(result) == {("trades", "listed", "venues", "market")}
+    [link] = result.doc["links"]
+    assert link["small_table"] is True and link["kind"] == "no key"
+    assert link["why"] == ["values"] and link["measured"]["share"] == 1
+
+
+def test_a_long_list_of_cant_tell_is_cut(tmp_path):
+    rows = [tuple((i * (3 + k)) % 97 + 1 for k in range(9)) for i in range(400)]
+    db = database(tmp_path / "x.sqlite",
+                  keys=("id INTEGER, t TEXT", [(i, "x") for i in range(1, 101)]),
+                  wide=(", ".join(f"m{k} INTEGER" for k in range(9)), rows))
+    doc = build(db).doc
+    assert len(doc["cant_tell"]) == L.CANT_TELL and doc["cant_tell_more"] == 4
+
+
+def test_links_go_to_the_largest_of_a_chain(tmp_path):
+    codes = [f"AC{i * 37:07d}" for i in range(400)]
+    db = database(tmp_path / "x.sqlite",
+                  everyone=("handle TEXT, x INTEGER", [(c, 1) for c in codes]),
+                  buyers=("alias TEXT, x INTEGER", [(c, 1) for c in codes[:200]]),
+                  carts=("who TEXT", [(c,) for c in codes[:100] * 2]))
+    assert links(build(db)) == {("buyers", "alias", "everyone", "handle"),
+                                ("carts", "who", "everyone", "handle")}
 
 
 def test_text_digits_join_numbers(tmp_path):

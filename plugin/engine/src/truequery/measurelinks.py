@@ -14,7 +14,14 @@ it as `why`:
 - the names say so (`customer_id` and `customer_id`, or `customers.id`);
 - or the values do: so many of them match, in a range so thinly filled,
   that accident is out. For numbers the same values are also looked up
-  shifted by 1, 10 and 100; what is still found is the chance of a match.
+  shifted by 1, 10 and 100; what is still found is the chance of a match;
+- or the name shares a part with one key only (`vendjoin`, `vendor_trace`),
+  and the values cover most of it.
+
+Columns that hold the same values, unique in two tables or more, are
+stored once as a group, not as a link for every two of them. A
+number column that nothing but its values ties to a key counting 1, 2, 3
+is listed as `cant_tell`.
 """
 
 from __future__ import annotations
@@ -27,8 +34,8 @@ from itertools import groupby
 
 from truequery import facts as F
 from truequery.measure import (
-    ID_WORDS, MIN_KEY_ROWS, Reader, Table, _digest, _Failed, _now, _singular, idish,
-    joinable, words)
+    ID_ENDS, ID_WORDS, MIN_KEY_ROWS, Reader, Table, _digest, _Failed, _now,
+    _singular, idish, joinable, words)
 from truequery.measuresql import DATE, NUMBER, TEXT
 
 SKETCH = 5_000             # hashes kept per column
@@ -38,12 +45,18 @@ SKETCH_ENOUGH = 20         # fewer comparable hashes say nothing
 NAMED_SHARE = 0.5          # of the values found, when the names fit too
 VALUES_SHARE = 0.95        # when only the values say so
 MIN_VALUES = 5             # distinct values, when only the values say so
+MAX_CHANCE = 0.25          # ... and no more of them found after a shift
 EVIDENCE = 7.0             # ... and one in 10^7 that they match by accident
 SHIFTS = (1, 10, 100)
 OVERLAP = 0.6              # of the smaller side, for a link with no key
 PLAIN_VALUES = 20          # distinct values, for a no-key link on a plain name
 MAX_TRIES = 8              # other columns tried in the database, per column
 SHORT_WORD = 4             # letters that can stand for a longer word
+PART = 3                   # letters a name shares with a key or its table
+PART_COVERS = 0.5          # ... and the share of the key its values must cover
+SMALL_VALUES = 3           # distinct texts, for a link to a small table
+DENSE = 0.95               # a key this full of its range counts 1, 2, 3
+CANT_TELL = 5              # columns listed per table
 
 COPY_SCORE = 0.65          # columns in common / columns in either: one of
                            # five renamed still counts
@@ -61,7 +74,9 @@ SELF_WORDS = frozenset(map(_singular, (
 WHEN_WORDS = frozenset({"date", "time", "day", "month", "year", "timestamp",
                         "datetime"})
 
-LINK_WHATS = ("links", "link", "rows per value", "near-copies")
+PART_WHY = "part of the name"
+FORMAT = 2                 # change it to work out the links again
+LINK_WHATS = ("groups", "links", "link", "rows per value", "near-copies")
 
 
 @dataclass(eq=False)
@@ -92,6 +107,9 @@ class Found:
     links: list[dict] = field(default_factory=list)
     near_copies: list[dict] = field(default_factory=list)
     missed: list[dict] = field(default_factory=list)
+    groups: list[dict] = field(default_factory=list)
+    cant_tell: list[dict] = field(default_factory=list)
+    cant_tell_more: int = 0
     digest: str = ""
     reused: bool = False
 
@@ -103,7 +121,7 @@ def core(name: str) -> list[str]:
     every = words(name)
     kept = [w for w in every if w not in ID_WORDS]
     if kept and kept == every and len(kept[-1]) >= 5:
-        for end in ("id", "key"):
+        for end in ID_ENDS:
             if kept[-1].endswith(end):
                 kept[-1] = kept[-1][:-len(end)]
                 break
@@ -138,6 +156,39 @@ def names_fit(x: Column, k: Column) -> str | None:
     if k.core and mine[-len(k.core):] == k.core:
         return "same name"
     return None
+
+
+def shared_part(x: Column, k: Column) -> int:
+    """How many letters the last word of `x` shares with the start of the
+    key's name or its table's, after what it shares with its own table:
+    `vendjoin` and `vendor_trace`, `comm_locref` in `communication` and
+    `location`. Or with their end, for a whole word: `hero`, `superhero`.
+    0 when too few; below MIN_KEY_ROWS rows only a whole word counts."""
+    if x.table is k.table or not x.core:
+        return 0
+    mine = x.core[-1].rstrip("0123456789")
+    own = _common(mine, "".join(words(x.table.bare)))
+    whole, mine = mine, mine[own if own >= PART and len(mine) - own >= PART else 0:]
+    best = 0
+    others = {*words(k.name), *words(k.table.bare), "".join(words(k.name)),
+              "".join(words(k.table.bare))}
+    for other in others:
+        n = _common(mine, other)
+        if len(mine) >= SHORT_WORD and other.endswith(mine):
+            n = len(mine)
+        if len(other) >= SHORT_WORD and whole.startswith(other):
+            n = max(n, len(other))      # `sector_link` in sector_totals
+        if n >= PART and other[:n] not in ID_WORDS and (
+                k.is_key or n >= SHORT_WORD and n == len(other)):
+            best = max(best, n)
+    return best
+
+
+def _common(a: str, b: str) -> int:
+    n = 0
+    while n < min(len(a), len(b)) and a[n] == b[n]:
+        n += 1
+    return n
 
 
 def _table_words(table: Table) -> list[str]:
@@ -180,12 +231,56 @@ def _can_be(x: Column, k: Column, why: str | None, ranged: bool) -> bool:
     if x.low is not None and k.low is not None and (
             x.low > k.high or x.high < k.low):
         return False
+    if why == PART_WHY:
+        return k.distinct >= VALUES_SHARE * x.distinct and \
+            x.distinct >= PART_COVERS * k.distinct
     if why:
         return True
+    if not k.is_key:
+        return _label_list(x, k)
     if x.family == DATE or x.distinct < MIN_VALUES:
         return False        # days are dense, and every table has them
     return (k.numeric and not ranged) or \
         _evidence(x.distinct, 1.0, k.distinct / _room(k)) >= EVIDENCE
+
+
+def _label_list(x: Column, k: Column) -> bool:
+    """Whether a text column could take its values from a small table's
+    unique column: some distinct texts, not flags or single letters."""
+    return (k.family == TEXT and not k.numeric and x.distinct >= SMALL_VALUES
+            and x.facts["max_length"] > 1 and x.distinct < x.table.rows)
+
+
+def _closeness(x: Column, k: Column) -> tuple:
+    """Orders the columns of a group for a column pointing into it."""
+    return (names_fit(x, k) is not None, k.is_key, shared_part(x, k),
+            _common("".join(words(x.name)), "".join(words(k.name))),
+            _first(k))
+
+
+def _first(k: Column) -> bool:
+    return k.table.meta.columns[0].name == k.name
+
+
+def _one_part(x: Column, others: list[tuple]) -> list[tuple]:
+    """A part of a name counts only when it points at one table: the
+    longest part, among the keys the values leave, and when no full name
+    fits. `others`: [(key, why, estimate)]."""
+    parts = sorted(((shared_part(x, k), _first(k), n) for n, (k, why, _) in
+                    enumerate(others) if why == PART_WHY), reverse=True)
+    chosen = None
+    if parts and not any(why and why != PART_WHY for _k, why, _g in others) and \
+            len({id(others[n][0].table) for length, _f, n in parts
+                 if length == parts[0][0]}) == 1:
+        chosen = parts[0][2]
+    out = []
+    for n, (k, why, guess) in enumerate(others):
+        if why == PART_WHY and n != chosen:
+            why = None
+            if not k.is_key or not _can_be(x, k, None, True):
+                continue
+        out.append((k, why, guess))
+    return out
 
 
 def _sift(pairs: list[tuple], bar) -> dict[str, dict]:
@@ -202,6 +297,7 @@ def _sift(pairs: list[tuple], bar) -> dict[str, dict]:
             guess = _estimate(x, mine, k)
             if guess is None or guess >= bar(why) - SKETCH_MARGIN:
                 keep.append((k, why, guess))
+        keep = _one_part(x, keep)
         keep.sort(key=lambda c: (c[1] is None, -(c[2] or 0), c[0].table.rows,
                                  c[0].table.name, c[0].name))
         if keep:
@@ -405,29 +501,48 @@ def _columns(tables: list[Table]) -> list[Column]:
 
 def _is_target(k: Column) -> bool:
     """A key others can point at. A number that only happens to be unique
-    (a rank, a year) isn't one unless it is declared or named as an id."""
+    (a rank, a year) isn't one unless it is declared, named as an id or the
+    table's first column."""
     return k.is_key and (
         [k.name.lower()] in [[c.lower() for c in d] for d in k.table.declared_keys]
-        or k.family == TEXT or _own_id(k))
+        or k.family == TEXT or _own_id(k) or _first(k))
 
 
 def _own_id(k: Column) -> bool:
     return idish(k.name) or bool(k.core) and k.core == _table_words(k.table)
 
 
+def _own_key(x: Column) -> bool:
+    """A table's own id, rather than a column pointing at another's."""
+    return x.is_key and (_first(x) or not x.core or x.core == _table_words(x.table))
+
+
 def _small_targets(cols: list[Column]) -> list[Column]:
-    """Ids of tables with too few rows to call anything a key: unique so
-    far, and worth pointing at only by name (a list of five statuses)."""
+    """Columns of tables with too few rows to call anything a key, unique so
+    far: ids, worth pointing at only by name, and texts (a list of
+    statuses)."""
     return [c for c in cols if not c.is_key and c.table.rows < MIN_KEY_ROWS
-            and c.distinct == c.table.rows and _own_id(c)]
+            and c.distinct == c.table.rows
+            and (_own_id(c) or _first(c) or c.family == TEXT)]
 
 
 def _key_pairs(cols: list[Column]) -> list[tuple]:
+    out = []
     targets = [c for c in cols if _is_target(c)] + _small_targets(cols)
-    return [(x, k, why) for x in cols for k in targets
-            if x is not k and _comparable(x, k)
-            for why in (names_fit(x, k),)
-            if (why or k.is_key) and _can_be(x, k, why, False)]
+    for x in cols:
+        # A table's own id isn't a shortened name of another's.
+        own = _own_key(x)
+        for k in targets:
+            if x is k or not _comparable(x, k):
+                continue
+            why = names_fit(x, k)
+            if why is None and x.family != DATE and not own and (
+                    _own_key(k) or not k.is_key) and shared_part(x, k) and \
+                    _can_be(x, k, PART_WHY, False):
+                why = PART_WHY
+            if _can_be(x, k, why, False):
+                out.append((x, k, why))
+    return out
 
 
 def _plain_pairs(cols: list[Column]) -> list[tuple]:
@@ -500,13 +615,18 @@ def _key_link(x: Column, k: Column, why: str | None, ask: _Asker) -> dict | None
     n = ask.matched(x.table, [x.name], k.table, [k.name])
     share, back = _share(n, x.distinct), _share(n, k.distinct)
     more: dict = {"source": "measured"}
-    if why is None or share < NAMED_SHARE:
-        if share < VALUES_SHARE:
+    if why == PART_WHY and (share < VALUES_SHARE or back < PART_COVERS):
+        return None
+    if why is None:
+        if share < (VALUES_SHARE if k.is_key else 1):
             return None
         chance = ask.chance(x, k)
-        if _evidence(x.distinct, share, chance) < EVIDENCE:
+        if k.is_key and (chance > MAX_CHANCE or
+                         _evidence(x.distinct, share, chance) < EVIDENCE):
             return None
         why, more["chance"] = "values", round(chance, 4)
+    if share < NAMED_SHARE:
+        return None
     more["why"] = [why]
     # Both unique: one link, from the side that is contained in the other.
     if x.is_key and _is_target(x) and (back, names_fit(k, x) == "named after the table") \
@@ -514,8 +634,156 @@ def _key_link(x: Column, k: Column, why: str | None, ask: _Asker) -> dict | None
         more["why"] = [names_fit(k, x) or why]
         x, k, share, back = k, x, back, share
     more["kind"] = "to a key" if k.is_key else "no key"
+    if k.table.rows < MIN_KEY_ROWS:
+        more["small_table"] = True
     return ask.link(x.table, [x.name], k.table, [k.name],
                     measured=_measured(share, back), **more)
+
+
+def _alike(cols: list[Column]) -> list[tuple[bool, list[Column]]]:
+    """Columns that may hold the same values, with whether their names say
+    so: as many different ones, and unique in two tables or more (with one
+    key, a link to it says it all). Text and thinly spread numbers need no
+    name; numbers that could match by accident need the same one, or a key
+    whose name starts with it."""
+    by: dict[tuple, list[Column]] = {}
+    for c in cols:
+        if c.family == DATE or c.distinct < MIN_VALUES:
+            continue
+        if _thin(c, c.distinct / _room(c)):
+            by.setdefault((c.numeric, c.distinct), []).append(c)
+        elif c.core and c.low is not None and (idish(c.name) or _is_target(c)):
+            by.setdefault((True, c.distinct, *c.core), []).append(c)
+    named = {at: g for at, g in by.items() if len(at) > 2}
+    for (_n, distinct, *name), group in named.items():
+        start = "".join(name)
+        group += [k for (_m, d, *other), g in named.items()
+                  if d == distinct and other != name and len(start) >= SHORT_WORD
+                  for k in g if _first(k) and "".join(words(k.name)).startswith(start)]
+    return [(len(at) > 2, g) for at, g in by.items() if _groupable(g)]
+
+
+def _thin(c: Column, chance: float) -> bool:
+    return chance <= MAX_CHANCE and _evidence(c.distinct, 1.0, chance) >= EVIDENCE
+
+
+def _groupable(cols: list[Column]) -> bool:
+    return len({id(c.table) for c in cols if c.is_key}) > 1
+
+
+def _groups(cols: list[Column], twins: set, ask: _Asker) -> list[dict]:
+    """Columns holding exactly the same values: same sketch, then each
+    confirmed in the database against the first."""
+    out, taken = [], set()
+    for named, alike in _alike(cols):
+        by: dict[bytes, list[Column]] = {}
+        for c in alike:
+            if c.sketch and id(c) not in taken:
+                by.setdefault(c.sketch.tobytes(), []).append(c)
+        for same in by.values():
+            if not _groupable(same) or len({c.name.lower() for c in same}) == 1 \
+                    and all(frozenset((a.table.name, b.table.name)) in twins
+                            for a in same for b in same if a is not b):
+                continue        # copies of one table say so already
+            same.sort(key=lambda c: (not c.is_key, not _first(c), c.table.name, c.name))
+            first, *rest = same
+            try:
+                if first.numeric and not named and not _thin(
+                        first, ask.chance(first, first)):
+                    continue
+                held = [first] + [c for c in rest if ask.matched(
+                    c.table, [c.name], first.table, [first.name]) >= first.distinct]
+                if not _groupable(held):
+                    continue
+                members = [{"table": c.table.name, "column": c.name}
+                           for c in held]
+                for m, c in zip(members, held):
+                    got = ask.rows_per_value(c.table, [c.name])
+                    if got:
+                        m["rows_per_value"] = got
+                out.append({"columns": members, "distinct": first.distinct,
+                            "source": "measured", "at": _now(), "all_rows": True})
+                taken |= {id(c) for c in held}
+            except _Failed as exc:
+                ask.found.missed.append({"what": "groups", "table": first.table.name,
+                                         "columns": [first.name], **exc.why})
+    return out
+
+
+def _one_per_group(pairs: list[tuple], group_of: dict[int, int]) -> list[tuple]:
+    """No pair inside a group, one from a column to a group, and only the
+    group's first column (or one whose name says so) pointing out of it."""
+    out, best = [], {}
+    firsts = {}
+    for c, n in group_of.items():
+        firsts.setdefault(n, c)
+    for x, k, why in pairs:
+        mine, theirs = group_of.get(id(x)), group_of.get(id(k))
+        if mine is not None and (mine == theirs or why in (None, PART_WHY)
+                                 and firsts[mine] != id(x)):
+            continue
+        if theirs is None:
+            out.append((x, k, why))
+            continue
+        rank = _closeness(x, k)
+        at = (id(x), theirs)
+        if at not in best or rank > best[at][0]:
+            best[at] = (rank, (x, k, why))
+    out += [p for _rank, p in best.values()]
+    order = {id(x): n for n, (x, _k, _w) in reversed(list(enumerate(pairs)))}
+    return sorted(out, key=lambda p: order[id(p[0])])
+
+
+def _cant_tell(cols: list[Column], linked: set[int], found: Found) -> None:
+    """Number columns with no link whose values would fit keys that count
+    1, 2, 3: named like an id, or covering much of such a key."""
+    keys = [k for k in cols if k.numeric and k.is_key and _is_target(k)
+            and k.distinct >= DENSE * _room(k)]
+    by_table: dict[str, list] = {}
+    for x in cols:
+        if not x.numeric or x.low is None or x.distinct < MIN_VALUES or \
+                id(x) in linked or _own_key(x):
+            continue
+        named = idish(x.name)
+        if not named and _plural_name(x.name):
+            continue
+        fits = [k for k in keys if k.table is not x.table and k.low <= x.low
+                and x.high <= k.high
+                and (named or x.distinct >= PART_COVERS * k.distinct)]
+        if fits:
+            by_table.setdefault(x.table.name, []).append((not named, x, len(fits)))
+    for rows in by_table.values():
+        rows.sort(key=lambda r: r[0])
+        found.cant_tell += [{"table": x.table.name, "column": x.name,
+                             "keys_that_fit": n} for _, x, n in rows[:CANT_TELL]]
+        found.cant_tell_more += max(0, len(rows) - CANT_TELL)
+
+
+def _without_detours(links: list[dict], groups: list[dict]) -> list[dict]:
+    """Without a link that only the values (or a part of a name) speak for,
+    from a column that also points at the parent of that link's key: x to
+    orders and orders to all_orders make x to all_orders enough."""
+    group = {(m["table"], m["column"]): n for n, g in enumerate(groups)
+             for m in g["columns"]}
+
+    def end(link: dict, which: str):
+        at = (link[which]["table"], *link[which]["columns"])
+        return group.get(at, at)
+    goes: dict = {}
+    for link in links:
+        goes.setdefault(end(link, "from"), {})[end(link, "to")] = link
+
+    def detour(link: dict) -> bool:
+        if link["source"] == "declared" or link["why"][0] not in (PART_WHY, "values"):
+            return False
+        x, k = end(link, "from"), end(link, "to")
+        mine = link["measured"]
+        # `up` is the larger: x covers less of it. So no two drop each other.
+        return any(up in goes.get(k, ()) and "measured" in other
+                   and other["measured"]["share"] >= mine["share"]
+                   and other["measured"]["share_back"] < mine["share_back"]
+                   for up, other in goes[x].items())
+    return [link for link in links if not detour(link)]
 
 
 def _plain_link(a: Column, b: Column, why: str, ask: _Asker) -> dict | None:
@@ -557,12 +825,14 @@ def _try(work: dict, make, linked: set, ask: _Asker) -> list[dict]:
 def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store,
           names: set[str], database: str, pieces: list[dict], old: dict,
           say) -> Found:
-    found = Found(digest=_digest([
+    found = Found(digest=_digest([FORMAT] + [
         [t.digest, t.rows, [[n, c.get("nulls"), c.get("distinct")] for n, c in
                             ((t.entry.get("measured") or {}).get("columns")
                              or {}).items()]] for t in tables]))
     if old.get("links_digest") == found.digest:
-        found.links, found.near_copies = old["links"], old["near_copies"]
+        for name in ("links", "groups", "near_copies", "cant_tell",
+                     "cant_tell_more"):
+            setattr(found, name, old[name])
         found.missed = [m for m in old["not_checked"] if m["what"] in LINK_WHATS]
         reader.spent, found.reused = dict(old["read"]), True
         return found
@@ -613,15 +883,27 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
             p[0].name.lower() == p[1].name.lower()
             and frozenset((p[0].table.name, p[1].table.name)) in twins)
 
+    sketched: set[int] = set()
+
+    def sketch(some: list[Column]) -> None:
+        for c in some:
+            if id(c) in sketched:
+                continue
+            sketched.add(id(c))
+            ask.sketch(c)
+            if len(sketched) % 50 == 0:
+                say(f"columns compared: {len(sketched):,}")
     key_pairs = [p for p in _key_pairs(cols) if open_pair(p)]
     ask.ranges(_used(cols, key_pairs))
-    key_pairs = [p for p in key_pairs if _can_be(*p, True)]
-    plain = [p for p in _plain_pairs(cols) if open_pair(p)]
-    used = _used(cols, key_pairs + plain)
-    for n, c in enumerate(used, 1):
-        ask.sketch(c)
-        if n % 50 == 0 or n == len(used):
-            say(f"columns compared: {n:,} of {len(used):,}")
+    alike = {id(c) for _named, g in _alike(cols) for c in g}
+    sketch([c for c in cols if id(c) in alike])
+    found.groups = piece("groups", database, lambda: {
+        "groups": _groups(cols, twins, ask)})["groups"]
+    group_of = {id(at[(m["table"], m["column"])]): n
+                for n, g in enumerate(found.groups) for m in g["columns"]}
+    key_pairs = _one_per_group([p for p in key_pairs if _can_be(*p, True)], group_of)
+    plain = _one_per_group([p for p in _plain_pairs(cols) if open_pair(p)], group_of)
+    sketch(_used(cols, key_pairs + plain))
     work = _sift(key_pairs, lambda why: NAMED_SHARE if why else VALUES_SHARE)
     for t in tables:
         if t.name in declared or t.name in work:
@@ -640,6 +922,11 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
             got = piece("no key", t.name, lambda: {
                 "links": _try(work[t.name], _plain_link, linked, ask)})
             say(f"links without a key from {F.shown(t.name)}: {len(got['links']):,}")
+    linked_before = found.links
+    found.links = _without_detours(found.links, found.groups)
+    _cant_tell(cols, {id(at[(link[e]["table"], c)]) for link in linked_before
+                      for e in ("from", "to") for c in link[e]["columns"]
+                      if (link[e]["table"], c) in at} | group_of.keys(), found)
     found.links.sort(key=lambda x: (x["from"]["table"], x["from"]["columns"],
                                     x["to"]["table"], x["to"]["columns"]))
     return found

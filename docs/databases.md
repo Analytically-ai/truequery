@@ -590,8 +590,16 @@ project, `~/.cache/truequery/facts/<id>/facts.json` (or under
   most 50 (a longer cell is cut at 200 characters);
 - links: declared foreign keys, and columns whose values are found in
   another table's key, with the share found each way, why it counts as a
-  link (the names, or the values when accident is ruled out), and how many
-  rows each side has per value (mean, most, share with more than one);
+  link (the names, part of a name when the values also cover the key, or
+  the values alone when accident is ruled out), and how many rows each
+  side has per value (mean, most, share with more than one). A link to a
+  table with fewer than 20 rows says the table is small;
+- groups: columns that hold exactly the same values, unique in two tables
+  or more. Any two of them join, so they are stored once, not as a link
+  for every two, and a link to one of them holds for the others;
+- number columns where it can't tell. Values 1 to 300 fit every key that
+  counts 1, 2, 3, so when the names say nothing the column is listed with
+  how many such keys it fits, at most 5 columns per table;
 - near-copies: pairs of tables with most of their columns in common, and
   how they differ;
 - what wasn't checked, and why.
@@ -604,9 +612,10 @@ is a strong hint, not a rule of your business.
 time, through the same read-only checks as every other command. That can
 take hours on a large database, so run it when the database is quiet. It
 prints one line per table, and you can stop it: the same command
-(without `--fresh`) goes on with the next table. It stops by itself at 50,000 queries or 10 billion
-rows read, tables with few rows first, and lists what it didn't reach. A
-query that takes over 5 minutes is stopped and listed as timed out.
+(without `--fresh`) goes on with the next table. It stops by itself at
+50,000 queries or 10 billion rows read, tables with few rows first, and
+lists what it didn't reach. A query that takes over 5 minutes is stopped
+and listed as timed out.
 
 Running it again counts each table's rows, and measures again only the
 tables whose count, columns or keys changed. It doesn't notice rows edited
