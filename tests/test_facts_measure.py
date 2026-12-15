@@ -523,12 +523,35 @@ T.build(Path({str(shop_db)!r}), Dies)
     check_shop(rest.doc, "main")
 
 
-def test_running_it_again_reads_nothing(shop_db):
+def test_running_it_again_only_counts_the_rows(shop_db):
     first = build(shop_db)
     before = Path(first.path).read_bytes()
-    again = build(shop_db, failing(lambda sql: True, AssertionError("read")))
-    assert again.unchanged and again.ran == {"queries": 0, "rows": 0}
+    again = build(shop_db, failing(lambda sql: "SELECT COUNT(*) FROM \"main\"" not in sql,
+                                   AssertionError("read")))
+    assert again.unchanged and again.ran["queries"] == 14 and again.changed == 0
     assert Path(first.path).read_bytes() == before
+    # a count that fails leaves the earlier facts
+    again = build(shop_db, failing(lambda sql: '"stores"' in sql,
+                                   errors.QueryTimeout("x")))
+    assert again.unchanged and Path(first.path).read_bytes() == before
+
+
+def test_tables_with_new_rows_are_measured_again(tmp_path, capsys):
+    db = S.sqlite(tmp_path / "shop.sqlite")
+    build(db)
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO stores VALUES (9999, 'S999', 'Region 9')")
+    con.commit()
+    con.close()
+    said = []
+    result = build(db, say=said.append)
+    assert (result.reused, result.changed) == (13, 1)
+    assert "main.stores: the number of rows changed, so it is measured again" in said
+    assert column(result, "stores", "store_no")["max"] == 9999
+    assert "1 table measured again (rows changed)" in "\n".join(
+        M.summary_lines("x", result))
+    lines = F.status_lines("x", F.Store(target(db).id))
+    assert any("rows added since aren't in them" in x for x in lines)
 
 
 def test_a_changed_table_is_measured_again(tmp_path):
