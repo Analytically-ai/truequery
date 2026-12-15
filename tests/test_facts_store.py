@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sqlite3
 import stat
 from pathlib import Path
@@ -358,7 +359,7 @@ def test_an_unreadable_choice_means_no_values(tmp_path):
             Path(store.path("store.json")).write_text(text, encoding="utf-8")
         assert store.meta_lost()
     keep, said = F.choose_values(store.meta(), None, store.meta_lost())
-    assert keep is False and "can't be read" in said and "--values" in said
+    assert keep is False and "can't be read" in said
     assert F.choose_values({}, True, True) == (True, None)
     store.remove("facts.json")
     assert not store.meta_lost()         # nothing here: a first build
@@ -402,17 +403,51 @@ def test_what_is_missing_is_counted_in_one_place(tmp_path, monkeypatch, capsys):
     some["not_checked"] = [{"what": "links", "table": "main.orders", "count": 3,
                             "reason": "too many"}]
     store.write_facts(some, NAMES)
+    assert "not all looked for" not in said()
     assert store.facts()["missing"] == {"tables": {"budget": 1}, "other": 5}
     out = said()
-    assert ("missing   1 table (budget), 5 smaller things (listed in the file)"
+    assert ("missing   1 table (the query limit was reached), 5 smaller things (listed in the file)"
             in out)
     assert "build     finished, with 6 things not measured" in out
+    some["not_checked"] = [{"what": "links", "table": "main.orders", "count": 1200,
+                            "reason": "budget"}]
+    store.write_facts(some, NAMES)
+    out = said()
+    assert ("  links     not all looked for: the query limit was reached "
+            "with 1,200 pairs of columns still to compare") in out
+    assert "1,200 pairs of columns not compared (the query limit was reached), 2 " \
+        in out
+
+
+def test_no_message_names_a_flag_there_isnt(tmp_path, monkeypatch, capsys):
+    root = project(tmp_path)
+    monkeypatch.chdir(root)
+
+    def said(*args) -> str:
+        try:
+            cli.main(list(args))
+        except SystemExit:
+            pass
+        return "".join(capsys.readouterr())
+    flags = set(re.findall(r"--[a-z][a-z-]+", said("init", "--help")))
+    out = said("facts", "status") + said("facts", "status", "--connection", "shop")
+    assert "nothing measured yet" in out
+    store = filled(root)
+    store.set_meta(values=False)
+    store.drop_values()
+    out += said("facts", "status") + said("facts", "--help")
+    out += said("--help") + said("facts", "forget", "--connection", "shop")
+    for meta, lost in (({}, True), ({"values": False}, False)):
+        out += F.choose_values(meta, None, lost)[1]
+    out += "\n".join(F.status_lines("shop", store))
+    for flag in ("--measure", "--values", "--no-values", "--fresh"):
+        assert flag not in out or flag in flags, flag
 
 
 def test_the_choice_is_remembered():
     assert F.choose_values({}, None) == (True, None)
     assert F.choose_values({"values": False}, None)[0] is False
-    assert "--values" in F.choose_values({"values": False}, None)[1]
+    assert "turned off" in F.choose_values({"values": False}, None)[1]
     assert F.choose_values({"values": False}, True) == (True, None)
     assert F.choose_values({"values": True}, False) == (False, None)
 
