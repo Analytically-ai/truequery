@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
 import stat
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from truequery import safewrite
@@ -500,7 +502,7 @@ class Store:
         return data if isinstance(data, dict) and data.get("version") == VERSION \
             else {}
 
-    def _write(self, name: str, text: str) -> None:
+    def _write(self, name: str, text: str | Iterable[str]) -> None:
         with _plain_errors():
             self._make_folder()
             safewrite.replace_text(self.base, self.path(name), text,
@@ -536,7 +538,9 @@ class Store:
         doc["missing"] = missing(doc)
         # ASCII only: a value with control characters or half a character
         # is escaped, and the file prints safely.
-        self._write(FACTS, json.dumps(doc, indent=1, allow_nan=False) + "\n")
+        # Written piece by piece: it can be tens of megabytes.
+        self._write(FACTS, itertools.chain(json.JSONEncoder(
+            indent=1, allow_nan=False).iterencode(doc), "\n"))
 
     # progress.jsonl
     def pieces(self) -> list[dict]:
@@ -553,7 +557,7 @@ class Store:
         return out
 
     def write_pieces(self, pieces: list[dict]) -> None:
-        self._write(PROGRESS, "".join(_line(p) for p in pieces))
+        self._write(PROGRESS, (_line(p) for p in pieces))
 
     def add_piece(self, piece: dict, names: set[str]) -> None:
         check_piece(piece, names)
