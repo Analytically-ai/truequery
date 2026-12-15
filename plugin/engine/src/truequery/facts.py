@@ -1027,7 +1027,11 @@ def status_lines(name: str, store: Store) -> list[str]:
             lines.append(f"  missing   {left}")
         if left_out(doc):
             lines.append(f"  left out  {left_out_text(doc)}")
-        lines.append(f"  measured  {doc['started']} to {doc['finished']}")
+        at = sorted(t["measured"]["at"] for t in done)
+        if at:
+            lines.append(f"  from      {at[0]}" + (
+                f" to {at[-1]}" if at[-1] != at[0] else "")
+                + " (rows added since aren't in them)")
     if unread:
         lines.append("  facts     not readable by this version of TrueQuery; "
                      "measure again")

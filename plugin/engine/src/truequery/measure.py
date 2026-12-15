@@ -11,7 +11,8 @@ with few rows first, and stops at a budget counted in queries and rows,
 never at a time of day. What it didn't reach is listed as not checked.
 Only a query's own time limit can differ between two runs; it is recorded
 as "timed out". Each finished table is saved, so a build that was stopped
-goes on where it was.
+goes on where it was. A later run counts every table's rows and measures
+again only the tables whose count, columns or keys changed.
 """
 
 from __future__ import annotations
@@ -431,6 +432,7 @@ class Result:
     ran: dict
     seconds: float
     reused: int                  # tables taken from an earlier run
+    changed: int                 # measured again: their rows changed
     unchanged: bool              # nothing had to be measured
 
 
@@ -547,21 +549,30 @@ def _build(store, target, reader, wanted, values, private, say, started):
 
     # Rows first: tables with few rows go first, so a budget that runs out
     # has covered the most tables.
-    counted = []
+    counted, changed = [], 0
     for t in tables:
-        if t.is_view or t.rows is not None:
+        if t.is_view:
             continue
         if asked is not None and not asked & t.spelled:
-            t.entry["not_measured"] = {"reason": "not asked for"}
+            if t.rows is None:
+                t.entry["not_measured"] = {"reason": "not asked for"}
         elif not t.meta.columns:
             t.entry["not_measured"] = {"reason": "no readable columns"}
         else:
             try:
                 rows = reader.one(sql.count(t.sql_name), 0, charge=False)[0]
             except _Failed as exc:
-                t.entry["not_measured"] = exc.why
+                if t not in reused:     # else its earlier facts stay
+                    t.entry["not_measured"] = exc.why
                 continue
             reader.ran["rows"] += rows
+            if t in reused:
+                if rows == t.rows:
+                    continue
+                reused.remove(t)
+                t.entry, t.missed, changed = declared_entry(t.meta, False), [], changed + 1
+                say(f"{F.shown(t.name)}: the number of rows changed, so it is "
+                    "measured again")
             counted.append((rows, t))
     # What finished tables cost counts too, so a build that was stopped ends
     # at the same point as one that wasn't. Counting the rows is free: it
@@ -606,7 +617,7 @@ def _build(store, target, reader, wanted, values, private, say, started):
     store.set_meta(fresh=[])
     return Result(doc=doc, path=store.path(F.FACTS), ran=dict(reader.ran),
                   seconds=time.monotonic() - started, reused=len(reused),
-                  unchanged=unchanged)
+                  changed=changed, unchanged=unchanged)
 
 
 def _reuse(tables, pieces, old, values, private, redo) -> list[Table]:
@@ -664,6 +675,7 @@ def summary(result: Result) -> dict:
         "values_stored": doc["values"],
         "seconds": round(result.seconds, 1), "queries": result.ran["queries"],
         "rows_read": result.ran["rows"], "tables_reused": result.reused,
+        "tables_changed": result.changed,
         "file": result.path,
     }
 
@@ -685,12 +697,14 @@ def summary_lines(name: str, result: Result) -> list[str]:
         missed.append(f"{s['not_checked']:,} smaller things (listed in the file)")
     lines.append(f"  not checked  {', '.join(missed) if missed else 'nothing left out'}")
     lines.append(
-        "  read         nothing: the columns and options are the same as in the "
-        f"build of {result.doc['finished']} (--fresh measures again)"
+        f"  read         only the row counts: they and the columns are the same "
+        f"as in the build of {result.doc['finished']} (--fresh measures again)"
         if result.unchanged else
         f"  read         {s['queries']:,} queries, {s['rows_read']:,} rows, "
         f"{s['seconds']:,} s" + (f"; {n(s['tables_reused'], 'table')} kept from "
-                                 "an earlier run" if s["tables_reused"] else ""))
+                                 "an earlier run" if s["tables_reused"] else "")
+        + (f"; {n(s['tables_changed'], 'table')} measured again (rows changed)"
+           if s["tables_changed"] else ""))
     lines.append("  values       " + (
         "short lists of values, smallest and largest are in the file "
         "(--no-values leaves them out)" if s["values_stored"] else

@@ -608,9 +608,11 @@ prints one line per table, and you can stop it: the same command
 rows read, tables with few rows first, and lists what it didn't reach. A
 query that takes over 5 minutes is stopped and listed as timed out.
 
-Running it again measures only tables whose columns or keys changed. It
-doesn't notice new rows, nor try a timed-out query again: `--fresh`
-measures every table again (or those in `--tables`).
+Running it again counts each table's rows, and measures again only the
+tables whose count, columns or keys changed. It doesn't notice rows edited
+in place, nor try a timed-out query again: `--fresh` measures every table
+again (or those in `--tables`). `truequery facts status` says when the
+facts are from.
 
 **Values from your data.** The smallest and largest, and the short
 lists, are values from your tables. They are only in that file: no
