@@ -1356,6 +1356,10 @@ def cmd_context(args: argparse.Namespace) -> int:
             "--query <file.sql> (or --sql \"...\")")
         directives.append(_context_catalog(root, conn_name, conns,
                                            tables if args.target else None))
+    if conns:
+        with contextlib.suppress(Exception):   # context must never fail on this
+            from truequery import factstool
+            directives += factstool.context_lines(root, config)
     if data["readable"]:
         names = data["readable"]
         if len(names) <= CONTEXT_DATA_LIMIT:

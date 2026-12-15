@@ -231,7 +231,7 @@ def test_path_says_whose_rows_repeat_and_what_to_do(shop):
             "most. orders rows aren't.") in out
     assert "Don't sum or count customers rows after this join: aggregate first" in out
     other = shop.ask("path", "customers", "orders")
-    assert "1. customers.id = orders.customer_id" in other
+    assert "1. orders.customer_id = customers.id" in other      # as it was measured
     assert "customers rows are REPEATED" in other
 
 
@@ -246,7 +246,7 @@ def test_path_through_a_hub_lists_every_equal_one(shop):
 def test_path_over_several_steps_counts_rows_over_all_of_it(shop):
     """customers repeats in the second step, so do the items of the first."""
     out = shop.ask("path", "order_items", "visits")
-    assert "JOIN visits ON customers.id = visits.customer_id" in out
+    assert "JOIN visits ON visits.customer_id = customers.id" in out
     assert "sums and counts come out too high on both sides" in out
 
 
@@ -507,7 +507,7 @@ def test_a_column_marked_pii_after_measuring_shows_nothing(tmp_path):
     assert "zebra" not in p.ask("search", "zebra").replace("matched: zebra", "")
     contract.write_text("pii: [", encoding="utf-8")      # can't tell any more
     out = p.ask("table", "orders")
-    assert "zebra" not in out and "no values shown: contracts/" in out
+    assert "zebra" not in out and "no values shown" in out and "contracts/orders.yaml" in out
 
 
 def test_no_values_says_so(tmp_path):
@@ -580,6 +580,352 @@ def test_a_path_next_to_a_table_not_measured_says_so(shop, tmp_path):
     assert "No path from plans to customers was found" in text
     assert ("That doesn't mean there is none, because not everything was measured:\n"
             "customers wasn't measured: the limit on queries was reached.") in text
+
+
+# -- never more than is known (review round 1) ------------------------------------------------------
+
+def test_a_key_with_empty_cells_is_not_one_row_per_key(tmp_path):
+    p = made(tmp_path, {
+        "ext": ("ref TEXT UNIQUE, n INTEGER",
+                [(f"r{i}" if i < 30 else None, i % 7) for i in range(500)]),
+        "duo": ("a INTEGER, b INTEGER, n INTEGER, UNIQUE (a, b)",
+                [(i // 2, None if i % 4 == 0 else i % 2, 1) for i in range(100)]),
+        "good": ("ref TEXT UNIQUE, n INTEGER", [(f"g{i}", i % 7) for i in range(50)])})
+    table, found = p.ask("table", "ext"), p.ask("search", "ext")
+    for out in (table, found):
+        assert "one row per" not in out.lower()
+        assert "no value twice where filled; 470 of 500 rows are empty" in out
+    duo = p.ask("table", "duo")
+    assert "One row per" not in duo and "One row per ref (declared)" in p.ask("table", "good")
+    assert "a + b (declared): no value twice where filled; b is empty in 25 of 100 rows" in duo
+
+
+def test_a_declared_key_not_measured_says_so():
+    spec = {"type": "string", "native": "text", "nullable": True}
+    entry = {"type": "table", "declared": {"columns": {"ref": spec}, "keys": [["ref"]]},
+             "not_measured": {"reason": F.NOT_ASKED}}
+    facts = T.Facts("shop", [T._database({**T._EMPTY, "tables": {"main.ext": entry}},
+                                         "sqlite", "main", True)])
+    said = str(T.table(facts, "ext")) + str(T.search(facts, "ext"))
+    assert "one row per" not in said.lower()
+    assert "ref (declared): no value twice where filled; how many are empty isn't known" \
+        in said
+    spec["nullable"] = False
+    assert "One row per ref (declared)" in str(T.table(facts, "ext"))
+
+
+HUB = {
+    "left_side": ("left_id INTEGER, v TEXT", [(i * 3 + 100, f"a{i}") for i in range(60)]),
+    "middle": ("left_id INTEGER, right_id INTEGER",
+               [(i * 3 + 100, i * 7 + 9000) for i in range(60)]),
+    "right_side": ("right_id INTEGER, w TEXT", [(i * 7 + 9000, "hiddenword")
+                                                for i in range(60)])}
+
+
+def test_no_path_names_what_was_not_measured_anywhere(tmp_path):
+    p = made(tmp_path, HUB, views=["CREATE VIEW both_sides AS SELECT * FROM middle"],
+             measure=("--measure", "--tables", "left_side,right_side"))
+    out = p.ask("path", "left_side", "right_side")
+    assert "No path from left_side to right_side was found" in out
+    assert "That doesn't mean there is none, because not everything was measured:" in out
+    assert "middle (not asked for)" in out and "both_sides (a view)" in out
+    assert "Every pair" not in out and "Nothing was left out" not in out
+    alone = p.ask("table", "left_side")
+    assert "No links found" in alone and "middle (not asked for)" in alone
+
+
+def test_nothing_matched_names_what_was_not_measured(tmp_path):
+    p = made(tmp_path, HUB, measure=("--measure", "--tables", "left_side,middle"))
+    out = p.ask("search", "hiddenword")
+    assert "Nothing matched: hiddenword." in out
+    assert "The values of these weren't measured: right_side (not asked for)." in out
+    some = p.ask("search", "left", "hiddenword")
+    assert "Nothing matches hiddenword." in some and "right_side (not asked for)" in some
+
+
+def test_a_path_says_when_there_may_be_others(tmp_path):
+    p = made(tmp_path, {**HUB, "other": ("left_id INTEGER, right_id INTEGER",
+                                         [(i * 3 + 100, i * 7 + 9000) for i in range(60)])},
+             measure=("--measure", "--tables", "left_side,middle,right_side"))
+    out = p.ask("path", "left_side", "right_side")
+    assert "left_side -> middle -> right_side" in out
+    assert "There may be more: not everything was measured (1 table)." in out
+    assert "there is one path" not in out.lower()
+
+
+@pytest.mark.parametrize("cut", [
+    {"what": "links", "table": "main.middle", "columns": ["left_id"], "count": 4,
+     "reason": "query limit"},
+    {"what": "link", "table": "main.middle", "columns": ["left_id"],
+     "to": "main.left_side", "to_columns": ["left_id"], "reason": "timed out"}])
+def test_a_link_search_cut_short_elsewhere_is_said(tmp_path, cut):
+    p = made(tmp_path, HUB)
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    doc.update(links=[], groups=[], not_checked=[cut])
+    F.check(doc, None)
+    facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
+    said = "\n".join(x for b in T.path(facts, "left_side", "right_side") for x in b)
+    assert "because not everything was measured" in said and "Nothing was left" not in said
+    assert "pairs of columns still to compare" in said or \
+        "middle.left_id" in said and "timed out" in said
+
+
+BAD_CONTRACTS = {
+    "level": "version: 2\ndataset: person\ngrain: one row per id\nkeys: [id]\n"
+             "columns:\n  shade:\n    type: string\npii: true\n",
+    "typo": "version: 2\ndataset: person\ngrain: one row per id\nkeys: [id]\n"
+            "colums:\n  shade: {type: string, pii: true}\n",
+    "case": "version: 2\ndataset: person\ngrain: one row per id\nkeys: [id]\n"
+            "columns:\n  shade: {type: string, PII: true}\n",
+    "list": "version: 2\ndataset: person\ngrain: one row per id\nkeys: [id]\n"
+            "columns:\n  - name: shade\n    pii: true\n",
+    "connection": "version: 2\ndataset: person\nlocation: {connection: [shop]}\n"
+                  "grain: one row per id\nkeys: [id]\n"
+                  "columns:\n  shade: {type: string, pii: true}\n",
+    "no mark": "version: 2\ndataset: person\ncolums: {}\n",
+    "yaml": "pii: [",
+}
+
+
+@pytest.fixture(scope="module")
+def person(tmp_path_factory) -> Project:
+    p = Project(tmp_path_factory.mktemp("person"), {"person": (
+        "id INTEGER, shade TEXT", rows(40, lambda i: i, lambda i: ("mauve", "teal")[i % 2]))})
+    for file in (p.root / "contracts").glob("*.yaml"):
+        file.unlink()
+    return p
+
+
+@pytest.mark.parametrize("how", BAD_CONTRACTS)
+def test_a_contract_that_is_not_valid_hides_every_value(person, monkeypatch, how):
+    assert "'mauve'" in person.ask("table", "person")
+    (person.root / "contracts").mkdir(exist_ok=True)
+    file = person.root / "contracts" / "person.yaml"
+    file.write_text(BAD_CONTRACTS[how], encoding="utf-8")
+    try:
+        out = person.ask("table", "person")
+        assert "mauve" not in out and "1 to 40" not in out
+        [line] = [x for x in out.splitlines() if "no values shown" in x]
+        assert "contracts/person.yaml" in line and "pii: true" in line
+        assert "kind = " not in person.ask("search", "mauve")
+        text, is_error = over_mcp(person, monkeypatch, question="table", text="person")
+        assert not is_error and "mauve" not in text
+        code, stdout, err = person.run(None, "verify", "--connection", "shop", "--sql",
+                                       "SELECT shades FROM person")
+        assert (code, stdout) == (3, "") and "no such column" in err
+        assert "Traceback" not in err and "mauve" not in err
+    finally:
+        file.unlink()
+
+
+def test_a_failure_in_the_facts_never_changes_verify(shop, monkeypatch):
+    def boom(*a, **kw):
+        raise TypeError("zebra")
+    sql = ("verify", "--connection", "shop", "--sql", "SELECT custid FROM orders")
+    for name in ("load", "closest"):
+        with monkeypatch.context() as m:
+            m.setattr(T, name, boom)
+            code, out, err = shop.run(None, *sql)
+        assert (code, out, err.count("\n")) == (3, "", 1) and "zebra" not in err
+
+
+def test_a_facts_file_that_does_not_hang_together_is_no_traceback(tmp_path):
+    p = made(tmp_path, {"orders": ("id INTEGER, at TEXT", rows(30, lambda i: i, "x"))})
+    file = p.facts_file()
+    doc = json.loads(file.read_text(encoding="utf-8"))
+    doc["cant_tell"] = [{"table": "main.orders", "column": "gone", "keys_that_fit": 2}]
+    doc["near_copies"] = [{
+        "kind": F.NEAR_COPY, "tables": ["main.orders", "main.gone"], "score": 0.9,
+        "contained": 0.9, "columns": ["id"], "only_in": [[], []], "rows": [1, 1],
+        "dates": [], "source": "measured", "at": AT}]
+    file.write_text(json.dumps(doc), encoding="utf-8")
+    assert "Measure again: truequery init --from-db shop --measure" in p.refused(
+        "table", "orders")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links")
+def test_a_contract_linked_out_of_the_project_hides_values_over_mcp(
+        person, monkeypatch, tmp_path):
+    outside = tmp_path / "person.yaml"
+    outside.write_text(BAD_CONTRACTS["case"].replace("PII", "pii"), encoding="utf-8")
+    link = person.root / "contracts" / "linked.yaml"
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(outside)
+    try:
+        text, is_error = over_mcp(person, monkeypatch, question="table", text="person")
+    finally:
+        link.unlink()
+    assert not is_error and "mauve" not in text and "no values shown" in text
+
+
+def test_search_drops_no_word_in_silence(tmp_path):
+    p = made(tmp_path, {
+        "show": ("show_id INTEGER, title TEXT", rows(30, lambda i: i + 500, lambda i: f"t{i}")),
+        "episode": ("episode_id INTEGER, show_id INTEGER",
+                    rows(60, lambda i: i + 9000, lambda i: i % 30 + 501)),
+        "customer": ("customer_id INTEGER, country TEXT, state TEXT",
+                     rows(40, lambda i: i, lambda i: ("US", "UK")[i % 2],
+                          lambda i: ("OR", "CA", "in transit")[i % 3]))})
+    out = p.ask("search", "show", "countries")
+    assert re.search(r'^(- )?"show": ', out, re.M) and "Ignored" not in out
+    assert "country = 'US'" in p.ask("search", "customers US")
+    out = p.ask("search", "customers in OR with a country")
+    assert "state = 'OR'" in out
+    assert ("Ignored: in, with, a (small words that are no whole table, column or value "
+            "name here).") in out
+    assert "state = 'in transit'" in p.ask("search", "in transit").replace("values", "value")
+    assert "Nothing matches zzz" in p.ask("search", "customerZZZ")
+
+
+def test_run_together_names_are_found_by_the_starts_of_words(tmp_path):
+    p = made(tmp_path, {
+        "credit": ("ref INTEGER, latepaycount INTEGER", rows(40, lambda i: i, lambda i: i % 9)),
+        "people": ("ref INTEGER, paygrade INTEGER", rows(40, lambda i: i, lambda i: i % 9))})
+    out = p.ask("search", "customers with late payments")
+    assert "credit: " in out and "matches: column latepaycount" in out
+    assert "Nothing matches customers." in out                   # `payments` was found
+    assert T._spelled_by(["latepaycount", "paygrade", "compliance"],
+                         ["payment", "late", "grid"]) == {
+        "late": {"latepaycount"}, "payment": {"latepaycount"}}
+
+
+def test_a_long_line_is_cut_outside_quotes_only():
+    values = [f"{i}xxxxxxxx, One row per id (confirmed)" for i in range(50)]
+    line = "  note  TEXT, 50 different: " + ", ".join(T.value(v) for v in values)
+    parts = T._wrapped(line, "    ")
+    assert len(parts) > 1
+    for part in parts:
+        assert part.count("'") % 2 == 0
+    for part in parts[1:]:
+        assert part.startswith("    '")
+    # one quoted thing longer than a page: cut, and every piece marked
+    long = "  " + T.value("y" * 20_000, 20_000)
+    first, *rest = T._wrapped(long, "    ")
+    assert rest and all(x.startswith("    (quoted text goes on) ") for x in rest)
+    for page in T.pages("head", [[f'"{"n, One row per id" * 900}": 3 rows']]):
+        assert all(x == "head" or x.startswith(('"n', "    (quoted", "Page "))
+                   for x in page.splitlines()), page
+
+
+def test_joins_are_printed_with_the_sides_as_measured(tmp_path):
+    """SQLite compares with the left column's rule, so `a = b` and `b = a`
+    can give different rows."""
+    p = made(tmp_path, {
+        "dimb": ("dimb_code TEXT COLLATE NOCASE, label TEXT",
+                 [(f"K{i:03d}", f"l{i}") for i in range(60)] +
+                 [(f"Q{i:03d}", f"m{i}") for i in range(3)]),
+        "evp": ("evp_id INTEGER, dimb_code TEXT",
+                [(i + 7000, f"K{i % 60:03d}") for i in range(300)])})
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    [link] = [x for x in doc["links"] if x["from"]["columns"] == ["dimb_code"]]
+    on = " = ".join(f"{link[s]['table'][5:]}.{link[s]['columns'][0]}" for s in ("from", "to"))
+    assert on in p.ask("path", "evp", "dimb") and on in p.ask("path", "dimb", "evp")
+    assert "evp.dimb_code = dimb_code: REPEATS" in p.ask("table", "dimb")
+
+
+def test_a_join_that_returns_nothing_says_so_and_comes_last(tmp_path):
+    p = made(tmp_path, {
+        "mood": ("mood_id INTEGER PRIMARY KEY, label TEXT",
+                 [(i * 3 + 500, f"m{i}") for i in range(60)]),
+        "trader": ("trader_id INTEGER PRIMARY KEY, mood_id INTEGER "
+                   "REFERENCES mood(mood_id)",
+                   [(i * 7 + 9000, None) for i in range(200)]),
+        "odd": ("odd_id INTEGER PRIMARY KEY, mood_id INTEGER REFERENCES mood(mood_id), "
+                "trader_id INTEGER REFERENCES trader(trader_id)",
+                [(i + 70_000, -i - 1, (i % 200) * 7 + 9000) for i in range(400)]),
+        "good": ("good_id INTEGER PRIMARY KEY, mood_id INTEGER REFERENCES mood(mood_id), "
+                 "trader_id INTEGER REFERENCES trader(trader_id)",
+                 [(i + 80_000, (i % 60) * 3 + 500, (i % 200) * 7 + 9000)
+                  for i in range(400)])})
+    out = p.ask("path", "trader", "mood")
+    good, dead = out.index("trader -> good -> mood"), out.index(
+        "trader.mood_id = mood.mood_id")
+    assert good < dead and "-> odd ->" not in out and "way to join" not in out
+    assert ("Declared, but this join returns no rows: trader.mood_id is empty in all 200 "
+            "rows.") in out
+    none = p.ask("path", "odd", "mood")
+    assert "this join returns no rows: no value of odd.mood_id is in mood.mood_id" in none
+    assert "One to one" not in none.split("odd.mood_id = mood.mood_id")[1].split("\n\n")[0]
+    table = p.ask("table", "trader")
+    assert ("mood_id = mood.mood_id: returns no rows (trader.mood_id is empty in all 200 "
+            "rows); declared") in table
+
+
+def test_only_a_join_that_returns_nothing(tmp_path):
+    p = made(tmp_path, {
+        "mood": ("mood_id INTEGER PRIMARY KEY, label TEXT",
+                 [(i * 3 + 500, f"m{i}") for i in range(60)]),
+        "trader": ("trader_id INTEGER PRIMARY KEY, mood_id INTEGER REFERENCES mood(mood_id)",
+                   [(i * 7 + 9000, None) for i in range(200)]),
+        "odd": ("odd_id INTEGER PRIMARY KEY, mood_id INTEGER REFERENCES mood(mood_id)",
+                [(i + 70_000, -i - 1) for i in range(400)])})
+    out = p.ask("path", "trader", "mood")
+    assert "No path from trader to mood that returns rows was found" in out
+    assert "not found to be a link" not in out
+    assert "No use as it is, because it returns no rows:" in out
+    through = p.ask("path", "odd", "trader")
+    assert "One path of 2 steps was found, through mood. It returns no rows." in through
+    assert "So this path returns no rows." in through
+
+
+def test_equal_paths_say_what_differs(tmp_path):
+    p = made(tmp_path, {
+        "city": ("city_id INTEGER, n TEXT", [(i * 3 + 500, f"c{i}") for i in range(60)]),
+        "rider": ("rider_id INTEGER, m TEXT", [(i * 7 + 9000, f"r{i}") for i in range(200)]),
+        "abc": ("abc_id INTEGER, qx INTEGER, qy INTEGER",
+                [(i + 70_000, (i % 200) * 7 + 9000, (i % 60) * 3 + 500)
+                 for i in range(400)]),
+        "rider_city": ("rider_id INTEGER, city_id INTEGER",
+                       [((i % 100) * 7 + 9000, (i % 60) * 3 + 500) for i in range(400)])})
+    out = p.ask("path", "rider", "city")
+    assert out.index("1. rider -> rider_city -> city") < out.index("2. rider -> abc -> city")
+    assert ("- through rider_city: 400 rows; the column names fit; finds 50% of "
+            "rider.rider_id and 100% of city.city_id") in out
+    assert "- through abc: 400 rows; on the values alone; finds 100% of rider.rider_id" in out
+
+
+def test_a_name_that_cannot_be_printed_is_not_passed_off_as_sql(tmp_path):
+    p = made(tmp_path, {"t": ("id INTEGER, [a\u200bb] TEXT", rows(30, lambda i: i, "x"))})
+    out = p.ask("table", "t")
+    assert "a?b" not in out and r'"a\u200bb"' in out
+    assert "a character in this name can't be printed" in out
+
+
+def test_about_the_same_things_only_when_names_support_it(tmp_path):
+    ids = [i * 17 + 5 for i in range(60)]
+    p = made(tmp_path, {
+        "vaccine": ("ship_ref INTEGER, dose REAL, cooled TEXT",
+                    [(i, i / 7, "y") for i in ids]),
+        "vehicle": ("ship_code INTEGER, plate TEXT, cooled_by TEXT",
+                    [(i, f"p{i}", "z") for i in ids])})
+    out = p.ask("search", "cooled")
+    assert "the same key values as vaccine" in out or "the same key values as vehicle" in out
+    assert "about the same things" not in out
+
+
+# -- `truequery context` ------------------------------------------------------------------------------
+
+def test_context_has_a_line_when_facts_exist(shop, monkeypatch, capsys):
+    code, out, _ = shop.run(None, "context")
+    [line] = [x for x in out.splitlines() if x.startswith("FACTS: ")]
+    assert code == 0
+    assert re.fullmatch(
+        r"FACTS: shop: 14 tables measured on \d{4}-\d\d-\d\d; `truequery facts search "
+        r"<words>` \(or the MCP tool truequery_facts\) answers questions about them", line)
+    _, text, _ = shop.run(None, "context", "--json")
+    assert line in json.loads(text)["directives"]
+    monkeypatch.chdir(shop.root)               # an empty cache: no facts
+    assert cli.main(["context"]) == 0
+    out = capsys.readouterr().out
+    assert "FACTS" not in out and "measure" not in out
+
+
+def test_context_survives_facts_it_cannot_read(shop, monkeypatch):
+    def boom(*a):
+        raise TypeError("zebra")
+    monkeypatch.setattr(F, "stores_for", boom)
+    code, out, err = shop.run(None, "context")
+    assert (code, err) == (0, "") and "FACTS" not in out
 
 
 # -- the rules of every answer ---------------------------------------------------------------------
@@ -688,6 +1034,26 @@ def test_mcp_without_facts_leaves_making_them_to_the_user(shop, monkeypatch, tmp
 def test_mcp_arguments_are_checked(shop, monkeypatch, arguments, said):
     text, is_error = over_mcp(shop, monkeypatch, **arguments)
     assert is_error and said in text
+
+
+def test_mcp_says_connection_not_the_option(shop, monkeypatch, tmp_path):
+    root = S.project(tmp_path / "two", "kind: sqlite, path: a.sqlite}\n  shop2: "
+                     "{kind: sqlite, path: b.sqlite")
+    server = mcp_server.MCPServer(root=str(root))
+    result = server._call_tool("truequery_facts", {"question": "search", "text": "x"})
+    text = result["content"][0]["text"]
+    assert result["isError"] and "--connection" not in text
+    assert "name a connection with `connection` (shop, shop2 are declared)" in text
+    assert text.startswith("not answered")
+
+
+def test_mcp_first_line_is_decided_by_what_happened(shop, monkeypatch):
+    for text in ("x --measure", "The build isn't finished: "):
+        said, is_error = over_mcp(shop, monkeypatch, question="table", text=text)
+        assert is_error and said.startswith("not answered: see below")
+    said, is_error = over_mcp(shop, monkeypatch, question="search",
+                              text="The build isn't finished: x")
+    assert not is_error and "tell the user" not in said.splitlines()[0]
 
 
 def test_mcp_text_that_looks_like_an_option_is_text(shop, monkeypatch):

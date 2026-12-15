@@ -740,14 +740,14 @@ def _status_line(
         return _database_status(tool_name, exit_code, out, err)
     if tool_name == "truequery_facts":
         if exit_code == 2:
-            if " --measure" in err:
+            if stats.get("facts", {}).get("no_facts"):
                 return ("no usable facts for this connection: tell the user how to "
                         "make them (below); it reads the whole database, so don't "
                         "start it yourself"), True
             return "not answered: see below", True
         return "answered from facts measured earlier; nothing was run" + (
             "; the build isn't finished (see below): tell the user"
-            if "The build isn't finished: " in out else ""), False
+            if stats.get("facts", {}).get("unfinished") else ""), False
     if exit_code == 2 and _DATA_MD_WRITE_ROLE in err:
         return "tool could not run: " + AGENT_WRITE_ROLE_NOTE, True
     line, is_error = _plain_status(tool_name, exit_code, real_root, out,
@@ -1430,6 +1430,8 @@ def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
     skipped and reported as not checked."""
     from truequery import cli
 
+    from truequery import factstool
+    factstool.LAST.clear()
     LAST_RUN_STATS.clear()
     buf_out = io.StringIO()
     buf_err = io.StringIO()
@@ -1446,7 +1448,7 @@ def _run_cli_in_root(argv: list[str], real_root: str) -> tuple[int, str, str]:
                 except SystemExit as exc:
                     raw_code = exc.code
                     code = raw_code if isinstance(raw_code, int) else 2
-            LAST_RUN_STATS.update(stats)
+            LAST_RUN_STATS.update(stats, facts=dict(factstool.LAST))
     finally:
         os.chdir(old_cwd)
         PG.DSN_ENV_ONLY = False
@@ -1766,6 +1768,8 @@ class MCPServer:
                 err=err,
             )
             out = _adapt_mcp_output(tool_name, out, argv, self.root)
+            if stats.get("facts", {}).get("no_connection"):
+                err = err.replace("--connection", "`connection`", 1)
         except Exception as exc:
             return self._crash_result(tool_name, exc)
         parts: list[str] = [header]
