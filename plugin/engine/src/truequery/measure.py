@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -36,11 +37,12 @@ from truequery.measuresql import DATE, DIALECTS, NUMBER, OTHER, TEXT
 from truequery.resultcheck import MAX_TIMEOUT_MS
 
 # The budget: an overnight build at most, at the one to five million rows a
-# second a database reads for such queries. Tables may use this share of
-# it, so a schema of huge tables still gets some links.
+# second a database reads for such queries. Tables may use the first share
+# of it, what is needed to compare columns the next: the rest is for links.
 MAX_QUERIES = 50_000
 MAX_ROWS = 10_000_000_000
 TABLE_SHARE = 0.6
+COMPARE_SHARE = 0.8
 TIMEOUT_MS = MAX_TIMEOUT_MS       # per query: the adapters' own limit
 GIVE_UP_AFTER = 3                 # timeouts in one table, then its rest is skipped
 
@@ -52,7 +54,7 @@ MAX_PAIR_TRIES = 15               # pairs tried as a two-column key, per table
 MAX_PAIR_KEYS = 3                 # found, then no more are tried
 MIN_REPEATS = 3                   # repeats expected if a pair were unrelated
 
-FORMAT = 1                        # change it to measure everything again
+FORMAT = 2                        # change it to measure everything again
 
 ID_WORDS = frozenset({"id", "ids", "key", "code", "no", "nr", "num", "number",
                       "uuid", "guid", "ref", "reference", "identifier", "ident",
@@ -123,8 +125,10 @@ class Reader:
                 except errors.AdapterError as exc2:
                     raise Stopped(str(exc2)) from None
 
-    def one(self, sql: str, cost: int, *, charge: bool = True) -> tuple:
-        return self.rows(sql, cost, charge=charge)[0]
+    def one(self, query, cost: int, *, charge: bool = True) -> dict:
+        """A `measuresql.Query`'s only row, as {name: cell}."""
+        [cells] = self.rows(query.sql, cost, charge=charge)
+        return dict(zip(query.names, cells, strict=True))
 
 
 @dataclass(eq=False)
@@ -178,11 +182,19 @@ def _singular(word: str) -> str:
     return word
 
 
+# A number about many rows, not one that names a row.
+COUNT_WORDS = frozenset({"count", "cnt", "qty", "quantity", "total", "sum", "amount",
+                         "amt", "avg", "average", "mean", "min", "max", "minimum",
+                         "maximum", "median", "pct", "percent", "rate", "ratio", "nb"})
+
+
 @functools.lru_cache(maxsize=100_000)
 def counts(name: str) -> bool:
-    """`num_orders`, `no_of_items`: a count, not a number that names one."""
+    """`num_orders`, `no_of_items`, `total_customer`: a count, not a number
+    that names one. Not with an id word after it: `max_order_id`."""
     parts = words(name)
-    return len(parts) > 1 and parts[0] in ("no", "nr", "num", "number") and \
+    return len(parts) > 1 and (
+        parts[0] in COUNT_WORDS or parts[0] in ("no", "nr", "num", "number")) and \
         not ID_WORDS & set(parts[1:])
 
 
@@ -255,6 +267,16 @@ _SECRET_VALUE = re.compile(
     r"api_?key|access_?key)[\"']?\s*[=:]\s*\S)")
 _ADDRESS = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _PHONE = re.compile(r"(?<![\w.])\+?\d[\d\s().-]{7,}\d(?![\w.])")
+# Without a country code: 555-123-4567, (555) 123 4567, 0171 555 1234.
+_LOCAL_PHONE = re.compile(
+    r"(?<![\w.-])(?:\(\d{2,5}\) ?|\d{3}[ .-])\d{3}[ .-]?\d{4}(?![\w-])|"
+    r"(?<![\w.-])\(?0[1-9]\d{1,3}\)?[ /-]\d{3,4}(?:[ -]?\d{2,4}){1,3}(?![\w-])|"
+    r"(?<![\w.-])0[1-9]\d{8,9}(?![\w-])")
+_TEN_DIGITS = re.compile(r"\s*1?[2-9]\d\d[2-9]\d{6}\s*")     # 5552234567
+_SOCIAL_SECURITY = re.compile(
+    r"(?<![\w-])(?!000|666|9)\d{3}-(?!00)\d\d-(?!0000)\d{4}(?![\w-])")
+_IBAN = re.compile(r"(?<![A-Z0-9])[A-Z]{2}\d\d(?: ?[A-Z0-9]){11,30}(?![A-Z0-9])")
+_IPV6 = re.compile(r"(?<![\w:.])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(?![\w:])")
 _CARD = re.compile(r"(?<!\d)[2-6](?:[ -]?\d){13,18}(?!\d)")
 PROSE = 40                        # a longer cell with spaces is prose
 
@@ -279,9 +301,17 @@ def _personal_by_values(column, values: list) -> str | None:
             ("its values look like email addresses", _EMAIL.search),
             ("its values look like passwords or keys", _SECRET_VALUE.search),
             ("its values look like network addresses", _ADDRESS.search),
+            ("its values look like network addresses", _ipv6_inside),
+            ("its values look like account or identity numbers",
+             _SOCIAL_SECURITY.search),
+            ("its values look like account or identity numbers", _iban_inside),
+            ("its values look like phone numbers", _LOCAL_PHONE.search),
             ("its values look like phone numbers", _phone_inside)):
         if any(map(found, texts)):
             return why
+    # Ten digits alone can be any number: most of them have to fit.
+    if texts and sum(map(bool, map(_TEN_DIGITS.fullmatch, texts))) * 2 >= len(texts):
+        return "its values look like phone numbers"
     if any(map(_card_inside, values)):
         return "its values look like card numbers"
     why = IF.personal_data_reason(column.name, "string", texts)
@@ -294,6 +324,26 @@ def _phone_inside(text: str) -> bool:
     return any(9 <= sum(c.isdigit() for c in m) <= 15
                and not re.search(r"\d{4}-\d\d-\d\d", m)
                for m in _PHONE.findall(text)) and any(c.isalpha() for c in text)
+
+
+def _ipv6_inside(text: str) -> bool:
+    for m in _IPV6.findall(text):
+        with contextlib.suppress(ValueError):
+            if ipaddress.IPv6Address(m.rstrip(".")) and m.strip(":."):
+                return True
+    return False
+
+
+def _iban_inside(text: str) -> bool:
+    """An international bank account number: its two check digits fit."""
+    for m in _IBAN.findall(text.upper()):
+        blocks = m.split(" ")           # the next words can look like more of it
+        for n in range(len(blocks), 0, -1):
+            part = "".join(blocks[:n])
+            if 15 <= len(part) <= 34 and int("".join(
+                    str(int(c, 36)) for c in part[4:] + part[:4])) % 97 == 1:
+                return True
+    return False
 
 
 def _card_inside(value) -> bool:
@@ -313,8 +363,10 @@ def _native(column) -> str:
 
 
 def declared_entry(meta, is_view: bool) -> dict:
+    there = {c.name for c in meta.columns}
     keys = [list(k) for k in ((meta.primary_key,) if meta.primary_key else ())]
     keys += [list(k) for k in meta.unique_keys if list(k) not in keys]
+    keys = [k for k in keys if there.issuperset(k)]   # a hidden column's key
     return {"type": "view" if is_view else "table", "declared": {
         "columns": {c.name: {"type": c.logical_type, "native": _native(c),
                              "nullable": c.nullable} for c in meta.columns},
@@ -354,7 +406,7 @@ def measure_table(t: Table, rows: int, reader: Reader, sql, values: bool,
                     raise _Failed("skipped after timeouts")
                 got = reader.rows(sql.values(t.sql_name, name, t.families[name]),
                                   rows, max_rows=F.MAX_VALUES + 1)
-                _keep_values(col, by_name[name], [r[0] for r in got])
+                _keep_values(col, by_name[name], [v for (v,) in got])
             except _Failed as exc:
                 timeouts += exc.why["reason"] == "timed out"
                 t.missed.append({"what": "columns", "table": t.name,
@@ -410,27 +462,27 @@ def _column_facts(t: Table, rows: int, reader: Reader, sql, columns: dict) -> No
                 for name, _family in part:
                     columns[name] = {"not_measured": exc.why}
                 continue
-            _read_column_facts(part, list(cells), columns)
+            for name, family in part:
+                columns[name] = _one_column(name, family, cells)
 
 
-def _read_column_facts(part, cells: list, columns: dict) -> None:
-    total = cells.pop(0)
-    for name, family in part:
-        col = columns[name] = {"nulls": total - cells.pop(0)}
-        if family == OTHER:
-            continue
-        col["distinct"] = cells.pop(0)
-        if family == TEXT:
-            longest, not_digits = cells.pop(0), cells.pop(0)
-            col["max_length"] = int(longest or 0)
-            col["digits"] = bool(col["distinct"]) and not not_digits
-        else:
-            for which in ("min", "max"):
-                edge = _edge(cells.pop(0))
-                if edge is not None:
-                    col[which] = edge
-        if family == NUMBER:
-            col["whole"] = bool(col["distinct"]) and not cells.pop(0)
+def _one_column(name: str, family: str, cells: dict) -> dict:
+    """`cells` as `column_facts` names them."""
+    col = {"nulls": cells["rows"] - cells[name, "filled"]}
+    if family == OTHER:
+        return col
+    col["distinct"] = cells[name, "distinct"]
+    if family == TEXT:
+        col["max_length"] = int(cells[name, "longest"] or 0)
+        col["digits"] = bool(col["distinct"]) and not cells[name, "not digits"]
+    else:
+        for which in ("min", "max"):
+            edge = _edge(cells[name, which])
+            if edge is not None:
+                col[which] = edge
+    if family == NUMBER:
+        col["whole"] = bool(col["distinct"]) and not cells[name, "fractions"]
+    return col
 
 
 def joinable(family: str, col: dict) -> bool:
@@ -474,7 +526,8 @@ def _keys(t: Table, rows: int, reader: Reader, sql, columns: dict) -> list:
         try:
             if n >= MAX_PAIR_TRIES:
                 raise _Failed("too many")
-            if reader.one(sql.distinct_rows(t.sql_name, [a, b]), rows)[0] == rows:
+            if reader.one(sql.distinct_rows(t.sql_name, [a, b]),
+                          rows)["rows"] == rows:
                 found.append([a, b])
         except _Failed as exc:
             t.missed.append({"what": "two-column keys", "table": t.name,
@@ -643,7 +696,7 @@ def _build(store, target, reader, wanted, values, private, say, started):
             t.entry["not_measured"] = {"reason": "no readable columns"}
         else:
             try:
-                rows = reader.one(sql.count(t.sql_name), 0, charge=False)[0]
+                rows = reader.one(sql.count(t.sql_name), 0, charge=False)["rows"]
             except _Failed as exc:
                 if t not in reused:     # else its earlier facts stay
                     t.entry["not_measured"] = exc.why
@@ -669,7 +722,8 @@ def _build(store, target, reader, wanted, values, private, say, started):
         for n, (rows, t) in enumerate(todo, 1):
             if not reader.afford(rows):
                 t.entry["not_measured"] = {"reason": "budget"}
-                say(f"[{n}/{len(todo)}] {F.shown(t.name)}: not measured (budget)")
+                say(f"[{n}/{len(todo)}] {F.shown(t.name)}: not measured "
+                    f"({F.LIMIT})")
                 continue
             measure_table(t, rows, reader, sql, values,
                           F.marked_columns(private, t.name))
@@ -765,6 +819,7 @@ def summary(result: Result) -> dict:
         "tables_with_a_declared_key": sum(bool(e["declared"]["keys"]) for e in measured),
         "tables_with_a_measured_key": len(keys),
         "links": len(doc["links"]),
+        "links_not_compared": F.pairs_left(doc),
         "links_declared": sum(x["source"] == "declared" for x in doc["links"]),
         "groups": len(doc["groups"]),
         "cant_tell": len(doc["cant_tell"]) + doc["cant_tell_more"],
@@ -789,6 +844,8 @@ def summary_lines(name: str, result: Result) -> list[str]:
                  "measured one")
     lines.append(f"  links        {s['links']:,} ({s['links_declared']:,} declared, "
                  f"{s['links'] - s['links_declared']:,} measured)")
+    if s["links_not_compared"]:
+        lines.append(f"               {F.links_left(result.doc)}")
     if s["groups"]:
         lines.append(f"  same values  {n(s['groups'], 'group')} of columns "
                      "holding the same values (any two join)")

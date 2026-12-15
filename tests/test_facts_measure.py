@@ -5,13 +5,18 @@ real MySQL."""
 
 from __future__ import annotations
 
+import _thread
 import json
 import os
+import random
 import sqlite3
 import subprocess
 import sys
+import threading
+from dataclasses import replace
 from pathlib import Path
 
+import facts_random as R
 import facts_shop as S
 import pytest
 import yaml
@@ -296,13 +301,52 @@ def test_a_link_never_mixes_two_builds(tmp_path):
 @pytest.mark.parametrize("name", [
     "num_orders", "no_of_orders", "number_of_orders", "nr_orders", "reply_count",
     "original_price", "next_due_days", "previous_orders", "duplicate_count",
-    "parent_count", "prior_year_sales"])
-def test_a_count_is_not_a_link(tmp_path, name):
+    "parent_count", "prior_year_sales", "ordercount", "orderage", "orderqty",
+    "orderrating", "ordertotal", "orderscount", "total_order", "max_order",
+    "min_orders", "avg_order", "order_count"])
+@pytest.mark.parametrize("values", [9, 200])     # few of the ids, most of them
+def test_a_count_is_not_a_link(tmp_path, name, values):
     db = database(tmp_path / "x.sqlite",
                   orders=("id INTEGER, t TEXT", [(i, "x") for i in range(1, 301)]),
                   cust=(f"id INTEGER, {name} INTEGER",
-                        [(i, i % 9 + 1) for i in range(1, 301)]))
+                        [(i, i % values + 1) for i in range(1, 301)]))
     assert links(build(db)) == set()
+
+
+@pytest.mark.parametrize("name", ["orderid", "orderno", "ordercode", "ordernum",
+                                  "orders_ref", "max_order_id", "orde"])
+def test_an_id_word_run_on_is_still_a_name(tmp_path, name):
+    db = database(tmp_path / "x.sqlite",
+                  orders=("id INTEGER, t TEXT", [(i, "x") for i in range(1, 301)]),
+                  cust=(f"w TEXT, {name} INTEGER",
+                        [("x", i % 9 + 1) for i in range(1, 301)]))
+    assert links(build(db)) == {("cust", name, "orders", "id")}
+
+
+def test_a_column_with_no_values_shifts_nothing(tmp_path):
+    db = database(tmp_path / "x.sqlite", t=(
+        "a INTEGER, gone INTEGER, b INTEGER, c TEXT, none DECIMAL(9,2), d REAL",
+        [(i, None, i % 7 + 100, f"k{i:02d}", None, i / 2) for i in range(60)]))
+    result = build(db)
+    assert {n: column(result, "t", n).get("distinct") for n in "abcd"} == {
+        "a": 60, "b": 7, "c": 60, "d": 60}
+    assert column(result, "t", "gone") == {"nulls": 60, "distinct": 0, "whole": False}
+    assert (column(result, "t", "b")["min"], column(result, "t", "b")["max"]) == (100, 106)
+    assert column(result, "t", "c")["max_length"] == 3
+    assert column(result, "t", "d")["nulls"] == 0
+
+
+@pytest.mark.parametrize("change", [lambda r: r[:-1], lambda r: (*r, 0)])
+def test_a_cell_too_few_or_too_many_is_an_error(shop_db, change):
+    """Never a neighbour's number."""
+    class Wrong(SQLiteAdapter):
+        def execute_readonly(self, sql, **kw):
+            got = super().execute_readonly(sql, **kw)
+            if "COUNT(DISTINCT" in sql:
+                object.__setattr__(got, "rows", (change(got.rows[0]),))
+            return got
+    with pytest.raises(ValueError, match="zip"):
+        build(shop_db, Wrong, fresh=True)
 
 
 def test_large_whole_numbers_are_whole(tmp_path):
@@ -420,6 +464,37 @@ def test_an_empty_twin_is_a_near_copy(tmp_path):
     assert copy["rows"] == [40, 0] and copy["score"] == 1 and "key" not in copy
 
 
+def test_generated_columns_are_measured(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  "CREATE TABLE g (id INTEGER PRIMARY KEY, e TEXT, low TEXT "
+                  "GENERATED ALWAYS AS (LOWER(e)) STORED UNIQUE, "
+                  "twice INTEGER AS (id * 2) VIRTUAL)",
+                  "CREATE VIRTUAL TABLE docs USING fts5(body)",
+                  t=("a INTEGER", [(1,)]))
+    con = sqlite3.connect(db)
+    con.executemany("INSERT INTO g (id, e) VALUES (?, ?)",
+                    [(i, f"K{i}") for i in range(30)])
+    con.commit()
+    con.close()
+    result = build(db)
+    assert column(result, "g", "twice")["max"] == 58
+    assert column(result, "g", "low")["distinct"] == 30
+    entry = result.doc["tables"]["main.g"]
+    assert entry["declared"]["keys"] == [["id"], ["low"]]
+    assert list(result.doc["tables"]["main.docs"]["declared"]["columns"]) == ["body"]
+
+
+def test_a_key_on_a_column_the_catalog_hides(shop_db):
+    """Whatever the reason: the build goes on without that key."""
+    class Hides(SQLiteAdapter):
+        def introspect_schema(self, **kw):
+            return [replace(m, unique_keys=(("hidden",), ("id",)))
+                    if m.relation == "main.customers" else m
+                    for m in super().introspect_schema(**kw)]
+    doc = build(shop_db, Hides, fresh=True).doc
+    assert doc["tables"]["main.customers"]["declared"]["keys"] == [["id"]]
+
+
 def test_links_to_a_list_too_short_for_a_key(tmp_path):
     db = database(tmp_path / "x.sqlite",
                   statuses=("id INTEGER, label TEXT", [(i, f"s{i}") for i in range(1, 6)]),
@@ -470,6 +545,17 @@ def test_odd_values_in_odd_columns(tmp_path):
     ("c", "ASIAIOSFODNN7EXAMPLE", "passwords or keys"),
     ("c", "from 10.9.8.7 at noon", "network addresses"),
     ("c", "call Bo, 0171 555 1234", "phone numbers"),
+    ("c", "555-123-4567", "phone numbers"), ("c", "(555) 123-4567", "phone numbers"),
+    ("c", "Bo: 555 123 4567 x2", "phone numbers"), ("c", "0171 555 1234", "phone numbers"),
+    ("c", "0171/5551234", "phone numbers"), ("c", "01715551234", "phone numbers"),
+    ("c", "5552234567", "phone numbers"),
+    ("c", "192-14-9602", "account or identity numbers"),
+    ("c", "ssn 192-14-9602.", "account or identity numbers"),
+    ("c", "GB29 NWBK 6016 1331 9268 19", "account or identity numbers"),
+    ("c", "to de89370400440532013000 today", "account or identity numbers"),
+    ("c", "2001:db8::8a2e:370:7334", "network addresses"),
+    ("c", "from fe80::1 today", "network addresses"),
+    ("c", "2001:0db8:85a3:0000:0000:8a2e:0370:7334", "network addresses"),
     ("c", "card 4111 1111 1111 1111", "card numbers"),
     ("c", 4111111111111111, "card numbers"),
     ("c", "Called about the invoice, will pay on Friday", "long text"),
@@ -483,6 +569,10 @@ def test_odd_values_in_odd_columns(tmp_path):
     ("c", "ASIAN", None), ("c", "2024-01-01 12:30", None), ("c", "3.11.4", None),
     ("c", "Week of 2024-01-01", None), ("c", "Home & Garden", None),
     ("c", 4111111111111112, None), ("c", 1700000000000000, None),
+    ("c", "12:30:59", None), ("c", "std::abs", None), ("c", "::", None),
+    ("c", "900-14-9602", None), ("c", "12345678", None),
+    ("c", "GB28NWBKLMNQRSTUVW", None), ("c", "AB12CDEF3456789X", None),
+    ("c", "0000012345", None), ("c", "2024-03", None), ("c", "1:2", None),
     ("c", "x" * 60, None), ("card_type", "gold", None),
     ("session_count", 3, None), ("account_id", 12, None), ("pinned", "no", None),
 ])
@@ -774,6 +864,14 @@ def test_a_timeout_is_recorded_and_the_rest_goes_on(shop_db):
             if m["table"] == "main.visits"} == {("link", "customer_id", "customers")}
 
 
+@pytest.mark.parametrize("n", range(1, 121, 8))
+def test_no_single_query_has_to_work(shop_db, n):
+    count = iter(range(200))
+    doc = build(shop_db, failing(lambda sql: next(count) == n,
+                                 errors.QueryFailed("x", code="1")), fresh=True).doc
+    assert len(doc["tables"]) == 15
+
+
 def test_a_table_that_keeps_timing_out_is_left(shop_db):
     asked = []
     result = build(shop_db, failing(
@@ -964,6 +1062,57 @@ def test_no_links_left_to_look_for_is_said(shop_db, monkeypatch):
     monkeypatch.setattr(M, "TABLE_SHARE", 1.0)
     missed = build(shop_db).doc["not_checked"]
     assert [m for m in missed if m["what"] == "links" and m["reason"] == "budget"]
+
+
+def many_tables(path: Path, n: int) -> Path:
+    """`n` tables of one shape, so there is far more to compare than the
+    limits below allow, one named link each, and one declared."""
+    rows = [(i, 900 + i * 13 % 1000, i % 40, f"t{i % 30}") for i in range(1, 61)]
+    made = {f"part{chr(97 + i // 26)}{chr(97 + i % 26)}": rows for i in range(n)}
+    path = database(path, "CREATE TABLE last (id INTEGER, up INTEGER REFERENCES "
+                          "partaa (id))", "INSERT INTO last VALUES (1, 1), (2, 2)")
+    con = sqlite3.connect(path)
+    for t in made:
+        con.execute(f"CREATE TABLE {t} (id INTEGER, {t}_spot INTEGER, "
+                    f"partaa_id INTEGER, tag TEXT)")
+        con.executemany(f"INSERT INTO {t} VALUES (?, ?, ?, ?)", rows)
+    con.commit()
+    con.close()
+    return path
+
+
+def test_the_limit_leaves_queries_for_the_surest_links(tmp_path, monkeypatch):
+    db = many_tables(tmp_path / "x.sqlite", 30)
+    monkeypatch.setattr(M, "MAX_QUERIES", 300)
+    result = build(db)
+    got, read = links(result), result.doc["read"]["queries"]
+    assert ("last", "up", "partaa", "id") in got
+    by_name = {x for x in got if x[1] == "partaa_id" and x[2:] == ("partaa", "id")}
+    assert len(by_name) >= 20 and read <= 300
+    # ... and it says in words that the rest wasn't looked at.
+    left = M.summary(result)["links_not_compared"]
+    assert left > 0
+    said = "\n".join(M.summary_lines("x", result))
+    words = (f"not all looked for: the query limit was reached with {left:,} pairs "
+             "of columns still to compare")
+    assert words in said
+    assert f"{left:,} pairs of columns not compared (the query limit was reached)" \
+        in said
+    assert words in "\n".join(F.status_lines("x", F.Store(target(db).id)))
+    unseen = {(m["table"], *m["columns"]) for m in result.doc["not_checked"]
+              if m["what"] == "links"}
+    assert unseen and not unseen & {(c["table"], c["column"])
+                                    for c in result.doc["cant_tell"]}
+    # A build stopped in the middle of that ends the same.
+    for stop in (150, 255, 285):
+        with pytest.raises(KeyboardInterrupt):
+            build(db, stopped_after(stop), fresh=True)
+        assert timeless(build(db).doc) == timeless(result.doc)
+    # Without the limit nothing is left, and nothing is said.
+    monkeypatch.setattr(M, "MAX_QUERIES", 50_000)
+    whole = build(db)
+    assert got <= links(whole) and "not all looked for" not in "\n".join(
+        M.summary_lines("x", whole))
 
 
 def test_fresh_for_some_tables_keeps_the_others(shop_db):
@@ -1341,6 +1490,62 @@ def test_flags_that_need_measure(proj, capsys):
         cli.main(["init", "--from-db", "shop", "--measure", "--values", "--no-values"])
 
 
+def stored(home: Path) -> F.Store:
+    [path] = home.rglob("store.json")
+    return F.Store(path.parent.name)
+
+
+FOR_SECONDS = ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r "
+               "WHERE n < 300000000) SELECT COUNT(*) FROM r")
+
+
+def slow(monkeypatch, interrupt, at: int, cls=SQLiteAdapter,
+         query: str = FOR_SECONDS) -> None:
+    """Query `at` takes seconds, and Ctrl-C comes while it runs."""
+    count, real = iter(range(at)), cls.execute_readonly
+
+    def execute_readonly(self, sql, **kw):
+        if next(count, None) is None and not done:
+            done.append(sql)
+            threading.Timer(.3, interrupt).start()
+            sql = query
+        return real(self, sql, **kw)
+    done: list[str] = []
+    monkeypatch.setattr(cls, "execute_readonly", execute_readonly)
+
+
+@pytest.mark.parametrize("at", [18, 45, 90])     # tables, sketches, links
+def test_ctrl_c_during_a_query(proj, capsys, monkeypatch, isolated_home, at):
+    run = ["init", str(proj), "--from-db", "shop", "--measure"]
+    # Twice: the first writes the drafts, whose marks the next one reads.
+    assert cli.main(run) == 0 and cli.main([*run, "--fresh"]) == 0
+    whole = timeless(stored(isolated_home).facts())
+    with monkeypatch.context() as patch:
+        slow(patch, _thread.interrupt_main, at)
+        assert cli.main([*run, "--fresh"]) == 130
+    assert "stopped. The tables finished so far are kept" in capsys.readouterr().err
+    assert stored(isolated_home).pieces()
+    assert cli.main(run) == 0
+    said = capsys.readouterr().out
+    assert "kept from an earlier run" in said
+    again = timeless(stored(isolated_home).facts())
+    assert again == whole and "query failed" not in json.dumps(again)
+
+
+def test_ctrl_c_during_another_command(proj, capsys, monkeypatch):
+    (proj / "q.sql").write_text("SELECT id FROM customers\n", encoding="utf-8")
+    slow(monkeypatch, _thread.interrupt_main, 0)
+    assert cli.main(["verify", "--query", "q.sql", "--connection", "shop"]) == 130
+    assert capsys.readouterr().err.endswith("truequery: stopped\n")
+
+
+def test_a_name_on_the_command_line_is_shown_safely(proj, capsys):
+    assert cli.main(["init", str(proj), "--from-db", "shop", "--measure",
+                     "--tables", "no\x1b[31mred"]) == 2
+    err = capsys.readouterr().err
+    assert "not in the database" in err and "\x1b" not in err
+
+
 def test_a_stop_is_said_plainly(proj, capsys, monkeypatch):
     real, count = SQLiteAdapter.execute_readonly, iter(range(40))
 
@@ -1358,3 +1563,49 @@ def test_a_stop_is_said_plainly(proj, capsys, monkeypatch):
     assert code == 130 and "run the same command without --fresh to go on" in err
     code, out, _err = run(capsys, "facts", "status")
     assert "not finished" in out and "of 14 tables done" in out
+
+
+# -- every number, against another query -------------------------------------------
+
+def random_check(path: Path, seed: int) -> dict:
+    """{what: how many numbers were compared}."""
+    def q(name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+    con = sqlite3.connect(path)
+    made, rng = R.tables(seed, mixed=True), random.Random(seed)
+    for name, (cols, rows) in made.items():
+        # SQLite checks no declared key, so any two columns can be one.
+        other = rng.choice(list(made))
+        ends = [", ".join(q(c) for c, _ in rng.sample(made[t][0], 2))
+                for t in (name, other)]
+        con.execute(f"CREATE TABLE {q(name)} ("
+                    + ", ".join(
+                        f"{q(c)} {kind.replace('31)', '31) COLLATE NOCASE')}"
+                        for c, kind in cols)
+                    + f", FOREIGN KEY ({ends[0]}) REFERENCES {q(other)} ({ends[1]}))")
+        if rows:
+            con.executemany(f"INSERT INTO {q(name)} VALUES "
+                            f"({', '.join('?' * len(cols))})", rows)
+    con.commit()
+    check = R.Check(build(path).doc, lambda sql: con.execute(sql).fetchall(), q,
+                    lambda x: f"{x} COLLATE BINARY")
+    try:
+        check.everything()
+    finally:
+        con.close()
+    return check.seen
+
+
+def test_every_number_against_plain_sql(tmp_path):
+    seen: dict[str, int] = {}
+    for seed in range(40):
+        try:
+            for what, n in random_check(tmp_path / f"{seed}.sqlite", seed).items():
+                seen[what] = seen.get(what, 0) + n
+        except AssertionError as exc:
+            raise AssertionError(f"seed {seed}: {exc}") from None
+    # No part of the check is idle.
+    assert {w for w, n in seen.items() if n > 5} >= {
+        "rows", "nulls", "distinct", "min", "max", "whole", "digits", "max_length",
+        "values", "keys", "link share", "rows per value",
+        "rows per value on the join", "near-copy key", "group"}, dict(seen)

@@ -102,6 +102,10 @@ class SQLiteAdapter:
             fetched = cur.fetchmany(max_rows + 1)
             cur.close()
         except Exception as exc:  # noqa: BLE001 - every driver error is scrubbed
+            if errors.error_code(exc) == "SQLITE_INTERRUPT" and not timed_out:
+                # Only `_stop` ends a query, so it raised: Python handles
+                # Ctrl-C there, and SQLite turns it into this error.
+                raise KeyboardInterrupt from None
             if timed_out:
                 raise errors.QueryTimeout(
                     f"the query ran longer than {timeout_ms} ms and was stopped",
@@ -124,7 +128,7 @@ class SQLiteAdapter:
 
     def introspect_schema(self, *, schema: str | None = None,
                           tables: list[str] | None = None) -> list[TableMeta]:
-        """Tables and views from `sqlite_master` and `PRAGMA table_info`:
+        """Tables and views from `sqlite_master` and `PRAGMA table_xinfo`:
         the catalog only, never a table scan. SQLite has one schema per
         file here, `main`."""
         if schema is not None and schema.lower() != "main":
@@ -176,7 +180,10 @@ class SQLiteAdapter:
 
     def _table_meta(self, con, name: str, kind: str, ddl: str) -> TableMeta:
         q = _quote_ident(name)
-        info = con.execute(f"PRAGMA table_info({q})").fetchall()
+        # table_info leaves generated columns out (hidden 2 and 3); hidden 1
+        # is a virtual table's own, which SELECT * doesn't give either.
+        info = [r[:6] for r in con.execute(f"PRAGMA table_xinfo({q})")
+                if r[6] != 1]
         pk = tuple(r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5]))
         without_rowid = bool(re.search(r"\bWITHOUT\s+ROWID\b", ddl, re.IGNORECASE))
         rowid_alias = (len(pk) == 1 and kind == "table" and not without_rowid

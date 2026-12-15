@@ -361,7 +361,7 @@ def test_an_unreadable_choice_means_no_values(tmp_path):
             Path(store.path("store.json")).write_text(text, encoding="utf-8")
         assert store.meta_lost()
     keep, said = F.choose_values(store.meta(), None, store.meta_lost())
-    assert keep is False and "can't be read" in said
+    assert keep is False and "can't be read" in said and "--values" in said
     assert F.choose_values({}, True, True) == (True, None)
     store.remove("facts.json")
     assert not store.meta_lost()         # nothing here: a first build
@@ -521,7 +521,7 @@ def test_no_message_names_a_flag_there_isnt(tmp_path, monkeypatch, capsys):
 def test_the_choice_is_remembered():
     assert F.choose_values({}, None) == (True, None)
     assert F.choose_values({"values": False}, None)[0] is False
-    assert "turned off" in F.choose_values({"values": False}, None)[1]
+    assert "--values" in F.choose_values({"values": False}, None)[1]
     assert F.choose_values({"values": False}, True) == (True, None)
     assert F.choose_values({"values": True}, False) == (False, None)
 
