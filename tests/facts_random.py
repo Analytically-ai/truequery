@@ -288,5 +288,6 @@ class Check:
                 f"SELECT COUNT(*) FROM {t} WHERE {x} IS NOT NULL GROUP BY {x}")]
             self.same("group", group["distinct"], len(counts))
             self.spread("group", m["rows_per_value"], counts)
-        for other in rest:
-            self.shares("group", [1, 1], first, other)
+        for n, other in enumerate(rest):      # any two, not only with the first
+            for one in (first, *rest[:n]):
+                self.shares("group", [1, 1], one, other)

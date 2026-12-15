@@ -137,6 +137,11 @@
 - **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
   too) with "stopped" and exit 130. On SQLite it was reported as a failed
   query.
+- **`init --from-db` drafts no second contract** for a table that another
+  contract file already describes. It looked only at the file's name and at
+  valid contracts with the same connection, so it could write
+  `contracts/people.yaml` beside a `contracts/crm_people.yaml` for `people`,
+  which `contract validate` then reports as a duplicate.
 - **SQLite's generated columns** are listed by `context` and
   `init --from-db`. They were left out. `verify --schema` sees them too, so
   a contract that matched its table before can now fail: "column total is in

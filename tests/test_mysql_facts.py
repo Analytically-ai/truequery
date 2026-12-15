@@ -168,13 +168,46 @@ def test_the_collation_decides_what_matches(server):
     assert columns(result, "exact")["kit_code"]["distinct"] == 80
     assert ("uses", "kit_code", "kits", "kit_code") in links(result)
     assert result.doc["groups"] == []
-    # a second table with each code once, in lower case: one group
+    # a second table with each code once, in lower case: a link, and with the
+    # same spelling a group
     server.run_admin(["CREATE TABLE bins (kit_code VARCHAR(30), n INT)",
-                      "INSERT INTO bins SELECT LOWER(kit_code), 1 FROM kits"], db)
-    [group] = build(server, db).doc["groups"]
-    assert {m["table"].split(".")[1] for m in group["columns"]} >= {
-        "kits", "bins", "uses"}
+                      "INSERT INTO bins SELECT LOWER(kit_code), 1 FROM kits",
+                      "CREATE TABLE crates (kit_code VARCHAR(30), d DATE)",
+                      "INSERT INTO crates SELECT kit_code, '2024-01-01' FROM kits"], db)
+    result = build(server, db)
+    [group] = result.doc["groups"]
+    assert {m["table"].split(".")[1] for m in group["columns"]} == {"kits", "crates"}
+    assert {"bins", "uses", "exact"} <= {t for a, _c, b, _d in links(result)
+                                         for t in (a, b)}
     assert group["distinct"] == 40
+
+
+def test_a_group_has_one_type_and_one_collation(server):
+    """'01001' and '1001' both equal the number, not each other. 'ab' in a
+    column that ignores case equals 'Ab' in another, and 'ab' in one that
+    doesn't; those two don't equal each other."""
+    many = ("WITH RECURSIVE r(n) AS (SELECT 1001 UNION ALL SELECT n + 1 FROM r "
+            "WHERE n < 1060) SELECT {} FROM r")
+    made = {"region": ("zip VARCHAR(9)", "CONCAT('0', n)"),
+            "area": ("zip VARCHAR(9)", "CONCAT('0', n)"),
+            "office": ("zip INT", "n"), "orders": ("zip VARCHAR(9)", "n"),
+            "anycase": ("word VARCHAR(9)", "CONCAT('Ab', n)"),
+            "again": ("word CHAR(9)", "CONCAT('Ab', n)"),
+            "loose": ("word CHAR(9)", "CONCAT('ab', n)"),
+            "lower": ("word VARCHAR(9) COLLATE utf8mb4_bin", "CONCAT('ab', n)")}
+    db = server.database("kinds", [
+        sql for t, (col, value) in made.items() for sql in (
+            f"CREATE TABLE {t} ({col}, n_{t} DOUBLE)",
+            f"INSERT INTO {t} " + many.format(f"{value}, 0.5"))])
+    result = build(server, db)
+    assert sorted(sorted(m["table"].split(".")[1] for m in g["columns"])
+                  for g in result.doc["groups"]) == [["again", "anycase"], ["area", "region"]]
+    direct = {frozenset((a, b)) for a, _c, b, _d in links(result)}
+    for one, others in (("office", {"area", "region"}), ("office", {"orders"}),
+                        ("lower", {"loose"}), ("loose", {"again", "anycase"})):
+        assert any(one in pair and pair & others for pair in direct), (one, others)
+    for link in result.doc["links"]:
+        assert link["measured"]["share"] == 1
 
 
 def test_declared_links_and_another_schema(server):

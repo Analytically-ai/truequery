@@ -150,7 +150,8 @@ It writes one draft contract per table in `contracts/`, with
 primary and unique keys, `nullable` from NOT NULL, `time_zone: UTC` for a
 `timestamptz`, and a question for a plain `timestamp` and for columns
 whose names look personal (`pii: true`). It reads no rows and never
-overwrites a contract. The questions go to the `/truequery init`
+overwrites a contract. A table that a contract already describes, under
+whatever file name and even if that contract isn't valid, gets no draft. The questions go to the `/truequery init`
 interview. On SQLite and MySQL, `--measure` also counts the rows: see
 [Measured facts](#measured-facts-sqlite-and-mysql).
 
@@ -603,13 +604,20 @@ project is refused. The file holds:
   a table with fewer than 20 rows says the table is small. A link can also
   point at a column that is unique where filled, when at most one cell in
   ten is empty, and says so. Columns of one name that only number the rows
-  of their tables (a `sort_order` of 1, 2, 3 or 10, 20, 30) aren't linked;
+  of their tables (a `sort_order` of 1, 2, 3 or 10, 20, 30) aren't linked:
+  see "can't tell" below;
 - groups: columns that hold exactly the same values, unique in two tables
   or more. Any two of them join, so they are stored once, not as a link
-  for every two, and a link to one of them holds for the others;
+  for every two, and a link to one of them holds for the others. Only
+  columns of one type, one collation and one spelling share a group:
+  `'01001'` and `'1001'` both equal the number 1001, but not each other, so
+  each is linked to the number instead;
 - number columns where it can't tell. Values 1 to 300 fit every key that
   counts 1, 2, 3, so when the names say nothing the column is listed with
-  how many such keys it fits, at most 5 columns per table;
+  how many such keys it fits, at most 5 columns per table. A column whose
+  name fits a key that isn't an id and only counts (a `sort_order`, but
+  also an account number from 1000 in tens) is listed too, at most 5 per
+  name. The rest are counted;
 - near-copies: pairs of tables with most of their columns in common (65% of
   the columns in either), and how they differ. Also tables cut down from a
   larger one: at least 8 columns in common, and 90% of the smaller table's.
@@ -633,8 +641,9 @@ comes on top), tables with few rows first. The last fifth of both is kept
 for links: declared ones first, then the key each column's name fits best.
 When a limit was reached, the summary and `truequery facts status` say which
 one and what is missing. The same command (without `--fresh`) then goes on
-with that, with new limits, and keeps the rest. `--tables` names what to go
-on with first. What doesn't fit in a whole run ("too much for one run")
+with that, with new limits, and keeps the rest. When a run adds nothing to
+what was known, they say that instead: running again won't help then.
+`--tables` names what to go on with first. What doesn't fit in a whole run ("too much for one run")
 stays out: a huge table, or what is left when comparing the columns alone
 takes the run. A query that takes over 5 minutes is stopped and listed as
 timed out.

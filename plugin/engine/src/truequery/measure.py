@@ -99,8 +99,7 @@ class Reader:
         """Why `afford(rows)` said no."""
         queries = self.spent["queries"] + 1 > MAX_QUERIES * self.share
         if rows > MAX_ROWS * self.share or not self.busy:
-            return {"reason": "too many" if queries and not self.busy
-                    else F.TOO_LARGE}
+            return {"reason": F.TOO_LARGE}
         return {"reason": "query limit" if queries else "row limit"}
 
     def charge(self, rows: int, queries: int = 1) -> None:
@@ -583,6 +582,7 @@ class Result:
     reused: int                  # tables taken from an earlier run
     changed: int                 # measured again: their rows changed
     unchanged: bool              # nothing had to be measured
+    stuck: bool = False          # a limit, and nothing that wasn't known
 
 
 def private_columns(root: str, connections: dict, target: F.Target
@@ -843,14 +843,26 @@ def _build(store, target, reader, wanted, values, private, say, started):
     if unchanged and old:
         doc.update({k: old[k] for k in ("started", "finished", "read")})
     store.write_facts(doc, names)
+    stuck = not redo and F.limited(doc) and _same(doc, old)
     if links.to_go_on:
         store.write_pieces(links.to_go_on)
     else:
         store.remove(F.PROGRESS)
-    store.set_meta(fresh=later)
+    store.set_meta(fresh=later, stuck=stuck)
     return Result(doc=doc, path=store.path(F.FACTS), ran=dict(reader.ran),
                   seconds=time.monotonic() - started, reused=len(reused),
-                  changed=changed, unchanged=unchanged)
+                  changed=changed, unchanged=unchanged, stuck=stuck)
+
+
+def _same(a, b) -> bool:
+    """Whether two builds found the same, whenever each was."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(
+            k in ("at", "started", "finished", "read") or _same(v, b[k])
+            for k, v in a.items())
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same, a, b))
+    return a == b
 
 
 def _reuse(tables, pieces, old, values, redo) -> list[Table]:
@@ -902,7 +914,7 @@ def summary(result: Result) -> dict:
         "cant_tell": len(doc["cant_tell"]) + doc["cant_tell_more"],
         "near_copies": sum(c["kind"] == F.NEAR_COPY for c in doc["near_copies"]),
         "cut_down_copies": sum(c["kind"] == F.CUT_DOWN for c in doc["near_copies"]),
-        "limit_reached": F.limited(doc),
+        "limit_reached": F.limited(doc), "added_nothing": result.stuck,
         "tables_not_measured": missing["tables"],
         "not_checked": missing["other"] - F.left_out(doc), "left_out": F.left_out(doc),
         "values_stored": doc["values"],
@@ -933,14 +945,15 @@ def summary_lines(name: str, result: Result) -> list[str]:
                      "holding the same values (any two join)")
     if s["cant_tell"]:
         lines.append(f"  can't tell   {n(s['cant_tell'], 'number column')} may point "
-                     "at a key that counts 1, 2, 3, but only the values say so "
-                     "(listed in the file)")
+                     "at a key, but its numbers only count (1, 2, 3 or 10, 20, "
+                     "30), so any such column fits it (listed in the file)")
     lines.append(f"  near-copies  {F.copies(doc=result.doc)}")
     lines.append(f"  missing      {F.missing_text(result.doc)[0] or 'nothing'}")
     if s["left_out"]:
         lines.append(f"  left out     {F.left_out_text(result.doc)}")
     if s["limit_reached"]:
-        lines.append(f"               {F.GO_ON} (without --fresh)")
+        lines.append("               " + (
+            F.ADDED_NOTHING if s["added_nothing"] else f"{F.GO_ON} (without --fresh)"))
     lines.append(
         f"  read         only the row counts: they and the columns are the same "
         f"as in the build of {result.doc['finished']} (--fresh measures again)"
