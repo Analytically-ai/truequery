@@ -26,6 +26,7 @@ from dataclasses import dataclass, field, replace
 from truequery import facts as F
 from truequery import project as P
 from truequery.measure import ID_WORDS, contract_marks, idish, words
+from truequery.measurelinks import core
 
 PAGE_CHARS = 4_000       # an answer, its first and last line included
 MAX_QUESTION = 500       # characters of a question that are read
@@ -381,12 +382,15 @@ class Way:
     # one rule isn't known, so what is unique in its own table may still meet
     # several rows.
     loose: bool = False
+    # ... and the key is of another type: the texts 01001 and 1001 both equal
+    # the number 1001, not each other.
+    mixed: bool = False
 
     @property
     def flipped(self) -> "Way":
         return Way(self.b, self.a, self.b_cols, self.a_cols, self.rank, self.link,
                    self.b_rows, self.a_rows, self.back, self.share, self.via, self.group,
-                   turned=not self.turned, loose=self.loose)
+                   turned=not self.turned, loose=self.loose, mixed=self.mixed)
 
     @functools.cached_property
     def nothing(self) -> str:
@@ -557,7 +561,9 @@ def _shared(a: Table, b: Table, known: Iterable[Way]) -> list[Way]:
                 seen.add((x, y))
                 out.append(Way(a, b, [x], [y], SHARED, None, xr, yr,
                                via=at.dot(spelled[0]["column"]),
-                               loose=not (_exact(a, x) and _exact(b, y))))
+                               loose=not (_exact(a, x) and _exact(b, y)),
+                               mixed=len({t.columns[c]["type"] for t, c in (
+                                   (a, x), (b, y), (at, spelled[0]["column"]))}) > 1))
     return sorted(out, key=lambda w: w.order)
 
 
@@ -692,7 +698,9 @@ def _why(w: Way) -> str:
                 + ". That doesn't say the tables are meant to join")
     if w.rank == SHARED:
         return (f"Both point at {w.via}" if w.via else "Each pair points at one key") + \
-            "; the two weren't compared with each other, so check how many rows match"
+            "; the two weren't compared with each other, so check how many rows match" + (
+                ". They aren't of one type with it, so they may write one value in two "
+                f"ways: if few match, join each to {w.via} instead" if w.mixed else "")
     if w.rank == LIFTED:
         return f"Measured on {w.via}; the columns here hold the same values as those"
     why = (w.link.get("why") or [""])[0]
@@ -1469,17 +1477,76 @@ def _range(t: Table, column: str) -> str:
     return f"{value(got['min'])} to {value(got['max'])}"
 
 
+def _alone(t: Table, column: str) -> bool:
+    """No value twice, empty cells aside."""
+    got = t.facts(column)
+    return bool(got.get("distinct")) and got["distinct"] == \
+        (t.rows or 0) - (got.get("nulls") or 0)
+
+
+def _row_numbers(t: Table, said: dict) -> list[tuple[Table, str]]:
+    """The columns a `cant_tell` entry fits by name, nearest in number
+    first, or [] when the facts don't say surely which they are."""
+    mine, name_, out = t.facts(said["column"]), core(said["column"]), []
+    for k in t.db.tables:
+        for column in k.columns if k is not t else ():
+            its, its_name = k.facts(column), core(column)
+            if not its_name or name_[-len(its_name):] != its_name or \
+                    not _alone(k, column) or its["distinct"] < mine.get("distinct", 0):
+                continue
+            ends = [x.get(end) for x in (its, mine) for end in ("min", "max")]
+            if all(type(v) in (int, float) for v in ends) and not (
+                    ends[0] <= ends[2] and ends[3] <= ends[1]):
+                continue
+            out.append((its["distinct"], k.shown, column, k))
+    return [(k, c) for _, _, c, k in sorted(out, key=lambda f: f[:3])] \
+        if len(out) == said["keys_that_fit"] else []
+
+
+def _with_range(t: Table, column: str) -> str:
+    return t.dot(column) + (f" ({_range(t, column)})" if "min" in t.facts(column) else "")
+
+
 def _cant_tell(t: Table) -> list[str]:
     out = []
     for c in (c for c in t.db.doc["cant_tell"] if c["table"] == t.name):
-        line = (f"- {t.dot(c['column'])} may point at another table's key. Its values fit "
-                f"{F._plural(c['keys_that_fit'], 'key')}, and nothing says which")
-        fits = _fits(t, c["column"])
+        column, n = c["column"], c["keys_that_fit"]
+        if c["why"] == F.ROW_NUMBERS:
+            fits = [_with_range(k, key) for k, key in _row_numbers(t, c)]
+            out.append(
+                f"- {_with_range(t, column)} fits "
+                + (_some(fits, 3) if fits else f"{F._plural(n, 'column')} elsewhere")
+                + f" by name. But the numbers {'there' if n == 1 else 'in those'} only count "
+                "rows (like 1, 2, 3 or 10, 20, 30), so the values would fit with or without a "
+                "link. Joining on it is a guess: check first that both columns mean the same"
+                + (f". It has no value twice here either, so it may only number the rows of "
+                   f"{t.shown}" if _alone(t, column) else ""))
+            continue
+        line = (f"- {t.dot(column)} may point at another table's key. Its values fit "
+                f"{F._plural(n, 'key')}, and nothing says which")
+        fits = _fits(t, column)
         if fits:
-            line += (f". It holds {_range(t, c['column'])}; closest in number: " + _some(
+            line += (f". It holds {_range(t, column)}; closest in number: " + _some(
                 [f"{k.dot(key)} ({_range(k, key)})" for k, key in fits[:3]], 3))
         out.append(line)
     return out
+
+
+def _guesses(a: Table, b: Table) -> list[str]:
+    """Joins of `a` and `b` that only a name speaks for, from a column with
+    repeated values to one that numbers its rows."""
+    return [f"{t.dot(c['column'])} = {k.dot(key)}" for t, other in ((a, b), (b, a))
+            for c in t.db.doc["cant_tell"]
+            if c["table"] == t.name and c["why"] == F.ROW_NUMBERS
+            and not _alone(t, c["column"])
+            for k, key in _row_numbers(t, c) if k is other]
+
+
+def _uncounted(db: Database) -> str:
+    """The number columns the facts count without naming them."""
+    n = db.doc["cant_tell_more"]
+    return f"{F._plural(n, 'more number column')} that may point at a key " \
+        f"{'is' if n == 1 else 'are'} only counted in the facts, not named." if n else ""
 
 
 def _copy_lines(t: Table, c: dict, by_name: dict) -> list[str]:
@@ -1574,7 +1641,8 @@ def table(facts: Facts, name: str) -> list[list[str]]:
         blocks.append(["No links found to or from this table."
                        + (" That doesn't mean there are none, because not everything was "
                           "measured:" if gaps else " That doesn't mean there are none: see "
-                          "what wasn't measured above." if missing else ""), *gaps])
+                          "what wasn't measured above." if missing else ""), *gaps,
+                       *filter(None, [_uncounted(t.db)])])
     if facts.no_values and t.measured:
         blocks.append([f"Values: {facts.no_values}."])
     columns = [x for c in t.columns
@@ -1712,6 +1780,10 @@ def path(facts: Facts, one: str, two: str) -> list[list[str]]:
         blocks += _no_path(a, b, missing, nothing)
     elif missing:
         blocks.append(["There may be more than this:", *missing])
+    if not strong and (shared or paths or weak) and (guesses := _guesses(a, b)):
+        blocks.append([f"A guess, not a link: {_some(guesses, BEST)}. The names fit, but the "
+                       "numbers on the right only count rows (like 1, 2, 3 or 10, 20, 30), "
+                       "so any such values would fit. Check first that they mean the same."])
     if nothing:
         blocks.append(["No use as it is, because it returns no rows:" if len(nothing) == 1
                        else "No use as they are, because they return no rows:"])
@@ -1808,14 +1880,19 @@ def _no_path(a: Table, b: Table, missing: list[str], nothing: list[Way]) -> list
     out.append("A link the values and the names don't show is still possible, and so is "
                "one of two columns together that isn't declared.")
     unsure = [c for c in a.db.doc["cant_tell"] if c["table"] not in (a.name, b.name)]
-    if unsure:
-        by_name = {t.name: t for t in a.db.tables}
-        out.append("In other tables, these numbers may point at a key, and nothing says "
-                   "which: " + _some([by_name[c["table"]].dot(c["column"])
-                                      for c in unsure], 6) + ".")
+    by_name = {t.name: t for t in a.db.tables}
+    for why, said in ((F.VALUES_ONLY, "may point at a key, and nothing says which"),
+                      (F.ROW_NUMBERS, "fit a key by name, but one that only counts rows, "
+                                      "so a link is a guess")):
+        some = [by_name[c["table"]].dot(c["column"]) for c in unsure if c["why"] == why]
+        if some:
+            out.append(f"In other tables, these numbers {said}: {_some(some, 6)}.")
+    out += filter(None, [_uncounted(a.db)])
     out += [line for t in dict.fromkeys((a, b)) for line in _cant_tell(t)]
     if a is not b:
-        known = {c for w in nothing for c in w.a_cols}
+        known = {c for w in nothing for c in w.a_cols} | {
+            x.column(c["column"]) for x in (a, b) for c in a.db.doc["cant_tell"]
+            if c["table"] in (a.name, b.name) and c["why"] == F.ROW_NUMBERS}
         linked = [c for c in a.columns if b.column(c) and c not in known]
         left = _uncompared(a.db)
         ready = all(t.rows and not t.db.unfinished for t in (a, b))
