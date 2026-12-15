@@ -1312,6 +1312,8 @@ def load_metric(path: str,
             from None
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"{path}: cannot read file: {exc}") from None
+    except ValueError as exc:                       # a date such as 2024-02-30
+        raise ValueError(f"{path}: not valid YAML: {exc}") from None
     return validate_metric(raw, path, allowed_columns=allowed_columns)
 
 

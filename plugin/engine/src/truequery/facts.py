@@ -548,9 +548,8 @@ def require_supported(connections: dict, name: str) -> str:
     """The connection's kind, or why it can't be measured."""
     spec = (connections or {}).get(name)
     if not isinstance(spec, dict):
-        raise FactsError(f"connection {name}: no such connection in DATA.md "
-                         + (f"(it has: {', '.join(sorted(map(str, connections)))})"
-                            if connections else "(declare it under `connections:`)"))
+        from truequery import adapters
+        raise FactsError(f"connection {name}: {adapters.no_such_connection(connections)}")
     kind = spec["kind"]
     if kind not in ("sqlite", "mysql"):
         shown = {"postgres": "Postgres", "duckdb": "DuckDB"}.get(kind, kind)
