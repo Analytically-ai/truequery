@@ -378,12 +378,16 @@ class Way:
     # Measured as `b = a`. SQLite compares text with the left column's
     # rule, so the other way round can give other rows.
     turned: bool = False
+    # Two columns that only share a third key: whether they compare text by
+    # one rule isn't known, so what is unique in its own table may still meet
+    # several rows.
+    loose: bool = False
 
     @property
     def flipped(self) -> "Way":
         return Way(self.b, self.a, self.b_cols, self.a_cols, self.rank, self.link,
                    self.b_rows, self.a_rows, self.back, self.share, self.via, self.group,
-                   turned=not self.turned)
+                   turned=not self.turned, loose=self.loose)
 
     @functools.cached_property
     def nothing(self) -> str:
@@ -532,6 +536,11 @@ def _points_at(t: Table) -> dict:
     return out
 
 
+def _exact(t: Table, column: str) -> bool:
+    """Whole numbers only: equal or not by any rule."""
+    return t.columns[column]["type"] == "integer" and bool(t.facts(column).get("whole"))
+
+
 def _shared(a: Table, b: Table, known: Iterable[Way]) -> list[Way]:
     """Columns of `a` and `b` that point at the same key."""
     if a.db is not b.db:
@@ -548,7 +557,8 @@ def _shared(a: Table, b: Table, known: Iterable[Way]) -> list[Way]:
             if (x, y) not in seen:
                 seen.add((x, y))
                 out.append(Way(a, b, [x], [y], SHARED, None, xr, yr,
-                               via=at.dot(spelled[0]["column"])))
+                               via=at.dot(spelled[0]["column"]),
+                               loose=not (_exact(a, x) and _exact(b, y))))
     return sorted(out, key=lambda w: w.order)
 
 
@@ -572,7 +582,10 @@ def _together(a: Table, b: Table, ways: list[Way]) -> Way | None:
                     (w.a_cols[0], w.b_cols[0]), (w.b_cols[0], w.a_cols[0])))
                 way = Way(x, y, list(found.values()), list(found), SHARED,
                           a_rows=many, b_rows=one, unique=True,
-                          turned=first.turned is (x is a))
+                          turned=first.turned is (x is a),
+                          loose=any(w.loose for w in ways if {
+                              (w.a_cols[0], w.b_cols[0]), (w.b_cols[0], w.a_cols[0])}
+                              & {(p, q) for q, p in found.items()}))
                 if x is a:
                     return way
                 back = way.flipped
@@ -642,15 +655,20 @@ def _repeats(w: Way) -> str:
     if w.unique:
         key, of, other = (w.b_cols, w.b, one) if b else (w.a_cols, w.a, two)
         return (f"{' and '.join(of.col(c) for c in key)} together have no value twice in "
-                f"{of.shown}, so one {other} row meets at most one {of.shown} row")
+                f"{of.shown}, " + (
+                    f"but whether one {other} row meets more than one wasn't measured"
+                    if w.loose else
+                    f"so one {other} row meets at most one {of.shown} row"))
     if not a or not b:
         return "Rows per value weren't measured, so check whether rows repeat"
     if a["max"] <= 1 and b["max"] <= 1:
-        return "One to one: no rows are repeated"
-    if b["max"] <= 1:
-        return f"{two} rows are REPEATED: {_per(a, one)}. {one} rows aren't"
-    if a["max"] <= 1:
-        return f"{one} rows are REPEATED: {_per(b, two)}. {two} rows aren't"
+        return ("No value twice in either table, but whether the join repeats rows "
+                "wasn't measured" if w.loose else "One to one: no rows are repeated")
+    for rows, many, few, per in ((b, two, one, a), (a, one, two, b)):
+        if rows["max"] <= 1:
+            return f"{many} rows are REPEATED: {_per(per, few)}. " + (
+                f"Whether {few} rows repeat too wasn't measured" if w.loose else
+                f"{few} rows aren't")
     return f"BOTH sides are repeated: {_per(b, two)}; {_per(a, one)}"
 
 
@@ -737,6 +755,9 @@ def _bad_sums(path: list[Way]) -> str:
     if not once:
         return ("So sums and counts come out too high on both sides: aggregate "
                 f"{names[0]} and {names[-1]} to one row per join column first, {exists}")
+    if any(w.loose for w in path):
+        return (f"So don't sum or count {' and '.join(names[i] for i in more)} rows after "
+                f"this join: aggregate first, {exists}")
     return (f"So only {' and '.join(once)} rows still come out once each. Don't sum or "
             f"count {' and '.join(names[i] for i in more)} rows after this join: "
             f"aggregate first, {exists}")
@@ -871,12 +892,18 @@ class Hit:
     table: Table
     words: dict[str, float] = field(default_factory=dict)     # best per word
     name: bool = False
+    named: bool = False           # ... with a whole word
     columns: dict[str, float] = field(default_factory=dict)
     values: dict[tuple, float] = field(default_factory=dict)  # (column, value)
     score: float = 0.0
+    minor: float = 0.0            # ... of the small words
+    exact: set[str] = field(default_factory=set)     # words found whole
+    whole: set[str] = field(default_factory=set)     # columns with such a word
 
-    def add(self, word: str, weight: float) -> None:
+    def add(self, word: str, weight: float, whole: bool = True) -> None:
         self.words[word] = max(weight, self.words.get(word, 0.0))
+        if whole:
+            self.exact.add(word)
 
 
 def _part(word: str, other: str) -> bool:
@@ -899,8 +926,8 @@ def _spelled_by(names: Iterable[str], asked: list[str]) -> dict[str, set[str]]:
     first letter on, over more than half of it."""
     starts: dict[str, list[str]] = {}
     for w in asked:
-        if len(w) >= 3:
-            starts.setdefault(w[:3], []).append(w)
+        if len(w) >= 3 and len(starts.setdefault(w[:3], [])) < 5:
+            starts[w[:3]].append(w)
     out: dict[str, set[str]] = {}
     for name in names if starts else ():
         best: tuple[int, tuple[str, ...]] = (0, ())
@@ -922,6 +949,7 @@ def _spelled_by(names: Iterable[str], asked: list[str]) -> dict[str, set[str]]:
 class Asked:
     words: list[tuple[str, str]]       # (word, as typed), each looked for
     small: set[str]                    # ... of them, whole names only
+    minor: set[str]                    # ... of them, those that only break ties
     ignored: list[str]                 # as typed
     said: set[str]                     # every word of the question
 
@@ -939,7 +967,10 @@ def _question(facts: Facts, text: str) -> Asked:
         words(n) == (w,) for t in facts.tables for n in (
             t.bare, *t.columns, *(v for c in t.columns for v in
                                   t.facts(c).get("values") or () if isinstance(v, str))))}
-    return Asked([(w, t) for w, t in pairs.items() if w not in small - whole], whole,
+    # `OR` among other words is Oregon; `or` hardly ever is.
+    shouted = all(t.isupper() for t in pairs.values())
+    minor = {w for w in whole if shouted or len(w) < 2 or not pairs[w].isupper()}
+    return Asked([(w, t) for w, t in pairs.items() if w not in small - whole], whole, minor,
                  [t for w, t in pairs.items() if w in small - whole], set(pairs))
 
 
@@ -961,7 +992,6 @@ def _hits(facts: Facts, question: Asked) -> list[Hit]:
             or len(v) == 3 and word.startswith(v)}
     every = {w for w, _ in asked}
     looked = [(w, {w, typed.lower()}) for w, typed in asked]
-    typed = dict(asked)
     out = []
     for t in tables:
         hit, mine = Hit(t), words(t.bare)
@@ -969,11 +999,12 @@ def _hits(facts: Facts, question: Asked) -> list[Hit]:
             got = max((known.get(w, 0.0) for w in mine), default=0.0)
             if got:
                 hit.name = True
+                hit.named = hit.named or got == 1
                 # The whole name, then a word of it, then a piece of a word.
-                hit.add(word, 3 * got + (got == 1 and set(mine) <= said))
+                hit.add(word, 3 * got + (got == 1 and set(mine) <= said), got == 1)
         for word in small:
             if mine == (word,):
-                hit.name = True
+                hit.name = hit.named = True
                 hit.add(word, 4.0)
         for column in t.columns:
             its = words(column)
@@ -982,26 +1013,30 @@ def _hits(facts: Facts, question: Asked) -> list[Hit]:
                 if got:
                     weight = got * (2.6 if set(its) <= said else 1.5)
                     hit.columns[column] = hit.columns.get(column, 0.0) + weight
-                    hit.add(word, weight)
+                    hit.add(word, weight, got == 1)
+                    if got == 1:
+                        hit.whole.add(column)
             if len(its) == 1 and its[0] in small:
                 hit.columns[column] = 2.6
+                hit.whole.add(column)
                 hit.add(its[0], 2.6)
         for column in t.columns:
             _value_hits(hit, column, t.facts(column).get("values") or (), looked, said,
-                        {w: typed[w] for w in small})
+                        small)
         if hit.words:
             out.append(hit)
     count = {w: sum(w in h.words for h in out) for w in every}
     for h in out:
-        h.score = sum(s * math.log(1 + len(tables) / count[w])
-                      for w, s in h.words.items())
+        each = {w: s * math.log(1 + len(tables) / count[w]) for w, s in h.words.items()}
+        h.score = sum(s for w, s in each.items() if w not in question.minor)
+        h.minor = sum(s for w, s in each.items() if w in question.minor)
         if h.table.rows == 0:
             h.score *= 0.9
-    return sorted(out, key=lambda h: (-round(h.score, 6), h.table.name))
+    return sorted(out, key=lambda h: (-round(h.score, 6), -round(h.minor, 6), h.table.name))
 
 
 def _value_hits(hit: Hit, column: str, values, looked, said: set[str],
-                small: dict[str, str]) -> None:
+                small: set[str]) -> None:
     texts = [v for v in values if isinstance(v, str)]
     joined = "\n".join(texts).lower()
     near = [(w, forms) for w, forms in looked if any(f in joined for f in forms)
@@ -1010,10 +1045,9 @@ def _value_hits(hit: Hit, column: str, values, looked, said: set[str],
         its = words(v)
         for word, _ in near:
             if word in small:
-                if its == (word,):     # `OR` typed is Oregon, `or` hardly ever
-                    weight = 2.5 if v == small[word] else 0.3
-                    hit.values[column, v] = weight
-                    hit.add(word, weight)
+                if its == (word,):
+                    hit.values[column, v] = 2.5
+                    hit.add(word, 2.5)
                 continue
             whole = word in its
             if whole or len(word) >= 5 and any(
@@ -1021,7 +1055,7 @@ def _value_hits(hit: Hit, column: str, values, looked, said: set[str],
                     for i in its):
                 weight = (2.5 if set(its) <= said else 1.0) * (1 if whole else 0.4)
                 hit.values[column, v] = hit.values.get((column, v), 0.0) + weight
-                hit.add(word, weight)
+                hit.add(word, weight, whole)
     for v in values if len(texts) < len(values) else ():
         # A number of one or two digits is in half of all columns.
         if not isinstance(v, str) and str(v) in said and (
@@ -1081,13 +1115,15 @@ def _hit_lines(h: Hit) -> list[str]:
     t = h.table
     head = [_size(t), _key_text(t), *_dates(t)]
     out = [f"{t.shown}: " + ", ".join(x for x in head if x)]
-    parts = ["table name"] if h.name else []
-    if h.columns:
-        best = sorted(h.columns, key=lambda c: -h.columns[c])
-        parts.append(("columns " if len(best) > 1 else "column ") + _some(
-            [t.col(c) + (" (EMPTY in every row)" if t.rows and
-                         t.facts(c).get("nulls") == t.rows else "")
-             for c in best], 5))
+    parts = [("" if h.named else "part of the ") + "table name"] if h.name else []
+    best = sorted(h.columns, key=lambda c: -h.columns[c])
+    for said, some in (("", [c for c in best if c in h.whole]),
+                       ("part of ", [c for c in best if c not in h.whole])):
+        if some:
+            parts.append(said + ("columns " if len(some) > 1 else "column ") + _some(
+                [t.col(c) + (" (EMPTY in every row)" if t.rows and
+                             t.facts(c).get("nulls") == t.rows else "")
+                 for c in some], 5))
     if h.values:
         best = sorted(h.values, key=lambda k: (-h.values[k], k[0], str(k[1])))
         parts.append(("values " if len(best) > 1 else "value ") + _some(
@@ -1154,6 +1190,10 @@ def search(facts: Facts, text: str) -> list[list[str]]:
     missed = [typed.lower() for w, typed in asked if not any(w in h.words for h in hits)]
     if missed:
         blocks.append(_not_found(facts, missed, bool(hits)))
+    partly = [typed.lower() for w, typed in asked if any(w in h.words for h in hits)
+              and not any(w in h.exact for h in hits)]
+    if partly:
+        blocks.append([f"Found only as a part of a name: {', '.join(partly)}."])
     if question.ignored:
         blocks.append([f"Ignored: {', '.join(question.ignored)} (small words that are no "
                        "whole table, column" + (" name here; values aren't shown"
@@ -1264,6 +1304,7 @@ def _wrapped(line: str, indent: str = "    ", width: int = 1_500) -> list[str]:
     `width` is cut inside, and what follows is marked."""
     out, start, mark, quote, at = [], 0, "", "", -1
     for i, c in enumerate(line):
+        inside = quote or (i and c in "'\"`" and line[i - 1] == c)   # `''` is one quote
         if quote:
             quote = "" if c == quote else quote
         elif c in "'\"`" and not (i and line[i - 1].isalpha()):   # not `isn't`
@@ -1274,7 +1315,7 @@ def _wrapped(line: str, indent: str = "    ", width: int = 1_500) -> list[str]:
             continue
         cut = at if at > start else i
         out.append(mark + line[start:cut])
-        mark = indent + ("" if at > start or not quote else GOES_ON)
+        mark = indent + (GOES_ON if at <= start and inside else "")
         start, at = cut + (at > start), -1
     return [*out, mark + line[start:]]
 
@@ -1339,6 +1380,14 @@ def _missing_lines(t: Table, links: bool) -> list[str]:
 _OF_LINKS = ("columns", "links", "link", "groups", "two-column keys")
 
 
+def _uncompared(db: Database) -> set[tuple[str, str | None]]:
+    """(table, column) of every column with a pair that wasn't compared."""
+    out = {(m.get("table"), c) for m in db.doc["not_checked"]
+           if m["what"] in ("columns", "links", "link") for c in m.get("columns") or ()}
+    return out | {(t.name, c) for t in db.tables for c in t.columns
+                  if "not_measured" in t.facts(c)}
+
+
 def _gaps(db: Database, told: Iterable[Table] = ()) -> list[str]:
     """What wasn't measured anywhere in the database that could hide a
     link, `told` (tables already spoken of) left out."""
@@ -1379,10 +1428,7 @@ def _more_text(db: Database, told: Iterable[Table]) -> str:
     """The same as one sentence, for an answer that found something."""
     tables = [t for t in db.tables if not t.measured and t not in told]
     views = sum(t.entry["type"] == "view" for t in tables)
-    columns = {(m.get("table"), c) for m in db.doc["not_checked"]
-               if m["what"] in _OF_LINKS for c in m.get("columns") or ()}
-    columns |= {(t.name, c) for t in db.tables for c in t.columns
-                if "not_measured" in t.facts(c)}
+    columns = _uncompared(db)
     parts = [F._plural(n, word) for n, word in (
         (len(tables) - views, "table"), (views, "view"), (len(columns), "column")) if n]
     if F.links_left(db.doc):
@@ -1518,7 +1564,8 @@ def table(facts: Facts, name: str) -> list[list[str]]:
         gaps = _gaps(t.db, [t])
         blocks.append(["No links found to or from this table."
                        + (" That doesn't mean there are none, because not everything was "
-                          "measured:" if gaps else ""), *gaps])
+                          "measured:" if gaps else " That doesn't mean there are none: see "
+                          "what wasn't measured above." if missing else ""), *gaps])
     if facts.no_values and t.measured:
         blocks.append([f"Values: {facts.no_values}."])
     columns = [x for c in t.columns
@@ -1748,7 +1795,7 @@ def _no_path(a: Table, b: Table, missing: list[str], nothing: list[Way]) -> list
         out += ["That doesn't mean there is none, because not everything was measured:",
                 *missing]
     else:
-        out.append("Nothing was left out of the measuring.")
+        out.append("Everything was measured.")
     out.append("A link the values and the names don't show is still possible, and so is "
                "one of two columns together that isn't declared.")
     unsure = [c for c in a.db.doc["cant_tell"] if c["table"] not in (a.name, b.name)]
@@ -1761,11 +1808,15 @@ def _no_path(a: Table, b: Table, missing: list[str], nothing: list[Way]) -> list
     if a is not b:
         known = {c for w in nothing for c in w.a_cols}
         linked = [c for c in a.columns if b.column(c) and c not in known]
-        if linked:
-            checked = all(t.rows and not t.db.unfinished for t in (a, b))
-            out.append(("In both tables by name, but not found to be a link: " if checked
-                        else "In both tables by name, not checked as a link: ")
-                       + _some([a.col(c) for c in linked], 10) + ".")
+        left = _uncompared(a.db)
+        ready = all(t.rows and not t.db.unfinished for t in (a, b))
+        compared = [c for c in linked if ready
+                    and not {(a.name, c), (b.name, b.column(c))} & left]
+        for said, some in (("but not found to be", compared),
+                           ("not checked as", [c for c in linked if c not in compared])):
+            if some:
+                out.append(f"In both tables by name, {said} a link: "
+                           + _some([a.col(c) for c in some], 10) + ".")
     return [out]
 
 
@@ -1957,12 +2008,14 @@ def context_lines(root: str, config: dict) -> list[str]:
     for name in sorted(connections):
         try:
             target = F.resolve(root, name, connections, any_schema=True, must_exist=False)
-            done, going = [], False
+            done, going, every = [], False, 0
             for store in F.stores_for(target):
-                doc = store.facts()
+                doc, known = store.facts(), store.meta().get("tables")
                 going = going or not doc
-                done += [t["measured"]["at"] for t in (doc or _so_far(store))["tables"]
-                         .values() if "measured" in t]
+                tables = (doc or _so_far(store))["tables"].values()
+                done += [t["measured"]["at"] for t in tables if "measured" in t]
+                every += max(sum(t["type"] != "view" for t in tables),
+                             known if isinstance(known, int) else 0)
         except Exception:  # noqa: BLE001, S112 - context must never fail on this
             continue
         if not done:
@@ -1970,7 +2023,9 @@ def context_lines(root: str, config: dict) -> list[str]:
         first, last = _day(min(done)), _day(max(done))
         when = f"on {first}" if first == last else f"{first} to {last}"
         option = "" if name == chosen else f"--connection {name} "
-        out.append(f"FACTS: {name}: {F._plural(len(done), 'table')} measured {when}"
+        of = f"{len(done):,} of {F._plural(every, 'table')}" if every > len(done) else \
+            F._plural(len(done), "table")
+        out.append(f"FACTS: {name}: {of} measured {when}"
                    + (" (the build isn't finished)" if going else "")
                    + f"; `truequery facts search {option}<words>` (or the MCP tool "
                      "truequery_facts) answers questions about them")
