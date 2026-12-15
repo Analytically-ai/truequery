@@ -581,7 +581,8 @@ It drafts contracts as `init --from-db` does. A table with no declared key
 gets its measured one in the question ("one row per order_id? measured:
 unique over 1,000 rows"). Everything else goes into one file outside your
 project, `~/.cache/truequery/facts/<id>/facts.json` (or under
-`$XDG_CACHE_HOME`), that only you can read:
+`$XDG_CACHE_HOME`), that only you can read. A cache folder inside the
+project is refused. The file holds:
 
 - per table: how many rows, declared keys, and the columns (or pairs of
   columns) that are unique, from 20 rows up;
@@ -602,7 +603,8 @@ project, `~/.cache/truequery/facts/<id>/facts.json` (or under
   how many such keys it fits, at most 5 columns per table;
 - near-copies: pairs of tables with most of their columns in common, and
   how they differ;
-- what wasn't checked, and why.
+- what wasn't measured, and why, with one count of it (`missing`), which
+  the summary and `truequery facts status` show too.
 
 Each fact says whether the database declares it or it was measured, when,
 and over how many rows. Nobody has confirmed any of them: a measured link
@@ -626,12 +628,23 @@ facts are from.
 **Values from your data.** The smallest and largest, and the short
 lists, are values from your tables. They are only in that file: no
 command prints them, and none goes into a contract, the evidence or a
-receipt. A column that looks personal or like a password or key, by its
-name or its values, gets none, nor does one a contract marks
-`pii: true`; a mark stays until `facts forget`. The check for such
-columns can miss one, so for a database where no value may be copied use
-`--no-values`: it removes the values stored before and is remembered for
-that database until `--values` (which measures the tables again).
+receipt. These columns get none:
+
+- one that looks personal, or like a password, a key, a card or account
+  number, by its name or by any of its values;
+- long text (a value over 40 characters with spaces), which can hold
+  anything;
+- one a contract marks `pii: true`, whatever the contract calls the
+  connection, unless that is surely another database. Marking a column
+  removes its stored values on the next run, before anything is read, and
+  the mark stays until `facts forget`.
+
+The check can miss a column, so for a database where no value may be
+copied use `--no-values`. It removes the values stored before first, even
+when the run then fails, and is remembered for that connection string's
+host, user and database (and `--schema`) until `--values`, which measures
+the tables again. If the record of that choice is damaged, no values are
+kept.
 
 ```
 truequery facts status                       # what is stored, and where

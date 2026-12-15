@@ -322,6 +322,63 @@ def test_odd_values_in_odd_columns(tmp_path):
     assert b"\x1b" not in raw and b"x@example.com" not in raw
 
 
+@pytest.mark.parametrize("name,cell,why", [
+    ("c", "Contact: ada@example.com", "email addresses"),
+    ("c", "<ada@example.com>", "email addresses"),
+    ("c", "DB_PASSWORD=zebra", "passwords or keys"),
+    ("c", '{"password": "zebra"}', "passwords or keys"),
+    ("c", "Server=a;Password=b;", "passwords or keys"),
+    ("c", "Bearer abcdef12", "passwords or keys"),
+    ("c", "ssh-rsa AAAAB3", "passwords or keys"),
+    ("c", "https://hooks.slack.com/services/T0", "passwords or keys"),
+    ("c", "ASIAIOSFODNN7EXAMPLE", "passwords or keys"),
+    ("c", "from 10.9.8.7 at noon", "network addresses"),
+    ("c", "call Bo, 0171 555 1234", "phone numbers"),
+    ("c", "card 4111 1111 1111 1111", "card numbers"),
+    ("c", 4111111111111111, "card numbers"),
+    ("c", "Called about the invoice, will pay on Friday", "long text"),
+    ("card_no", 12, "by its name"), ("cc_num", 12, "by its name"),
+    ("account_number", 12, "by its name"), ("ip_addr", "x", "by its name"),
+    ("mrn", 5, "by its name"), ("nino", "x", "by its name"),
+    ("first", "x", "by its name"), ("nickname", "x", "by its name"),
+    ("session", "x", "by its name"), ("auth_code", "x", "by its name"),
+    ("cookie", "x", "by its name"), ("pw", "x", "by its name"),
+    # ordinary columns keep their list
+    ("c", "ASIAN", None), ("c", "2024-01-01 12:30", None), ("c", "3.11.4", None),
+    ("c", "Week of 2024-01-01", None), ("c", "Home & Garden", None),
+    ("c", 4111111111111112, None), ("c", 1700000000000000, None),
+    ("c", "x" * 60, None), ("card_type", "gold", None),
+    ("session_count", 3, None), ("account_id", 12, None), ("pinned", "no", None),
+])
+def test_what_looks_personal(tmp_path, name, cell, why):
+    db = database(tmp_path / "x.sqlite", t=(
+        f"{name} {'TEXT' if isinstance(cell, str) else 'INTEGER'}, w INTEGER",
+        [(cell, 1)] * 3))
+    col = column(build(db), "t", name)
+    if why is None:
+        assert col["values"] == [cell] and "personal" not in col
+    else:
+        assert why in col["personal"] and not F.VALUE_FIELDS.keys() & col.keys()
+
+
+def test_a_card_number_is_not_a_smallest_or_largest(tmp_path):
+    cards = [4111111111111111 + 10 * i for i in range(60)]
+    db = database(tmp_path / "x.sqlite", t=("n INTEGER", [(c,) for c in cards]))
+    col = column(build(db), "t", "n")
+    assert col == {"nulls": 0, "distinct": 60, "whole": True,
+                   "personal": "its values look like card numbers"}
+
+
+def test_a_list_that_cant_be_kept_says_why(tmp_path):
+    db = database(tmp_path / "x.sqlite", t=(
+        "a INTEGER, b TEXT", [(1, f"a\0{i % 2}") for i in range(30)]
+        + [(b"\x01", "a")]))
+    result = build(db)
+    assert {(m["what"], *m["columns"], m["reason"])
+            for m in result.doc["not_checked"]} == {
+        ("columns", "a", "not text"), ("columns", "b", "not text")}
+
+
 def test_passwords_keys_and_unreadable_text(tmp_path):
     db = database(tmp_path / "x.sqlite",
                   settings=("kind TEXT, value TEXT, api_key TEXT, "
@@ -515,9 +572,17 @@ def test_a_table_that_keeps_timing_out_is_left(shop_db):
     result = build(shop_db, failing(
         lambda sql: '"main"."orders"' in sql and "DISTINCT" in sql
         and (asked.append(sql) or True), errors.QueryTimeout("x")))
-    assert all(c["not_measured"]["reason"] == "timed out" for c in
-               result.doc["tables"]["main.orders"]["measured"]["columns"].values())
+    why = [c["not_measured"]["reason"] for c in
+           result.doc["tables"]["main.orders"]["measured"]["columns"].values()]
+    assert why == ["timed out"] * 2 + ["skipped after timeouts"] * 6
     assert len(asked) == 1 + M.GIVE_UP_AFTER - 1
+    # ... and the file, the summary and `facts status` all say so.
+    assert result.doc["missing"] == {"tables": {}, "other": 8}
+    assert M.summary(result)["not_checked"] == 8
+    assert "missing      8 smaller things (listed in the file)" in "\n".join(
+        M.summary_lines("x", result))
+    status = "\n".join(F.status_lines("x", F.Store(target(shop_db).id)))
+    assert "build     finished, with 8 things not measured" in status
 
 
 def test_a_lost_connection_is_opened_again_once(shop_db):
@@ -707,6 +772,20 @@ def test_fresh_for_some_tables_keeps_the_others(shop_db):
     assert build(shop_db).unchanged
 
 
+def test_a_stopped_fresh_build_isnt_forgotten(shop_db):
+    """A run for one table in between leaves the others still to do."""
+    build(shop_db)
+    with pytest.raises(KeyboardInterrupt):
+        build(shop_db, stopped_after(40), fresh=True)
+    done = {p["name"] for p in F.Store(target(shop_db).id).pieces()}
+    assert 0 < len(done) < 14
+    build(shop_db, wanted=["visits"])
+    asked = []
+    last = build(shop_db, failing(lambda sql: asked.append(sql), None))
+    assert last.reused == len(done | {"main.visits"})
+    assert build(shop_db).unchanged
+
+
 def test_two_builds_at_once(shop_db, proj, capsys):
     connections = {"shop": {"kind": "sqlite", "path": "data/shop.sqlite"}}
     with F.Store(F.resolve(str(proj), "shop", connections).id).lock():
@@ -797,7 +876,7 @@ def test_no_values_is_remembered_and_removes_them(proj, capsys, isolated_home):
     assert "none in the file (--no-values)" in out
     assert files_holding(isolated_home, S.SECRETS + (S.LONG[:40], "2025-12-28")) == set()
     code, out, err = run(capsys, *base, "--fresh")
-    assert "--no-values was chosen for this database before" in err
+    assert "they were turned off for this database before" in err
     for stdout, stderr in every_command(capsys, proj):
         assert not any(s in stdout + stderr for s in S.SECRETS)
     assert files_holding(isolated_home, S.SECRETS) == set()
@@ -847,6 +926,163 @@ def test_another_project_cant_bring_a_marked_column_back(proj, tmp_path, capsys,
     for more in ({}, {"fresh": True}):
         result = build(shop_db, **more)
         assert column(result, "orders", "status")["personal"] == "pii: true in a contract"
+
+
+CONTRACT = """version: 2
+dataset: {dataset}
+kind: table
+location: {{connection: {connection}, relation: {relation}}}
+grain: one row per id
+keys: [id]
+columns:
+  id: {{type: integer}}
+  shade: {{type: string, pii: true}}
+"""
+
+
+@pytest.mark.parametrize("connection,relation,hidden", [
+    ("shop_ro", "main.people", True),          # another name for the same file
+    ("linked", "main.people", True),
+    ("shop_ro", "people", True),
+    ("undeclared", "other.people", True),      # can't tell: the names decide
+    ("shop", "main.a.b", True),                # the table's name has a dot
+    ("elsewhere", "main.people", False),       # surely another database
+    ("warehouse", "main.people", False),
+])
+def test_a_mark_counts_whatever_the_connection_is_called(
+        tmp_path, monkeypatch, capsys, connection, relation, hidden):
+    root = tmp_path / "p"
+    (root / "contracts").mkdir(parents=True)
+    people = ("id INTEGER, shade TEXT", [(i, f"zz{i % 5}") for i in range(30)])
+    database(root / "s.db", people=people, **{'"a.b"': people})
+    database(root / "e.db", people=people)
+    try:
+        (root / "l.db").symlink_to(root / "s.db")
+    except OSError:
+        pytest.skip("no symbolic links here")
+    (root / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: sqlite, path: s.db}\n"
+        "  shop_ro: {kind: sqlite, path: s.db}\n  linked: {kind: sqlite, path: l.db}\n"
+        "  elsewhere: {kind: sqlite, path: e.db}\n"
+        "  warehouse: {kind: postgres, dsn_env: NOT_SET}\n```\n", encoding="utf-8")
+    (root / "contracts/one.yaml").write_text(CONTRACT.format(
+        dataset="one", connection=connection, relation=relation), encoding="utf-8")
+    monkeypatch.chdir(root)
+    assert run(capsys, "init", "--from-db", "shop", "--measure")[0] == 0
+    doc = json.loads(Path(F.stores()[0].path(F.FACTS)).read_text(encoding="utf-8"))
+    table = "main.a.b" if relation == "main.a.b" else "main.people"
+    shade = doc["tables"][table]["measured"]["columns"]["shade"]
+    assert ("values" not in shade and shade["personal"] == F.MARKED) is hidden
+
+
+def test_mysql_marks_count_by_name_whatever_the_host(tmp_path, monkeypatch):
+    """`localhost` and `127.0.0.1`, or two users, can be one database."""
+    root = tmp_path
+    (root / "contracts").mkdir()
+    (root / "DATA.md").write_text("# DATA.md\n", encoding="utf-8")
+    monkeypatch.setenv("A", "mysql://ro:x@localhost/shop")
+    monkeypatch.setenv("B", "mysql://rw:x@127.0.0.1/shop")
+    connections = {"a": {"kind": "mysql", "dsn_env": "A"},
+                   "b": {"kind": "mysql", "dsn_env": "B"}}
+    (root / "contracts/p.yaml").write_text(CONTRACT.format(
+        dataset="p", connection="b", relation="shop.people"), encoding="utf-8")
+    marks = M.private_columns(str(root), connections,
+                              F.resolve(str(root), "a", connections))
+    assert F.marked_columns(marks, "shop.people") == {"shade"}
+
+
+def test_a_mark_holds_even_when_the_run_stops(proj, capsys, isolated_home):
+    run(capsys, "init", "--from-db", "shop", "--measure")
+    draft = proj / "contracts/orders.yaml"
+    contract = yaml.safe_load(draft.read_text(encoding="utf-8"))
+    contract["columns"]["status"]["pii"] = True
+    draft.write_text(yaml.safe_dump(contract), encoding="utf-8")
+    (proj / "data/shop.sqlite").write_bytes(b"not a database, at all")
+    code, _out, _err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2
+    doc = json.loads(Path(F.stores()[0].path(F.FACTS)).read_text(encoding="utf-8"))
+    status = doc["tables"]["main.orders"]["measured"]["columns"]["status"]
+    assert status["personal"] == F.MARKED and "values" not in status
+
+
+def test_no_values_works_without_the_contracts_or_the_database(
+        proj, capsys, isolated_home, monkeypatch):
+    base = ["init", "--from-db", "shop", "--measure"]
+    run(capsys, *base)
+    bad = proj / "contracts/bad.yaml"
+    bad.write_text("x: [", encoding="utf-8")
+    code, _out, err = run(capsys, *base, "--no-values")
+    assert code == 2 and "removed the values stored before" in err
+    assert files_holding(isolated_home, S.LISTED) == set()
+    bad.unlink()
+    assert run(capsys, *base)[0] == 0                     # and it is remembered
+    assert files_holding(isolated_home, S.LISTED) == set()
+    run(capsys, *base, "--values")
+    assert files_holding(isolated_home, S.LISTED)
+    (proj / "data/shop.sqlite").unlink()
+    code, _out, err = run(capsys, *base, "--no-values")
+    assert code == 2 and "isn't there" in err
+    assert files_holding(isolated_home, S.LISTED) == set()
+    # When the facts can't be found, it says the values are still there.
+    (proj / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: mysql, dsn_env: NOT_SET}\n```\n",
+        encoding="utf-8")
+    code, _out, err = run(capsys, *base, "--no-values")
+    assert code == 2 and "any values in them are still there" in err
+
+
+@pytest.mark.parametrize("text", ["", "{", '{"version": 2, "values": true}'])
+def test_a_damaged_choice_never_brings_values_back(proj, capsys, isolated_home, text):
+    base = ["init", "--from-db", "shop", "--measure"]
+    run(capsys, *base)
+    Path(F.stores()[0].path(F.STORE)).write_text(text, encoding="utf-8")
+    code, out, err = run(capsys, *base)
+    assert code == 0 and err.count("can't be read") == 1
+    assert "none in the file" in out
+    assert files_holding(isolated_home, S.LISTED) == set()
+    run(capsys, *base)
+    assert files_holding(isolated_home, S.LISTED) == set()
+
+
+def test_a_cache_inside_the_project_is_refused(proj, capsys, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(proj / ".cache"))
+    before = sorted(proj.rglob("*"))
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2 and out == "" and "XDG_CACHE_HOME" in err
+    assert sorted(proj.rglob("*")) == before
+
+
+def test_one_odd_name_never_stops_the_rest(proj, capsys):
+    con = sqlite3.connect(proj / "data/shop.sqlite")
+    con.execute('CREATE TABLE fees ("Price (EUR)" REAL, "a\x1b[31mb" INTEGER)')
+    con.execute('CREATE TABLE "odd \x1b[31m" (x INTEGER)')
+    con.close()
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 0 and "\x1b" not in out + err
+    said = "a contract can't hold the column name 'Price (EUR)' (and 1 more)"
+    first = err.index(f"main.fees gets no draft contract: {said}")
+    assert first < err.index("[1/")                       # before the hours of work
+    assert f"kept: main.fees: no draft: {said}" in out
+    assert "measured shop: 16 tables" in out
+    assert (proj / "contracts/orders.yaml").exists()
+    # Every table has a contract now, and rows were read all the same.
+    code, out, _err = run(capsys, "init", "--from-db", "shop", "--measure", "--fresh")
+    assert code == 0 and "no table was scanned" not in out
+    assert "0 draft contracts written" in out and "Read: the catalog and the rows" in out
+
+
+@pytest.mark.parametrize("error", [ValueError("no draft today"), OSError("full")])
+def test_stored_facts_are_always_said(proj, capsys, monkeypatch, error):
+    from truequery import fromdb
+
+    def broken(*_a):
+        raise error
+    monkeypatch.setattr(fromdb, "write", broken)
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2 and str(error) in err
+    assert "measured shop: 14 tables" in out and "facts.json" in out
+    code, out, _err = run(capsys, "init", "--from-db", "shop", "--measure", "--json")
+    assert code == 2 and json.loads(out)["facts"]["tables"] == 14
 
 
 def test_the_drafts_ask_about_the_measured_key(proj, capsys):

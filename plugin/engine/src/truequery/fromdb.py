@@ -16,6 +16,7 @@ import os
 import yaml
 
 from truequery import contract_v2 as C2
+from truequery import facts as F
 from truequery import initfrom as IF
 from truequery import project as P
 from truequery import safewrite
@@ -130,13 +131,24 @@ def _draft(table, connection: str, dataset: str, measured: dict | None = None
     return {"contract": contract, "comments": comments, "questions": questions}
 
 
+def no_draft(table) -> str | None:
+    """Why a contract can't hold this table, by its names, or None."""
+    if not C2.is_valid_dotted_ident(table.relation):
+        return "a contract can't name this table"
+    bad = [c.name for c in table.columns if not C2.is_valid_ident(c.name)]
+    if bad:
+        return f"a contract can't hold the column name {bad[0]!r}" + (
+            f" (and {len(bad) - 1:,} more)" if bad[1:] else "")
+    return None
+
+
 def plan(root: str, connection: str, tables: list,
          measured: dict | None = None) -> dict:
     """Drafts for `tables` (TableMeta), with the ones already covered by a
     contract or that can't be a file name set aside. `measured`:
-    {relation: {"rows", "keys"}} from `init --measure`; then a table whose
-    name a contract can't hold is set aside too, instead of stopping a run
-    that may have taken hours."""
+    {relation: {"rows", "keys"}} from `init --measure`; then a table no
+    contract can hold is set aside too, instead of stopping a run that may
+    have taken hours."""
     config = P.load_config(root) or {}
     existing, files, _locs = IF._existing(root)
     covered = {}
@@ -163,29 +175,41 @@ def plan(root: str, connection: str, tables: list,
             kept.append({"table": t.relation, "contract": dataset,
                          "reason": "a contract file with that name exists"})
             continue
-        if measured is not None and not C2.is_valid_dotted_ident(t.relation):
+        counted = (measured or {}).get(t.relation)
+        why = None if measured is None else no_draft(t)
+        if not why:
+            try:
+                entry = _checked_draft(t, connection, dataset, counted, config)
+            except ValueError as exc:
+                if measured is None:
+                    raise
+                why = str(exc)
+        if why:
             kept.append({"table": t.relation, "contract": None,
-                         "reason": "no draft: a contract can't name this table"})
+                         "reason": f"no draft: {why}"})
             continue
         files.add(dataset.lower())
-        counted = (measured or {}).get(t.relation)
-        entry = _draft(t, connection, dataset, counted)
-        entry.update(name=dataset, table=t.relation,
-                     file=f"contracts/{dataset}.yaml",
-                     columns=len(t.columns), counted=bool(counted))
-        text = _render(entry["contract"], entry["comments"],
-                       MEASURED_HEADER if counted else HEADER)
-        if yaml.safe_load(text) != entry["contract"]:
-            raise ValueError(f"internal error: the draft for {t.relation} "
-                             "doesn't read back as written; nothing was written")
-        C2.validate_contract_v2(entry["contract"], entry["file"])
-        problems = C2.check_contract_connection(
-            entry["contract"], config.get("connections") or {}, entry["file"])
-        if problems:
-            raise ValueError("; ".join(problems))
-        entry["text"] = text
         drafts.append(entry)
-    return {"connection": connection, "drafts": drafts, "kept": kept}
+    return {"connection": connection, "drafts": drafts, "kept": kept,
+            "measured": measured is not None}
+
+
+def _checked_draft(t, connection: str, dataset: str, counted, config: dict) -> dict:
+    entry = _draft(t, connection, dataset, counted)
+    entry.update(name=dataset, table=t.relation,
+                 file=f"contracts/{dataset}.yaml",
+                 columns=len(t.columns), counted=bool(counted))
+    entry["text"] = text = _render(entry["contract"], entry["comments"],
+                                   MEASURED_HEADER if counted else HEADER)
+    if yaml.safe_load(text) != entry["contract"]:
+        raise ValueError(f"internal error: the draft for {t.relation} "
+                         "doesn't read back as written; nothing was written")
+    C2.validate_contract_v2(entry["contract"], entry["file"])
+    problems = C2.check_contract_connection(
+        entry["contract"], config.get("connections") or {}, entry["file"])
+    if problems:
+        raise ValueError("; ".join(problems))
+    return entry
 
 
 def write(root: str, result: dict) -> list[str]:
@@ -232,10 +256,9 @@ def render_text(result: dict, written: list[str]) -> list[str]:
     lines.append(f"init --from-db: {IF._plural(len(written), 'draft contract')} "
                  f"written, {len(result['kept']) + len(result['drafts']) - len(written):,} "
                  "kept. Read: the catalog "
-                 + ("and the rows, for counts (below)" if any(
-                     e["counted"] for e in result["drafts"]) else
-                    "only (no table was scanned)"))
-    return lines
+                 + ("and the rows, for counts (below)" if result["measured"]
+                    else "only (no table was scanned)"))
+    return [F.shown(line) for line in lines]
 
 
 def public(result: dict, written: list[str]) -> dict:
