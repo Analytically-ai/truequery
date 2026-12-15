@@ -106,6 +106,13 @@
   orders, m) x`). Past 50 levels of CTEs or derived tables (or on a
   `RecursionError`) the rule doesn't decide one row and fires as before;
   a long chain of CTEs is read once each, not once per reference.
+- **A place for measured facts about a database, outside your project:**
+  `~/.cache/truequery/facts/` (or under `$XDG_CACHE_HOME`), readable only
+  by you, one folder per database. `truequery facts status` says what is
+  stored (how much, from when, with values from the data or without, where)
+  and `truequery facts forget --connection NAME` or `--all` removes it.
+  Neither connects to a database. Connection strings and passwords are
+  never stored, not even hashed. The hooks and the checker never read it.
 
 ## 0.4.0 (2026-12-16)
 

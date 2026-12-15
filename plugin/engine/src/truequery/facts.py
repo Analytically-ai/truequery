@@ -1,0 +1,713 @@
+"""Where measured facts about a database live, and the rules about values.
+
+`truequery init --from-db NAME --measure` fills the store (`measure.py`);
+`truequery facts status` and `facts forget` look at it and remove it. The
+store is outside every project, in the user's cache folder:
+
+    <cache>/truequery/facts/<id>/facts.json     the interface: one database
+    <cache>/truequery/facts/<id>/store.json     the choice about values, state
+    <cache>/truequery/facts/<id>/progress.jsonl a build under way, per table
+    <cache>/truequery/facts/<id>/lock           held while a build runs
+
+`<id>` is a hash of what the connection resolves to (kind, host, port, user
+and database, or a SQLite file's real path), never of the password. So two
+projects on one database share facts, and a project reaches only the facts
+of a connection it can itself resolve.
+
+A fact is `declared` (the catalog says so) or `measured` (from rows: when,
+over how many, all of them or not). Nothing here is ever confirmed: only a
+person does that, in a contract.
+
+Values from the data can be in the fields `VALUE_FIELDS` lists, and nowhere
+else: `check` refuses to write any field it doesn't know, and any text that
+is neither a name from the catalog nor one of our own words.
+
+Never imported by the hooks or the checker (tests/test_offline_guards.py).
+Nothing here connects to a database or loads a driver.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass
+
+from truequery import safewrite
+from truequery import settings
+
+VERSION = 1
+MAX_VALUES = 50          # distinct values in a list, at most (all or no list)
+MAX_VALUE_CHARS = 200    # a longer cell is cut
+
+FACTS, STORE, PROGRESS, LOCK = ("facts.json", "store.json", "progress.jsonl",
+                                "lock")
+_ID = re.compile(r"[0-9a-f]{32}")
+_OURS = re.compile(r"(?:facts\.json|store\.json|progress\.jsonl)(?:\.\d+\.tmp)?"
+                   r"|lock")
+
+
+class FactsError(Exception):
+    """The store can't be used, or a connection can't be resolved. The
+    message is safe to show: no values, no connection string."""
+
+
+class NotSupported(FactsError):
+    """Measuring doesn't cover this kind of connection yet."""
+
+
+# -- what a facts file may hold -------------------------------------------------
+
+def _is_count(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _is_value(v) -> bool:
+    return isinstance(v, (bool, int, float)) or (
+        isinstance(v, str) and len(v) <= MAX_VALUE_CHARS)
+
+
+def _is_values(v) -> bool:
+    return isinstance(v, list) and len(v) <= MAX_VALUES and all(map(_is_value, v))
+
+
+# The one list of fields that can hold a value from the data. All of them
+# are a column's. `strip_values` removes exactly these; `check` refuses
+# them where values are off or the column looks personal.
+VALUE_FIELDS = {
+    "min": _is_value,
+    "max": _is_value,
+    "values": _is_values,        # every distinct value, or no list
+    "values_cut": _is_count,     # how many of them were cut short
+}
+
+
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+
+
+def _is_flag(v) -> bool:
+    return isinstance(v, bool)
+
+
+def _pattern(rx: str):
+    compiled = re.compile(rx)
+    return lambda v: isinstance(v, str) and bool(compiled.fullmatch(v))
+
+
+def _word(*words: str):
+    return lambda v: v in words
+
+
+@dataclass(frozen=True)
+class _Map:
+    """Keys are names from the catalog."""
+    of: object
+
+
+class _Name:
+    """A table, column or type name from the catalog."""
+
+
+_TIME = _pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
+_HEX = _pattern(r"[0-9a-f]{8,64}")
+# Why something isn't there. `code` is the database's error number.
+REASONS = ("timed out", "query failed", "budget", "too many",
+           "no readable columns", "not asked for", "other schema")
+_WHY_NOT = {"reason": _word(*REASONS), "code": _pattern(r"[A-Z0-9_]{1,40}")}
+# Why a personal column has no values.
+PERSONAL = ("by its name", "its values look like email addresses",
+            "its values look like phone numbers",
+            "its values look like people's names",
+            "its values look like passwords or keys", "pii: true in a contract")
+_COST = {"queries": _is_count, "rows": _is_count}
+_ROWS_PER_VALUE = {"mean": _is_number, "max": _is_count, "repeated": _is_number}
+_COLUMN = {
+    "nulls": _is_count, "distinct": _is_count, "max_length": _is_count,
+    "digits": _is_flag, "whole": _is_flag,
+    "personal": _word(*PERSONAL),
+    "not_measured": _WHY_NOT, **VALUE_FIELDS,
+}
+_TABLE = {
+    "type": _word("table", "view"),
+    "declared": {
+        "columns": _Map({"type": _Name, "native": _Name, "nullable": _is_flag}),
+        "keys": [[_Name]],
+    },
+    "measured": {
+        "at": _TIME, "rows": _is_count, "all_rows": _is_flag,
+        "columns": _Map(_COLUMN), "keys": [[_Name]],
+    },
+    "not_measured": _WHY_NOT, "read": _COST,
+}
+_END = {"table": _Name, "columns": [_Name]}
+_LINK = {
+    "from": _END, "to": _END,
+    "source": _word("declared", "measured"),
+    "kind": _word("to a key", "no key"),
+    "why": [_word("same name", "named after the table", "refers to its own table",
+                  "values")],
+    "chance": _is_number,
+    "measured": {"at": _TIME, "all_rows": _is_flag, "share": _is_number,
+                 "share_back": _is_number},
+    "rows_per_value": {"from": _ROWS_PER_VALUE, "to": _ROWS_PER_VALUE},
+    "not_measured": _WHY_NOT,
+}
+_NEAR_COPY = {
+    "tables": [_Name], "score": _is_number, "columns": [_Name],
+    "only_in": [[_Name]], "rows": [_is_count], "dates": [_Name],
+    "key": {"columns": [_Name], "share": [_is_number]},
+    "source": _word("measured"), "at": _TIME, "not_measured": _WHY_NOT,
+}
+_NOT_CHECKED = {
+    "what": _word("columns", "two-column keys", "links", "link", "rows per value",
+                  "near-copies"),
+    "table": _Name, "columns": [_Name], "to": _Name, "to_columns": [_Name],
+    "count": _is_count, **_WHY_NOT,
+}
+_FACTS = {
+    "version": _word(VERSION), "truequery": _pattern(r"[0-9a-z.+]{1,30}"),
+    "kind": _word("sqlite", "mysql"), "database": _Name,
+    "started": _TIME, "finished": _TIME, "values": _is_flag,
+    "tables": _Map(_TABLE), "links": [_LINK], "near_copies": [_NEAR_COPY],
+    "not_checked": [_NOT_CHECKED], "read": _COST, "links_digest": _HEX,
+    "digests": _Map(_HEX),
+}
+# One finished piece of a build (a line of progress.jsonl).
+_PIECE = {
+    "piece": _word("table", "links"),
+    "kind": _word("to a key", "no key", "near-copies"), "digest": _HEX, "name": _Name,
+    "values": _is_flag, "table": _TABLE, "links": [_LINK],
+    "near_copies": [_NEAR_COPY], "not_checked": [_NOT_CHECKED], "read": _COST,
+}
+
+
+def check(doc: dict, names: set[str] | None, spec=None) -> None:
+    """Raise ValueError unless every field is known and no text is
+    anything but a catalog name (`names`), one of our words, or a value in
+    a `VALUE_FIELDS` field. The message names fields, never content.
+    `names=None` (re-writing what was already checked) takes any name."""
+    _check(doc, _FACTS if spec is None else spec, names, "facts")
+
+
+def check_piece(doc: dict, names: set[str] | None) -> None:
+    _check(doc, _PIECE, names, "piece")
+
+
+def _check(node, spec, names, where: str) -> None:
+    if isinstance(spec, dict):
+        if not isinstance(node, dict):
+            raise ValueError(f"{where} isn't a mapping")
+        for key, value in node.items():
+            if key not in spec:
+                raise ValueError(f"{where} has a field the facts store doesn't "
+                                 "know; nothing was written. A field that can "
+                                 "hold a value belongs in VALUE_FIELDS")
+            _check(value, spec[key], names, f"{where}.{key}")
+        if spec is _COLUMN and "personal" in node and VALUE_FIELDS.keys() & node.keys():
+            raise ValueError(f"{where} looks personal and holds a value")
+        if node.get("values") is False and any(
+                VALUE_FIELDS.keys() & c.keys() for c in _columns(node)):
+            raise ValueError(f"{where} holds values, but values are off")
+    elif isinstance(spec, _Map):
+        if not isinstance(node, dict):
+            raise ValueError(f"{where} isn't a mapping")
+        for key, value in node.items():
+            _check(key, _Name, names, where)
+            _check(value, spec.of, names, f"{where}.*")
+    elif isinstance(spec, list):
+        if not isinstance(node, list):
+            raise ValueError(f"{where} isn't a list")
+        for value in node:
+            _check(value, spec[0], names, f"{where}[]")
+    elif spec is _Name:
+        if not isinstance(node, str) or (names is not None and node not in names):
+            raise ValueError(f"{where} holds text that isn't a name from the "
+                             "database's catalog")
+    elif not spec(node):
+        raise ValueError(f"{where} holds something the facts store doesn't allow")
+
+
+def _columns(doc: dict) -> list[dict]:
+    """Every measured column in a facts file or a piece of a build."""
+    tables = list((doc.get("tables") or {}).values())
+    if isinstance(doc.get("table"), dict):
+        tables.append(doc["table"])
+    return [c for t in tables
+            for c in ((t.get("measured") or {}).get("columns") or {}).values()]
+
+
+def strip_values(doc: dict) -> bool:
+    """Remove every value from a facts file or a piece of a build, in
+    place, and mark it as holding none. True when there was one."""
+    found = False
+    for col in _columns(doc):
+        for field in VALUE_FIELDS:
+            found = col.pop(field, None) is not None or found
+    doc["values"] = False
+    return found
+
+
+# -- which database ---------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Target:
+    """The database a connection points at. `id` names its store's folder;
+    `connection_id` is the same for every schema of the connection."""
+    kind: str
+    id: str
+    connection_id: str
+    database: str
+
+
+def _hash(parts: list) -> str:
+    return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def require_supported(connections: dict, name: str) -> str:
+    """The connection's kind, or why it can't be measured."""
+    spec = (connections or {}).get(name)
+    if not isinstance(spec, dict):
+        raise FactsError(f"connection {name}: no such connection in DATA.md "
+                         "(declare it under `connections:`)")
+    kind = spec["kind"]
+    if kind not in ("sqlite", "mysql"):
+        shown = {"postgres": "Postgres", "duckdb": "DuckDB"}.get(kind, kind)
+        raise NotSupported(f"connection {name}: measuring isn't supported on "
+                           f"{shown} yet (SQLite and MySQL are)")
+    return kind
+
+
+def resolve(root: str, name: str, connections: dict,
+            schema: str | None = None, *, any_schema: bool = False) -> Target:
+    """The database connection `name` points at, without connecting.
+    `any_schema`: the caller only needs `connection_id`."""
+    from truequery import adapters
+    kind = require_supported(connections, name)
+    spec = connections[name]
+    try:
+        if kind == "sqlite":
+            path = adapters.resolve_local_path(root, spec["path"])
+            if not os.path.isfile(path):
+                raise FactsError(f"connection {name}: the database file isn't "
+                                 "there")
+            what, database = ["sqlite", os.path.normcase(path)], "main"
+        else:
+            from truequery.adapters.mysql import dsn_for
+            # Only these four fields: never the password, not even hashed.
+            params = dsn_for(spec)
+            server = (["socket", params["unix_socket"]] if params.get("unix_socket")
+                      else [params["host"].lower(), params["port"]])
+            database = params.get("database") or ""
+            what = ["mysql", *server, params["user"], database]
+    except adapters.AdapterError as exc:
+        raise FactsError(f"connection {name}: {exc}") from None
+    if kind == "sqlite" and schema and schema.lower() != "main":
+        raise FactsError(f"connection {name}: a SQLite file has one schema, main")
+    if not schema and not database and not any_schema:
+        raise FactsError(f"connection {name}: the connection string names no "
+                         "database, so add one to it or pass --schema")
+    conn_id = _hash(what)
+    if kind == "sqlite" or not schema or schema == database:
+        return Target(kind, conn_id, conn_id, database)
+    return Target(kind, _hash(what + ["schema", schema]), conn_id, schema)
+
+
+# -- the store ----------------------------------------------------------------------
+
+def _base() -> str:
+    base = settings.cache_base()
+    if base is None:
+        raise FactsError("there's no home folder to keep facts in: set HOME, "
+                         "or XDG_CACHE_HOME to an absolute path")
+    return base
+
+
+def _root() -> str:
+    return os.path.join(_base(), "truequery", "facts")
+
+
+@contextlib.contextmanager
+def _plain_errors():
+    try:
+        yield
+    except safewrite.UnsafePathError as exc:
+        raise FactsError(f"the facts folder {_root()} can't be used: {exc}") from None
+    except OSError as exc:
+        raise FactsError(f"the facts folder {_root()} can't be used: "
+                         f"{exc.strerror or type(exc).__name__}") from None
+
+
+class Store:
+    """One database's folder. Only the files named at the top of this
+    module are ever written or removed, never through a link."""
+
+    def __init__(self, store_id: str) -> None:
+        if not _ID.fullmatch(store_id):
+            raise ValueError("not a store id")
+        self.base = _base()
+        self.folder = os.path.join(_root(), store_id)
+        self._lock = None
+
+    def path(self, name: str) -> str:
+        return os.path.join(self.folder, name)
+
+    def _make_folder(self) -> None:
+        os.makedirs(self.base, exist_ok=True)
+        safewrite.makedirs(self.base, self.folder, perm=0o700)
+        if os.name != "nt":
+            for folder in (os.path.dirname(self.folder), self.folder):
+                os.chmod(folder, 0o700)   # also one that was already there
+
+    def _read_text(self, name: str) -> str | None:
+        """The file's text; None when it isn't there or isn't text."""
+        with _plain_errors():
+            path = safewrite.check(self.base, self.path(name))
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0)
+                             | getattr(os, "O_BINARY", 0))
+            except FileNotFoundError:
+                return None
+            with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return None
+                return handle.read().decode("utf-8", "replace")
+
+    def _read_json(self, name: str) -> dict:
+        try:
+            data = json.loads(self._read_text(name) or "")
+        except (ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) and data.get("version") == VERSION \
+            else {}
+
+    def _write(self, name: str, text: str) -> None:
+        with _plain_errors():
+            self._make_folder()
+            safewrite.replace_text(self.base, self.path(name), text,
+                                   newline="\n", perm=0o600)
+
+    # store.json: names only (the database, marked columns), no values.
+    def meta(self) -> dict:
+        return self._read_json(STORE)
+
+    def set_meta(self, **changes) -> dict:
+        meta = {**self.meta(), "version": VERSION, **changes}
+        self._write(STORE, json.dumps(meta, indent=1, sort_keys=True) + "\n")
+        return meta
+
+    # facts.json
+    def facts(self) -> dict:
+        """The finished facts; {} when there are none, or another version
+        of TrueQuery wrote them."""
+        doc = self._read_json(FACTS)
+        try:
+            check(doc, None)
+        except ValueError:
+            return {}
+        return doc
+
+    def write_facts(self, doc: dict, names: set[str] | None) -> None:
+        check(doc, names)
+        # ASCII only: a value with control characters or half a character
+        # is escaped, and the file prints safely.
+        self._write(FACTS, json.dumps(doc, indent=1, allow_nan=False) + "\n")
+
+    # progress.jsonl
+    def pieces(self) -> list[dict]:
+        """The finished pieces of a build that was stopped. A last line cut
+        short by the stop is dropped."""
+        out = []
+        for line in (self._read_text(PROGRESS) or "").split("\n"):
+            try:
+                piece = json.loads(line)
+                check_piece(piece, None)
+            except (ValueError, RecursionError):
+                continue
+            out.append(piece)
+        return out
+
+    def write_pieces(self, pieces: list[dict]) -> None:
+        self._write(PROGRESS, "".join(_line(p) for p in pieces))
+
+    def add_piece(self, piece: dict, names: set[str]) -> None:
+        check_piece(piece, names)
+        with _plain_errors():
+            self._make_folder()
+            with safewrite.open_text(self.base, self.path(PROGRESS), "a",
+                                     newline="\n", perm=0o600) as handle:
+                handle.write(_line(piece))
+
+    def remove(self, *names: str) -> int:
+        """Remove files of ours by name; the count removed. A link goes,
+        never what it points at."""
+        removed = 0
+        with _plain_errors():
+            safewrite.check(self.base, self.folder)
+            for name in names:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self.path(name))
+                    removed += 1
+        return removed
+
+    def files(self) -> tuple[list[str], list[str]]:
+        """(ours, anything else) in the folder."""
+        with _plain_errors():
+            safewrite.check(self.base, self.folder)
+            try:
+                found = sorted(os.listdir(self.folder))
+            except FileNotFoundError:
+                return [], []
+        ours = [n for n in found if _OURS.fullmatch(n)]
+        return ours, [n for n in found if n not in ours]
+
+    def remove_leftovers(self) -> None:
+        """Temp files of a run that was killed while writing: they can hold
+        values. Call with the lock held."""
+        self.remove(*[n for n in self.files()[0] if n.endswith(".tmp")])
+
+    def size(self) -> int:
+        total = 0
+        for name in self.files()[0]:
+            with contextlib.suppress(OSError):
+                total += os.lstat(self.path(name)).st_size
+        return total
+
+    def drop_values(self) -> bool:
+        """Remove every stored value now. True when there was one. Call with
+        the lock held."""
+        self.remove_leftovers()
+        doc, found = self.facts(), False
+        if doc:
+            found = strip_values(doc)
+            self.write_facts(doc, None)
+        else:
+            self.remove(FACTS)   # unreadable: it could hold anything
+        pieces = self.pieces()
+        for piece in pieces:
+            found = strip_values(piece) or found
+        if self._read_text(PROGRESS) is not None:
+            self.write_pieces(pieces)
+        return found
+
+    def locked(self) -> bool:
+        try:
+            with self.lock():
+                return False
+        except FactsError:
+            return True
+
+    @contextlib.contextmanager
+    def lock(self):
+        """One build (or forget) at a time per database. The operating
+        system drops the lock when the process ends, however it ends."""
+        with _plain_errors():
+            self._make_folder()
+            path = self.path(LOCK)
+            handle = safewrite.open_text(self.base, path, "a", perm=0o600)
+        try:
+            if not _try_lock(handle, path):
+                raise FactsError("another truequery is measuring this database "
+                                 "now. Wait for it, or stop it, then try again")
+            yield
+        finally:
+            handle.close()
+
+
+def _try_lock(handle, path: str) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    # Removed by a `forget` between our open and our lock: not the same
+    # file any more, so it guards nothing.
+    try:
+        return os.path.samestat(os.fstat(handle.fileno()), os.lstat(path))
+    except OSError:
+        return False
+
+
+def _line(piece: dict) -> str:
+    return json.dumps(piece, allow_nan=False) + "\n"
+
+
+def stores() -> list[Store]:
+    """Every store in the cache, by folder name."""
+    with _plain_errors():
+        base, root = _base(), _root()
+        safewrite.check(base, root)
+        try:
+            found = sorted(os.listdir(root))
+        except FileNotFoundError:
+            return []
+    return [Store(n) for n in found if _ID.fullmatch(n)]
+
+
+def stores_for(target: Target) -> list[Store]:
+    """The connection's stores: its own database, then any other schema
+    measured through it."""
+    out = []
+    for store in stores():
+        if os.path.basename(store.folder) == target.id:
+            out.insert(0, store)
+        elif store.meta().get("connection_id") == target.connection_id:
+            out.append(store)
+    return out
+
+
+def forget(store: Store) -> dict:
+    """Remove what the store wrote. {"files", "bytes", "left"}: `left` is
+    how many files in its folder aren't ours (they stay, and so does the
+    folder)."""
+    with store.lock():
+        size = store.size()
+        ours, other = store.files()
+        removed = store.remove(*[n for n in ours if n != LOCK])
+        if os.name != "nt":
+            store.remove(LOCK)
+    if os.name == "nt":   # an open file can't be removed there
+        store.remove(LOCK)
+    with contextlib.suppress(OSError):
+        os.rmdir(store.folder)
+        os.rmdir(os.path.dirname(store.folder))
+    return {"files": removed, "bytes": size, "left": len(other)}
+
+
+def choose_values(meta: dict, flag: bool | None) -> tuple[bool, str | None]:
+    """(store values?, a line to say) from the flag and the choice the
+    store remembers."""
+    before = meta.get("values")
+    if flag is None:
+        if before is False:
+            return False, ("no values stored: --no-values was chosen for this "
+                           "database before (--values turns them on)")
+        return True, None
+    return flag, None
+
+
+# -- `truequery facts status` and `facts forget` --------------------------------------
+
+def _size(n: int) -> str:
+    return f"{n / 1_048_576:,.1f} MB" if n >= 1_048_576 else f"{n / 1024:,.1f} KB"
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def shown(name: str) -> str:
+    """A database's own name for something, safe to print on one line."""
+    return "".join(c if c.isprintable() else "?" for c in str(name))
+
+
+def status_lines(name: str, store: Store) -> list[str]:
+    """What is stored for one database. No values, and no table names."""
+    meta, doc = store.meta(), store.facts()
+    head = f"connection {name}, {meta.get('kind', '?')} database " \
+           f"{shown(meta.get('database', '?'))}"
+    ours, _other = store.files()
+    if not (set(ours) - {LOCK}):
+        return [f"connection {name}: nothing measured yet (truequery init "
+                f"--from-db {name} --measure)"]
+    lines = [head]
+    if doc:
+        done = [t for t in doc["tables"].values() if "measured" in t]
+        left = sum(c.get("count", 1) for c in doc["not_checked"])
+        lines.append(f"  facts     {_plural(len(done), 'table')} measured, "
+                     f"{_plural(len(doc['links']), 'link')}, "
+                     f"{_plural(len(doc['near_copies']), 'near-copy pair')}"
+                     + (f"; {left:,} not checked" if left else ""))
+        lines.append(f"  measured  {doc['started']} to {doc['finished']}")
+    if PROGRESS in ours:
+        n = sum(1 for p in store.pieces() if p["piece"] == "table")
+        of = f" of {meta['tables']:,}" if isinstance(meta.get("tables"), int) else ""
+        lines.append(f"  build     not finished: {n:,}{of} tables done "
+                     + ("(running now)" if store.locked() else
+                        "(run the same command to go on)"))
+    elif not doc:
+        lines.append("  facts     not readable by this version of TrueQuery; "
+                     "measure again")
+    else:
+        lines.append("  build     finished")
+    has = any(VALUE_FIELDS.keys() & c.keys()
+              for d in [doc, *store.pieces()] for c in _columns(d))
+    lines.append("  values    " + (
+        "stored (short lists of values, smallest and largest)" if has else
+        "none stored" + (" (--no-values)" if meta.get("values") is False else "")))
+    lines.append(f"  size      {_size(store.size())}")
+    lines.append(f"  where     {store.path(FACTS if doc else PROGRESS)}")
+    return lines
+
+
+def run_status(root: str, connections: dict, only: str | None) -> tuple[int, list, list]:
+    """(exit code, stdout lines, stderr lines). Connects to nothing."""
+    out, err, mine, code = [], [], set(), 0
+    for name in ([only] if only else sorted(connections)):
+        try:
+            target = resolve(root, name, connections, any_schema=True)
+        except NotSupported as exc:
+            out.append(str(exc))
+            continue
+        except FactsError as exc:
+            err.append(f"truequery: {exc}")
+            code = 2 if only else code
+            continue
+        found = stores_for(target)
+        mine.update(s.folder for s in found)
+        if not found:
+            out.append(f"connection {name}: nothing measured yet (truequery "
+                       f"init --from-db {name} --measure)")
+        for store in found:
+            out += status_lines(name, store)
+    if not only:
+        if not connections:
+            out.append("no connections in DATA.md here")
+        rest = [s for s in stores() if s.folder not in mine]
+        if rest:
+            out.append(f"{_plural(len(rest), 'other database')} measured on this "
+                       f"machine, {_size(sum(s.size() for s in rest))} (not from "
+                       "a connection this project can open)")
+    return code, out, err
+
+
+def run_forget(root: str, connections: dict, only: str | None
+               ) -> tuple[int, list, list]:
+    """Remove one connection's facts, or everyone's (`only=None`)."""
+    if only:
+        try:
+            targets = stores_for(resolve(root, only, connections, any_schema=True))
+        except NotSupported as exc:
+            return 0, [f"{exc}: nothing to remove"], []
+        except FactsError as exc:
+            return 2, [], [f"truequery: {exc}", "truequery: facts forget --all "
+                           "removes every database's facts"]
+    else:
+        targets = stores()
+    out, err = [], []
+    for store in targets:
+        database = shown(store.meta().get("database", "?"))
+        head = f"connection {only}, " if only else ""
+        try:
+            gone = forget(store)
+        except FactsError as exc:
+            err.append(f"truequery: {head}database {database}: {exc}")
+            continue
+        out.append(f"removed {head}database {database}: "
+                   f"{_plural(gone['files'], 'file')}, {_size(gone['bytes'])} "
+                   f"({store.folder}), and its choice about values"
+                   + (f". {_plural(gone['left'], 'file')} TrueQuery didn't write "
+                      "stayed" if gone["left"] else ""))
+    if not targets:
+        out.append("nothing to remove: no facts are stored"
+                   + (f" for connection {only}" if only else ""))
+    return (2 if err else 0), out, err
