@@ -354,7 +354,8 @@ may suggest a pair and ask the owner for the relation.
 
 **Over MCP,** `truequery_verify_query`, `truequery_verify_schema`,
 `truequery_verify_reconcile` and `truequery_verify` do the same, with the connection string only from the
-MCP server's environment (`dsn_env`): see [MCP](mcp.md).
+MCP server's environment (`dsn_env`): see [MCP](mcp.md). `truequery_facts`
+answers questions from [measured facts](#measured-facts-sqlite-and-mysql).
 
 ## MySQL, read-only
 
@@ -675,8 +676,9 @@ stored unless you turn them off. A number column with more than 50 different
 values keeps none, not even its smallest and largest. Nor does a column
 that holds dates as text or as numbers (`20240131`, or seconds since 1970)
 under another type: TrueQuery goes by the type and doesn't guess. Values are
-only in that file: no command prints them, and none goes into a
-contract, the evidence or a receipt. The summary says how many columns have
+only in that file. The questions below print them, in quotes, to standard
+output or the MCP answer and nowhere else: none goes into a contract, the
+evidence, a receipt or an error message. The summary says how many columns have
 values in the file, which have lists (the first five; `--json` names them
 all), how many were left out, where the file is and how to keep none:
 
@@ -728,6 +730,42 @@ Either way the next `--measure` first removes the values stored before, also
 when the run then fails. Until then your config already hides them:
 nothing that reads the facts sees a value. `truequery facts forget` removes
 everything at once.
+
+**Ask before you write SQL.** Four questions read the facts file. They
+never connect to the database, and they work in any agent or terminal:
+
+```
+truequery facts search unpaid orders by region   # tables, columns and values that match
+truequery facts table orders                     # one table (orders.status: one column)
+truequery facts path orders customers            # how to join two tables, in up to 3 steps
+truequery facts name custmer_id                  # the closest real names
+```
+
+- `search` lists the best tables first (at most 25) and puts tables that
+  look alike next to each other, with what tells them apart. It matches
+  words and parts of words, not meanings: a search for "women" won't find a
+  `gender` column. It never says which of two similar tables is right.
+- `table` shows keys, look-alikes and joins first, then every column.
+- `path` writes the join out and says whose rows it repeats, how many times,
+  and what to do about it. It says what each link is based on: declared,
+  measured, or columns that hold the same values. When it finds none it
+  says what wasn't measured. "No path" never means there is none.
+- `name` finds the real name behind a wrong one.
+
+`path` lists links in one step first. When each of them repeats rows of
+both tables, it also looks for a path through another table that doesn't,
+and the first line says so.
+
+Add `--connection NAME` when `DATA.md` declares several and no default. An
+answer has at most 4,000 characters; its last line says how to get the next
+page. Exit codes: 0 answered (also when nothing matched), 2 nothing is
+measured yet, or no such table or page. The facts are as old as the date on
+the first line, and nobody has confirmed them. A column marked `pii: true`
+after the facts were made shows no values.
+
+When a database refuses a query in `verify --query` because a table or
+column doesn't exist, and there are facts for it, the message ends with the
+closest real names. The query itself is never refused or changed for it.
 
 ```
 truequery facts status                       # what is stored, and where

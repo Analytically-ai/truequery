@@ -199,7 +199,7 @@ def test_status_line_exit_1_reads_unverified_from_stats():
 
 def test_docs_name_declared_bases_as_an_outside_read():
     doc = (REPO / "docs" / "mcp.md").read_text(encoding="utf-8")
-    assert "Three things outside the root are read on purpose" in doc
+    assert "Four things outside the root are read on purpose" in doc
     assert "(`bases:`)" in doc
     assert "`.truequery/ignores.json`, when it or the `.truequery` folder links out" in doc
 
