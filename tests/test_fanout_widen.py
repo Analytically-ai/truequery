@@ -686,3 +686,120 @@ def test_unknown_aggregate_in_having_keeps_windows_unmeasured():
         "ON s.inst_uuid = i.uuid HAVING total(s.k) >= 0", "sqlite")
     measures, problem, notes = RC._all_measures(shape)
     assert measures == [] and notes == [RC.UNKNOWN_WINDOW]
+
+
+# -- fix round 1: STDDEV and VARIANCE are weighted like AVG ---------------------------
+# SQLite has none of them built in: live on DuckDB, parse-level elsewhere.
+SPREAD_JOIN = ("FROM machines m JOIN inst i ON i.uuid = m.inst_uuid "
+               "JOIN settings s ON s.inst_uuid = i.uuid")
+
+
+@pytest.mark.parametrize("fn,name", [
+    ("STDDEV", "STDDEV"), ("STDDEV_SAMP", "STDDEV_SAMP"),
+    ("STDDEV_POP", "STDDEV_POP"), ("VARIANCE", "VARIANCE"),
+    ("VAR_SAMP", "VARIANCE"), ("VAR_POP", "VAR_POP"),
+])
+def test_spread_grouped_is_measured_like_avg(monkeypatch, shop, fn, name):
+    sql = f"SELECT m.status, {fn}(i.mem) AS sd {SPREAD_JOIN} GROUP BY m.status"
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "fail", f
+    assert f["metrics"]["joined_rows"] == 7 and f["metrics"]["distinct_keys"] == 3
+    assert f"{name} over inst is weighted toward the repeated rows" in f["why"]
+    assert "DISTINCT" not in f["fix"] and "pre-aggregate" in f["fix"]
+
+
+def test_spread_whole_partition_window(monkeypatch, shop):
+    sql = (f"SELECT m.status, STDDEV(i.mem) OVER (PARTITION BY m.status) AS sd, "
+           f"m.id, s.k {SPREAD_JOIN}")
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "fail", f
+    assert f["metrics"]["window"] == "PARTITION BY m.status"
+    assert ("STDDEV over inst (a window, PARTITION BY m.status) is weighted "
+            "toward the repeated rows") in f["why"]
+    assert "DISTINCT" not in f["fix"]
+
+
+def test_spread_beside_avg_and_sum(monkeypatch, shop):
+    sql = (f"SELECT m.status, SUM(i.mem) AS t, AVG(i.mem) AS a, "
+           f"VAR_POP(i.mem) AS v {SPREAD_JOIN} GROUP BY m.status")
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "fail"
+    assert ("SUM over inst counts some inst more than once; AVG and VAR_POP "
+            "over inst are weighted toward the repeated rows") in f["why"]
+
+
+def test_spread_on_the_side_that_does_not_repeat_passes(monkeypatch, shop):
+    sql = ("SELECT o.user_id, STDDEV(i.qty) AS sd FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id")
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "pass", f
+
+
+def test_running_spread_window_is_not_measured(monkeypatch, shop):
+    sql = (f"SELECT m.id, STDDEV(i.mem) OVER (ORDER BY m.id) AS sd "
+           f"{SPREAD_JOIN}")
+    fs = fanout(sql, monkeypatch, shop, "duck")
+    assert [f["status"] for f in fs] == ["not_applicable"]
+    assert "a running or framed window aggregate" in fs[0]["why"]
+
+
+def test_spread_within_one_row_of_the_table_is_still_measured(monkeypatch,
+                                                              shop):
+    # Unlike AVG, STDDEV_SAMP of one row is NULL but of its repeats 0: the
+    # repeats change it, so grouping by the key proves nothing here.
+    sql = ("SELECT o.id, STDDEV_SAMP(o.amount) AS sd FROM orders o "
+           "JOIN order_items i ON i.order_id = o.id GROUP BY o.id")
+    (f,) = fanout(sql, monkeypatch, shop, "duck")
+    assert f["status"] == "fail", f
+    assert "avg_within_key" not in f["metrics"]
+
+
+def test_spread_alone_makes_the_query_grouped():
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(
+        "SELECT STDDEV(i.mem) AS sd FROM inst i JOIN settings s "
+        "ON s.inst_uuid = i.uuid", "duckdb")
+    assert shape.aggregate
+    measures, problem, _ = RC._all_measures(shape)
+    assert problem is None
+    assert [type(a).__name__ for _, a, _ in measures] == ["Stddev"]
+
+
+@pytest.mark.parametrize("dialect,fn,name", [
+    ("mysql", "STD", "STD"),
+    ("tsql", "STDEV", "STDDEV"), ("tsql", "STDEVP", "STDEVP"),
+    ("tsql", "VAR", "VAR"), ("tsql", "VARP", "VARP"),
+    ("snowflake", "STDDEV_SAMP", "STDDEV"),
+    ("bigquery", "VARIANCE", "VARIANCE"),
+])
+def test_spread_dialect_spellings_are_measured(dialect, fn, name):
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(
+        f"SELECT m.status, {fn}(i.mem) AS sd FROM machines m JOIN inst i "
+        "ON i.uuid = m.inst_uuid GROUP BY m.status", dialect)
+    measures, problem, _ = RC._all_measures(shape)
+    assert problem is None, problem
+    assert [(al, RC._agg_name(a)) for al, a, _ in measures] == [("i", name)]
+    effect = RC._agg_effect([(al, a) for al, a, _ in measures], "i", "inst")
+    assert effect == f"{name} over inst is weighted toward the repeated rows"
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "sqlite", "mysql"])
+def test_var_named_function_elsewhere_is_not_a_spread(dialect):
+    # VAR(x) is T-SQL's variance; elsewhere it may be a user's own function.
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(
+        "SELECT m.status, VAR(i.mem) AS v FROM machines m JOIN inst i "
+        "ON i.uuid = m.inst_uuid", dialect)
+    measures, _, _ = RC._all_measures(shape)
+    assert measures == []
+
+
+def test_mysql_std_counting_query_is_built():
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(
+        "SELECT m.status, STD(i.mem) AS sd FROM machines m JOIN inst i "
+        "ON i.uuid = m.inst_uuid JOIN settings s ON s.inst_uuid = i.uuid "
+        "GROUP BY m.status", "mysql")
+    sql = RC.fanout_sql(shape, "i", ["uuid"], "mysql")
+    assert "COUNT(" in sql and "STD(" not in sql

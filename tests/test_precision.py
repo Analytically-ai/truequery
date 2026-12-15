@@ -686,6 +686,59 @@ def test_cross_join_still_fires_without_a_one_row_side(sql, dialect):
     assert CROSS in _rules(sql + ";", dialect), sql
 
 
+# A one-row side's values repeat once per row of the other side: adding
+# them up (or averaging them) beside a table counts them that often.
+ONE_M = "m AS (SELECT COUNT(*) AS c FROM a WHERE a.k = 1)"
+
+
+@pytest.mark.parametrize("sql", [
+    f"WITH {ONE_M} SELECT SUM(m.c) FROM m, orders",
+    f"WITH {ONE_M} SELECT AVG(m.c) FROM m, orders",
+    f"WITH {ONE_M} SELECT AVG(m.c), COUNT(*) FROM orders, m",
+    f"WITH {ONE_M} SELECT o.region, SUM(m.c) FROM orders o, m GROUP BY 1",
+    # Unqualified, but only the one-row side has the column.
+    f"WITH {ONE_M} SELECT SUM(c) FROM m, orders",
+    # A derived one-row side, and an aggregate in HAVING or ORDER BY.
+    "SELECT SUM(s.total) FROM orders, (SELECT SUM(x) AS total FROM u) s",
+    f"WITH {ONE_M} SELECT o.region FROM orders o, m GROUP BY o.region "
+    "HAVING SUM(m.c) > 3",
+    # A window aggregate over the one-row side's value repeats it too.
+    f"WITH {ONE_M} SELECT o.id, SUM(m.c) OVER () FROM orders o, m",
+    # A one-row side whose columns are unknown (a star): any unqualified
+    # column might be its own.
+    "SELECT SUM(x) FROM orders, (SELECT * FROM u LIMIT 1) s",
+    # The aggregate reads the one-row side through an expression.
+    f"WITH {ONE_M} SELECT SUM(o.amount * m.c) FROM orders o, m",
+])
+@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "sqlite"])
+def test_aggregate_over_the_one_row_side_still_fires(sql, dialect):
+    assert CROSS in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("sql", [
+    # No aggregate: each row of orders carries m's value once.
+    f"WITH {ONE_M} SELECT o.*, m.c FROM orders o, m",
+    # COUNT(*) reads no column of m; aggregates over the many side only.
+    f"WITH {ONE_M} SELECT COUNT(*) FROM orders o, m",
+    f"WITH {ONE_M} SELECT SUM(o.amount), m.c FROM orders o, m GROUP BY m.c",
+    # Unqualified, but the one-row side doesn't have the column.
+    f"WITH {ONE_M} SELECT SUM(amount) FROM orders, m",
+    # Every side is one row: nothing repeats.
+    "WITH tot AS (SELECT SUM(x) AS s FROM u), a AS (SELECT COUNT(*) AS n "
+    "FROM v), d AS (SELECT 42 AS k) SELECT SUM(tot.s), a.n, d.k "
+    "FROM tot, a, d",
+    "WITH tot AS (SELECT SUM(x) AS s FROM u), a AS (SELECT COUNT(*) AS n "
+    "FROM v), d AS (SELECT 42 AS k) SELECT tot.s, a.n, d.k FROM tot, a, d",
+    # A FROM-less SELECT is one row.
+    "SELECT o.id, k.v FROM orders o, (SELECT 42 AS v) k",
+    # The column list of the one-row side is named in its alias.
+    "SELECT SUM(amount) FROM orders, (SELECT COUNT(*) FROM u) AS s(n)",
+])
+@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "sqlite"])
+def test_one_row_side_not_aggregated_stays_quiet(sql, dialect):
+    assert CROSS not in _rules(sql + ";", dialect), sql
+
+
 def test_explicit_cross_join_with_a_one_row_side_stays_quiet():
     sql = f"WITH {ONE_A} SELECT t.id, m.c FROM t CROSS JOIN m;"
     assert CROSS not in _rules(sql, "postgres")

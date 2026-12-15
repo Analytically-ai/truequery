@@ -424,17 +424,80 @@ _SET_RETURNING = tuple(c for c in (
 
 
 def _one_row_side(join, sel, dialect=None) -> bool:
-    """The joined item, or every other FROM item of the SELECT, yields at
-    most one row (see `_at_most_one_row`)."""
-    if _at_most_one_row(join.this, dialect=dialect):
-        return True
+    """The cross join repeats nothing that is added up: both sides yield at
+    most one row (see `_at_most_one_row`), or one side does and no aggregate
+    of the SELECT reads it (the one-row side's values repeat once per row of
+    the other side, so SUM(m.c) or AVG(m.c) would count them that often)."""
+    joined = _at_most_one_row(join.this, dialect=dialect)
     if not isinstance(sel, exp.Select):
-        return False   # UPDATE / DELETE: the target is a table
+        return joined   # UPDATE / DELETE: the target is a table
     frm = sel.args.get("from_")
     items = ([frm.this] if frm is not None and frm.this is not None else [])
     items += [j.this for j in sel.args.get("joins") or [] if j is not join]
-    return bool(items) and all(_at_most_one_row(i, dialect=dialect)
-                               for i in items)
+    others = bool(items) and all(_at_most_one_row(i, dialect=dialect)
+                                 for i in items)
+    if joined and others:
+        return True
+    if joined:
+        return not _aggregate_reads(sel, [join.this], dialect)
+    if others:
+        return not _aggregate_reads(sel, items, dialect)
+    return False
+
+
+def _aggregate_reads(sel, side, dialect=None) -> bool:
+    """An aggregate of `sel` (its own level) reads a column of `side`: one
+    qualified with its name, or an unqualified one it may provide."""
+    names = {i.alias_or_name.lower() for i in side if i.alias_or_name}
+    outputs: set | None = set()
+    for item in side:
+        cols = _side_columns(item, dialect)
+        if cols is None:
+            outputs = None
+            break
+        outputs |= cols
+    nodes = list(sel.expressions)
+    for key in ("having", "qualify", "order"):
+        if sel.args.get(key) is not None:
+            nodes.append(sel.args[key])
+    for node in nodes:
+        for agg in _own_level(node):
+            if not _is_aggregate(agg):
+                continue
+            for col in agg.find_all(exp.Column):
+                table = col.table.lower() if col.table else ""
+                if table:
+                    if table in names:
+                        return True
+                elif outputs is None or col.name.lower() in outputs:
+                    return True
+    return False
+
+
+def _side_columns(item, dialect=None) -> set | None:
+    """Column names a one-row FROM item gives, or None when unknown (a
+    star, a column list the parser can't read)."""
+    query = None
+    alias = item.args.get("alias")
+    if alias is not None and alias.args.get("columns"):
+        return {c.name.lower() for c in alias.args["columns"]}
+    if isinstance(item, exp.Subquery):
+        query = item.this
+    elif isinstance(item, exp.Table) and item.name:
+        found = _cte_named(item, item.name.lower(), dialect)
+        if found is not None:
+            cte = found[0]
+            calias = cte.args.get("alias")
+            if calias is not None and calias.args.get("columns"):
+                return {c.name.lower() for c in calias.args["columns"]}
+            query = cte.this
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return None
+    if any(p.is_star for p in query.expressions):
+        return None
+    return {n.lower() for n in query.named_selects}
 
 
 def _at_most_one_row(item, seen=frozenset(), dialect=None) -> bool:
