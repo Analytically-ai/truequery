@@ -871,6 +871,12 @@ class MySQLAdapter:
                 # statement, so it can't hit that one.
                 if watchdog.is_alive() and watchdog is not threading.current_thread():
                     watchdog.join(10)
+        except KeyboardInterrupt:
+            # PyMySQL closed the socket; the server wouldn't notice until
+            # the query ends.
+            self._broken = True
+            self._kill(thread_id, "")
+            raise
         except Exception as exc:  # noqa: BLE001 - every driver error is scrubbed
             code = errors.error_code(exc)
             if code is not None and int(code) in CR_SERVER_LOST:

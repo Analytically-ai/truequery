@@ -29,13 +29,13 @@ from __future__ import annotations
 import math
 from array import array
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from itertools import groupby
 
 from truequery import facts as F
 from truequery.measure import (
-    ID_ENDS, ID_WORDS, MIN_KEY_ROWS, Reader, Table, _digest, _Failed, _now,
-    _singular, counts, idish, joinable, words)
+    COMPARE_SHARE, COUNT_WORDS, ID_ENDS, ID_WORDS, MIN_KEY_ROWS, Reader, Table,
+    _digest, _Failed, _now, _singular, counts, idish, joinable, words)
 from truequery.measuresql import DATE, NUMBER, TEXT
 
 SKETCH = 5_000             # hashes kept per column
@@ -78,7 +78,7 @@ WHEN_WORDS = frozenset({"date", "time", "day", "month", "year", "timestamp",
 PROBES = 8                 # hashes of a column looked up among the keys
 
 PART_WHY = "part of the name"
-FORMAT = 2                 # change it to work out the links again
+FORMAT = 3                 # change it to work out the links again
 LINK_WHATS = ("groups", "links", "link", "rows per value", "near-copies")
 
 
@@ -128,7 +128,7 @@ class Side:
     most: int
     repeated: int
     spellings: int
-    met: int = 0
+    met: int
 
     @property
     def share(self) -> float:
@@ -172,10 +172,14 @@ def core(name: str) -> list[str]:
     return kept
 
 
-def _same(a: str, b: str) -> bool:
-    """One word, or a clear shortening of it (`cust`, `customer`)."""
-    short, long = sorted((a, b), key=len)
-    return a == b or (len(short) >= SHORT_WORD and long.startswith(short))
+def _says(word: str, theirs: str) -> bool:
+    """A column's word for a key's: the same, a clear shortening (`cust` for
+    `customer`), or the same with an id word run on (`customercode`). Not
+    `customercount`, `customerage`: more letters are another thing."""
+    return word == theirs \
+        or len(word) >= SHORT_WORD and theirs.startswith(word) \
+        or len(theirs) >= SHORT_WORD and word.startswith(theirs) \
+        and word[len(theirs):] in ID_WORDS
 
 
 def names_fit(x: Column, k: Column) -> str | None:
@@ -191,17 +195,18 @@ def names_fit(x: Column, k: Column) -> str | None:
     mine, table = x.core, _table_words(k.table)
     while len(mine) > 1 and mine[-1].isdigit():
         mine = mine[:-1]                # player_1, player_2
-    if not mine or x.family == NUMBER and not idish(x.name) and _plural_name(x.name):
-        return None                     # `votes` in a number column is a count
+    if not mine or _many(x):
+        return None
     if x.is_key and mine == _table_words(x.table) and mine not in (k.core, table):
         return None                     # its own table's id, not another's
     # The last word says what it is: `billing_customer_id` fits customers
     # and crm_customers; `customer_type_id` doesn't, nor does `order_id` fit
     # order_items. And the key must be that table's own id.
-    if table and _same(mine[-1], table[-1]) and (
-            all(any(_same(t, c) for c in mine) for t in table)
-            or all(any(_same(t, c) for t in table) for c in mine)) and (
-            not k.core or any(_same(t, c) for t in table for c in k.core)):
+    if table and _says(mine[-1], table[-1]) and (
+            all(any(_says(c, t) for c in mine) for t in table)
+            or all(any(_says(c, t) for t in table) for c in mine)) and (
+            not k.core or any(_says(c, t) or _says(t, c)
+                              for t in table for c in k.core)):
         return "named after the table"
     if k.core and mine[-len(k.core):] == k.core:
         return "same name"
@@ -214,12 +219,15 @@ def shared_part(x: Column, k: Column) -> int:
     `vendjoin` and `vendor_trace`, `comm_locref` in `communication` and
     `location`. Or with their end, for a whole word: `hero`, `superhero`.
     0 when too few; below MIN_KEY_ROWS rows only a whole word counts."""
-    if x.table is k.table or not x.core or counts(x.name):
+    if x.table is k.table or not x.core or counts(x.name) or _many(x):
         return 0
     whole, mine = _last_word(x)
     best = 0
     for other in _key_words(k):
         n = _common(mine, other)
+        if mine[n:] in COUNT_WORDS or n == len(other) and \
+                mine[n:] not in ("", *ID_WORDS):
+            continue                    # `custcount`; `customerage`
         if len(mine) >= SHORT_WORD and other.endswith(mine):
             n = len(mine)
         if len(other) >= SHORT_WORD and whole.startswith(other):
@@ -252,6 +260,11 @@ def _common(a: str, b: str) -> int:
 
 def _table_words(table: Table) -> list[str]:
     return [w for w in words(table.bare) if w not in ID_WORDS]
+
+
+def _many(x: Column) -> bool:
+    """`votes` in a number column is how many."""
+    return x.family == NUMBER and not idish(x.name) and _plural_name(x.name)
 
 
 def _plural_name(name: str) -> bool:
@@ -383,13 +396,14 @@ class _Asker:
                                     key=lambda c: c.table):
             cols = list(group)
             try:
-                cells = self.reader.one(self.sql.ranges(table.sql_name, [
-                    self.number(c) for c in cols]), table.rows)
+                cells = self.reader.one(self.sql.ranges(table.sql_name, {
+                    c.name: self.number(c) for c in cols}), table.rows)
             except _Failed:
                 continue       # then no pair is dropped for its range
-            for c, low, high in zip(cols, cells[::2], cells[1::2]):
+            for c in cols:
                 try:
-                    c.low, c.high = float(low), float(high)
+                    c.low, c.high = float(cells[c.name, "min"]), \
+                        float(cells[c.name, "max"])
                 except (TypeError, ValueError):
                     c.low = c.high = None
 
@@ -403,7 +417,7 @@ class _Asker:
                 self.keep), c.table.rows, max_rows=self.keep)
         except _Failed:
             return
-        hashes = sorted({int(r[0]) for r in got if r[0] is not None})
+        hashes = sorted({int(h) for (h,) in got if h is not None})
         c.sketch, c.cut = array("q", hashes), len(got) == self.keep
 
     @staticmethod
@@ -414,10 +428,11 @@ class _Asker:
     def match(self, a: Table, a_cols, b: Table, b_cols) -> Match:
         """`a` joined to `b`, in that order: SQLite takes the left side's
         collation."""
-        cells = [int(c or 0) for c in self.reader.one(
-            self.sql.match(*self._ends(a, a_cols, b, b_cols)), a.rows + b.rows)]
-        got = Match(Side(*cells[:5], met=cells[11]), Side(*cells[5:10], met=cells[12]),
-                    pairs=cells[10])
+        cells = {n: int(c or 0) for n, c in self.reader.one(
+            self.sql.match(*self._ends(a, a_cols, b, b_cols)),
+            a.rows + b.rows).items()}
+        got = Match(*(Side(**{f.name: cells[side, f.name] for f in fields(Side)})
+                      for side in ("a", "b")), pairs=cells["pairs"])
         for table, cols, side in ((a, a_cols, got.a), (b, b_cols, got.b)):
             facts = table.entry["measured"]["columns"].get(cols[0], {})
             if len(cols) == 1 and "distinct" in facts and (side.distinct, side.rows) \
@@ -433,7 +448,7 @@ class _Asker:
             return min(k.distinct / _room(k), 1.0)
         found = max(self.reader.one(self.sql.matched_shifted(
             x.table.sql_name, self.number(x), k.table.sql_name, self.number(k), n),
-            x.table.rows + k.table.rows)[0] for n in SHIFTS)
+            x.table.rows + k.table.rows)["found"] for n in SHIFTS)
         return max(found, 1) / distinct
 
     def link(self, a: Table, a_cols, b: Table, b_cols, got: Match | None = None,
@@ -451,9 +466,10 @@ class _Asker:
         elif got.pairs:
             try:
                 out["rows_per_value"] = {
-                    side: _per_value(*map(int, self.reader.one(self.sql.joined_rows(
-                        *self._ends(a, a_cols, b, b_cols), of_a=side == "from"),
-                        a.rows + b.rows))) for side in ("from", "to")}
+                    side: _per_value(**{n: int(c) for n, c in self.reader.one(
+                        self.sql.joined_rows(*self._ends(a, a_cols, b, b_cols),
+                                             of_a=side == "from"),
+                        a.rows + b.rows).items()}) for side in ("from", "to")}
                 out["counted_on_join"] = True
             except _Failed as exc:
                 self.found.missed.append({
@@ -710,6 +726,15 @@ class _Others:
         return self.best([(self.targets[n], why) for n, why in sorted(
             found, key=lambda f: f[0]) if self.is_open(x, self.targets[n])], x)
 
+    def best_named(self, x: Column) -> list[tuple]:
+        """[(key, why, estimate)]: the one key the full name of `x` fits
+        best, as `of` would put it first."""
+        found = [(self.targets[n], why) for n, why in self.named(x).items()
+                 if why != PART_WHY and _can_be(x, self.targets[n], why, True)]
+        return _sift(x, self.best([(k, why) for k, why in found
+                                   if self.is_open(x, k)], x),
+                     lambda why: NAMED_SHARE)[:1]
+
     def set_groups(self, groups: list[list[Column]]) -> None:
         for n, columns in enumerate(groups):
             self.first[n] = id(columns[0])
@@ -905,8 +930,8 @@ def _groups(cols: list[Column], twins: set, ask: _Asker) -> list[dict]:
 def _cant_tell(cols: list[Column], linked: set[int], found: Found) -> None:
     """Number columns with no link whose values would fit keys that count
     1, 2, 3: named like an id, or covering much of such a key."""
-    keys = [k for k in cols if k.numeric and k.is_key and _is_target(k)
-            and k.distinct >= DENSE * _room(k)]
+    keys = [k for k in cols if k.numeric and k.low is not None and k.is_key
+            and _is_target(k) and k.distinct >= DENSE * _room(k)]
     by_table: dict[str, list] = {}
     for x in cols:
         if not x.numeric or x.low is None or x.distinct < MIN_VALUES or \
@@ -962,14 +987,16 @@ def _plain_link(a: Column, b: Column, why: str, ask: _Asker) -> dict | None:
                     kind="no key", why=[why])
 
 
-def _try(work: list[tuple], make, linked: set, ask: _Asker) -> list[dict]:
+def _try(work: list[tuple], make, linked: set, ask: _Asker, tried: set) -> list[dict]:
     """The links of one table's columns, the likeliest others first. `work`:
-    [(column, its others)]."""
+    [(column, its others)]; `tried`: pairs an earlier round did."""
     out = []
     for x, others in work:
-        others = [o for o in others
-                  if frozenset((id(x), id(o[0]))) not in linked]
+        others = [o for o in others if (id(x), id(o[0])) in tried or
+                  frozenset((id(x), id(o[0]))) not in linked]
         for n, (k, why, _guess) in enumerate(others):
+            if (id(x), id(k)) in tried:
+                continue
             try:
                 if n >= MAX_TRIES:
                     raise _Failed("too many")
@@ -1024,10 +1051,6 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
         found.links += saved.get("links", [])
         return saved
 
-    found.near_copies = piece("near-copies", database, lambda: {
-        "near_copies": _near_copies(tables, ask, found.missed)})["near_copies"]
-    twins = {frozenset(c["tables"]) for c in found.near_copies}
-
     cols = _columns(tables)
     at = {(c.table.name, c.name): c for c in cols}
     declared = _declared_links(tables, foreign_keys, ask)
@@ -1043,6 +1066,18 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
                 points_at.setdefault(id(ends[0]), set()).add(id(ends[1]))
     note([{"from": {"table": a.name, "columns": f}, "to": {"table": b.name, "columns": k}}
           for each in declared.values() for a, f, b, k in each])
+    # The surest links first, then what comparing columns takes, up to its
+    # share: a limit that runs out must not leave a database without links.
+    links_from: dict[str, int] = {}
+    for t in tables:
+        if t.name in declared:
+            got = piece("declared", t.name, lambda: {"links": [
+                _declared_link(*d, ask) for d in declared[t.name]]})
+            links_from[t.name] = len(got["links"])
+    reader.share = COMPARE_SHARE
+    found.near_copies = piece("near-copies", database, lambda: {
+        "near_copies": _near_copies(tables, ask, found.missed)})["near_copies"]
+    twins = {frozenset(c["tables"]) for c in found.near_copies}
 
     def is_open(a: Column, b: Column) -> bool:
         """Not a link already, nor the same column of two twins."""
@@ -1085,33 +1120,43 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
             used |= {id(c) for k, _why in same_name(x) for c in (x, k)}
     sketch([c for c in cols if id(c) in used])
     others.note_hashes()
+    reader.share = 1.0
     of_table: dict[str, list[Column]] = {}
     for c in cols:
         of_table.setdefault(c.table.name, []).append(c)
 
-    def look(kind: str, what, bar, make) -> None:
+    tried: set[tuple] = set()          # (a column's id, its key's)
+
+    def look(kind: str, what, make, title: str) -> None:
         """One piece per table, with its pairs worked out only then."""
         for t in tables:
-            first = declared.get(t.name, []) if kind == "to a key" else []
-            work = [] if (kind, t.name) in done else [
-                (x, keep) for x in of_table.get(t.name, ())
-                if (keep := _sift(x, what(x), bar))]
-            if not (work or first or (kind, t.name) in done):
+            best = kind == "best names"     # worked out again: fills `tried`
+            work = [] if (kind, t.name) in done and not best else [
+                (x, keep) for x in of_table.get(t.name, ()) if (keep := what(x))]
+            if not work and (kind, t.name) not in done:
                 continue
-            got = piece(kind, t.name, lambda: {"links": [
-                _declared_link(*d, ask) for d in first] + _try(
-                    work, make, linked, ask)})
+            got = piece(kind, t.name, lambda: {
+                "links": _try(work, make, linked, ask, set() if best else tried)})
+            if best:
+                tried.update((id(x), id(k)) for x, [(k, *_)] in work)
             note(got["links"])
-            say(f"links {'' if kind == 'to a key' else 'without a key '}from "
-                f"{F.shown(t.name)}: {len(got['links']):,}")
-    look("to a key", others.of, lambda why: NAMED_SHARE if why else VALUES_SHARE,
-         _key_link)
-    look("no key", same_name, lambda why: OVERLAP, _plain_link)
+            links_from[t.name] = links_from.get(t.name, 0) + len(got["links"])
+            say(f"{title} from {F.shown(t.name)}: {links_from[t.name]:,} so far")
+    look("best names", others.best_named, _key_link, "links by name")
+    look("to a key", lambda x: _sift(
+        x, others.of(x), lambda why: NAMED_SHARE if why else VALUES_SHARE),
+        _key_link, "links")
+    look("no key", lambda x: _sift(x, same_name(x), lambda why: OVERLAP), _plain_link,
+         "links, with those without a key,")
     linked_before = found.links
+    # What wasn't compared may have more than its values to go by.
+    left = {id(at[(m["table"], m["columns"][0])]) for m in found.missed
+            if m["what"] == "links" and m["reason"] == "budget"}
     found.links = _without_detours(found.links, found.groups)
     _cant_tell(cols, {id(at[(link[e]["table"], c)]) for link in linked_before
                       for e in ("from", "to") for c in link[e]["columns"]
-                      if (link[e]["table"], c) in at} | others.group_of.keys(), found)
+                      if (link[e]["table"], c) in at} | others.group_of.keys() | left,
+               found)
     found.links.sort(key=lambda x: (x["from"]["table"], x["from"]["columns"],
                                     x["to"]["table"], x["to"]["columns"]))
     return found

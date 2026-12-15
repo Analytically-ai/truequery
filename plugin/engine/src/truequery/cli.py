@@ -931,7 +931,7 @@ def cmd_facts(args: argparse.Namespace) -> int:
 
 
 def cmd_init_from_db(args: argparse.Namespace) -> int:
-    from truequery import fromdb, measure  # not loaded by hooks
+    from truequery import facts, fromdb, measure  # not loaded by hooks
     root = os.path.abspath(args.path or ".")
     if args.from_paths or args.force:
         print("truequery: init --from-db can't be used with --from or "
@@ -944,7 +944,6 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     target = None
     if args.measure:
-        from truequery import facts
         turned_off = False
         keep = flag = True if args.values else False if args.no_values else None
         try:
@@ -997,7 +996,8 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         missing = [t for t in tables if t.lower() not in found]
         if missing:
             print(f"truequery: init --from-db: not in the database (or this "
-                  f"role can't read it): {', '.join(missing)}", file=sys.stderr)
+                  f"role can't read it): {facts.shown(', '.join(missing))}",
+                  file=sys.stderr)
             return EXIT_ERROR
     built = None
     if target and not any(m.relation.startswith(f"{target.database}.")
@@ -2175,9 +2175,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_facts = sub.add_parser(
-        "facts", help="measured facts about a database, kept outside the "
-                      "project: what is stored, and how to remove it "
-                      "(never connects)")
+        "facts", help="the facts `truequery init --from-db NAME --measure` "
+                      "keeps about a database, outside the project: what is "
+                      "stored, and how to remove it (never connects)")
     p_facts_sub = p_facts.add_subparsers(dest="facts_command", required=True)
     p_fstat = p_facts_sub.add_parser(
         "status", help="what is stored, from when, with or without values, "
@@ -2344,6 +2344,9 @@ def main(argv: list[str] | None = None) -> int:
         # defaults silently.
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("truequery: stopped", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

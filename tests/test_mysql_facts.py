@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import threading
+import time
 from pathlib import Path
 
+import facts_random as R
 import facts_shop as S
 import mysql_shop
 import pytest
@@ -308,3 +312,63 @@ def test_large_whole_numbers_are_whole(server):
         "s WHERE i < 60) SELECT 18000000000000000001 + i * 7 FROM s"])
     tw = build(server, db).doc["tables"][f"{db}.tw"]["measured"]
     assert tw["columns"]["tweet_id"]["whole"] is True and tw["keys"] == [["tweet_id"]]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_every_number_against_plain_sql(server, seed):
+    """The same check as on SQLite, through another connection."""
+    made = R.tables(seed, mixed=False)
+
+    def q(name: str) -> str:
+        return "`" + name.replace("`", "``") + "`"
+    db = server.database(f"rnd{seed}", [
+        f"CREATE TABLE {q(t)} (" + ", ".join(
+            f"{q(c)} {kind.replace('31)', '31) COLLATE utf8mb4_bin')}"
+            for c, kind in cols) + ")" for t, (cols, _rows) in made.items()])
+    con = server._admin(db)
+    try:
+        with con.cursor() as cur:
+            for t, (cols, rows) in made.items():
+                if rows:
+                    cur.executemany(f"INSERT INTO {q(t)} VALUES "
+                                    f"({', '.join(['%s'] * len(cols))})", rows)
+
+            def query(sql: str) -> list:
+                cur.execute(sql)
+                return list(cur.fetchall())
+            check = R.Check(build(server, db).doc, query, q,
+                            lambda x: f"CAST({x} AS BINARY)")
+            check.everything()
+    finally:
+        con.close()
+    assert check.seen["rows"] > 1
+
+
+def test_ctrl_c_during_a_query(server, shop_db, monkeypatch):
+    """The stop reaches the server too, and the next run goes on."""
+    import test_facts_measure as T
+    whole = build(server, shop_db, fresh=True)
+    with monkeypatch.context() as patch:
+        # A signal, not a flag: the process is waiting on the socket.
+        T.slow(patch, lambda: signal.pthread_kill(
+            threading.main_thread().ident, signal.SIGINT), 60, MySQLAdapter,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE "
+            "n < 900) SELECT COUNT(*) FROM r a JOIN r b JOIN r c JOIN r stopped "
+            "WHERE a.n + b.n + c.n < stopped.n")
+        with pytest.raises(KeyboardInterrupt):
+            build(server, shop_db, fresh=True)
+    con = server._admin()
+    try:
+        with con.cursor() as cur:
+            for _ in range(50):
+                cur.execute("SELECT COUNT(*) FROM information_schema.processlist "
+                            "WHERE info LIKE '%%r stopped%%' AND id <> CONNECTION_ID()")
+                left = cur.fetchone()[0]
+                if not left:
+                    break
+                time.sleep(.1)
+    finally:
+        con.close()
+    assert left == 0
+    rest = build(server, shop_db)
+    assert rest.reused and T.timeless(rest.doc) == T.timeless(whole.doc)

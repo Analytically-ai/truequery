@@ -593,7 +593,8 @@ project is refused. The file holds:
   another table's key, with the share found each way, why it counts as a
   link (the names, part of a name when the values also cover the key, or
   the values alone when accident is ruled out), and how many rows each
-  side has per value (mean, most, share with more than one). The two
+  side has per value (mean, most, share with more than one; values with no
+  match on the other side count too). The two
   columns are compared by the database, as a join would. Where they don't
   agree on which values are equal (`a` and `A`, or 1 and `001`), the rows
   per value are counted on the join itself, and the link says so. A link to
@@ -616,17 +617,19 @@ is a strong hint, not a rule of your business.
 **Time and load.** It reads every table several times, with one query at a
 time, through the same read-only checks as every other command. That can
 take hours on a large database, so run it when the database is quiet. It
-prints one line per table, and you can stop it: the same command
-(without `--fresh`) goes on with the next table. It stops by itself at
-50,000 queries or 10 billion rows read, tables with few rows first, and
-lists what it didn't reach. A query that takes over 5 minutes is stopped
+prints one line per table, and you can stop it with Ctrl-C: the same
+command (without `--fresh`) goes on with the next table. It stops by itself
+at 50,000 queries or 10 billion rows read, tables with few rows first. The
+last fifth of both is kept for links: declared ones first, then the key each
+column's name fits best. When pairs of columns are left, the summary and
+`truequery facts status` say that not all links were looked for. A query that takes over 5 minutes is stopped
 and listed as timed out.
 
 Running it again counts each table's rows, and measures again only the
-tables whose count, columns or keys changed. Then it works out the links
-again with fresh counts; if those show that a table's rows were edited in
-place, that table is measured again too. Other edits in place go unnoticed,
-and a timed-out query isn't tried again: `--fresh` measures every table
+tables whose count, columns or keys changed. When there is one, it works out
+the links again; if their counts show that another table's rows were edited
+in place, that table is measured again too. When no count changed, the links
+stay as they were. Other edits in place go unnoticed, and a timed-out query isn't tried again: `--fresh` measures every table
 again (or those in `--tables`). `truequery facts status` says when the
 facts are from.
 
@@ -635,8 +638,8 @@ lists, are values from your tables. They are only in that file: no
 command prints them, and none goes into a contract, the evidence or a
 receipt. These columns get none:
 
-- one that looks personal, or like a password, a key, a card or account
-  number, by its name or by any of its values;
+- one that looks personal, or like a password, a key, a card, account or
+  identity number, by its name or by any of its values;
 - long text (a value over 40 characters with spaces), which can hold
   anything;
 - one a contract marks `pii: true`, whatever the contract calls the

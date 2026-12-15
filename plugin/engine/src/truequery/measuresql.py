@@ -9,6 +9,8 @@ agree on; a dialect adds how it quotes, measures text and hashes it.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from truequery.facts import MAX_VALUE_CHARS, MAX_VALUES
 
 # A prime below 2^31: ids spread over it evenly, and the product below
@@ -16,6 +18,19 @@ from truequery.facts import MAX_VALUE_CHARS, MAX_VALUES
 _PRIME, _STEP = 2_147_483_647, 48_271
 
 NUMBER, TEXT, DATE, OTHER = "number", "text", "date", "other"
+
+
+class Query(NamedTuple):
+    """A SELECT that gives one row, and the name of each of its cells. Both
+    come from one list (`_one_row`), and the reader gets the cells by name,
+    so no cell can be taken for its neighbour."""
+    sql: str
+    names: tuple
+
+
+def _one_row(cells: dict, rest: str, first: str = "") -> Query:
+    """`cells`: {name: expression}."""
+    return Query(f"{first}SELECT {', '.join(cells.values())} {rest}", tuple(cells))
 
 
 class Sql:
@@ -60,30 +75,29 @@ class Sql:
         raise NotImplementedError
 
     # queries
-    def count(self, table: str) -> str:
-        return f"SELECT COUNT(*) FROM {table}"
+    def count(self, table: str) -> Query:
+        return _one_row({"rows": "COUNT(*)"}, f"FROM {table}")
 
-    def column_facts(self, table: str, cols: list[tuple[str, str]]) -> str:
-        """One scan: the row count, then four numbers per (name, family):
-        not NULL, distinct, and two that depend on the family: smallest
-        and largest (dates), the same and a count with a fraction
-        (numbers: five in all), longest and a count that isn't all digits
-        (text)."""
-        parts = ["COUNT(*)"]
+    def column_facts(self, table: str, cols: list[tuple[str, str]]) -> Query:
+        """One scan: `rows`, then per (name, family) the cells (name, what):
+        not NULL, distinct, and what the family has."""
+        cells = {"rows": "COUNT(*)"}
         for name, family in cols:
             x = self.ident(name)
-            parts.append(f"COUNT({x})")
+            cells[name, "filled"] = f"COUNT({x})"
             if family == OTHER:
                 continue
-            parts.append(f"COUNT(DISTINCT {x})")
+            cells[name, "distinct"] = f"COUNT(DISTINCT {x})"
             if family == TEXT:
-                parts += [f"MAX({self.length}({x}))",
-                          f"COUNT(CASE WHEN {self.not_digits(x)} THEN 1 END)"]
+                cells[name, "longest"] = f"MAX({self.length}({x}))"
+                cells[name, "not digits"] = \
+                    f"COUNT(CASE WHEN {self.not_digits(x)} THEN 1 END)"
             else:
-                parts += [f"MIN({x})", f"MAX({x})"]
+                cells[name, "min"], cells[name, "max"] = f"MIN({x})", f"MAX({x})"
             if family == NUMBER:
-                parts.append(f"COUNT(CASE WHEN {self.has_fraction(x)} THEN 1 END)")
-        return f"SELECT {', '.join(parts)} FROM {table}"
+                cells[name, "fractions"] = \
+                    f"COUNT(CASE WHEN {self.has_fraction(x)} THEN 1 END)"
+        return _one_row(cells, f"FROM {table}")
 
     def values(self, table: str, name: str, family: str) -> str:
         """Every distinct value, when there are few: one more than the
@@ -96,16 +110,12 @@ class Sql:
         return (f"SELECT DISTINCT {x} AS v FROM {table} WHERE {x} IS NOT NULL "
                 f"ORDER BY 1 LIMIT {MAX_VALUES + 1}")
 
-    def _groups(self, cols: list[str], shift: int = 0) -> tuple[str, str]:
+    def distinct_rows(self, table: str, cols: list[str]) -> Query:
         xs = [self.ident(c) for c in cols]
-        return (", ".join(f"{x}{f' + {shift}' if shift else ''} AS v{i}"
-                          for i, x in enumerate(xs)),
-                " AND ".join(f"{x} IS NOT NULL" for x in xs))
-
-    def distinct_rows(self, table: str, cols: list[str]) -> str:
-        listed, present = self._groups(cols)
-        return (f"SELECT COUNT(*) FROM (SELECT DISTINCT {listed} FROM {table} "
-                f"WHERE {present}) d")
+        listed = ", ".join(f"{x} AS v{i}" for i, x in enumerate(xs))
+        return _one_row({"rows": "COUNT(*)"}, (
+            f"FROM (SELECT DISTINCT {listed} FROM {table} WHERE "
+            f"{' AND '.join(f'{x} IS NOT NULL' for x in xs)}) d"))
 
     # Two sides of a join. `cols` are (name, family). A side is listed once
     # per spelling, not per value: the join may tell apart what the
@@ -122,12 +132,13 @@ class Sql:
         return (f"WITH x AS ({side(a, a_cols)}), y AS ({side(b, b_cols)}) ",
                 f"FROM x JOIN y ON {on}")
 
-    def match(self, a: str, a_cols: list, b: str, b_cols: list) -> str:
+    def match(self, a: str, a_cols: list, b: str, b_cols: list) -> Query:
         """One row about joining `a` to `b`, compared by the database (its
         collations, its type rules), all from one look at the data. For each
-        side: distinct values, rows with one, the most rows a value has,
-        values with more than one, spellings. Then: pairs of spellings that
-        meet, and how many distinct values of each side meet one."""
+        side, as (side, what): distinct values, rows with one, the most rows
+        a value has, values with more than one, spellings, and how many
+        distinct values meet one of the other side. And `pairs` of spellings
+        that meet."""
         sides, joined = self._sides(a, a_cols, b, b_cols)
         count = ("SELECT COUNT(*) AS d{0}, SUM(n) AS r{0}, MAX(n) AS m{0}, "
                  "SUM(CASE WHEN n > 1 THEN 1 ELSE 0 END) AS u{0}, SUM(k) AS s{0} FROM ")
@@ -144,38 +155,47 @@ class Sql:
                 return f"COUNT(DISTINCT {side}.v0)"
             listed = ", ".join(f"{side}.{v}" for v in every)
             return f"(SELECT COUNT(*) FROM (SELECT DISTINCT {listed} {joined}) e{side})"
-        return (f"{sides}SELECT * FROM {own('x', a_cols)}, {own('y', b_cols)}, "
-                f"(SELECT COUNT(*) AS pairs, {met('x')} AS mx, {met('y')} AS my "
-                f"{joined}) j")
+        cells = {(side, what): f"{letter}{s}" for side, s in (("a", "x"), ("b", "y"))
+                 for what, letter in (("distinct", "d"), ("rows", "r"), ("most", "m"),
+                                      ("repeated", "u"), ("spellings", "s"),
+                                      ("met", "e"))}
+        return _one_row({**cells, "pairs": "pairs"}, (
+            f"FROM {own('x', a_cols)}, {own('y', b_cols)}, "
+            f"(SELECT COUNT(*) AS pairs, {met('x')} AS ex, {met('y')} AS ey "
+            f"{joined}) j"), first=sides)
 
     def joined_rows(self, a: str, a_cols: list, b: str, b_cols: list,
-                    of_a: bool) -> str:
+                    of_a: bool) -> Query:
         """On the join itself: how many spellings of one side meet the
-        other, the rows they meet there, the most one meets, how many meet
-        more than one. `of_a`: the rows of `a` that a value of `b` meets."""
+        other (`values`), the rows they meet there, the most one meets, how
+        many meet more than one (`repeated`). `of_a`: the rows of `a` that a
+        value of `b` meets."""
         sides, joined = self._sides(a, a_cols, b, b_cols)
         one, other, cols = ("y", "x", b_cols) if of_a else ("x", "y", a_cols)
         by = ", ".join(self.spelled(f"{one}.v{i}")[1] if f == TEXT else f"{one}.v{i}"
                        for i, (_c, f) in enumerate(cols))
-        return (f"{sides}SELECT COUNT(*), SUM(n), MAX(n), SUM(CASE WHEN n > 1 "
-                f"THEN 1 ELSE 0 END) FROM (SELECT SUM({other}.n) AS n {joined} "
-                f"GROUP BY {by}) g")
+        return _one_row({"values": "COUNT(*)", "rows": "SUM(n)", "most": "MAX(n)",
+                         "repeated": "SUM(CASE WHEN n > 1 THEN 1 ELSE 0 END)"},
+                        f"FROM (SELECT SUM({other}.n) AS n {joined} GROUP BY {by}) g",
+                        first=sides)
 
     def numeric(self, name: str, digits: bool) -> str:
         x = self.ident(name)
         return self.as_number(x) if digits else x
 
     def matched_shifted(self, a: str, a_num: str, b: str, b_num: str,
-                        shift: int) -> str:
-        """`matched` on numbers, after adding `shift` to one side: how many
-        would be found by chance."""
-        return (f"SELECT COUNT(*) FROM (SELECT DISTINCT {a_num} + {shift} AS v "
-                f"FROM {a} WHERE {a_num} IS NOT NULL) x JOIN (SELECT DISTINCT "
-                f"{b_num} AS v FROM {b} WHERE {b_num} IS NOT NULL) y ON x.v = y.v")
+                        shift: int) -> Query:
+        """Distinct numbers of one side found in the other after adding
+        `shift` to them: how many would be found by chance."""
+        return _one_row({"found": "COUNT(*)"}, (
+            f"FROM (SELECT DISTINCT {a_num} + {shift} AS v "
+            f"FROM {a} WHERE {a_num} IS NOT NULL) x JOIN (SELECT DISTINCT "
+            f"{b_num} AS v FROM {b} WHERE {b_num} IS NOT NULL) y ON x.v = y.v"))
 
-    def ranges(self, table: str, nums: list[str]) -> str:
-        return ("SELECT " + ", ".join(f"MIN({n}), MAX({n})" for n in nums)
-                + f" FROM {table}")
+    def ranges(self, table: str, nums: dict[str, str]) -> Query:
+        """`nums`: {column: its number}; cells (column, "min" or "max")."""
+        return _one_row({(c, f.lower()): f"{f}({n})" for c, n in nums.items()
+                         for f in ("MIN", "MAX")}, f"FROM {table}")
 
     def sketch(self, table: str, name: str, family: str, digits: bool,
                limit: int) -> str:

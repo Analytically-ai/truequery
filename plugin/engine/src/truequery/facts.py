@@ -235,7 +235,9 @@ _FACTS = {
 # One finished piece of a build (a line of progress.jsonl).
 _PIECE = {
     "piece": _word("table", "links"),
-    "kind": _word("to a key", "no key", "near-copies", "groups"), "digest": _HEX, "name": _Name,
+    "kind": _word("declared", "best names", "to a key", "no key", "near-copies",
+                  "groups"),
+    "digest": _HEX, "name": _Name,
     "values": _is_flag, "table": _TABLE, "links": [_LINK],
     "near_copies": [_NEAR_COPY], "groups": [_GROUP],
     "not_checked": [_NOT_CHECKED], "read": _COST,
@@ -995,10 +997,11 @@ def choose_values(meta: dict, flag: bool | None, lost: bool = False
     if flag is None:
         if lost:
             return False, ("no values stored: the record of your choice about "
-                           "them can't be read, and it may have been no")
+                           "them can't be read, and it may have been "
+                           "--no-values (--values turns them on)")
         if meta.get("values") is False:
             return False, ("no values stored: they were turned off for this "
-                           "database before")
+                           "database before (--values turns them on)")
         return True, None
     return flag, None
 
@@ -1029,9 +1032,10 @@ def status_lines(name: str, store: Store) -> list[str]:
     head = f"connection {name}, {meta.get('kind', '?')} database " \
            f"{shown(meta.get('database', '?'))}"
     ours, _other = store.files()
-    off = why_off or ("as you chose" if meta.get("values") is False else "")
+    off = why_off or ("--no-values" if meta.get("values") is False else "")
     if not {FACTS, PROGRESS} & set(ours):
-        return [f"connection {name}: nothing measured yet"
+        return [f"connection {name}: nothing measured yet (truequery init "
+                f"--from-db {name} --measure)"
                 + (f". No values will be stored ({off})" if off else "")]
     lines, unread = [head], FACTS in ours and not doc
     if doc:
@@ -1107,7 +1111,8 @@ def run_status(root: str, connections: dict, only: str | None) -> tuple[int, lis
         found = stores_for(target)
         mine.update(s.folder for s in found)
         if not found:
-            out.append(f"connection {name}: nothing measured yet")
+            out.append(f"connection {name}: nothing measured yet (truequery "
+                       f"init --from-db {name} --measure)")
         for store in found:
             out += status_lines(name, store)
     if not only:

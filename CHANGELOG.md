@@ -29,6 +29,11 @@
   contract marks `pii: true`, never get one. Without `--measure`, `init
   --from-db` reads no rows, as before.
   [Databases →](docs/databases.md#measured-facts-sqlite-and-mysql)
+- **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
+  too) with "stopped" and exit 130. On SQLite it was reported as a failed
+  query.
+- **SQLite's generated columns** are listed by `context` and
+  `init --from-db`. They were left out.
 
 ## 0.4.0 (2026-12-16)
 
