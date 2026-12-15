@@ -593,8 +593,11 @@ project is refused. The file holds:
   another table's key, with the share found each way, why it counts as a
   link (the names, part of a name when the values also cover the key, or
   the values alone when accident is ruled out), and how many rows each
-  side has per value (mean, most, share with more than one). A link to a
-  table with fewer than 20 rows says the table is small;
+  side has per value (mean, most, share with more than one). The two
+  columns are compared by the database, as a join would. Where they don't
+  agree on which values are equal (`a` and `A`, or 1 and `001`), the rows
+  per value are counted on the join itself, and the link says so. A link to
+  a table with fewer than 20 rows says the table is small;
 - groups: columns that hold exactly the same values, unique in two tables
   or more. Any two of them join, so they are stored once, not as a link
   for every two, and a link to one of them holds for the others;
@@ -620,8 +623,10 @@ lists what it didn't reach. A query that takes over 5 minutes is stopped
 and listed as timed out.
 
 Running it again counts each table's rows, and measures again only the
-tables whose count, columns or keys changed. It doesn't notice rows edited
-in place, nor try a timed-out query again: `--fresh` measures every table
+tables whose count, columns or keys changed. Then it works out the links
+again with fresh counts; if those show that a table's rows were edited in
+place, that table is measured again too. Other edits in place go unnoticed,
+and a timed-out query isn't tried again: `--fresh` measures every table
 again (or those in `--tables`). `truequery facts status` says when the
 facts are from.
 

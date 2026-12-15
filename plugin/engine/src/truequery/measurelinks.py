@@ -35,7 +35,7 @@ from itertools import groupby
 from truequery import facts as F
 from truequery.measure import (
     ID_ENDS, ID_WORDS, MIN_KEY_ROWS, Reader, Table, _digest, _Failed, _now,
-    _singular, idish, joinable, words)
+    _singular, counts, idish, joinable, words)
 from truequery.measuresql import DATE, NUMBER, TEXT
 
 SKETCH = 5_000             # hashes kept per column
@@ -112,6 +112,47 @@ class Found:
     cant_tell_more: int = 0
     digest: str = ""
     reused: bool = False
+    # Tables whose rows aren't what their facts say: changed since.
+    stale: list[Table] = field(default_factory=list)
+
+
+@dataclass
+class Side:
+    """One side of a join: its distinct values, and how many of them the
+    other side has."""
+    distinct: int
+    rows: int
+    most: int
+    repeated: int
+    spellings: int
+    met: int = 0
+
+    @property
+    def share(self) -> float:
+        return _share(self.met, self.distinct)
+
+    @property
+    def rows_per_value(self) -> dict:
+        return _per_value(self.distinct, self.rows, self.most, self.repeated)
+
+
+@dataclass
+class Match:
+    """What joining two columns gives, all counted in one statement."""
+    a: Side
+    b: Side
+    pairs: int
+
+    @property
+    def one_to_one(self) -> bool:
+        """Each value meets at most one of the other side, in one spelling:
+        then a side's own rows per value are what a join repeats."""
+        return self.pairs == self.a.met == self.b.met and all(
+            s.spellings == s.distinct for s in (self.a, self.b))
+
+    @property
+    def same_values(self) -> bool:
+        return self.a.distinct == self.a.met == self.b.met == self.b.distinct
 
 
 # -- names ------------------------------------------------------------------------
@@ -137,7 +178,13 @@ def _same(a: str, b: str) -> bool:
 def names_fit(x: Column, k: Column) -> str | None:
     """Why the name of `x` says it points at `k`, or None."""
     if x.table is k.table:
-        return "refers to its own table" if set(words(x.name)) & SELF_WORDS else None
+        said = set(words(x.name))
+        # `parent`, `reports_to`, `manager_id`; not `next_due_days`.
+        return "refers to its own table" if said & SELF_WORDS and not counts(x.name) \
+            and (idish(x.name) or not _plural_name(x.name) and said <= {
+                *SELF_WORDS, *_table_words(x.table), "to", "by"}) else None
+    if counts(x.name):
+        return None
     mine, table = x.core, _table_words(k.table)
     while len(mine) > 1 and mine[-1].isdigit():
         mine = mine[:-1]                # player_1, player_2
@@ -164,7 +211,7 @@ def shared_part(x: Column, k: Column) -> int:
     `vendjoin` and `vendor_trace`, `comm_locref` in `communication` and
     `location`. Or with their end, for a whole word: `hero`, `superhero`.
     0 when too few; below MIN_KEY_ROWS rows only a whole word counts."""
-    if x.table is k.table or not x.core:
+    if x.table is k.table or not x.core or counts(x.name):
         return 0
     mine = x.core[-1].rstrip("0123456789")
     own = _common(mine, "".join(words(x.table.bare)))
@@ -324,7 +371,6 @@ def _estimate(x: Column, mine: set, k: Column) -> float | None:
 class _Asker:
     def __init__(self, reader: Reader, sql, found: Found) -> None:
         self.reader, self.sql, self.found = reader, sql, found
-        self.per_value: dict[tuple, dict | None] = {}
 
     def ranges(self, columns: list[Column]) -> None:
         """Smallest and largest of the number columns, one scan a table."""
@@ -355,55 +401,60 @@ class _Asker:
         hashes = sorted({int(r[0]) for r in got if r[0] is not None})
         c.sketch, c.cut = array("q", hashes), len(got) == SKETCH
 
-    def matched(self, a: Table, a_cols, b: Table, b_cols) -> int:
-        return self.reader.one(self.sql.matched(
-            a.sql_name, a_cols, b.sql_name, b_cols), a.rows + b.rows)[0]
+    @staticmethod
+    def _ends(a: Table, a_cols, b: Table, b_cols) -> tuple:
+        return (a.sql_name, [(c, a.families[c]) for c in a_cols],
+                b.sql_name, [(c, b.families[c]) for c in b_cols])
 
-    def chance(self, x: Column, k: Column) -> float:
-        """The share of x's values still found after shifting them."""
+    def match(self, a: Table, a_cols, b: Table, b_cols) -> Match:
+        """`a` joined to `b`, in that order: SQLite takes the left side's
+        collation."""
+        cells = [int(c or 0) for c in self.reader.one(
+            self.sql.match(*self._ends(a, a_cols, b, b_cols)), a.rows + b.rows)]
+        got = Match(Side(*cells[:5], met=cells[11]), Side(*cells[5:10], met=cells[12]),
+                    pairs=cells[10])
+        for table, cols, side in ((a, a_cols, got.a), (b, b_cols, got.b)):
+            facts = table.entry["measured"]["columns"].get(cols[0], {})
+            if len(cols) == 1 and "distinct" in facts and (side.distinct, side.rows) \
+                    != (facts["distinct"], table.rows - facts["nulls"]) \
+                    and table not in self.found.stale:
+                self.found.stale.append(table)
+        return got
+
+    def chance(self, x: Column, k: Column, distinct: int) -> float:
+        """The share of x's `distinct` values still found after shifting
+        them."""
         if not x.numeric:
             return min(k.distinct / _room(k), 1.0)
         found = max(self.reader.one(self.sql.matched_shifted(
             x.table.sql_name, self.number(x), k.table.sql_name, self.number(k), n),
             x.table.rows + k.table.rows)[0] for n in SHIFTS)
-        return max(found, 1) / x.distinct
+        return max(found, 1) / distinct
 
-    def rows_per_value(self, table: Table, cols: list[str]) -> dict | None:
-        """{mean, max, repeated}: rows per value, the most one value has,
-        and the share of values with more than one row."""
-        if [c.lower() for c in cols] in _unique(table):
-            return {"mean": 1, "max": 1, "repeated": 0}
-        at = (table.name, *cols)
-        if at not in self.per_value:
-            self.per_value[at] = None
-            try:
-                values, rows, most, repeated = self.reader.one(
-                    self.sql.rows_per_value(table.sql_name, cols), table.rows)
-            except _Failed as exc:
-                self.found.missed.append({"what": "rows per value",
-                                          "table": table.name,
-                                          "columns": list(cols), **exc.why})
-            else:
-                if values:
-                    self.per_value[at] = {
-                        "mean": round(float(rows) / values, 3), "max": int(most),
-                        "repeated": _share(int(repeated), values)}
-        return self.per_value[at]
-
-    def link(self, a: Table, a_cols, b: Table, b_cols, **more) -> dict:
+    def link(self, a: Table, a_cols, b: Table, b_cols, got: Match | None = None,
+             **more) -> dict:
+        """The link as stored; `got` is `a` matched to `b`."""
         out = {"from": {"table": a.name, "columns": list(a_cols)},
                "to": {"table": b.name, "columns": list(b_cols)}, **more}
-        if a.rows and b.rows and "not_measured" not in more:
-            sides = {"from": self.rows_per_value(a, list(a_cols)),
-                     "to": self.rows_per_value(b, list(b_cols))}
-            out["rows_per_value"] = {k: v for k, v in sides.items() if v}
+        if got is None:
+            return out
+        out["measured"] = {"at": _now(), "all_rows": True, "share": got.a.share,
+                           "share_back": got.b.share}
+        if got.one_to_one:
+            out["rows_per_value"] = {"from": got.a.rows_per_value,
+                                     "to": got.b.rows_per_value}
+        elif got.pairs:
+            try:
+                out["rows_per_value"] = {
+                    side: _per_value(*map(int, self.reader.one(self.sql.joined_rows(
+                        *self._ends(a, a_cols, b, b_cols), of_a=side == "from"),
+                        a.rows + b.rows))) for side in ("from", "to")}
+                out["counted_on_join"] = True
+            except _Failed as exc:
+                self.found.missed.append({
+                    "what": "rows per value", "table": a.name, "columns": list(a_cols),
+                    "to": b.name, "to_columns": list(b_cols), **exc.why})
         return out
-
-    def remember(self, links: list[dict]) -> None:
-        """Rows per value that a stopped run already counted."""
-        for link in links:
-            for end, got in link.get("rows_per_value", {}).items():
-                self.per_value[(link[end]["table"], *link[end]["columns"])] = got
 
 
 def _unique(table: Table) -> list[list[str]]:
@@ -413,13 +464,18 @@ def _unique(table: Table) -> list[list[str]]:
 
 def _share(part: int, whole: int) -> float:
     """Rounded, but 1 only for all of them and 0 only for none."""
-    if part >= whole:
+    if not 0 <= part <= whole or not whole:
+        raise _Failed("counts don't add up")
+    if part == whole:
         return 1
-    return min(max(round(part / whole, 4), 0.0001), 0.9999) if part > 0 else 0
+    return min(max(round(part / whole, 4), 0.0001), 0.9999) if part else 0
 
 
-def _measured(share: float, back: float) -> dict:
-    return {"at": _now(), "all_rows": True, "share": share, "share_back": back}
+def _per_value(values: int, rows: int, most: int, repeated: int) -> dict:
+    """Rows per value, the most one value has, and the share of values with
+    more than one."""
+    return {"mean": round(rows / values, 3) if rows != values else 1, "max": most,
+            "repeated": _share(repeated, values)}
 
 
 # -- near-copies ----------------------------------------------------------------------
@@ -468,17 +524,14 @@ def _copy(a: Table, b: Table, score: float, b_cols: dict, ask: _Asker) -> dict:
     facts = [{n.lower(): c for n, c in t.entry["measured"]["columns"].items()}
              for t in (a, b)]
     for key in [k for k in _unique(a) + _unique(b) if set(k) <= low]:
-        sizes = [f[key[0]].get("distinct") if len(key) == 1 else
-                 t.rows if key in _unique(t) else None for t, f in zip((a, b), facts)]
-        if not all(sizes):
+        if not all(f[c].get("distinct") for f in facts for c in key):
             continue
-        mine = [next(n for n in common if n.lower() == k) for k in key]
+        mine = _spelled(a, key)
         try:
-            n = ask.matched(a, mine, b, mine)   # names match in any case
+            got = ask.match(a, mine, b, _spelled(b, key))
+            out["key"] = {"columns": mine, "share": [got.a.share, got.b.share]}
         except _Failed as exc:
             out["not_measured"] = exc.why
-        else:
-            out["key"] = {"columns": mine, "share": [_share(n, s) for s in sizes]}
         break
     return out
 
@@ -573,36 +626,35 @@ def _declared_links(tables: list[Table], foreign_keys, ask: _Asker) -> dict:
         if a is None:
             continue
         to_cols = fk.to_columns or (b.meta.primary_key if b else ())
-        if b is None or len(to_cols) != len(fk.columns):
-            ask.found.missed.append({"what": "link", "table": a.name,
-                                     "columns": _spelled(a, fk.columns),
-                                     "reason": "other schema"})
+        mine, theirs = _spelled(a, fk.columns), b and _spelled(b, to_cols)
+        if not mine or not theirs or len(mine) != len(theirs):
+            # SQLite takes a key to a table or a column that isn't there.
+            ask.found.missed.append({
+                "what": "link", "table": a.name,
+                **({"columns": mine} if mine else {}),
+                **({"to": b.name} if b else {}),
+                "reason": "no such key" if b else
+                "no such table" if ask.sql.name == "sqlite" else "other schema"})
             continue
-        out.setdefault(a.name, []).append(
-            (a, _spelled(a, fk.columns), b, _spelled(b, to_cols)))
+        out.setdefault(a.name, []).append((a, mine, b, theirs))
     return out
 
 
-def _spelled(t: Table, cols) -> list[str]:
+def _spelled(t: Table, cols) -> list[str] | None:
     """The columns as the table spells them (SQLite's foreign keys can use
-    another case)."""
+    another case); None when one isn't in the catalog."""
     by_low = {c.name.lower(): c.name for c in t.meta.columns}
-    return [by_low.get(c.lower(), c) for c in cols]
+    found = [by_low.get(c.lower()) for c in cols]
+    return found if all(found) else None
 
 
 def _declared_link(a: Table, a_cols, b: Table, b_cols, ask: _Asker) -> dict:
     more: dict = {"source": "declared", "kind": "to a key"}
     if a.rows and b.rows:
         try:
-            n = ask.matched(a, a_cols, b, b_cols)
-            sizes = []
-            for t, cols in ((a, a_cols), (b, b_cols)):
-                col = t.entry["measured"]["columns"][cols[0]]
-                sizes.append(col["distinct"] if len(cols) == 1 and "distinct" in col
-                             else ask.reader.one(ask.sql.distinct_rows(
-                                 t.sql_name, cols), t.rows)[0])
-            if all(sizes):
-                more["measured"] = _measured(*(_share(n, s) for s in sizes))
+            got = ask.match(a, a_cols, b, b_cols)
+            if got.a.distinct and got.b.distinct:
+                return ask.link(a, a_cols, b, b_cols, got, **more)
         except _Failed as exc:
             more["not_measured"] = exc.why
     elif a.rows is None or b.rows is None:
@@ -612,17 +664,17 @@ def _declared_link(a: Table, a_cols, b: Table, b_cols, ask: _Asker) -> dict:
 
 
 def _key_link(x: Column, k: Column, why: str | None, ask: _Asker) -> dict | None:
-    n = ask.matched(x.table, [x.name], k.table, [k.name])
-    share, back = _share(n, x.distinct), _share(n, k.distinct)
+    got = ask.match(x.table, [x.name], k.table, [k.name])
+    share, back = got.a.share, got.b.share
     more: dict = {"source": "measured"}
     if why == PART_WHY and (share < VALUES_SHARE or back < PART_COVERS):
         return None
     if why is None:
         if share < (VALUES_SHARE if k.is_key else 1):
             return None
-        chance = ask.chance(x, k)
+        chance = ask.chance(x, k, got.a.distinct)
         if k.is_key and (chance > MAX_CHANCE or
-                         _evidence(x.distinct, share, chance) < EVIDENCE):
+                         _evidence(got.a.distinct, share, chance) < EVIDENCE):
             return None
         why, more["chance"] = "values", round(chance, 4)
     if share < NAMED_SHARE:
@@ -632,12 +684,13 @@ def _key_link(x: Column, k: Column, why: str | None, ask: _Asker) -> dict | None
     if x.is_key and _is_target(x) and (back, names_fit(k, x) == "named after the table") \
             > (share, why == "named after the table"):
         more["why"] = [names_fit(k, x) or why]
-        x, k, share, back = k, x, back, share
+        x, k = k, x
+        got = ask.match(x.table, [x.name], k.table, [k.name]) if TEXT in (
+            x.family, k.family) else Match(got.b, got.a, got.pairs)
     more["kind"] = "to a key" if k.is_key else "no key"
     if k.table.rows < MIN_KEY_ROWS:
         more["small_table"] = True
-    return ask.link(x.table, [x.name], k.table, [k.name],
-                    measured=_measured(share, back), **more)
+    return ask.link(x.table, [x.name], k.table, [k.name], got, **more)
 
 
 def _alike(cols: list[Column]) -> list[tuple[bool, list[Column]]]:
@@ -689,19 +742,20 @@ def _groups(cols: list[Column], twins: set, ask: _Asker) -> list[dict]:
             first, *rest = same
             try:
                 if first.numeric and not named and not _thin(
-                        first, ask.chance(first, first)):
+                        first, ask.chance(first, first, first.distinct)):
                     continue
-                held = [first] + [c for c in rest if ask.matched(
-                    c.table, [c.name], first.table, [first.name]) >= first.distinct]
+                held, sides = [first], []
+                for c in rest:
+                    got = ask.match(c.table, [c.name], first.table, [first.name])
+                    if got.same_values:
+                        held.append(c)
+                        sides = (sides or [got.b]) + [got.a]
                 if not _groupable(held):
                     continue
-                members = [{"table": c.table.name, "column": c.name}
-                           for c in held]
-                for m, c in zip(members, held):
-                    got = ask.rows_per_value(c.table, [c.name])
-                    if got:
-                        m["rows_per_value"] = got
-                out.append({"columns": members, "distinct": first.distinct,
+                members = [{"table": c.table.name, "column": c.name,
+                            "rows_per_value": side.rows_per_value}
+                           for c, side in zip(held, sides)]
+                out.append({"columns": members, "distinct": sides[0].distinct,
                             "source": "measured", "at": _now(), "all_rows": True})
                 taken |= {id(c) for c in held}
             except _Failed as exc:
@@ -787,12 +841,11 @@ def _without_detours(links: list[dict], groups: list[dict]) -> list[dict]:
 
 
 def _plain_link(a: Column, b: Column, why: str, ask: _Asker) -> dict | None:
-    n = ask.matched(a.table, [a.name], b.table, [b.name])
-    if n < OVERLAP * min(a.distinct, b.distinct):
+    got = ask.match(a.table, [a.name], b.table, [b.name])
+    if not got.pairs or max(got.a.share, got.b.share) < OVERLAP:
         return None
-    return ask.link(a.table, [a.name], b.table, [b.name], source="measured",
-                    kind="no key", why=[why], measured=_measured(
-                        _share(n, a.distinct), _share(n, b.distinct)))
+    return ask.link(a.table, [a.name], b.table, [b.name], got, source="measured",
+                    kind="no key", why=[why])
 
 
 def _try(work: dict, make, linked: set, ask: _Asker) -> list[dict]:
@@ -853,7 +906,6 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
         else:
             found.missed += saved["not_checked"]
             reader.charge(saved["read"]["rows"], saved["read"]["queries"])
-        ask.remember(saved.get("links", []))
         found.links += saved.get("links", [])
         return saved
 
