@@ -176,8 +176,17 @@ def _singular(word: str) -> str:
     return word
 
 
+def counts(name: str) -> bool:
+    """`num_orders`, `no_of_items`: a count, not a number that names one."""
+    parts = words(name)
+    return len(parts) > 1 and parts[0] in ("no", "nr", "num", "number") and \
+        not ID_WORDS & set(parts[1:])
+
+
 def idish(name: str) -> bool:
     parts = words(name)
+    if counts(name):
+        return False
     return bool(ID_WORDS & set(parts)) or bool(parts) and (
         len(parts[-1]) >= 5 and parts[-1].endswith(ID_ENDS))
 
@@ -650,27 +659,45 @@ def _build(store, target, reader, wanted, values, private, say, started):
     # decides the order.
     for t in reused:
         reader.charge(t.entry["read"]["rows"], t.entry["read"]["queries"])
-    reader.share = TABLE_SHARE
     counted.sort(key=lambda pair: (pair[0], pair[1].name))
-    for n, (rows, t) in enumerate(counted, 1):
-        if not reader.afford(rows):
-            t.entry["not_measured"] = {"reason": "budget"}
-            say(f"[{n}/{len(counted)}] {F.shown(t.name)}: not measured (budget)")
-            continue
-        measure_table(t, rows, reader, sql, values,
-                      F.marked_columns(private, t.name))
-        store.add_piece({"piece": "table", "digest": t.digest, "name": t.name,
-                         "values": values, "table": t.entry,
-                         "not_checked": t.missed}, names)
-        keys = len(t.entry["measured"]["keys"])
-        say(f"[{n}/{len(counted)}] {F.shown(t.name)}: {rows:,} rows, "
-            f"{F._plural(len(t.meta.columns), 'column')}"
-            + (f", {F._plural(keys, 'measured key')}" if keys else ""))
-    reader.share = 1.0
 
-    links = measurelinks.build(tables, details.foreign_keys, reader, sql, store,
-                               names, target.database, pieces,
-                               {} if redo else old, say)
+    def measure(todo: list, share: float) -> None:
+        reader.share = share
+        for n, (rows, t) in enumerate(todo, 1):
+            if not reader.afford(rows):
+                t.entry["not_measured"] = {"reason": "budget"}
+                say(f"[{n}/{len(todo)}] {F.shown(t.name)}: not measured (budget)")
+                continue
+            measure_table(t, rows, reader, sql, values,
+                          F.marked_columns(private, t.name))
+            store.add_piece({"piece": "table", "digest": t.digest, "name": t.name,
+                             "values": values, "table": t.entry,
+                             "not_checked": t.missed}, names)
+            keys = len(t.entry["measured"]["keys"])
+            say(f"[{n}/{len(todo)}] {F.shown(t.name)}: {rows:,} rows, "
+                f"{F._plural(len(t.meta.columns), 'column')}"
+                + (f", {F._plural(keys, 'measured key')}" if keys else ""))
+        reader.share = 1.0
+    measure(counted, TABLE_SHARE)
+
+    while True:
+        links = measurelinks.build(tables, details.foreign_keys, reader, sql, store,
+                                   names, target.database, pieces,
+                                   {} if redo else old, say)
+        # A link's own counts show a table whose rows were edited in place
+        # since an earlier run: measure it, and work the links out again.
+        edited = [t for t in links.stale if t in reused
+                  and (asked is None or asked & t.spelled)]
+        if not edited:
+            break
+        for t in edited:
+            say(f"{F.shown(t.name)}: its rows changed since they were "
+                "measured, so it is measured again")
+            reused.remove(t)
+            rows, t.entry, t.missed = t.rows, declared_entry(t.meta, False), []
+            measure([(rows, t)], 1.0)
+        changed += len(edited)
+        pieces = store.pieces()
     doc = {
         "version": F.VERSION, "truequery": __version__, "kind": target.kind,
         "database": target.database, "started": began, "finished": _now(),

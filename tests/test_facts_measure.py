@@ -192,7 +192,127 @@ def test_declared_keys_and_links(tmp_path):
     assert buyer["source"] == "declared" and "why" not in buyer
     assert buyer["measured"]["share"] == 0.5     # nothing enforced it
     assert {"what": "link", "table": "main.orders", "columns": ["gone"],
-            "reason": "other schema"} in result.doc["not_checked"]
+            "reason": "no such table"} in result.doc["not_checked"]
+
+
+@pytest.mark.parametrize("to", ["parent (rowid)", "parent (nope)", "parent"])
+def test_a_foreign_key_to_nothing_stops_nothing(tmp_path, to):
+    """SQLite takes one, and reads an unknown quoted name as a text."""
+    ids = [(i,) for i in range(1, 41)]
+    db = database(tmp_path / "x.sqlite",
+                  f"CREATE TABLE child (p INTEGER REFERENCES {to})",
+                  "INSERT INTO child VALUES (1), (2), (1)",
+                  parent=("x INTEGER", ids), other=("y INTEGER", ids))
+    result = build(db)
+    assert links(result) == set() and column(result, "other", "y")["distinct"] == 40
+    assert result.doc["not_checked"] == [
+        {"what": "link", "table": "main.child", "columns": ["p"],
+         "to": "main.parent", "reason": "no such key"}]
+    assert build(db).unchanged
+
+
+def joined(db: Path, a: str, x: str, b: str, y: str) -> dict:
+    """The truth, from the join itself."""
+    con = sqlite3.connect(db)
+    one = con.execute(
+        f"SELECT (SELECT COUNT(DISTINCT {x}) FROM {a} WHERE EXISTS (SELECT 1 FROM {b} "
+        f"WHERE {a}.{x} = {b}.{y})) * 1.0 / (SELECT COUNT(DISTINCT {x}) FROM {a}), "
+        f"(SELECT COUNT(DISTINCT {y}) FROM {b} WHERE EXISTS (SELECT 1 FROM {a} "
+        f"WHERE {a}.{x} = {b}.{y})) * 1.0 / (SELECT COUNT(DISTINCT {y}) FROM {b})"
+    ).fetchone()
+    most = con.execute(
+        f"SELECT MAX(n) FROM (SELECT COUNT(*) AS n FROM {a} JOIN {b} "
+        f"ON {a}.{x} = {b}.{y} GROUP BY {a}.rowid)").fetchone()[0]
+    con.close()
+    return {"share": round(one[0], 4), "share_back": round(one[1], 4), "most": most}
+
+
+@pytest.mark.parametrize("a_type,a_rows,b_type,b_rows,want", [
+    # `r1` meets `r1` and `R1`
+    ("TEXT COLLATE NOCASE", [f"r{i % 40 + 1}" for i in range(600)],
+     "TEXT", [f"{c}{i}" for c in "rR" for i in range(1, 21)],
+     {"share": 0.5, "share_back": 1, "most": 2}),
+    # 1 meets `1`, `001` and `00001`
+    ("INTEGER", [i % 30 + 1 for i in range(600)],
+     "TEXT", [f"{z}{i}" for z in ("", "00", "0000") for i in range(1, 21)],
+     {"share": 0.6667, "share_back": 1, "most": 3}),
+    # the key's own rule is looser than the join's
+    ("TEXT", [f"{c}{i}" for c in "rR" for i in range(30)] * 2,
+     "TEXT COLLATE NOCASE", [f"r{i}" for i in range(30)],
+     {"share": 0.5, "share_back": 1, "most": 1}),
+])
+def test_two_sides_that_dont_agree_on_equal(tmp_path, a_type, a_rows, b_type,
+                                            b_rows, want):
+    db = database(tmp_path / "x.sqlite",
+                  sale=(f"w INTEGER, region_code {a_type}", [(0, v) for v in a_rows]),
+                  region=(f"region_code {b_type}, n INTEGER", [(v, 0) for v in b_rows]))
+    [link] = build(db).doc["links"]
+    ends = [link[e]["table"][5:] for e in ("from", "to")]
+    truth = joined(db, ends[0], "region_code", ends[1], "region_code")
+    assert ends == ["sale", "region"] and truth == want
+    got = {"share": link["measured"]["share"], "share_back":
+           link["measured"]["share_back"], "most": link["rows_per_value"]["to"]["max"]}
+    assert got == truth
+    assert ("counted_on_join" in link) is (want["most"] > 1)
+
+
+def test_a_count_that_cant_be_right_is_not_measured(shop_db):
+    """Nothing is capped at 1 to hide it."""
+    class Wrong(SQLiteAdapter):
+        def execute_readonly(self, sql, **kw):
+            got = super().execute_readonly(sql, **kw)
+            if sql.startswith("WITH x"):
+                object.__setattr__(got, "rows", (
+                    (*got.rows[0][:11], 10**6, 10**6),))
+            return got
+    result = build(shop_db, Wrong)
+    assert result.doc["links"] == []
+    assert "counts don't add up" in {m["reason"] for m in result.doc["not_checked"]}
+
+
+def test_a_link_never_mixes_two_builds(tmp_path):
+    """Rows edited in place don't change the count, but a link's own
+    numbers come from one look at the data, and show the edit."""
+    db = database(tmp_path / "x.sqlite",
+                  customer=("id INTEGER, w INTEGER", [(i, 0) for i in range(1, 101)]),
+                  orders=("id INTEGER, customer_id INTEGER",
+                          [(i, i % 50 + 1) for i in range(1, 601)]),
+                  extra=("z INTEGER", []))
+    build(db)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE orders SET customer_id = id % 160 + 1")
+    con.execute("ALTER TABLE extra ADD COLUMN w INTEGER")
+    con.commit()
+    con.close()
+    result = build(db)
+    [link] = result.doc["links"]
+    truth = joined(db, "orders", "customer_id", "customer", "id")
+    assert link["measured"]["share"] == truth["share"] == 0.625
+    assert link["rows_per_value"]["from"]["max"] == 4
+    assert column(result, "orders", "customer_id")["distinct"] == 160
+    assert result.changed == 1 and build(db).unchanged
+
+
+@pytest.mark.parametrize("name", [
+    "num_orders", "no_of_orders", "number_of_orders", "nr_orders", "reply_count",
+    "original_price", "next_due_days", "previous_orders", "duplicate_count",
+    "parent_count", "prior_year_sales"])
+def test_a_count_is_not_a_link(tmp_path, name):
+    db = database(tmp_path / "x.sqlite",
+                  orders=("id INTEGER, t TEXT", [(i, "x") for i in range(1, 301)]),
+                  cust=(f"id INTEGER, {name} INTEGER",
+                        [(i, i % 9 + 1) for i in range(1, 301)]))
+    assert links(build(db)) == set()
+
+
+def test_large_whole_numbers_are_whole(tmp_path):
+    first = 1_200_000_000_000_000_001
+    db = database(tmp_path / "x.sqlite", tw=(
+        "tweet_id INTEGER, half REAL", [(first + i * 7, i / 2) for i in range(60)]))
+    result = build(db)
+    assert column(result, "tw", "tweet_id")["whole"] is True
+    assert column(result, "tw", "half")["whole"] is False
+    assert keys(result, "tw")[0] == ["tweet_id"]
 
 
 # -- what isn't a link or a key ------------------------------------------------------
@@ -242,13 +362,23 @@ def test_sparse_values_are_evidence_and_holes_are_tolerated(tmp_path):
     ("votes", "votes", "id", None),
     ("id", "customers", "id", None),
     ("buyer", "customers", "id", None),
+    ("num_customers", "customers", "id", None),
+    ("number_of_customers", "customers", "id", None),
+    ("parent_id", None, "id", "refers to its own table"),
+    ("reports_to", None, "id", "refers to its own table"),
+    ("parent_fact", None, "id", "refers to its own table"),
+    ("previous_orders", None, "id", None),
+    ("original_price", None, "id", None),
 ])
 def test_names(name, table, key, want):
     def col(t, n):
         one = M.Table(meta=None, bare=t, sql_name=t, is_view=False, digest="",
                       entry={}, families={})
         return L.Column(one, n, "number", {}, False, L.core(n))
-    assert L.names_fit(col("facts", name), col(table, key)) == want
+    x, k = col("facts", name), col(table or "facts", key)
+    if table is None:
+        k.table = x.table
+    assert L.names_fit(x, k) == want
 
 
 def test_a_pair_is_a_key_only_when_chance_would_repeat_it(tmp_path):
@@ -558,13 +688,13 @@ def test_a_table_dropped_after_the_catalog_was_read(shop_db):
 
 def test_a_timeout_is_recorded_and_the_rest_goes_on(shop_db):
     result = build(shop_db, failing(
-        lambda sql: 'COUNT(DISTINCT "total")' in sql or "SUM(n)" in sql
+        lambda sql: 'COUNT(DISTINCT "total")' in sql or sql.startswith("WITH")
         and '"visits"' in sql, errors.QueryTimeout("x", code="3024")))
     assert column(result, "orders", "total") == {
         "not_measured": {"reason": "timed out", "code": "3024"}}
     assert column(result, "orders", "status")["distinct"] == 4
-    missed = [m for m in result.doc["not_checked"] if m["what"] == "rows per value"]
-    assert {m["table"] for m in missed} == {"main.visits"}
+    assert {(m["what"], *m["columns"], m["to"][5:]) for m in result.doc["not_checked"]
+            if m["table"] == "main.visits"} == {("link", "customer_id", "customers")}
 
 
 def test_a_table_that_keeps_timing_out_is_left(shop_db):
@@ -660,7 +790,7 @@ def test_a_stopped_build_goes_on_to_the_same_file(shop_db):
         assert rest.reused == len(done)
         for name in done:
             assert not [s for s in asked if "COUNT(DISTINCT" in s
-                        and f'"{name[5:]}"' in s]
+                        and not s.startswith("WITH") and f'"{name[5:]}"' in s]
         assert not os.path.exists(store.path(F.PROGRESS))
 
 

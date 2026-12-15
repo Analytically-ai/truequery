@@ -187,6 +187,9 @@ _LINK = {
     "measured": {"at": _TIME, "all_rows": _is_flag, "share": _is_number,
                  "share_back": _is_number},
     "rows_per_value": {"from": _ROWS_PER_VALUE, "to": _ROWS_PER_VALUE},
+    # The two sides don't agree on which values are equal (`a`, `A`; 1,
+    # `001`), so the rows are those a join gives, over matching values.
+    "counted_on_join": _is_flag,
     "not_measured": _WHY_NOT,
 }
 _NEAR_COPY = {

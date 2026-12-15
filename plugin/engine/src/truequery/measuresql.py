@@ -39,6 +39,14 @@ class Sql:
     def not_digits(self, x: str) -> str:
         raise NotImplementedError
 
+    def has_fraction(self, x: str) -> str:
+        return f"{x} <> ROUND({x})"
+
+    def spelled(self, x: str) -> tuple[str, str]:
+        """(a text to list, what to group by) for one row per spelling,
+        still compared under the column's own collation."""
+        raise NotImplementedError
+
     def exact_min(self, x: str) -> str:
         """One spelling per value where the collation calls several equal."""
         raise NotImplementedError
@@ -74,7 +82,7 @@ class Sql:
             else:
                 parts += [f"MIN({x})", f"MAX({x})"]
             if family == NUMBER:
-                parts.append(f"COUNT(CASE WHEN {x} <> ROUND({x}) THEN 1 END)")
+                parts.append(f"COUNT(CASE WHEN {self.has_fraction(x)} THEN 1 END)")
         return f"SELECT {', '.join(parts)} FROM {table}"
 
     def values(self, table: str, name: str, family: str) -> str:
@@ -99,24 +107,59 @@ class Sql:
         return (f"SELECT COUNT(*) FROM (SELECT DISTINCT {listed} FROM {table} "
                 f"WHERE {present}) d")
 
-    def rows_per_value(self, table: str, cols: list[str]) -> str:
-        """Values, their rows, the most rows one has, how many have more
-        than one."""
-        _listed, present = self._groups(cols)
-        by = ", ".join(self.ident(c) for c in cols)
-        return ("SELECT COUNT(*), SUM(n), MAX(n), SUM(CASE WHEN n > 1 THEN 1 "
-                f"ELSE 0 END) FROM (SELECT COUNT(*) AS n FROM {table} WHERE "
-                f"{present} GROUP BY {by}) g")
-
-    def matched(self, a: str, a_cols: list[str], b: str, b_cols: list[str]) -> str:
-        """How many distinct values of `a_cols` are in `b_cols`, compared by
-        the database (its collation, its type rules)."""
-        a_list, a_there = self._groups(a_cols)
-        b_list, b_there = self._groups(b_cols)
+    # Two sides of a join. `cols` are (name, family). A side is listed once
+    # per spelling, not per value: the join may tell apart what the
+    # column's own collation calls equal, or the other way round.
+    def _sides(self, a, a_cols, b, b_cols) -> tuple[str, str]:
+        def side(table, cols) -> str:
+            xs = [(self.ident(c), f) for c, f in cols]
+            both = [self.spelled(x) if f == TEXT else (x, x) for x, f in xs]
+            listed = ", ".join(f"{v} AS v{i}" for i, (v, _by) in enumerate(both))
+            return (f"SELECT {listed}, COUNT(*) AS n FROM {table} WHERE "
+                    + " AND ".join(f"{x} IS NOT NULL" for x, _f in xs)
+                    + f" GROUP BY {', '.join(by for _v, by in both)}")
         on = " AND ".join(f"x.v{i} = y.v{i}" for i in range(len(a_cols)))
-        return (f"SELECT COUNT(*) FROM (SELECT DISTINCT {a_list} FROM {a} WHERE "
-                f"{a_there}) x JOIN (SELECT DISTINCT {b_list} FROM {b} WHERE "
-                f"{b_there}) y ON {on}")
+        return (f"WITH x AS ({side(a, a_cols)}), y AS ({side(b, b_cols)}) ",
+                f"FROM x JOIN y ON {on}")
+
+    def match(self, a: str, a_cols: list, b: str, b_cols: list) -> str:
+        """One row about joining `a` to `b`, compared by the database (its
+        collations, its type rules), all from one look at the data. For each
+        side: distinct values, rows with one, the most rows a value has,
+        values with more than one, spellings. Then: pairs of spellings that
+        meet, and how many distinct values of each side meet one."""
+        sides, joined = self._sides(a, a_cols, b, b_cols)
+        count = ("SELECT COUNT(*) AS d{0}, SUM(n) AS r{0}, MAX(n) AS m{0}, "
+                 "SUM(CASE WHEN n > 1 THEN 1 ELSE 0 END) AS u{0}, SUM(k) AS s{0} FROM ")
+        every = [f"v{i}" for i in range(len(a_cols))]
+
+        def own(side: str, cols) -> str:
+            values = (f"SELECT SUM(n) AS n, COUNT(*) AS k FROM {side} GROUP BY "
+                      f"{', '.join(every)}") if any(f == TEXT for _c, f in cols) \
+                else f"SELECT n, 1 AS k FROM {side}"
+            return f"({count.format(side)}({values}) g{side}) o{side}"
+
+        def met(side: str) -> str:
+            if len(every) == 1:
+                return f"COUNT(DISTINCT {side}.v0)"
+            listed = ", ".join(f"{side}.{v}" for v in every)
+            return f"(SELECT COUNT(*) FROM (SELECT DISTINCT {listed} {joined}) e{side})"
+        return (f"{sides}SELECT * FROM {own('x', a_cols)}, {own('y', b_cols)}, "
+                f"(SELECT COUNT(*) AS pairs, {met('x')} AS mx, {met('y')} AS my "
+                f"{joined}) j")
+
+    def joined_rows(self, a: str, a_cols: list, b: str, b_cols: list,
+                    of_a: bool) -> str:
+        """On the join itself: how many spellings of one side meet the
+        other, the rows they meet there, the most one meets, how many meet
+        more than one. `of_a`: the rows of `a` that a value of `b` meets."""
+        sides, joined = self._sides(a, a_cols, b, b_cols)
+        one, other, cols = ("y", "x", b_cols) if of_a else ("x", "y", a_cols)
+        by = ", ".join(self.spelled(f"{one}.v{i}")[1] if f == TEXT else f"{one}.v{i}"
+                       for i, (_c, f) in enumerate(cols))
+        return (f"{sides}SELECT COUNT(*), SUM(n), MAX(n), SUM(CASE WHEN n > 1 "
+                f"THEN 1 ELSE 0 END) FROM (SELECT SUM({other}.n) AS n {joined} "
+                f"GROUP BY {by}) g")
 
     def numeric(self, name: str, digits: bool) -> str:
         x = self.ident(name)
@@ -159,6 +202,13 @@ class SQLiteSql(Sql):
     def not_digits(self, x):
         return f"{x} GLOB '*[^0-9]*' OR {x} = ''"
 
+    def has_fraction(self, x):
+        # ROUND gives a float, which can't hold every large whole number.
+        return f"TYPEOF({x}) <> 'integer' AND {x} <> ROUND({x})"
+
+    def spelled(self, x):
+        return x, f"{x} COLLATE BINARY"
+
     def exact_min(self, x):
         return f"MIN({x} COLLATE BINARY)"
 
@@ -185,6 +235,9 @@ class MySQLSql(Sql):
 
     def not_digits(self, x):
         return f"{self._text(x)} REGEXP '[^0-9]' OR {self._text(x)} = ''"
+
+    def spelled(self, x):
+        return f"MIN({x})", f"CAST({x} AS BINARY)"
 
     def exact_min(self, x):
         return f"MIN({self._text(x)} COLLATE utf8mb4_bin)"

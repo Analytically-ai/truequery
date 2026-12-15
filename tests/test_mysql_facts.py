@@ -262,3 +262,49 @@ def test_another_schema_has_its_own_facts(server, shop_db, tmp_path, monkeypatch
                             "--schema", "no_such_schema")
     assert code == 2 and F.stores() == []
     assert os.listdir(root)
+
+
+@pytest.mark.parametrize("name,a_type,a_value,b_type,b_rows,want", [
+    # 1 meets `1` and `001`: numbers and texts compare as numbers
+    ("eqint", "INT", "i % 30 + 1", "VARCHAR(9)", [f"{z}{i}" for z in ("", "00")
+                                         for i in range(1, 21)], (0.6667, 1, 2)),
+    # the sale's collation ignores case, the join (with a binary one) doesn't
+    ("eqbin", "VARCHAR(9)", "CONCAT(IF(i > 300, 'r', 'R'), i % 30 + 1)",
+     "VARCHAR(9) COLLATE utf8mb4_bin", [f"r{i}" for i in range(1, 21)],
+     (0.6667, 1, 1)),
+    ("eqci", "VARCHAR(9)", "CONCAT(IF(i > 300, 'r', 'R'), i % 30 + 1)",
+     "VARCHAR(9)", [f"r{i}" for i in range(1, 21)], (0.6667, 1, 1)),
+])
+def test_two_sides_that_dont_agree_on_equal(server, name, a_type, a_value, b_type,
+                                            b_rows, want):
+    db = server.database(name, [
+        f"CREATE TABLE sale (w INT, region_code {a_type})",
+        f"CREATE TABLE region (region_code {b_type}, n INT)",
+        "INSERT INTO region VALUES " + ", ".join(f"('{v}', 0)" for v in b_rows),
+        "INSERT INTO sale WITH RECURSIVE s (i) AS (SELECT 1 UNION ALL SELECT i + 1 "
+        f"FROM s WHERE i < 600) SELECT i, {a_value} FROM s"])
+    result = build(server, db)
+    [link] = result.doc["links"]
+    assert [link[e]["table"].split(".")[1] for e in ("from", "to")] == ["sale", "region"]
+    con = server._admin(db)
+    with con.cursor() as cur:
+        cur.execute("SELECT MAX(n) FROM (SELECT COUNT(*) AS n FROM region r JOIN "
+                    "sale s ON s.region_code = r.region_code GROUP BY s.w) g")
+        most = int(cur.fetchone()[0])
+        cur.execute("SELECT MAX(n) FROM (SELECT COUNT(*) AS n FROM region r JOIN sale "
+                    "s ON s.region_code = r.region_code GROUP BY r.region_code) g")
+        from_most = int(cur.fetchone()[0])
+    con.close()
+    assert (link["measured"]["share"], link["measured"]["share_back"],
+            link["rows_per_value"]["to"]["max"]) == want and most == want[2]
+    assert link["rows_per_value"]["from"]["max"] == from_most
+    assert result.doc["not_checked"] == []
+
+
+def test_large_whole_numbers_are_whole(server):
+    db = server.database("big", [
+        "CREATE TABLE tw (tweet_id BIGINT UNSIGNED)",
+        "INSERT INTO tw WITH RECURSIVE s (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM "
+        "s WHERE i < 60) SELECT 18000000000000000001 + i * 7 FROM s"])
+    tw = build(server, db).doc["tables"][f"{db}.tw"]["measured"]
+    assert tw["columns"]["tweet_id"]["whole"] is True and tw["keys"] == [["tweet_id"]]
