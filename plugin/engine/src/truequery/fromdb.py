@@ -145,7 +145,8 @@ def no_draft(table) -> str | None:
 
 def _described(root: str, connection: str) -> tuple[dict, dict]:
     """({dataset: file}, {table of `connection`: file}), lower case, from
-    every contract file: one that isn't valid describes its table too."""
+    every contract file: one that isn't valid describes its table too. A
+    contract for a file only takes its dataset's name."""
     datasets, tables = {}, {}
     cdir = os.path.join(root, "contracts")
     for name in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else ():
@@ -160,15 +161,16 @@ def _described(root: str, connection: str) -> tuple[dict, dict]:
             continue
         try:
             raw = yaml.safe_load(text)
-        except yaml.YAMLError:
-            found = dict(_NAMES.findall(text))
+        except (yaml.YAMLError, ValueError):       # ValueError: 2024-02-30
+            # The first of each: a note further down can name another table.
+            found = dict(reversed(_NAMES.findall(text)))
             raw = {**found, "location": found}
         if not isinstance(raw, dict):
             continue
         loc = raw.get("location") if isinstance(raw.get("location"), dict) else {}
         dataset = str(raw.get("dataset") or raw.get("table") or "").lower()
         datasets.setdefault(dataset, stem)
-        if loc.get("connection") in (None, connection):
+        if loc.get("connection") in (None, connection) and not loc.get("path"):
             tables.setdefault(str(loc.get("relation") or dataset).lower(), stem)
     return datasets, tables
 
@@ -197,11 +199,14 @@ def plan(root: str, connection: str, tables: list,
         bare = t.relation.split(".")[-1]
         raw = bare if by_name[bare.lower()] == 1 else t.relation.replace(".", "_")
         dataset = IF._safe_name(raw)
-        by = covered.get(t.relation.lower()) or covered.get(bare.lower()) or \
-            datasets.get(dataset.lower())
+        by = covered.get(t.relation.lower()) or covered.get(bare.lower())
         if by:
             kept.append({"table": t.relation, "reason": "already has a contract",
                          "contract": by})
+            continue
+        if dataset.lower() in datasets:
+            kept.append({"table": t.relation, "contract": datasets[dataset.lower()],
+                         "reason": "a contract for a dataset of that name exists"})
             continue
         if dataset.lower() in files:
             kept.append({"table": t.relation, "contract": dataset,

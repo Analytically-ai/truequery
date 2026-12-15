@@ -506,7 +506,7 @@ class _Asker:
 
     def kinds(self, cols: list[Column]) -> list[list[Column]]:
         """Split into columns that compare in one way and spell their values
-        alike. Two texts can each equal a third column's number (`01001`,
+        alike, going by the first and the last. Two texts can each equal a third column's number (`01001`,
         `1001`), or its text under another rule, and not each other."""
         by: dict[tuple, list[Column]] = {}
         for c in cols:

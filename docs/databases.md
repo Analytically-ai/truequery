@@ -609,7 +609,8 @@ project is refused. The file holds:
 - groups: columns that hold exactly the same values, unique in two tables
   or more. Any two of them join, so they are stored once, not as a link
   for every two, and a link to one of them holds for the others. Only
-  columns of one type, one collation and one spelling share a group:
+  columns of one type and one collation, with the same first and last value
+  letter for letter, share a group:
   `'01001'` and `'1001'` both equal the number 1001, but not each other, so
   each is linked to the number instead;
 - number columns where it can't tell. Values 1 to 300 fit every key that
