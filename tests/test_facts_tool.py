@@ -8,6 +8,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -378,6 +380,22 @@ def test_the_same_question_gets_the_same_answer(shop):
     for argv in (("search", "orders status region"), ("table", "orders"),
                  ("path", "order_items", "visits"), ("name", "custmer")):
         assert shop.ask(*argv) == shop.ask(*argv)
+
+
+def test_the_same_answer_in_every_process(shop):
+    """Python orders a set of texts differently in each process."""
+    script = (
+        "from truequery import factstool as T, project as P\n"
+        "fx = T.load('.', 'shop', P.load_config('.')['connections'])\n"
+        "names = [t.shown for t in fx.tables]\n"
+        "print([T.search(fx, 'orders by region and status of customers on hold or show')]\n"
+        "      + [T.table(fx, a) for a in names]\n"
+        "      + [T.path(fx, a, b) for a in names for b in names])\n")
+    said = {subprocess.run(
+        [sys.executable, "-c", script], cwd=shop.root, text=True, capture_output=True,
+        check=True, env={**os.environ, "XDG_CACHE_HOME": str(shop.cache),
+                         "PYTHONHASHSEED": str(seed)}).stdout for seed in range(1, 7)}
+    assert len(said) == 1
 
 
 # -- names -------------------------------------------------------------------------------------
