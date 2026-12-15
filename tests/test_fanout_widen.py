@@ -401,7 +401,10 @@ def test_main_query_first_then_scopes(monkeypatch, shop, conn):
     assert scopes.index(None) < scopes.index("the CTE `st`")
     main = [f for f in fs if "scope" not in f["metrics"]]
     # st is a CTE, so the main query's SUM over it has no key
-    assert any(f["why"] == "st is a CTE or subquery, so it has no confirmed key"
+    # with other SELECTs measured too, the main query's lines say so
+    assert any(f["why"] == "st is a CTE or subquery, so it has no confirmed "
+               "key (in the main query)" for f in main)
+    assert any(f["why"] == "no fan-out on orders in the main query"
                for f in main)
 
 
@@ -656,3 +659,30 @@ def test_unknown_function_keeps_windows_unmeasured(monkeypatch, shop):
     fs = fanout(sql, monkeypatch, shop, "lite")
     assert [f["status"] for f in fs] == ["not_applicable"], fs
     assert "a function TrueQuery doesn't know" in fs[0]["why"]
+
+
+def test_avg_pass_needs_a_key_the_database_enforces(tmp_path, monkeypatch):
+    # raw_clicks' declared key repeats in the data: grouping by it proves
+    # nothing, so AVG over it is measured as before
+    shop = make_shop(tmp_path, duck=False, default="lite")
+    (shop / "contracts").mkdir()
+    (shop / "contracts" / "raw_clicks.yaml").write_text(
+        "version: 2\ndataset: raw_clicks\ntable: raw_clicks\n"
+        "keys: [[user_id, page, ts]]\ngrain: one row per click\ncolumns:\n"
+        "  user_id: {type: integer}\n  page: {type: string}\n"
+        "  ts: {type: string}\n", encoding="utf-8")
+    sql = ("SELECT r.user_id, r.page, r.ts, AVG(r.user_id) AS a FROM users u "
+           "JOIN raw_clicks r ON r.user_id = u.id "
+           "GROUP BY r.user_id, r.page, r.ts")
+    (f,) = fanout(sql, monkeypatch, shop, "lite")
+    assert f["status"] == "fail", f
+    assert "avg_within_key" not in f["metrics"]
+
+
+def test_unknown_aggregate_in_having_keeps_windows_unmeasured():
+    from truequery import resultcheck as RC
+    shape = RC.parse_shape(
+        "SELECT SUM(i.mem) OVER () AS w FROM inst i JOIN settings s "
+        "ON s.inst_uuid = i.uuid HAVING total(s.k) >= 0", "sqlite")
+    measures, problem, notes = RC._all_measures(shape)
+    assert measures == [] and notes == [RC.UNKNOWN_WINDOW]

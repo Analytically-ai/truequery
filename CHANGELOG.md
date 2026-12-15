@@ -228,8 +228,8 @@ there.
   up group rows, not table rows. The grouped aggregates beside it are
   checked as before. A `COUNT` of a table's key in a window partitioned by
   that key counts the joined rows, as it does with `GROUP BY` that key.
-  An `AVG` over a table whose key is in the `GROUP BY` or `PARTITION BY`
-  now passes, grouped or as a window: each group holds one of its rows,
+  An `AVG` over a table whose database key (primary or unique, not only
+  a contract's) is in the `GROUP BY` or `PARTITION BY` now passes, grouped or as a window: each group holds one of its rows,
   so the repeats all carry the same value (`SUM` there is still a finding).
   A window beside a function TrueQuery doesn't know isn't measured (the
   function may be an aggregate).

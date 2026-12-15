@@ -238,8 +238,10 @@ row adds up a different set of rows), and a window aggregate in a query
 that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
 the table's rows; the grouped aggregates beside it are checked. `MIN`,
 `MAX` and `COUNT(*)` aren't measured, as a window or grouped. An `AVG`
-over a table whose key is in the `GROUP BY` or `PARTITION BY` passes: each
-group holds one of its rows, so the average is that row's value. A window
+over a table whose key (from the database: a primary or unique key) is in
+the `GROUP BY` or `PARTITION BY` passes: each group holds one of its rows,
+so the average is that row's value. A key from a contract alone isn't
+enough there: the database doesn't enforce it. A window
 beside a function TrueQuery doesn't know isn't measured: the function may
 be an aggregate.
 
@@ -253,7 +255,8 @@ each CTE, derived table (in `FROM` or `JOIN`) and `UNION`, `INTERSECT` or
 inline query [result/join-fanout] orders rows repeat after the join in the CTE `st`: 9 joined rows for 6 distinct orders (id) per group, so they are counted 1.50 times each on average; SUM over orders counts some orders more than once (fix: the join only filters orders: use WHERE EXISTS (SELECT 1 FROM order_items …) instead of the join)
 ```
 
-At most 4 per query; the rest are named under "Not checked" (`2 more
+When other `SELECT`s are measured too, the main query's lines say "in
+the main query". At most 4 per query; the rest are named under "Not checked" (`2 more
 scopes not checked: limit of 4 (…)`). The CTEs a `SELECT` reads are
 carried into its counting query. Not checked, with the reason: a
 `SELECT` that reads a column of an outer query (a `LATERAL` join, or
