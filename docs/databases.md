@@ -602,7 +602,8 @@ project is refused. The file holds:
   per value are counted on the join itself, and the link says so. A link to
   a table with fewer than 20 rows says the table is small. A link can also
   point at a column that is unique where filled, when at most one cell in
-  ten is empty, and says so;
+  ten is empty, and says so. Columns of one name that only number the rows
+  of their tables (a `sort_order` of 1, 2, 3 or 10, 20, 30) aren't linked;
 - groups: columns that hold exactly the same values, unique in two tables
   or more. Any two of them join, so they are stored once, not as a link
   for every two, and a link to one of them holds for the others;
@@ -613,8 +614,10 @@ project is refused. The file holds:
   the columns in either), and how they differ. Also tables cut down from a
   larger one: at least 8 columns in common, and 90% of the smaller table's.
   At most 5 pairs per table;
-- what wasn't measured, and why, with one count of it (`missing`), which
-  the summary and `truequery facts status` show too.
+- what wasn't measured, and why, with one count of it (`missing`). The
+  summary and `truequery facts status` show it too, apart from the pairs
+  left out by choice (only the likeliest few per column or table are looked
+  at), which running again won't change.
 
 Each fact says whether the database declares it or it was measured, when,
 and over how many rows. Nobody has confirmed any of them: a measured link
@@ -631,8 +634,9 @@ for links: declared ones first, then the key each column's name fits best.
 When a limit was reached, the summary and `truequery facts status` say which
 one and what is missing. The same command (without `--fresh`) then goes on
 with that, with new limits, and keeps the rest. `--tables` names what to go
-on with first. What is too large for a whole run ("too many rows for one
-run") stays out. A query that takes over 5 minutes is stopped and listed as
+on with first. What doesn't fit in a whole run ("too much for one run")
+stays out: a huge table, or what is left when comparing the columns alone
+takes the run. A query that takes over 5 minutes is stopped and listed as
 timed out.
 
 Running it again counts each table's rows, and measures again only the
@@ -663,8 +667,10 @@ receipt. These columns get none:
   anything;
 - one the database computes from others (a generated column), in a table
   with any column of this list;
-- one a contract marks `pii: true`, whatever the contract calls the
-  connection, unless that is surely another database. Marking a column
+- one a contract marks `pii: true` (a version 1 contract lists it under
+  `pii`), whatever the contract calls the connection, unless that is surely
+  another database. A contract that can't be read, or a `pii` list that
+  can't, stops the build before anything is measured. Marking a column
   removes its stored values on the next run, before anything is read, and
   the mark stays until `facts forget`.
 

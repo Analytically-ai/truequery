@@ -544,15 +544,19 @@ def test_unique_apart_from_empty_cells(tmp_path):
 
 def test_a_short_and_a_full_list_of_the_same_things(tmp_path):
     def rows(n, step=17):
-        return [(1000 + step * i, f"z{i % 5}", i % 3) for i in range(n)]
+        return [(1000 + (i * i * 7 + step * i) % 9973, f"z{i % 5}", i % 3)
+                for i in range(n)]
+
+    def team(i):
+        return 50 + (i * i * 11 + i) % 7919
     db = database(
         tmp_path / "x.sqlite",
         # of one shape, so near-copies too
         active_depts=("dept INTEGER, area TEXT, grade INTEGER", rows(30)),
         all_depts=("dept INTEGER, area TEXT, grade INTEGER", rows(200)),
         # not first, not named as an id
-        few=("note TEXT, team INTEGER", [(f"n{i % 4}", 50 + 31 * i) for i in range(40)]),
-        many=("memo TEXT, team INTEGER", [(f"m{i % 4}", 50 + 31 * i) for i in range(90)]),
+        few=("note TEXT, team INTEGER", [(f"n{i % 4}", team(i)) for i in range(40)]),
+        many=("memo TEXT, team INTEGER", [(f"m{i % 4}", team(i)) for i in range(90)]),
         # a rank is unique in both, and says nothing
         cups=("city TEXT, rank INTEGER", [(f"c{i % 4}", i + 1) for i in range(40)]),
         games=("town TEXT, rank INTEGER", [(f"t{i % 4}", i + 1) for i in range(90)]))
@@ -560,6 +564,79 @@ def test_a_short_and_a_full_list_of_the_same_things(tmp_path):
     assert links(result) == {("active_depts", "dept", "all_depts", "dept"),
                              ("few", "team", "many", "team")}
     assert {x["measured"]["share"] for x in result.doc["links"]} == {1}
+
+
+# A column that numbers the rows of every lookup table, in each way people do.
+SORT_ORDERS = {
+    "tens": ("INTEGER", lambda i: 10 * (i + 1)),
+    "fives": ("INTEGER", lambda i: 5 * (i + 1)),
+    "hundreds": ("INTEGER", lambda i: 100 * (i + 1)),
+    "ones": ("INTEGER", lambda i: i + 1),
+    "from 0": ("INTEGER", lambda i: 10 * i),
+    "from 1000": ("INTEGER", lambda i: 1000 + 10 * i),
+    "one gap": ("INTEGER", lambda i: 10 * (i + 1 + (i > 8))),
+    "many gaps": ("INTEGER", lambda i: 10 * (i + 1 + i // 3)),
+    "one put between": ("INTEGER", lambda i: 10 * (i + 1) if i != 7 else 83),
+    "text 01": ("TEXT", lambda i: f"{i + 1:02d}"),
+    "text 010": ("TEXT", lambda i: f"{10 * (i + 1):03d}"),
+}
+
+
+@pytest.mark.parametrize("kind", SORT_ORDERS)
+def test_a_sort_order_in_every_lookup_table_links_nothing(tmp_path, kind):
+    type_, number = SORT_ORDERS[kind]
+    many = 60 if kind in ("tens", "text 01") else 12    # 60: some as long as others
+    tables, rng = {}, random.Random(1)
+    for t in range(many):
+        word = chr(97 + t // 26) + chr(97 + t % 26) + chr(97 + t * 7 % 26) * 2
+        tables[f"{word}_list"] = (
+            f"{word}_code TEXT, name TEXT, sort_order {type_}",
+            [(f"{word}{i:03d}", f"{word} label {i}", number(i))
+             for i in range(20 + t * 7 % 40)])
+    lookups = list(tables.items())
+    for n in range(many // 10 + 1):
+        mine = lookups[n * 10:n * 10 + 10]
+        if mine:
+            tables[f"fact{n}"] = (
+                ", ".join(["id INTEGER", *(c.split(",")[0] for _t, (c, _r) in mine)]),
+                [(i, *(rng.choice(rows)[0] for _t, (_c, rows) in mine))
+                 for i in range(300)])
+    result = build(database(tmp_path / "x.sqlite", **tables))
+    found = links(result)
+    assert len(found) == many and {x[1] for x in found} == {
+        cols.split()[0] for _t, (cols, _r) in lookups}
+    assert result.doc["groups"] == result.doc["cant_tell"] == []
+
+
+def test_a_sort_order_copied_into_a_fact_links_nothing(tmp_path):
+    db = database(
+        tmp_path / "x.sqlite",
+        **{w: (f"{w}_code TEXT, sort_order INTEGER",
+               [(f"{w}{i:03d}", 10 * (i + 1)) for i in range(n)])
+           for w, n in (("red", 30), ("blue", 40))},
+        sales=("id INTEGER, sort_order INTEGER, red_sort_order INTEGER",
+               [(i, 10 * (i % 30 + 1), 10 * (i % 30 + 1)) for i in range(300)]))
+    assert links(build(db)) == set()
+
+
+def test_a_fact_still_points_at_a_lookup_numbered_in_text(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  regions=("label TEXT, band TEXT",
+                           [(f"r{i}", f"{i + 1:02d}") for i in range(30)]),
+                  levels=("title TEXT, band TEXT",
+                          [(f"l{i}", f"{i + 1:02d}") for i in range(40)]),
+                  sales=("id INTEGER, band TEXT",
+                         [(i, f"{i % 30 + 1:02d}") for i in range(300)]))
+    assert links(build(db)) == {("sales", "band", "regions", "band"),
+                                ("sales", "band", "levels", "band")}
+
+
+def test_a_group_is_one_set_for_all_its_columns():
+    """A set for each would be millions of numbers for a wide schema."""
+    groups = [[object() for _ in range(n)] for n in (500, 3)]
+    peers = L._peers(groups)
+    assert [peers[id(g[0])] for g in groups] == [set(map(id, g)) for g in groups]
+    assert len(peers) == 503 and len({id(s) for s in peers.values()}) == 2
 
 
 def test_a_cut_down_copy(tmp_path):
@@ -1274,6 +1351,120 @@ def test_the_run_after_a_limit_goes_on(tmp_path, shop_db, monkeypatch):
         assert most > 3             # and the tables were cut too, not only the links
 
 
+def ends_the_same(db: Path, whole, what: str, limit: int, monkeypatch) -> list:
+    """Run until no limit is left; the same facts as `whole`. Every run."""
+    def same(doc):
+        return {k: v for k, v in timeless(doc).items() if k not in (
+            "read", "digests", "links_digest")}
+    monkeypatch.setattr(M, what, limit)
+    runs = [build(db, fresh=True)]
+    while F.limited(runs[-1].doc):
+        runs.append(build(db))
+        assert len(runs) < 40, (what, limit)
+    monkeypatch.undo()
+    assert same(runs[-1].doc) == same(whole.doc), (what, limit)
+    return runs
+
+
+def test_any_limit_ends_at_the_same_facts(tmp_path, monkeypatch):
+    """Also one that comes before it's known which columns only count."""
+    def team(i):
+        return 50 + (i * i * 7 + i * 3) % 9973
+    db = database(
+        tmp_path / "x.sqlite",
+        **{t: ("note TEXT, team INTEGER", [(f"n{i % 4}", team(i)) for i in range(n)])
+           for t, n in (("aa", 40), ("bb", 70), ("cc", 90))},
+        dd=("id INTEGER, aa_team INTEGER, cust_ref TEXT",
+            [(i, team(i % 30), f"C{i % 33:03d}") for i in range(50)]),
+        custs=("ref TEXT, n INTEGER", [(f"C{i:03d}", i % 3) for i in range(40)]))
+    whole, unsettled = build(db), 0
+    assert len(links(whole)) == 7
+    for what, limits in (("MAX_QUERIES", range(20, 40)),
+                         ("MAX_ROWS", range(950, 2_700, 150))):
+        for limit in limits:
+            first, *_ = ends_the_same(db, whole, what, limit, monkeypatch)
+            unsettled += any(m["what"] == "links" and m["columns"] == ["team"]
+                             and "count" not in m for m in first.doc["not_checked"])
+    assert unsettled > 5
+
+
+@pytest.mark.parametrize("sizes, queries, rows", [
+    ((400, 400, 40, 90, 300, 300, 300), (25, 55), (8_800, 11_720)),
+    ((40, 40, 40, 90, 50, 300, 300), (25, 43), (3_055, 5_232)),
+    ((70, 90, 40, 400, 300, 50, 50), (43,), ()),
+    ((90, 70, 400, 40, 50, 50, 300), (43,), (5_325,))])
+def test_a_limit_before_the_keys_are_known_keeps_no_link_of_that_run(
+        tmp_path, monkeypatch, sizes, queries, rows):
+    """Short and full lists of the same things, and columns that point at
+    them: what the first run can't see yet changes which it picks."""
+    def team(i):
+        return 50 + (i * i * 7 + i * 3) % 9973
+    db = database(
+        tmp_path / "x.sqlite",
+        **{t: ("note TEXT, team INTEGER", [(f"n{i % 4}", team(i)) for i in range(n)])
+           for t, n in zip(("aa", "bb", "cc", "dd"), sizes)},
+        **{t: (f"id INTEGER, {x}_team INTEGER, cust_ref TEXT, team INTEGER",
+               [(i, team(i % 30), f"C{i % 33:03d}", team(i % 37)) for i in range(n)])
+           for t, x, n in zip(("ee", "mm", "zz"), ("aa", "bb", "cc"), sizes[4:])},
+        custs=("ref TEXT, n INTEGER", [(f"C{i:03d}", i % 3) for i in range(40)]))
+    whole = build(db)
+    assert len(whole.doc["groups"]) == (len(set(sizes[:4])) < 4)
+    for group in whole.doc["groups"]:
+        # One link to it is enough: its columns hold the same values.
+        inside = {m["table"].removeprefix("main.") for m in group["columns"]}
+        into = [(a, b) for a, b, c, _d in links(whole) if c in inside]
+        assert len(into) == len(set(into)) > 4
+    for what, limits in (("MAX_QUERIES", queries), ("MAX_ROWS", rows)):
+        for limit in limits:
+            ends_the_same(db, whole, what, limit, monkeypatch)
+
+
+@pytest.mark.parametrize("seed", [20, 28, 52, 98, 134, 191, 340, 347])
+def test_random_limits_end_at_the_same_facts(tmp_path, monkeypatch, seed):
+    rng, path = random.Random(seed), tmp_path / "x.sqlite"
+    con = sqlite3.connect(path)
+    for name, (cols, rows) in R.tables(seed, mixed=False).items():
+        name = f'"{name}"'
+        con.execute(f"CREATE TABLE {name} (" + ", ".join(
+            '"' + c.replace('"', '""') + f'" {kind}' for c, kind in cols) + ")")
+        if rows:
+            con.executemany(f"INSERT INTO {name} VALUES "
+                            f"({', '.join('?' * len(cols))})", rows)
+    con.commit()
+    con.close()
+    whole = build(path)
+    what = rng.choice(("MAX_QUERIES", "MAX_ROWS"))
+    least, unit = (40, "queries") if what == "MAX_QUERIES" else (2500, "rows")
+    limit = max(least, int(whole.doc["read"][unit] * rng.uniform(.2, .9)))
+    assert len(ends_the_same(path, whole, what, limit, monkeypatch)) > 1
+
+
+def test_what_was_compared_isnt_again_and_whats_left_is_counted_once(tmp_path,
+                                                                     monkeypatch):
+    """Ten keys fit each `mark`, eight are tried: the rest is left out, once."""
+    parts = {f"part{chr(97 + i)}": (
+        f"part{chr(97 + i)}_code INTEGER, mark INTEGER",
+        [(1000 + 17 * n if n < 60 else 5000 + 17 * n + 2000 * i, 1000 + 17 * (n % 50))
+         for n in range(70)]) for i in range(10)}
+    db = database(tmp_path / "x.sqlite", **parts)
+    whole = build(db)
+    left = F.left_out(whole.doc)
+    assert left and "left out" in "\n".join(M.summary_lines("x", whole))
+    assert M.summary(whole)["not_checked"] == 0
+    monkeypatch.setattr(M, "MAX_QUERIES", whole.doc["read"]["queries"] // 4)
+    asked: list[str] = []
+    result, runs = build(db, failing(asked.append, None), fresh=True), 1
+    while F.limited(result.doc):
+        result, runs = build(db, failing(asked.append, None)), runs + 1
+        assert runs < 40
+    assert runs > 4 and links(result) == links(whole)
+    missed = [(m["table"], *m["columns"]) for m in result.doc["not_checked"]]
+    assert len(missed) == len(set(missed)) and F.left_out(result.doc) <= left
+    # Twice: a limit can come in the middle of a pair.
+    pairs = [s for s in asked if s.startswith("WITH x")]
+    assert len(set(pairs)) > 60 and max(pairs.count(s) for s in set(pairs)) <= 2
+
+
 def test_tables_names_the_one_to_go_on_with(tmp_path, monkeypatch):
     rows = [(n, n % 7) for n in range(2_000)]
     db = database(tmp_path / "x.sqlite", **{
@@ -1530,6 +1721,39 @@ def test_a_mark_counts_whatever_the_connection_is_called(
     table = "main.a.b" if relation == "main.a.b" else "main.people"
     shade = doc["tables"][table]["measured"]["columns"]["shade"]
     assert ("values" not in shade and shade["personal"] == F.MARKED) is hidden
+
+
+@pytest.mark.parametrize("listed, hidden", [
+    ("[shade]", True), ("shade", True), ("' Shade '", True), ("[SHADE]", True),
+    ("[{column: shade}]", True), ("[]", False),
+    ("", None), ("true", None), ("7", None), ("{shade: true}", None),
+    ("shade, name", None), ("shade name", None), ("[shade, 7]", None),
+    ("[[shade]]", None), ("[{name: shade}]", None), ("['']", None)])
+def test_a_version_1_contract_lists_its_pii_columns(tmp_path, capsys, monkeypatch,
+                                                    isolated_home, listed, hidden):
+    """One word alone counts as a list of one. What can't be read stops the
+    build: it could have meant any column."""
+    root = tmp_path / "p"
+    (root / "contracts").mkdir(parents=True)
+    database(root / "s.db", people=("id INTEGER, shade TEXT", [
+        (i, ("teal", "rust")[i % 2]) for i in range(40)]))
+    (root / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: sqlite, path: s.db}\n```\n",
+        encoding="utf-8")
+    (root / "contracts/people.yaml").write_text(
+        f"table: people\ngrain: one row per id\nkeys: [id]\npii: {listed}\n",
+        encoding="utf-8")
+    monkeypatch.chdir(root)
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    if hidden is None:
+        assert code == 2 and "nothing was measured: contracts/people.yaml: pii " in err
+        assert files_holding(isolated_home, ["teal"]) == set()
+        return
+    assert code == 0
+    doc = json.loads(Path(F.stores()[0].path(F.FACTS)).read_text(encoding="utf-8"))
+    shade = doc["tables"]["main.people"]["measured"]["columns"]["shade"]
+    assert (shade.get("personal") == F.MARKED and "values" not in shade) is hidden
+    assert (files_holding(isolated_home, ["teal"]) == set()) is hidden
 
 
 def test_mysql_marks_count_by_name_whatever_the_host(tmp_path, monkeypatch):
