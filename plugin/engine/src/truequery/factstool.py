@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 
 from truequery import facts as F
 from truequery import project as P
-from truequery.measure import ID_WORDS, idish, marked_by, words
+from truequery.measure import ID_WORDS, contract_marks, idish, words
 
 PAGE_CHARS = 4_000       # an answer, its first and last line included
 MAX_QUESTION = 500       # characters of a question that are read
@@ -322,9 +322,8 @@ def _hide_marked(root: str, connections: dict, target: F.Target, out: Facts) -> 
     next run. The build refuses to run when a contract isn't valid, because
     it could mark any column. Here every value stays out then."""
     try:
-        contracts, problems = P.load_contracts_reporting(root)
-        bad = problems[0] if problems else _left_out(root)
-        marks = {} if bad else marked_by(contracts.values(), root, connections, target)
+        marks, bad = contract_marks(root, connections, target)
+        bad = bad or _left_out(root)
     except Exception as exc:  # noqa: BLE001 - whatever it is, the safe side
         bad, marks = f"contracts/ can't be read ({type(exc).__name__})", {}
     if bad:
@@ -731,7 +730,16 @@ def _notes(w: Way) -> list[str]:
 
 
 def _reason(why: dict) -> str:
-    return F.LIMITS.get(why["reason"], why["reason"])
+    return BY_CHOICE if why["reason"] == "too many" else \
+        F.LIMITS.get(why["reason"], why["reason"])
+
+
+# Running again doesn't change it.
+BY_CHOICE = "only the likeliest few are looked at"
+
+
+def _label(reason: str) -> str:
+    return "Left out by choice" if reason == BY_CHOICE else "Not measured"
 
 
 def _repeated(path: list[Way]) -> list[int]:
@@ -1372,7 +1380,8 @@ def _missing_lines(t: Table, links: bool) -> list[str]:
     for (what, reason), each in by.items():
         cols = list(dict.fromkeys(t.col(c) for m in each for c in m.get("columns") or ()))
         n = sum(m.get("count", 1) for m in each)
-        out.append(f"Not measured: {n:,} {what}" if n > 1 else f"Not measured: {what}")
+        out.append(f"{_label(reason)}: {n:,} {what}" if n > 1 else
+                   f"{_label(reason)}: {what}")
         out[-1] += (f" of {_some(cols, 6)}" if cols else "") + f" ({reason})."
     return out
 
@@ -1403,7 +1412,7 @@ def _gaps(db: Database, told: Iterable[Table] = ()) -> list[str]:
                 by.setdefault((m["what"], _reason(m)), []).extend(
                     [t.dot(c) for c in m.get("columns") or ()] or [t.shown] if t else
                     [f"{m.get('count', 1):,}"])
-    out += [f"Not measured: {what} of {_some(list(dict.fromkeys(of)), 6)} ({reason})."
+    out += [f"{_label(reason)}: {what} of {_some(list(dict.fromkeys(of)), 6)} ({reason})."
             for (what, reason), of in by.items()]
     columns = [t.dot(c) for t in db.tables if t not in told for c in t.columns
                if "not_measured" in t.facts(c)]

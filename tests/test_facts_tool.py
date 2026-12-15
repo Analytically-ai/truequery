@@ -684,6 +684,7 @@ BAD_CONTRACTS = {
                   "columns:\n  shade: {type: string, pii: true}\n",
     "no mark": "version: 2\ndataset: person\ncolums: {}\n",
     "yaml": "pii: [",
+    "v1 not a list": "table: person\ngrain: one row per id\nkeys: [id]\npii: shade, id\n",
 }
 
 
@@ -716,6 +717,37 @@ def test_a_contract_that_is_not_valid_hides_every_value(person, monkeypatch, how
         assert "Traceback" not in err and "mauve" not in err
     finally:
         file.unlink()
+
+
+def test_a_version_1_contract_marks_by_a_word_or_a_list(person):
+    (person.root / "contracts").mkdir(exist_ok=True)
+    file = person.root / "contracts" / "person.yaml"
+    try:
+        for pii in ("shade", "[shade]"):
+            file.write_text("table: person\ngrain: one row per id\nkeys: [id]\n"
+                            f"pii: {pii}\n", encoding="utf-8")
+            out = person.ask("table", "person")
+            assert "mauve" not in out and "1 to 40" in out and "no values shown" not in out
+        file.write_text(BAD_CONTRACTS["v1 not a list"], encoding="utf-8")
+        assert "contracts/person.yaml: pii must be a list of column names" in person.ask(
+            "table", "person")
+    finally:
+        file.unlink()
+
+
+def test_pairs_left_out_by_choice_send_nobody_to_run_again(tmp_path):
+    p = made(tmp_path, HUB)
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    doc.update(links=[], groups=[], not_checked=[
+        {"what": "links", "table": "main.middle", "columns": ["left_id"], "count": 4,
+         "reason": "too many"}])
+    F.check(doc, None)
+    facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
+    for blocks in (T.path(facts, "left_side", "right_side"), T.table(facts, "middle")):
+        said = "\n".join(x for b in blocks for x in b)
+        assert "Left out by choice" in said and "Not measured: 4" not in said
+        assert "only the likeliest few are looked at" in said
+        assert "--measure" not in said
 
 
 def test_a_failure_in_the_facts_never_changes_verify(shop, monkeypatch):
