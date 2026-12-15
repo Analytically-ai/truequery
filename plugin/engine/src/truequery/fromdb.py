@@ -3,8 +3,10 @@ contracts from it, and `truequery verify --schema` shows where the two
 disagree.
 
 Both read the catalog only (`TableMeta` from the adapter's
-`introspect_schema`): no table is scanned and no value is read. Nothing
-here runs in a hook, and the adapters are imported only by the caller.
+`introspect_schema`): no table is scanned and no value is read. With
+`init --from-db --measure` the caller also passes the keys `measure.py`
+found, and a draft asks about them: names and counts only. Nothing here
+runs in a hook, and the adapters are imported only by the caller.
 """
 
 from __future__ import annotations
@@ -25,14 +27,21 @@ HEADER = [
     "questions: answer them in the /truequery init interview (or edit this",
     "file), then remove `status: draft` from what you confirmed.",
 ]
+MEASURED_HEADER = [
+    "A draft written by `truequery init --from-db --measure` from the",
+    "database's catalog (column types, NOT NULL, primary and unique keys)",
+    "and from counting its rows. No value from the data is in it, and",
+    "nobody has confirmed it yet. The TODO lines are the",
+    *HEADER[3:],
+]
 
 
 def _key_entry(cols: tuple[str, ...]):
     return list(cols) if len(cols) > 1 else cols[0]
 
 
-def _render(contract: dict, comments: dict) -> str:
-    lines = [f"# {h}" for h in HEADER]
+def _render(contract: dict, comments: dict, header=HEADER) -> str:
+    lines = [f"# {h}" for h in header]
     s, c = IF._s, IF._comment
     for key in ("version", "dataset", "status", "inferred_from", "kind"):
         lines.append(f"{key}: {s(contract[key])}")
@@ -53,7 +62,10 @@ def _render(contract: dict, comments: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _draft(table, connection: str, dataset: str) -> dict:
+def _draft(table, connection: str, dataset: str, measured: dict | None = None
+           ) -> dict:
+    """`measured`: {"rows": n, "keys": [[column, …], …]} when the table's
+    rows were counted."""
     columns: dict[str, dict] = {}
     comments: dict = {}
     questions: list[str] = []
@@ -92,6 +104,13 @@ def _draft(table, connection: str, dataset: str) -> dict:
     elif table.unique_keys:
         grain = (f"TODO: one row per {', '.join(table.unique_keys[0])}? The "
                  "database enforces it as a unique key (no primary key)")
+    elif measured and measured["keys"]:
+        grain = (f"TODO: one row per {', '.join(measured['keys'][0])}? "
+                 f"measured: unique over {measured['rows']:,} rows (the "
+                 "database doesn't enforce it)")
+        if measured["keys"][1:]:
+            grain += "; also unique: " + "; ".join(
+                " + ".join(k) for k in measured["keys"][1:3])
     else:
         grain = ("TODO: the database enforces no primary or unique key: what "
                  "is one row?")
@@ -102,7 +121,8 @@ def _draft(table, connection: str, dataset: str) -> dict:
         "version": 2, "dataset": dataset, "status": "draft",
         "inferred_from": (f"truequery init --from-db: the catalog of "
                           f"connection {connection}, table {table.relation}; "
-                          "no rows read"),
+                          + ("its rows were counted" if measured else
+                             "no rows read")),
         "kind": "table",
         "location": {"connection": connection, "relation": table.relation},
         "grain": grain, "keys": keys, "columns": columns,
@@ -110,9 +130,13 @@ def _draft(table, connection: str, dataset: str) -> dict:
     return {"contract": contract, "comments": comments, "questions": questions}
 
 
-def plan(root: str, connection: str, tables: list) -> dict:
+def plan(root: str, connection: str, tables: list,
+         measured: dict | None = None) -> dict:
     """Drafts for `tables` (TableMeta), with the ones already covered by a
-    contract or that can't be a file name set aside."""
+    contract or that can't be a file name set aside. `measured`:
+    {relation: {"rows", "keys"}} from `init --measure`; then a table whose
+    name a contract can't hold is set aside too, instead of stopping a run
+    that may have taken hours."""
     config = P.load_config(root) or {}
     existing, files, _locs = IF._existing(root)
     covered = {}
@@ -139,12 +163,18 @@ def plan(root: str, connection: str, tables: list) -> dict:
             kept.append({"table": t.relation, "contract": dataset,
                          "reason": "a contract file with that name exists"})
             continue
+        if measured is not None and not C2.is_valid_dotted_ident(t.relation):
+            kept.append({"table": t.relation, "contract": None,
+                         "reason": "no draft: a contract can't name this table"})
+            continue
         files.add(dataset.lower())
-        entry = _draft(t, connection, dataset)
+        counted = (measured or {}).get(t.relation)
+        entry = _draft(t, connection, dataset, counted)
         entry.update(name=dataset, table=t.relation,
                      file=f"contracts/{dataset}.yaml",
-                     columns=len(t.columns))
-        text = _render(entry["contract"], entry["comments"])
+                     columns=len(t.columns), counted=bool(counted))
+        text = _render(entry["contract"], entry["comments"],
+                       MEASURED_HEADER if counted else HEADER)
         if yaml.safe_load(text) != entry["contract"]:
             raise ValueError(f"internal error: the draft for {t.relation} "
                              "doesn't read back as written; nothing was written")
@@ -183,13 +213,14 @@ def render_text(result: dict, written: list[str]) -> list[str]:
         if e["file"] in written:
             lines.append(f"wrote {e['file']} (draft): connection "
                          f"{result['connection']}, table {e['table']}, "
-                         f"{IF._plural(e['columns'], 'column')}, no rows read")
+                         f"{IF._plural(e['columns'], 'column')}, "
+                         + ("rows counted" if e["counted"] else "no rows read"))
         else:
             lines.append(f"kept existing {e['file']} (a draft for {e['table']} "
                          "wasn't written over it)")
     for k in result["kept"]:
-        lines.append(f"kept: {k['table']}: {k['reason']} "
-                     f"(contracts/{k['contract']}.yaml)")
+        lines.append(f"kept: {k['table']}: {k['reason']}" + (
+            f" (contracts/{k['contract']}.yaml)" if k["contract"] else ""))
     qs = [(e["name"], q) for e in result["drafts"] if e["file"] in written
           for q in e["questions"]]
     if qs:
@@ -200,7 +231,10 @@ def render_text(result: dict, written: list[str]) -> list[str]:
                          else f"  {name}.{q}")
     lines.append(f"init --from-db: {IF._plural(len(written), 'draft contract')} "
                  f"written, {len(result['kept']) + len(result['drafts']) - len(written):,} "
-                 "kept. Read: the catalog only (no table was scanned)")
+                 "kept. Read: the catalog "
+                 + ("and the rows, for counts (below)" if any(
+                     e["counted"] for e in result["drafts"]) else
+                    "only (no table was scanned)"))
     return lines
 
 

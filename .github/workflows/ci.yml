@@ -154,7 +154,7 @@ jobs:
           echo "TRUEQUERY_TEST_MYSQL_DSN=mysql://root:root@127.0.0.1:3306/mysql" >> "$GITHUB_ENV"
           echo "TRUEQUERY_TEST_MYSQL_GLOBALS=1" >> "$GITHUB_ENV"
       - name: MySQL tests
-        run: python -m pytest -q tests/test_mysql_offline.py tests/test_mysql_adapter.py tests/test_mysql_cli.py
+        run: python -m pytest -q tests/test_mysql_offline.py tests/test_mysql_adapter.py tests/test_mysql_cli.py tests/test_mysql_facts.py
 
   # The MySQL tests against MySQL 9.1 in Docker (the BEAVER benchmark's
   # version), started like the main job's 8.4. Not a required check.
@@ -182,4 +182,4 @@ jobs:
           echo "TRUEQUERY_TEST_MYSQL_DSN=mysql://root:ci-only-fixture@127.0.0.1:3307/mysql" >> "$GITHUB_ENV"
           echo "TRUEQUERY_TEST_MYSQL_GLOBALS=1" >> "$GITHUB_ENV"
       - name: MySQL tests
-        run: python -m pytest -q tests/test_mysql_offline.py tests/test_mysql_adapter.py tests/test_mysql_cli.py
+        run: python -m pytest -q tests/test_mysql_offline.py tests/test_mysql_adapter.py tests/test_mysql_cli.py tests/test_mysql_facts.py

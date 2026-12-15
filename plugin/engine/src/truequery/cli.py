@@ -931,7 +931,7 @@ def cmd_facts(args: argparse.Namespace) -> int:
 
 
 def cmd_init_from_db(args: argparse.Namespace) -> int:
-    from truequery import fromdb  # not loaded by hooks
+    from truequery import fromdb, measure  # not loaded by hooks
     root = os.path.abspath(args.path or ".")
     if args.from_paths or args.force:
         print("truequery: init --from-db can't be used with --from or "
@@ -942,6 +942,17 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
               "init` first, then declare the connection under `connections:`",
               file=sys.stderr)
         return EXIT_ERROR
+    target = None
+    if args.measure:
+        from truequery import facts
+        try:
+            config = P.load_config(root) or {}
+            # Refuses a kind it can't measure before anything is opened.
+            target = facts.resolve(root, args.from_db,
+                                   config.get("connections") or {}, args.db_schema)
+        except (P.ContextError, ValueError, facts.FactsError) as exc:
+            print(f"truequery: init --from-db --measure: {exc}", file=sys.stderr)
+            return EXIT_ERROR
     adapter, code = _open_connection(root, args.from_db)
     if adapter is None:
         return code
@@ -965,8 +976,22 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
             print(f"truequery: init --from-db: not in the database (or this "
                   f"role can't read it): {', '.join(missing)}", file=sys.stderr)
             return EXIT_ERROR
+    built = None
+    if target and not any(m.relation.startswith(f"{target.database}.")
+                          for m in metas):
+        print(f"truequery: init --from-db --measure: no table to measure in "
+              f"{facts.shown(target.database)} (or this role can't read it)",
+              file=sys.stderr)
+        return EXIT_ERROR
+    if target:
+        built, code = _measure(root, args, target, tables)
+        if built is None:
+            return code
     try:
-        result = fromdb.plan(root, args.from_db, metas)
+        result = fromdb.plan(root, args.from_db, metas, {
+            name: {"rows": t["measured"]["rows"], "keys": t["measured"]["keys"]}
+            for name, t in built.doc["tables"].items() if "measured" in t
+        } if built else None)
         written = fromdb.write(root, result)
     except safewrite.UnsafePathError as exc:
         print(f"truequery: init: nothing written: {exc}", file=sys.stderr)
@@ -977,6 +1002,8 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
     if args.json:
         out = fromdb.public(result, written)
         out["write_role"] = bool(getattr(adapter, "allow_write_role", False))
+        if built:
+            out["facts"] = measure.summary(built)
         print(json.dumps(out, indent=2, sort_keys=True))
     else:
         if getattr(adapter, "allow_write_role", False):
@@ -984,14 +1011,52 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
                   "that can write; reads only, in a read-only transaction")
         for line in fromdb.render_text(result, written):
             print(line)
+        if built:
+            for line in measure.summary_lines(args.from_db, built):
+                print(line)
     return EXIT_CLEAN
 
 
+def _measure(root: str, args, target, tables: list[str] | None):
+    """`--measure`: (the result, None) or (None, exit code) after saying
+    why. Progress on stderr, names and counts only."""
+    from truequery import adapters, facts, measure
+    connections = P.load_config(root)["connections"]
+    flag = True if args.values else False if args.no_values else None
+    go_on = ("The tables finished so far are kept: run the same command "
+             + ("without --fresh " if args.fresh else "") + "to go on")
+
+    def say(line: str) -> None:
+        print(f"truequery: {line}", file=sys.stderr, flush=True)
+
+    try:
+        built = measure.build(
+            target, lambda: adapters.connect(root, args.from_db, connections,
+                                             timeout_ms=measure.TIMEOUT_MS),
+            wanted=tables, values=flag, fresh=args.fresh,
+            private=measure.private_columns(root, args.from_db), say=say)
+    except KeyboardInterrupt:
+        say(f"stopped. {go_on}")
+        return None, 130
+    except facts.FactsError as exc:
+        say(f"init --from-db --measure: {exc}")
+        return None, EXIT_ERROR
+    except (measure.Stopped, adapters.AdapterError) as exc:
+        say(f"connection {args.from_db}: {exc}. {go_on}")
+        return None, EXIT_ERROR
+    return built, None
+
+
 def cmd_init(args: argparse.Namespace) -> int:
+    if not args.measure and (args.values or args.no_values or args.fresh):
+        print("truequery: init: --values, --no-values and --fresh go with "
+              "--from-db NAME --measure", file=sys.stderr)
+        return EXIT_ERROR
     if args.from_db:
         return cmd_init_from_db(args)
-    if args.db_schema or args.tables:
-        print("truequery: init: --schema and --tables go with --from-db",
+    if args.db_schema or args.tables or args.measure:
+        print("truequery: init: --schema, --tables and --measure go with "
+              "--from-db",
               file=sys.stderr)
         return EXIT_ERROR
     root = os.path.abspath(args.path or ".")
@@ -2051,6 +2116,25 @@ def build_parser() -> argparse.ArgumentParser:
                         help="with --from-db: only this schema")
     p_init.add_argument("--tables", default=None, metavar="T1,T2",
                         help="with --from-db: only these tables")
+    p_init.add_argument("--measure", action="store_true",
+                        help="with --from-db: also read the tables and keep "
+                             "facts about them outside the project (rows, "
+                             "NULLs, unique columns, links, near-copies; "
+                             "see `truequery facts`). SQLite and MySQL; can "
+                             "take hours on a large database, and goes on "
+                             "where it stopped")
+    p_vals = p_init.add_mutually_exclusive_group()
+    p_vals.add_argument("--no-values", action="store_true",
+                        help="with --measure: keep no value from the data, "
+                             "and remove the ones kept before; remembered "
+                             "for this database")
+    p_vals.add_argument("--values", action="store_true",
+                        help="with --measure: keep short value lists, "
+                             "smallest and largest again (the default until "
+                             "--no-values; never for columns that look "
+                             "personal)")
+    p_init.add_argument("--fresh", action="store_true",
+                        help="with --measure: measure every table again")
     p_init.add_argument("--json", action="store_true")
     p_init.add_argument("--sarif", action="store_true")
     p_init.set_defaults(func=cmd_init)

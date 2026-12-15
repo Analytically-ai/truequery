@@ -14,6 +14,7 @@ from truequery.resultcheck import MAX_TIMEOUT_MS
 from truequery.adapters import errors
 from truequery.adapters.base import (
     ColumnMeta, DryRunEstimate, QueryResult, RoleCheckResult, TableMeta)
+from truequery.adapters.catalog import CatalogDetails, ForeignKey
 from truequery.adapters.sql_gate import check_readonly
 
 # The progress handler runs every this many SQLite VM steps.
@@ -145,6 +146,33 @@ class SQLiteAdapter:
         except sqlite3.Error as exc:
             raise errors.QueryFailed(errors.scrub(exc),
                                      code=errors.error_code(exc)) from None
+
+    def catalog_details(self, *, schema: str | None = None) -> CatalogDetails:
+        """Views and declared foreign keys (`PRAGMA foreign_key_list`)."""
+        con = self._conn()
+        try:
+            kinds = con.execute("SELECT name, type FROM sqlite_master WHERE "
+                                "type IN ('table', 'view') ORDER BY name").fetchall()
+            keys = []
+            for name, kind in kinds:
+                if kind != "table":
+                    continue
+                parts: dict[int, list] = {}
+                for row in con.execute("PRAGMA foreign_key_list("
+                                       f"{_quote_ident(name)})").fetchall():
+                    parts.setdefault(row[0], []).append(row)
+                for _id, rows in sorted(parts.items()):
+                    rows.sort(key=lambda r: r[1])
+                    to = tuple(r[4] for r in rows)
+                    keys.append(ForeignKey(
+                        f"main.{name}", tuple(r[3] for r in rows),
+                        f"main.{rows[0][2]}", () if None in to else to))
+        except sqlite3.Error as exc:
+            raise errors.QueryFailed(errors.scrub(exc),
+                                     code=errors.error_code(exc)) from None
+        return CatalogDetails(
+            views=frozenset(f"main.{n}" for n, kind in kinds if kind == "view"),
+            foreign_keys=tuple(keys))
 
     def _table_meta(self, con, name: str, kind: str, ddl: str) -> TableMeta:
         q = _quote_ident(name)

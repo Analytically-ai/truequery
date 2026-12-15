@@ -118,6 +118,19 @@
   out of it for every database, and hides the ones stored before. `DATA.md`
   can't set it, and the receipt names a change to it during an agent
   session.
+- **`truequery init --from-db NAME --measure` finds what the database
+  doesn't declare (SQLite and MySQL).** It reads the tables, read-only and
+  one query at a time, and keeps facts in the folder above: rows, NULLs and
+  different values per column, short value lists, unique columns and pairs,
+  links between tables with how many rows each side has per value, and
+  near-copies of tables. Each fact says whether it's declared or measured.
+  Draft contracts get the measured key as a question; no value goes into a
+  contract. It can take hours on a large database, goes on where it was
+  stopped, and lists what it didn't reach. `--no-values` keeps no value
+  from the data and is remembered; columns that look personal, or that a
+  contract marks `pii: true`, never get one. Without `--measure`, `init
+  --from-db` reads no rows, as before.
+  [Databases →](docs/databases.md#measured-facts-sqlite-and-mysql)
 
 ## 0.4.0 (2026-12-16)
 

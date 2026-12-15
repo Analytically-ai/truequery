@@ -1,0 +1,789 @@
+"""`truequery init --from-db NAME --measure` on SQLite: what it finds, what
+it must not call a link, where values may go, and a build that is stopped,
+cut short or run twice. tests/test_mysql_facts.py runs the same shop on a
+real MySQL."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import facts_shop as S
+import pytest
+import yaml
+
+from truequery import cli, facts as F, measure as M, measurelinks as L
+from truequery.adapters import errors
+from truequery.adapters.sqlite import SQLiteAdapter
+
+SRC = str(Path(__file__).resolve().parent.parent / "plugin" / "engine" / "src")
+
+
+def target(path: Path) -> F.Target:
+    ident = F._hash(["test", str(path)])
+    return F.Target("sqlite", ident, ident, "main")
+
+
+def build(path: Path, adapter=SQLiteAdapter, **kw) -> M.Result:
+    return M.build(target(path), lambda: adapter(str(path), connection_name="x"), **kw)
+
+
+def database(path: Path, *statements: str, **tables) -> Path:
+    """`name=(columns, rows)`; columns as in CREATE TABLE."""
+    con = sqlite3.connect(path)
+    for sql in statements:
+        con.execute(sql)
+    for name, (cols, rows) in tables.items():
+        con.execute(f"CREATE TABLE {name} ({cols})")
+        if rows:
+            con.executemany(f"INSERT INTO {name} VALUES "
+                            f"({', '.join('?' * len(rows[0]))})", rows)
+    con.commit()
+    con.close()
+    return path
+
+
+def links(result) -> set[tuple]:
+    return {(x["from"]["table"][5:], ",".join(x["from"]["columns"]),
+             x["to"]["table"][5:], ",".join(x["to"]["columns"]))
+            for x in result.doc["links"]}
+
+
+def column(result, table, name):
+    return result.doc["tables"][f"main.{table}"]["measured"]["columns"][name]
+
+
+def keys(result, table):
+    return result.doc["tables"][f"main.{table}"]["measured"]["keys"]
+
+
+def timeless(doc: dict) -> dict:
+    return json.loads(json.dumps(doc, sort_keys=True), object_hook=lambda d: {
+        k: v for k, v in d.items() if k not in ("at", "started", "finished")})
+
+
+@pytest.fixture(scope="module")
+def shop_db(tmp_path_factory) -> Path:
+    return S.sqlite(tmp_path_factory.mktemp("shop") / "shop.sqlite")
+
+
+# -- what it finds -----------------------------------------------------------------
+
+SHOP_LINKS = {
+    ("orders", "customer_id", "customers", "id"),
+    ("orders", "shop", "stores", "store_no"),            # only the values say so
+    ("orders_archive", "customer_id", "customers", "id"),
+    ("orders_archive", "shop", "stores", "store_no"),
+    ("order_items", "order_id", "orders", "order_id"),
+    ("order_items", "order_id", "orders_archive", "order_id"),   # half of them
+    ("order_items", "product_id", "products", "id"),
+    ("visits", "customer_id", "customers", "id"),
+    ("invoices", "order_id", "orders", "order_id"),      # DECIMAL to INTEGER
+    ("invoices", "order_id", "orders_archive", "order_id"),
+    ("legacy_codes", "product_id", "products", "id"),
+    ("staff", "manager_id", "staff", "staff_id"),
+    ("calls", "territory_code", "visits", "territory_code"),     # no key at all
+}
+
+
+def check_shop(doc: dict, schema: str) -> None:
+    """What both databases must say about the shop."""
+    found = {(x["from"]["table"], ",".join(x["from"]["columns"]),
+              x["to"]["table"], ",".join(x["to"]["columns"])): x for x in doc["links"]}
+    at = len(schema) + 1
+    assert {(a[at:], b, c[at:], d) for a, b, c, d in found} == SHOP_LINKS
+
+    def link(a, b, c, d):
+        return found[(f"{schema}.{a}", b, f"{schema}.{c}", d)]
+    assert all(x["source"] == "measured" for x in found.values())
+    by_values = link("orders", "shop", "stores", "store_no")
+    assert by_values["why"] == ["values"] and by_values["chance"] < 0.1
+    assert by_values["rows_per_value"] == {
+        "from": {"mean": 25, "max": 25, "repeated": 1},
+        "to": {"mean": 1, "max": 1, "repeated": 0}}
+    half = link("order_items", "order_id", "orders_archive", "order_id")
+    assert half["measured"]["share"] == 0.5 and half["measured"]["share_back"] == 1
+    both = link("calls", "territory_code", "visits", "territory_code")
+    assert both["kind"] == "no key"
+    assert both["rows_per_value"]["from"]["repeated"] == 1
+    assert both["rows_per_value"]["to"]["max"] == 223
+
+    def table(name):
+        return doc["tables"][f"{schema}.{name}"]
+
+    def col(name, c):
+        return table(name)["measured"]["columns"][c]
+    assert table("orders")["measured"]["keys"] == [["order_id"]]
+    assert ["order_id", "line"] in table("order_items")["measured"]["keys"]
+    assert table("plans")["measured"]["keys"] == []      # six rows prove nothing
+    assert table("visits")["measured"]["keys"] == []
+    assert col("orders", "total") == {
+        "nulls": 0, "distinct": 1000, "whole": False,
+        "min": col("orders", "total")["min"], "max": col("orders", "total")["max"]}
+    assert col("orders", "status")["nulls"] == 200
+    assert col("invoices", "po_number") == {
+        "nulls": 400, "distinct": 0, "max_length": 0, "digits": False,
+        **({"personal": col("invoices", "po_number")["personal"]}
+           if "personal" in col("invoices", "po_number") else {})}
+    assert table("refunds")["measured"]["rows"] == 0
+    assert table("refunds")["measured"]["columns"] == {}
+    assert table("paid")["type"] == "view" and "measured" not in table("paid")
+    odd = table("Odd `name\" 表")["measured"]
+    assert odd["rows"] == 30 and odd["columns"]["total amount"]["distinct"] == 3
+    assert odd["keys"][0] == ["select"]
+    [copy] = doc["near_copies"]
+    assert copy["tables"] == [f"{schema}.orders", f"{schema}.orders_archive"]
+    assert copy["only_in"] == [["order_date"], ["placed_on"]]
+    assert copy["rows"] == [1000, 500] and copy["score"] == 0.778
+    assert copy["key"] == {"columns": ["order_id"], "share": [0.5, 1]}
+    assert doc["not_checked"] == []
+    assert "confirmed" not in json.dumps(doc)
+
+
+def test_the_shop(shop_db):
+    result = build(shop_db)
+    check_shop(result.doc, "main")
+    status = column(result, "orders", "status")
+    assert status["values"] == ["PAID", "paid", S.LISTED[0], S.LISTED[1]]
+    assert status["distinct"] == 4 and status["max_length"] == len(S.LISTED[0])
+    assert column(result, "orders", "customer_id")["max"] == 190
+    memo = column(result, "invoices", "memo")
+    assert memo["values"] == ["ok", S.LONG[:200]] and memo["values_cut"] == 1
+    for table, name, why in (
+            ("customers", "email", "by its name"),
+            ("customers", "full_name", "by its name"),
+            ("orders", "note", "its values look like email addresses")):
+        col = column(result, table, name)
+        assert col["personal"] == why and not F.VALUE_FIELDS.keys() & col.keys()
+
+
+def test_rows_per_value_by_hand(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  boxes=("box_id INTEGER, c INTEGER", [(i, 0) for i in range(1, 31)]),
+                  parts=("box_id INTEGER",
+                         [(1,)] * 5 + [(2,)] * 2 + [(i,) for i in range(3, 25)]
+                         + [(None,)] * 3))
+    [link] = build(db).doc["links"]
+    assert link["rows_per_value"] == {
+        "from": {"mean": round(29 / 24, 3), "max": 5, "repeated": round(2 / 24, 4)},
+        "to": {"mean": 1, "max": 1, "repeated": 0}}
+    assert link["measured"]["share"] == 1 and link["measured"]["share_back"] == 0.8
+
+
+def test_declared_keys_and_links(tmp_path):
+    db = database(
+        tmp_path / "x.sqlite",
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, tier TEXT)",
+        "CREATE TABLE lines (o INTEGER, n INTEGER, PRIMARY KEY (o, n))",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, buyer INTEGER "
+        "REFERENCES Customers, o INTEGER, n INTEGER, gone INTEGER REFERENCES lost(id), "
+        "FOREIGN KEY (o, n) REFERENCES lines (o, n))",
+        "INSERT INTO customers VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO lines VALUES (1, 1), (1, 2)",
+        "INSERT INTO orders VALUES (1, 1, 1, 1, 1), (2, 1, 1, 1, 1), (3, 9, 1, 2, 1)")
+    result = build(db)
+    assert links(result) == {("orders", "buyer", "customers", "id"),
+                             ("orders", "o,n", "lines", "o,n")}
+    buyer = next(x for x in result.doc["links"] if x["from"]["columns"] == ["buyer"])
+    assert buyer["source"] == "declared" and "why" not in buyer
+    assert buyer["measured"]["share"] == 0.5     # nothing enforced it
+    assert {"what": "link", "table": "main.orders", "columns": ["gone"],
+            "reason": "other schema"} in result.doc["not_checked"]
+
+
+# -- what isn't a link or a key ------------------------------------------------------
+
+def test_columns_that_count_from_one_dont_match_by_accident(tmp_path):
+    n = [(i, i % 9, i % 30) for i in range(1, 301)]
+    db = database(tmp_path / "x.sqlite",
+                  invoices=("id INTEGER, floor INTEGER, quantity INTEGER", n),
+                  devices=("id INTEGER, slot INTEGER, quantity INTEGER", n),
+                  # steps of ten: shifted by one they'd never meet
+                  tens=("tens_id INTEGER, x INTEGER",
+                        [(i * 10, i) for i in range(1, 301)]),
+                  other=("reading INTEGER", [(i * 10,) for i in range(1, 101)]))
+    result = build(db)
+    assert links(result) == set() and result.doc["near_copies"] == []
+
+
+def test_sparse_values_are_evidence_and_holes_are_tolerated(tmp_path):
+    ids = [i * i * 7 + 1000 for i in range(400)]
+    db = database(tmp_path / "x.sqlite",
+                  parcels=("tracking INTEGER, w INTEGER", [(i, 0) for i in ids]),
+                  scans=("item INTEGER", [(i,) for i in ids[:100]] + [(3,), (4,)]),
+                  strays=("item INTEGER", [(i,) for i in ids[:100]]
+                          + [(i,) for i in range(60)]))
+    # `tracking` isn't named as an id and nobody declared it
+    assert links(build(db)) == set()
+    con = sqlite3.connect(db)
+    con.execute("ALTER TABLE parcels RENAME COLUMN tracking TO tracking_no")
+    con.close()
+    result = build(db, fresh=True)
+    assert links(result) == {("scans", "item", "parcels", "tracking_no")}
+    assert result.doc["links"][0]["measured"]["share"] == 0.9804
+
+
+@pytest.mark.parametrize("name,table,key,want", [
+    ("customer_id", "customers", "id", "named after the table"),
+    ("CustomerID", "Customers", "ID", "named after the table"),
+    ("customerid", "customers", "customerid", "named after the table"),
+    ("billing_customer_id", "customers", "id", "named after the table"),
+    ("cust_no", "customers", "id", "named after the table"),
+    ("customer_id", "crm_customers", "id", "named after the table"),
+    ("player_2", "players", "id", "named after the table"),
+    ("sku", "products", "sku", "same name"),
+    ("order_id", "order_items", "id", None),
+    ("customer_type_id", "customers", "id", None),
+    ("comment_count", "comments", "id", None),
+    ("votes", "votes", "id", None),
+    ("id", "customers", "id", None),
+    ("buyer", "customers", "id", None),
+])
+def test_names(name, table, key, want):
+    def col(t, n):
+        one = M.Table(meta=None, bare=t, sql_name=t, is_view=False, digest="",
+                      entry={}, families={})
+        return L.Column(one, n, "number", {}, False, L.core(n))
+    assert L.names_fit(col("facts", name), col(table, key)) == want
+
+
+def test_a_pair_is_a_key_only_when_chance_would_repeat_it(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  grades=("student INTEGER, course INTEGER, mark INTEGER",
+                          [(s, c, (s * c) % 5) for s in range(100) for c in range(5)]),
+                  # nearly every value differs: together unique, by accident
+                  noise=("a INTEGER, b INTEGER",
+                         [(i * 7 % 190, i * 13 % 187) for i in range(200)]))
+    result = build(db)
+    assert keys(result, "grades") == [["student", "course"]]
+    assert keys(result, "noise") == []
+
+
+def test_pairs_have_a_limit_and_say_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(M, "MAX_PAIR_TRIES", 2)
+    cols = ", ".join(f"c{i} INTEGER" for i in range(8))
+    rows = [tuple(i // 3 % (30 + k) for k in range(8)) for i in range(600)]
+    result = build(database(tmp_path / "x.sqlite", wide=(cols, rows)))
+    [missed] = result.doc["not_checked"]
+    assert missed["what"] == "two-column keys" and missed["reason"] == "too many"
+    assert missed["count"] > 1
+
+
+def test_an_empty_twin_is_a_near_copy(tmp_path):
+    cols = "id INTEGER, city TEXT, opened DATE, beds INTEGER"
+    db = database(tmp_path / "x.sqlite",
+                  hotels=(cols, [(i, f"c{i}", S.day(i), i % 5) for i in range(40)]),
+                  hotels2=(cols.upper(), []),
+                  motels=("id INTEGER, city INTEGER, stars REAL, name TEXT", []))
+    [copy] = build(db).doc["near_copies"]
+    assert copy["tables"] == ["main.hotels", "main.hotels2"]
+    assert copy["rows"] == [40, 0] and copy["score"] == 1 and "key" not in copy
+
+
+def test_links_to_a_list_too_short_for_a_key(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  statuses=("id INTEGER, label TEXT", [(i, f"s{i}") for i in range(1, 6)]),
+                  jobs=("status_id INTEGER, size INTEGER",
+                        [(1 + i % 4, i % 3) for i in range(50)]))
+    result = build(db)
+    [link] = result.doc["links"]
+    assert links(result) == {("jobs", "status_id", "statuses", "id")}
+    assert link["kind"] == "no key"
+    assert link["rows_per_value"]["to"] == {"mean": 1, "max": 1, "repeated": 0}
+
+
+# -- odd data --------------------------------------------------------------------------
+
+def test_odd_values_in_odd_columns(tmp_path):
+    rows = [(i, "x@example.com" if i == 3 else i, None, float("inf") if i == 1 else 0.5,
+             "0000-00-00" if i % 2 else "2024-02-30", f"a{i % 3}\x1b[31m\n",
+             "status", b"\xff\x00", f"note {S.PRIVATE[0]}" if i == 9 else "no")
+            for i in range(60)]
+    db = database(tmp_path / "x.sqlite", mixed=(
+        "id INTEGER, n INTEGER, blank TEXT, f REAL, d DATE, ctl TEXT, "
+        "status TEXT, raw BLOB, remark DATE", rows))
+    result = build(db)
+    assert column(result, "mixed", "blank")["distinct"] == 0
+    n = column(result, "mixed", "n")
+    assert n["min"] == 0 and "max" not in n and n["whole"] is False
+    assert column(result, "mixed", "f")["values"] == [0.5, "inf"]
+    d = column(result, "mixed", "d")
+    assert (d["min"], d["max"]) == ("0000-00-00", "2024-02-30")
+    assert column(result, "mixed", "ctl")["values"][0] == "a0\x1b[31m\n"
+    assert column(result, "mixed", "status")["values"] == ["status"]
+    assert column(result, "mixed", "raw") == {"nulls": 0}
+    # text in a DATE column: never a smallest or largest
+    assert not {"min", "max"} & column(result, "mixed", "remark").keys()
+    raw = Path(result.path).read_bytes()
+    assert b"\x1b" not in raw and b"x@example.com" not in raw
+
+
+def test_passwords_keys_and_unreadable_text(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  settings=("kind TEXT, value TEXT, api_key TEXT, "
+                            "password_hash TEXT, pinned TEXT, key_kind TEXT",
+                            [("a", "sk_live_abc", "k1", "h", "no", "api")]),
+                  bad=("id INTEGER, nul TEXT, t TEXT",
+                       [(i, f"a\0b{i % 2}", "x") for i in range(30)]))
+    con = sqlite3.connect(db)
+    con.execute("UPDATE bad SET t = CAST(X'FF6162' AS TEXT)")   # not UTF-8
+    con.commit()
+    con.close()
+    result = build(db)
+    assert column(result, "settings", "value")["personal"] == \
+        "its values look like passwords or keys"
+    for name in ("api_key", "password_hash"):
+        assert column(result, "settings", name)["personal"] == "by its name"
+    assert column(result, "settings", "pinned")["values"] == ["no"]
+    assert column(result, "settings", "key_kind")["values"] == ["api"]
+    assert "values" not in column(result, "bad", "nul")      # SQLite cuts at NUL
+    assert "values" not in column(result, "bad", "t")
+    assert keys(result, "bad") == [["id"]]
+
+
+def test_the_database_decides_what_is_equal(tmp_path):
+    codes = [f"ab{i:03d}" for i in range(40)]
+    db = database(tmp_path / "x.sqlite",
+                  kits=("kit_code TEXT COLLATE NOCASE, z TEXT",
+                        [(c.upper(), "z") for c in codes]),
+                  uses=("kit_code TEXT COLLATE NOCASE, how TEXT COLLATE NOCASE",
+                        [(c if i % 2 else c.upper(), "Cut" if i % 2 else "cut")
+                         for i, c in enumerate(codes * 3)]),
+                  exact=("kit_code TEXT", [(c,) for c in codes]))
+    result = build(db)
+    assert column(result, "uses", "kit_code")["distinct"] == 40
+    assert column(result, "uses", "how")["values"] == ["Cut"]   # one, spelled once
+    got = {x["from"]["table"]: x for x in result.doc["links"]}
+    assert got["main.uses"]["measured"]["share"] == 1
+
+
+def test_text_digits_join_numbers(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  sites=("site_id INTEGER, a TEXT", [(i * 3, "a") for i in range(1, 41)]),
+                  logs=("site_id TEXT", [(str(3 * (1 + i % 40)),) for i in range(100)]))
+    assert links(build(db)) == {("logs", "site_id", "sites", "site_id")}
+
+
+# -- things that go wrong -----------------------------------------------------------------
+
+def failing(when, error):
+    """An adapter whose queries fail when `when(sql)`."""
+    class Failing(SQLiteAdapter):
+        def execute_readonly(self, sql, **kw):
+            if when(sql):
+                raise error
+            return super().execute_readonly(sql, **kw)
+    return Failing
+
+
+def test_a_table_dropped_after_the_catalog_was_read(shop_db):
+    result = build(shop_db, failing(
+        lambda sql: 'COUNT(*) FROM "main"."stores"' in sql,
+        errors.QueryFailed("x", code="1146")))
+    assert result.doc["tables"]["main.stores"]["not_measured"] == {
+        "reason": "query failed", "code": "1146"}
+    assert result.doc["tables"]["main.orders"]["measured"]["rows"] == 1000
+    # the next run tries it again, and only it
+    again = build(shop_db)
+    assert again.doc["tables"]["main.stores"]["measured"]["rows"] == 40
+    assert again.reused == 13
+    check_shop(again.doc, "main")
+
+
+def test_a_timeout_is_recorded_and_the_rest_goes_on(shop_db):
+    result = build(shop_db, failing(
+        lambda sql: 'COUNT(DISTINCT "total")' in sql or "SUM(n)" in sql
+        and '"visits"' in sql, errors.QueryTimeout("x", code="3024")))
+    assert column(result, "orders", "total") == {
+        "not_measured": {"reason": "timed out", "code": "3024"}}
+    assert column(result, "orders", "status")["distinct"] == 4
+    missed = [m for m in result.doc["not_checked"] if m["what"] == "rows per value"]
+    assert {m["table"] for m in missed} == {"main.visits"}
+
+
+def test_a_table_that_keeps_timing_out_is_left(shop_db):
+    asked = []
+    result = build(shop_db, failing(
+        lambda sql: '"main"."orders"' in sql and "DISTINCT" in sql
+        and (asked.append(sql) or True), errors.QueryTimeout("x")))
+    assert all(c["not_measured"]["reason"] == "timed out" for c in
+               result.doc["tables"]["main.orders"]["measured"]["columns"].values())
+    assert len(asked) == 1 + M.GIVE_UP_AFTER - 1
+
+
+def test_a_lost_connection_is_opened_again_once(shop_db):
+    opened, state = [], {"left": 1}
+
+    class Flaky(SQLiteAdapter):
+        def __init__(self, *a, **k):
+            opened.append(1)
+            super().__init__(*a, **k)
+
+        def execute_readonly(self, sql, **kw):
+            if state["left"] and "products" in sql:
+                state["left"] -= 1
+                raise errors.AdapterError("the connection is closed")
+            return super().execute_readonly(sql, **kw)
+    check_shop(build(shop_db, Flaky).doc, "main")
+    assert len(opened) == 2
+    state["left"] = 99
+    with pytest.raises(M.Stopped, match="closed"):
+        build(shop_db, Flaky, fresh=True)
+
+
+def test_a_table_with_no_readable_columns(shop_db):
+    import dataclasses
+
+    class Blind(SQLiteAdapter):
+        def introspect_schema(self, **kw):
+            return [dataclasses.replace(m, columns=()) if m.relation == "main.plans"
+                    else m for m in super().introspect_schema(**kw)]
+    result = build(shop_db, Blind)
+    assert result.doc["tables"]["main.plans"]["not_measured"] == {
+        "reason": "no readable columns"}
+
+
+# -- the same file every time ------------------------------------------------------------
+
+def test_two_builds_agree_and_values_change_nothing_else(shop_db):
+    one = timeless(build(shop_db, fresh=True).doc)
+    assert timeless(build(shop_db, fresh=True).doc) == one
+    bare = timeless(build(shop_db, fresh=True, values=False).doc)
+    F.strip_values(one)
+    for doc in (one, bare):
+        doc.pop("read")     # the lists took queries of their own
+        for t in doc["tables"].values():
+            t.pop("read", None)
+            for c in (t.get("measured") or {}).get("columns", {}).values():
+                if c.get("personal", "").startswith("its values"):
+                    del c["personal"]     # only a list shows that
+    assert bare == one
+
+
+def stopped_after(n):
+    count = iter(range(n))
+
+    class Stops(SQLiteAdapter):
+        def execute_readonly(self, sql, **kw):
+            if next(count, None) is None:
+                raise KeyboardInterrupt
+            return super().execute_readonly(sql, **kw)
+    return Stops
+
+
+def test_a_stopped_build_goes_on_to_the_same_file(shop_db):
+    whole = build(shop_db)
+    total = whole.ran["queries"]
+    for n in (0, 3, 20, 45, 70, 90, 100, total - 1):
+        with pytest.raises(KeyboardInterrupt):
+            build(shop_db, stopped_after(n), fresh=True)
+        store = F.Store(target(shop_db).id)
+        done = [p["name"] for p in store.pieces() if p["piece"] == "table"]
+        asked = []
+        rest = build(shop_db, failing(
+            lambda sql: asked.append(sql), None))
+        assert timeless(rest.doc) == timeless(whole.doc), n
+        assert rest.reused == len(done)
+        for name in done:
+            assert not [s for s in asked if "COUNT(DISTINCT" in s
+                        and f'"{name[5:]}"' in s]
+        assert not os.path.exists(store.path(F.PROGRESS))
+
+
+def test_a_killed_process_leaves_a_build_that_goes_on(shop_db, isolated_home):
+    """Killed for real, while the lock is held and a line may be half
+    written."""
+    code = f"""
+import os, sys
+sys.path[:0] = [{SRC!r}, {str(Path(__file__).parent)!r}]
+from pathlib import Path
+import test_facts_measure as T
+class Dies(T.SQLiteAdapter):
+    n = 0
+    def execute_readonly(self, sql, **kw):
+        Dies.n += 1
+        if Dies.n == 60:
+            os._exit(9)
+        return super().execute_readonly(sql, **kw)
+T.build(Path({str(shop_db)!r}), Dies)
+"""
+    proc = subprocess.run([sys.executable, "-c", code], timeout=60,
+                          capture_output=True, text=True)
+    assert proc.returncode == 9, proc.stderr
+    store = F.Store(target(shop_db).id)
+    assert store.pieces() and not store.facts()
+    with open(store.path(F.PROGRESS), "a", encoding="utf-8") as handle:
+        handle.write('{"piece": "table", "na')
+    rest = build(shop_db)
+    assert rest.reused and not rest.unchanged
+    check_shop(rest.doc, "main")
+
+
+def test_running_it_again_reads_nothing(shop_db):
+    first = build(shop_db)
+    before = Path(first.path).read_bytes()
+    again = build(shop_db, failing(lambda sql: True, AssertionError("read")))
+    assert again.unchanged and again.ran == {"queries": 0, "rows": 0}
+    assert Path(first.path).read_bytes() == before
+
+
+def test_a_changed_table_is_measured_again(tmp_path):
+    db = S.sqlite(tmp_path / "shop.sqlite")
+    build(db)
+    con = sqlite3.connect(db)
+    con.execute("ALTER TABLE stores ADD COLUMN manager INTEGER")
+    con.close()
+    result = build(db)
+    assert result.reused == 13 and "manager" in result.doc["tables"][
+        "main.stores"]["measured"]["columns"]
+    assert links(result) == SHOP_LINKS
+
+
+def test_the_budget_is_counted_and_what_is_left_is_listed(shop_db, monkeypatch):
+    monkeypatch.setattr(M, "MAX_ROWS", 30_000)
+    one, two = build(shop_db, fresh=True), build(shop_db, fresh=True)
+    assert timeless(one.doc) == timeless(two.doc)
+    read = one.doc["read"]
+    assert read["rows"] <= 30_000
+    left = [n for n, t in one.doc["tables"].items()
+            if t.get("not_measured") == {"reason": "budget"}]
+    assert "main.order_items" in left and "main.refunds" not in left
+    assert M.summary(one)["tables_not_measured"] == {"budget": len(left)}
+    # a stopped build ends at the same point
+    with pytest.raises(KeyboardInterrupt):
+        build(shop_db, stopped_after(30), fresh=True)
+    assert timeless(build(shop_db).doc) == timeless(one.doc)
+
+
+def test_no_links_left_to_look_for_is_said(shop_db, monkeypatch):
+    monkeypatch.setattr(M, "MAX_QUERIES", 95)
+    monkeypatch.setattr(M, "TABLE_SHARE", 1.0)
+    missed = build(shop_db).doc["not_checked"]
+    assert [m for m in missed if m["what"] == "links" and m["reason"] == "budget"]
+
+
+def test_fresh_for_some_tables_keeps_the_others(shop_db):
+    whole = build(shop_db, fresh=True)
+    asked = []
+    some = build(shop_db, failing(lambda sql: asked.append(sql), None),
+                 wanted=["orders"], fresh=True)
+    assert some.reused == 13 and timeless(some.doc) == timeless(whole.doc)
+    assert [s for s in asked if 'COUNT(DISTINCT "order_id")' in s]
+    with pytest.raises(KeyboardInterrupt):
+        build(shop_db, stopped_after(1), wanted=["orders"], fresh=True)
+    assert build(shop_db).reused == 13      # orders is still to be done again
+    assert build(shop_db).unchanged
+
+
+def test_two_builds_at_once(shop_db, proj, capsys):
+    connections = {"shop": {"kind": "sqlite", "path": "data/shop.sqlite"}}
+    with F.Store(F.resolve(str(proj), "shop", connections).id).lock():
+        code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2 and out == "" and "is measuring this database now" in err
+    assert not (proj / "contracts").exists()
+
+
+def test_only_some_tables(shop_db):
+    result = build(shop_db, wanted=["orders", "MAIN.Customers"])
+    entries = result.doc["tables"]
+    assert links(result) == {("orders", "customer_id", "customers", "id")}
+    assert entries["main.visits"]["not_measured"] == {"reason": "not asked for"}
+    assert entries["main.visits"]["declared"]["columns"]
+    more = build(shop_db, wanted=["stores"])     # adds to what is there
+    assert more.reused == 2 and len(links(more)) == 2
+    check_shop(build(shop_db).doc, "main")
+
+
+# -- the command, and where values go ------------------------------------------------------
+
+@pytest.fixture
+def proj(tmp_path, monkeypatch, shop_db):
+    import shutil
+    root = S.project(tmp_path / "proj")
+    (root / "data").mkdir()
+    shutil.copy(shop_db, root / "data/shop.sqlite")
+    monkeypatch.chdir(root)
+    return root
+
+
+def run(capsys, *argv) -> tuple[int, str, str]:
+    code = cli.main(list(argv))
+    got = capsys.readouterr()
+    return code, got.out, got.err
+
+
+def files_holding(folder: Path, words) -> set[str]:
+    found = set()
+    for at, _dirs, names in os.walk(folder):
+        for name in names:
+            path = Path(at) / name
+            if path.name != "shop.sqlite" and any(
+                    w.encode() in path.read_bytes() for w in words):
+                found.add(path.name)
+    return found
+
+
+def every_command(capsys, root: Path) -> list[tuple[str, str]]:
+    """(stdout of commands that aren't about values, stderr) of them all."""
+    (root / "q.sql").write_text("SELECT status, COUNT(*) AS n FROM orders "
+                                "GROUP BY status\n", encoding="utf-8")
+    out = []
+    for argv in (["facts", "status"], ["facts", "status", "--connection", "shop"],
+                 ["context"], ["context", "--json"], ["detect", "q.sql"],
+                 ["review"], ["verify", "--schema"],
+                 ["contract", "validate"], ["init"],
+                 ["verify", "--query", "q.sql", "--json"],
+                 ["init", "--from-db", "shop"],
+                 ["init", "--from-db", "shop", "--measure", "--json"]):
+        _code, stdout, stderr = run(capsys, *argv)
+        out.append((stdout, stderr))
+    # it prints the query's own rows on stdout: its stderr counts here
+    _code, _rows, stderr = run(capsys, "verify", "--query", "q.sql")
+    return out + [("", stderr)]
+
+
+def test_values_are_in_the_facts_file_and_nowhere_else(proj, capsys, isolated_home):
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 0
+    printed = [(out, err), *every_command(capsys, proj)]
+    for stdout, stderr in printed:
+        for secret in S.SECRETS + (S.LONG[:40],):
+            assert secret not in stdout and secret not in stderr
+    assert files_holding(proj, S.SECRETS) == set()
+    assert files_holding(isolated_home, S.LISTED) == {"facts.json"}
+    assert files_holding(isolated_home, S.PRIVATE) == set()
+    # smallest and largest are values too
+    assert files_holding(proj, ["2025-12-28"]) == set()
+
+
+def test_no_values_is_remembered_and_removes_them(proj, capsys, isolated_home):
+    base = ["init", "--from-db", "shop", "--measure"]
+    run(capsys, *base)
+    assert files_holding(isolated_home, S.LISTED)
+    code, out, err = run(capsys, *base, "--no-values")
+    assert code == 0 and "removed the values stored before" in err
+    assert "none in the file (--no-values)" in out
+    assert files_holding(isolated_home, S.SECRETS + (S.LONG[:40], "2025-12-28")) == set()
+    code, out, err = run(capsys, *base, "--fresh")
+    assert "--no-values was chosen for this database before" in err
+    for stdout, stderr in every_command(capsys, proj):
+        assert not any(s in stdout + stderr for s in S.SECRETS)
+    assert files_holding(isolated_home, S.SECRETS) == set()
+    code, out, err = run(capsys, "facts", "status", "--connection", "shop")
+    assert "none stored (--no-values)" in out
+    code, out, err = run(capsys, *base, "--values")
+    assert code == 0 and "chosen" not in err
+    assert files_holding(isolated_home, S.LISTED) == {"facts.json"}
+
+
+def test_no_values_takes_them_away_even_if_the_build_cant_start(
+        proj, capsys, isolated_home, monkeypatch):
+    run(capsys, "init", "--from-db", "shop", "--measure")
+    connections = {"shop": {"kind": "sqlite", "path": "data/shop.sqlite"}}
+    place = F.resolve(str(proj), "shop", connections)
+
+    def down():
+        raise errors.AdapterError("can't connect")
+    with pytest.raises(errors.AdapterError):
+        M.build(place, down, values=False)
+    assert files_holding(isolated_home, S.SECRETS) == set()
+
+
+def test_a_contract_can_mark_a_column(proj, capsys, isolated_home):
+    run(capsys, "init", "--from-db", "shop", "--measure")
+    draft = proj / "contracts/orders.yaml"
+    contract = yaml.safe_load(draft.read_text(encoding="utf-8"))
+    contract["columns"]["status"]["pii"] = True
+    draft.write_text(yaml.safe_dump(contract), encoding="utf-8")
+    code, _out, _err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 0
+    doc = json.loads(Path(F.stores()[0].path(F.FACTS)).read_text(encoding="utf-8"))
+    status = doc["tables"]["main.orders"]["measured"]["columns"]["status"]
+    assert status["personal"] == "pii: true in a contract" and "values" not in status
+
+    # One that can't be read could have marked anything.
+    draft.write_text("version: 2\ncolumns: [", encoding="utf-8")
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure", "--fresh")
+    assert code == 2 and "a contract can't be read" in err
+
+
+def test_another_project_cant_bring_a_marked_column_back(proj, tmp_path, capsys, shop_db):
+    """Two projects on one database share its facts; one contract marks
+    `status`."""
+    private = {"orders": {"status"}}
+    build(shop_db, private=private)
+    for more in ({}, {"fresh": True}):
+        result = build(shop_db, **more)
+        assert column(result, "orders", "status")["personal"] == "pii: true in a contract"
+
+
+def test_the_drafts_ask_about_the_measured_key(proj, capsys):
+    _code, out, _err = run(capsys, "init", "--from-db", "shop", "--measure")
+    orders = (proj / "contracts/orders.yaml").read_text(encoding="utf-8")
+    assert "one row per order_id? measured: unique over 1,000 rows" in orders
+    items = (proj / "contracts/order_items.yaml").read_text(encoding="utf-8")
+    assert "also unique: " in items and "order_id + line" in items
+    assert "keys: []" in orders and "no rows" not in orders
+    assert "no draft: a contract can't name this table" in out
+    visits = (proj / "contracts/visits.yaml").read_text(encoding="utf-8")
+    assert "enforces no primary or unique key: what is one row?" in visits
+    assert "refunds" in out and "(1 empty)" in out
+
+
+def test_without_measure_nothing_is_read_or_stored(proj, capsys, monkeypatch):
+    monkeypatch.setattr(SQLiteAdapter, "execute_readonly",
+                        lambda *a, **k: pytest.fail("a table was read"))
+    con = sqlite3.connect(proj / "data/shop.sqlite")
+    con.execute("DROP TABLE \"Odd `name\"\" 表\"")
+    con.close()
+    code, out, _err = run(capsys, "init", "--from-db", "shop")
+    assert code == 0 and "Read: the catalog only (no table was scanned)" in out
+    assert "no rows\n# were read" in (proj / "contracts/orders.yaml").read_text(
+        encoding="utf-8")
+    assert F.stores() == []
+
+
+@pytest.mark.parametrize("spec,words", [
+    ("kind: postgres, dsn_env: NOT_SET", "isn't supported on Postgres yet"),
+    ("kind: duckdb, path: data/x.duckdb", "isn't supported on DuckDB yet"),
+])
+def test_other_kinds_are_refused_before_connecting(tmp_path, monkeypatch, capsys,
+                                                   spec, words):
+    root = S.project(tmp_path / "p", spec)
+    monkeypatch.chdir(root)
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2 and words in err and out == ""
+    assert os.listdir(root) == ["DATA.md"]
+
+
+def test_flags_that_need_measure(proj, capsys):
+    for argv in (["init", "--measure"], ["init", "--from-db", "shop", "--no-values"],
+                 ["init", "--from-db", "shop", "--fresh"],
+                 ["init", "--from-db", "shop", "--measure", "--schema", "other"]):
+        code, _out, err = run(capsys, *argv)
+        assert code == 2 and err, argv
+    with pytest.raises(SystemExit):
+        cli.main(["init", "--from-db", "shop", "--measure", "--values", "--no-values"])
+
+
+def test_a_stop_is_said_plainly(proj, capsys, monkeypatch):
+    real, count = SQLiteAdapter.execute_readonly, iter(range(40))
+
+    def stops(self, sql, **kw):
+        nonlocal count
+        if next(count, None) is None:
+            raise KeyboardInterrupt
+        return real(self, sql, **kw)
+    monkeypatch.setattr(SQLiteAdapter, "execute_readonly", stops)
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 130 and out == ""
+    assert "run the same command to go on" in err
+    count = iter(range(40))
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure", "--fresh")
+    assert code == 130 and "run the same command without --fresh to go on" in err
+    code, out, _err = run(capsys, "facts", "status")
+    assert "not finished" in out and "of 14 tables done" in out

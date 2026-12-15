@@ -5,6 +5,7 @@ inside the function that needs it: the checker, the hooks and the MCP
 server never load it (`tests/test_offline_guards.py`).
 
 - `base`: the frozen interface (`DatabaseAdapter`, `QueryResult`, …);
+- `catalog`: foreign keys and views, for measuring (SQLite, MySQL);
 - `sql_gate`: only one read-only statement gets through;
 - `errors`: driver errors with no data in them;
 - `sqlite`, `duckdb`: local adapters over `verify`'s read-only openers;
