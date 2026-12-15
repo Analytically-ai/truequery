@@ -889,8 +889,12 @@ def test_a_join_that_returns_nothing_says_so_and_comes_last(tmp_path):
                  [(i + 80_000, (i % 60) * 3 + 500, (i % 200) * 7 + 9000)
                   for i in range(400)])})
     out = p.ask("path", "trader", "mood")
-    good, dead = out.index("trader -> good -> mood"), out.index(
+    good, dead = out.index("trader -> good -> mood"), out.rindex(
         "trader.mood_id = mood.mood_id")
+    # The first line names it, so that nobody has to turn the page to know.
+    assert "trader to mood: trader.mood_id = mood.mood_id returns no rows (why: at the " \
+        "end).\ntrader to mood through another table. One path of 2 steps" in out
+    assert "no link from one" not in out
     assert good < dead and "-> odd ->" not in out and "way to join" not in out
     assert ("Declared, but this join returns no rows: trader.mood_id is empty in all 200 "
             "rows.") in out
