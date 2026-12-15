@@ -123,7 +123,7 @@ GO_ON = "run the same command again to go on with the rest"
 NOT_ASKED = "not asked for"
 # Where a run stops by itself, in words. The next run goes on from there,
 # except with what is too large for a whole run.
-TOO_LARGE = "too many rows for one run"
+TOO_LARGE = "too much for one run"
 LIMITS = {"query limit": "the limit on queries was reached",
           "row limit": "the limit on rows read was reached"}
 REASONS = ("timed out", "skipped after timeouts", "query failed", *LIMITS,
