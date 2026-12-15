@@ -843,6 +843,17 @@ def test_sqlite_total_of_the_one_row_side_fires():
     assert CROSS in _rules(sql, "sqlite")
 
 
+# Round 4, F5: a column the one-row side may or may not hold gets the
+# general message, never "its value".
+@pytest.mark.parametrize("dialect", FOUR)
+def test_unplaceable_column_gets_the_general_message(dialect):
+    sql = "SELECT SUM(amount) FROM orders, (SELECT * FROM settings LIMIT 1) s;"
+    [f] = [f for f in check_text(sql, dialect=dialect)["findings"]
+           if f["rule"] == CROSS]
+    assert f["why"] == ("no predicate links s: every row pairs with every "
+                        "row on the other side"), f["why"]
+
+
 def test_explicit_cross_join_with_a_one_row_side_stays_quiet():
     sql = f"WITH {ONE_A} SELECT t.id, m.c FROM t CROSS JOIN m;"
     assert CROSS not in _rules(sql, "postgres")

@@ -272,13 +272,27 @@ reaches the answer over all of its rows. Otherwise it is named as not
 checked, with the reason:
 
 - "the outer query keeps only some of its rows": a `SELECT` between it
-  and the answer has a `WHERE`, `HAVING`, `QUALIFY`, `LIMIT`, `TOP`,
-  `FETCH`, `OFFSET` or `DISTINCT ON`; or it is joined on anything but
-  equalities of its group (or partition) columns, or by a `RIGHT`,
-  `FULL`, `SEMI` or comma join; or it is an `INTERSECT` or `EXCEPT`
-  branch. `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu WHERE id = 3` is
-  this case: `pu` may repeat rows for other users, and the answer is still
-  right.
+  and the answer has a `WHERE`, `HAVING` or `QUALIFY` that reads more
+  than its totals, a `LIMIT`, `TOP`, `FETCH` or `OFFSET` not ordered by
+  its totals alone, or `DISTINCT ON`; or it is joined to it on anything
+  but equalities of its group (or partition) columns, or joined to it by
+  a comma, `CROSS`, `NATURAL`, `SEMI` or `ANTI` join; or an inner join (or
+  a `LEFT JOIN` with the scope on the right) pairs it with a filtered
+  side: a CTE or derived table with a `WHERE`, `HAVING`, `QUALIFY`,
+  `LIMIT` or `DISTINCT ON`, a total over no groups, `VALUES`, a `SELECT`
+  with no `FROM`, or a join `ON` that compares with a literal or uses `IN`
+  or `EXISTS`; or it is an `INTERSECT` or `EXCEPT` branch.
+  `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu WHERE id = 3` is this
+  case, and so is `… FROM pu JOIN vip ON vip.id = pu.id` with `vip` a
+  filtered CTE: `pu` may repeat rows for other users, and the answer is
+  still right. A scope that is the preserved side of a `LEFT`, `RIGHT` or
+  `FULL` join, or joined on its group to a base table or an unfiltered
+  CTE, stays measured. The trade-off: an inner join to a table that lacks
+  some of the scope's keys also keeps only some of its rows, and isn't
+  detected.
+- A condition or an ordering on the totals themselves keeps the scope
+  measured: `… WHERE s > 100`, `… ORDER BY s DESC LIMIT 1` (every group's
+  total decides the answer).
 - "its total isn't used in the answer": an unused CTE, or one whose total
   the outer query doesn't read (or reads only in `WHERE`).
 

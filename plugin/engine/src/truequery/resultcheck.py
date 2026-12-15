@@ -373,12 +373,14 @@ def fanout_scopes(shape: Shape, dialect: str) -> list:
         if top:
             out.append(shape)
             continue
+        if len(out) >= MAX_SCOPES:
+            out.append(Shape(label=label))   # past the limit: only named
+            continue
         scope = _scope_shape(select, label, visible, recursive,
                              shape.cte_names)
         if lateral:
             scope.unsupported = LATERAL_WHY
-        elif scope.unsupported is None and len(out) < MAX_SCOPES:
-            # past the limit a scope is only named: no need to follow it
+        elif scope.unsupported is None:
             scope.unsupported = _reaches_answer(scope, shape.tree)
         out.append(scope)
     return out
@@ -510,6 +512,7 @@ def _reaches_answer(scope: Shape, root) -> str | None:
         return UNUSED
     seen: set = set()
     found: set = set()
+    memo: dict = {}   # unfiltered answers per CTE and derived table
     work = [(select, frozenset(totals), frozenset(groups))]
     steps = 0
     while work:
@@ -546,7 +549,7 @@ def _reaches_answer(scope: Shape, root) -> str | None:
             if carried is None:
                 found.add(UNFOLLOWED)
                 continue
-            refs = _cte_refs(parent)
+            refs = _cte_refs(parent, memo)
             if not refs:
                 found.add(UNUSED)
             for ref in refs:
@@ -554,13 +557,13 @@ def _reaches_answer(scope: Shape, root) -> str | None:
                 if again is None:
                     found.add(UNFOLLOWED)
                     continue
-                _follow(ref, again[1], again[2], work, found)
+                _follow(ref, again[1], again[2], work, found, memo)
         elif isinstance(parent, exp.Subquery):   # a derived table
             carried = _carry(_out_names(cur), parent, t, g)
             if carried is None:
                 found.add(UNFOLLOWED)
                 continue
-            _follow(parent, carried[1], carried[2], work, found)
+            _follow(parent, carried[1], carried[2], work, found, memo)
         elif isinstance(parent, exp.SetOperation):
             # the whole chain of set operations above it at once (a long
             # UNION ALL is one deep tree)
@@ -668,20 +671,28 @@ def _carry(names, holder, totals, groups):
             {n for n, o in zip(new, names) if o in groups})
 
 
-def _cte_refs(cte) -> list:
+def _cte_refs(cte, memo: dict | None = None) -> list:
     """The table references that read `cte`: in the query its WITH belongs
-    to, outside the CTE's own body."""
+    to, outside the CTE's own body. The references by name are gathered
+    once per query (`memo`)."""
     with_ = cte.parent
     owner = with_.parent if with_ is not None else None
     if owner is None:
         return []
-    name = cte.alias_or_name.lower()
-    return [t for t in owner.find_all(exp.Table)
-            if t.args.get("db") is None and t.name.lower() == name
-            and t.find_ancestor(exp.CTE) is not cte]
+    memo = {} if memo is None else memo
+    by_name = memo.get(("refs", id(owner)))
+    if by_name is None:
+        by_name = {}
+        for t in owner.find_all(exp.Table):
+            if t.args.get("db") is None and t.name:
+                by_name.setdefault(t.name.lower(), []).append(t)
+        memo[("refs", id(owner))] = by_name
+    return [t for t in by_name.get(cte.alias_or_name.lower(), [])
+            if t.find_ancestor(exp.CTE) is not cte]
 
 
-def _follow(ref, totals: set, groups: set, work: list, found: set) -> None:
+def _follow(ref, totals: set, groups: set, work: list, found: set,
+            memo: dict | None = None) -> None:
     """One reference to a scope (a table name or a derived table) in a
     FROM or JOIN: what its SELECT reads of it, and whether it narrows."""
     holder = ref.parent
@@ -713,37 +724,180 @@ def _follow(ref, totals: set, groups: set, work: list, found: set) -> None:
     if not out_totals:
         found.add(UNUSED)
         return
-    if _narrows(select, ref, holder, alias, groups):
+    if _narrows(select, ref, holder, alias, groups, totals, out_totals,
+                {} if memo is None else memo):
         found.add(NARROWED)
         return
     work.append((select, frozenset(out_totals), frozenset(out_groups)))
 
 
-def _narrows(select, ref, holder, alias: str, groups: set) -> bool:
-    if any(select.args.get(k) is not None for k in (
-            "where", "having", "qualify", "limit", "offset")):
-        return True
+def _narrows(select, ref, holder, alias: str, groups: set, totals: set,
+             out_totals: set, memo: dict) -> bool:
+    """`select` keeps only some of the scope's rows. A condition or an
+    ordering on its totals alone doesn't count: every group's total
+    decides the answer then."""
+    def on_totals(node) -> bool:
+        cols = list(node.find_all(exp.Column))
+        return bool(cols) and not node.find(exp.Select) and all(
+            (c.table.lower() == alias and c.name.lower() in totals)
+            or (not c.table and (c.name.lower() in totals
+                                 or c.name.lower() in out_totals))
+            for c in cols)
+    for key in ("where", "having", "qualify"):
+        cond = select.args.get(key)
+        if cond is not None and not on_totals(cond):
+            return True
+    if select.args.get("limit") is not None \
+            or select.args.get("offset") is not None:
+        order = select.args.get("order")
+        if order is None or not all(on_totals(o) for o in order.expressions):
+            return True
     distinct = select.args.get("distinct")
     if distinct is not None and distinct.args.get("on") is not None:
         return True
-    for join in select.args.get("joins") or []:
+    joins = select.args.get("joins") or []
+    from_ = _arg(select, "from")
+    before = [from_.this] if from_ is not None and from_.this is not None \
+        else []
+    present = holder is not None and not isinstance(holder, exp.Join)
+    for join in joins:
         side = (join.args.get("side") or "").upper()
         kind = (join.args.get("kind") or "").upper()
+        method = (join.args.get("method") or "").upper()
+        on, using = join.args.get("on"), join.args.get("using")
+        if method == "NATURAL" or kind in ("SEMI", "ANTI"):
+            return True
+        if on is not None and _on_filters(on, alias, groups):
+            return True
+        cross = (on is None and not using) or kind == "CROSS"
         if join is holder:
-            if side not in ("", "LEFT") or kind not in ("", "INNER", "OUTER") \
-                    or join.args.get("method"):
-                return True
-            using = join.args.get("using")
+            if cross:
+                return True   # the scope joined by a comma or CROSS JOIN
             if using:
                 if not all(u.name.lower() in groups for u in using):
                     return True
-                continue
-            on = join.args.get("on")
-            if on is None or not _on_groups(on, alias, groups):
+            elif not _on_groups(on, alias, groups):
                 return True
-        elif side in ("RIGHT", "FULL") or kind in ("SEMI", "ANTI"):
-            return True   # drops rows of the FROM source
+            # kept whole only as the preserved side, or beside sides that
+            # keep every group
+            if side not in ("RIGHT", "FULL") and not all(
+                    _unfiltered(i, memo) for i in before):
+                return True
+            present = True
+        elif present and not cross and side not in ("LEFT", "FULL") \
+                and not _unfiltered(join.this, memo):
+            return True   # an inner or right join to a filtered side
+        before.append(join.this)
     return False
+
+
+def _on_filters(on, alias: str, groups: set) -> bool:
+    """A join condition that picks rows: a comparison with a literal, an
+    IN or EXISTS, or a column of the scope that isn't a group column."""
+    if on.find(exp.In, exp.Exists, exp.Subquery, exp.Select):
+        return True
+    for cmp in on.find_all(exp.Binary):
+        if isinstance(cmp, (exp.Predicate,)) and not isinstance(
+                cmp, (exp.And, exp.Or)) and any(
+                isinstance(x, (exp.Literal, exp.Null, exp.Boolean)) or (
+                    isinstance(x, exp.Neg) and isinstance(x.this, exp.Literal))
+                for x in (cmp.this, cmp.expression)):
+            return True
+    return any(c.table.lower() == alias and c.name.lower() not in groups
+               for c in on.find_all(exp.Column))
+
+
+_UNFILTERED_DEPTH = 50
+
+
+def _unfiltered(item, memo: dict, depth: int = 0) -> bool:
+    """A FROM item that keeps every row of what it reads: a base table, or
+    a CTE or derived table with no WHERE, HAVING, QUALIFY, LIMIT, OFFSET or
+    DISTINCT ON, not a total over no groups, whose own inner joins are to
+    such sides. VALUES and a SELECT with no FROM pick rows. Each CTE and
+    derived table is decided once (`memo`); past _UNFILTERED_DEPTH levels,
+    or for a CTE that reads itself, the answer is no."""
+    if depth > _UNFILTERED_DEPTH:
+        return False
+    if isinstance(item, exp.Table) and item.name:
+        node = _cte_for(item, memo)
+        if node is None:
+            return True   # a table
+        query = node.this
+    elif isinstance(item, exp.Subquery):
+        node, query = item, item.this
+    else:
+        return False
+    if id(node) in memo:
+        return bool(memo[id(node)])   # None while being decided: no
+    memo[id(node)] = None
+    memo[id(node)] = _query_unfiltered(query, memo, depth + 1)
+    return memo[id(node)]
+
+
+def _cte_for(table, memo: dict):
+    """The CTE a table reference reads (the nearest WITH defining its
+    name), or None for a table."""
+    if table.args.get("db") is not None:
+        return None
+    name, node = table.name.lower(), table.parent
+    while node is not None:
+        with_ = _arg(node, "with")
+        if isinstance(with_, exp.With):
+            names = memo.get(("with", id(with_)))
+            if names is None:
+                names = {}
+                for cte in with_.expressions:
+                    names.setdefault(cte.alias_or_name.lower(), cte)
+                memo[("with", id(with_))] = names
+            cte = names.get(name)
+            if cte is not None and table.find_ancestor(exp.CTE) is not cte:
+                return cte
+        node = node.parent
+    return None
+
+
+def _query_unfiltered(query, memo: dict, depth: int) -> bool:
+    while isinstance(query, exp.Subquery):
+        if any(query.args.get(k) for k in ("limit", "offset")):
+            return False
+        query = query.this
+    if isinstance(query, exp.SetOperation):
+        if not isinstance(query, exp.Union) or any(
+                query.args.get(k) for k in ("limit", "offset")):
+            return False
+        return _query_unfiltered(query.this, memo, depth + 1) and \
+            _query_unfiltered(query.expression, memo, depth + 1)
+    if not isinstance(query, exp.Select):
+        return False
+    if any(query.args.get(k) is not None for k in (
+            "where", "having", "qualify", "limit", "offset")):
+        return False
+    distinct = query.args.get("distinct")
+    if distinct is not None and distinct.args.get("on") is not None:
+        return False
+    if query.args.get("group") is None and any(
+            _has_agg(p) and not p.find(exp.Window)
+            for p in query.expressions):
+        return False   # one total row
+    from_ = _arg(query, "from")
+    if from_ is None or from_.this is None:
+        return False   # SELECT 3 AS id
+    if not _unfiltered(from_.this, memo, depth + 1):
+        return False
+    for join in query.args.get("joins") or []:
+        side = (join.args.get("side") or "").upper()
+        kind = (join.args.get("kind") or "").upper()
+        method = (join.args.get("method") or "").upper()
+        on = join.args.get("on")
+        if method == "NATURAL" or kind in ("SEMI", "ANTI") \
+                or side in ("RIGHT", "FULL"):
+            return False
+        if on is not None and _on_filters(on, "", set()):
+            return False
+        if side != "LEFT" and not _unfiltered(join.this, memo, depth + 1):
+            return False
+    return True
 
 
 def _on_groups(on, alias: str, groups: set) -> bool:

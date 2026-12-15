@@ -450,7 +450,8 @@ def test_final_result_checks_stay_on_the_main_query(monkeypatch, shop, conn):
 
 
 def test_final_result_filter_leaves_the_cte_unchecked(monkeypatch, shop, conn):
-    sql = CTE_SQL + " WHERE st.rev < 0"
+    # (a WHERE on st.rev alone keeps st measured: round 4)
+    sql = CTE_SQL + " WHERE u.name = 'nobody'"
     _, doc, _ = q(sql, monkeypatch, shop, conn)
     (f,) = by_rule(doc, "result/join-fanout")
     assert f["status"] == "not_applicable"
@@ -828,6 +829,7 @@ def test_mysql_std_counting_query_is_built():
 # -- fix round 2 ---------------------------------------------------------------------
 NARROWED = "the outer query keeps only some of its rows"
 UNUSED = "its total isn't used in the answer"
+RC_UNFOLLOWED = "TrueQuery can't follow its total to the answer"
 PER_USER = ("SELECT o.user_id, SUM(o.amount) AS rev FROM orders o "
             "JOIN order_items i ON i.order_id = o.id GROUP BY o.user_id")
 
@@ -891,9 +893,12 @@ def test_left_join_on_the_group_and_a_cte_chain_still_fire(monkeypatch, shop,
 
 
 @pytest.mark.parametrize("tail,why", [
-    (" ORDER BY st.rev DESC LIMIT 1", NARROWED),
+    # ordered by the total itself: every group's total decides (round 4)
+    (" ORDER BY st.rev DESC LIMIT 1", None),
+    (" ORDER BY st.rev OFFSET 2", None),
     (" WHERE u.name = 'Cy'", NARROWED),
-    (" ORDER BY st.rev OFFSET 2", NARROWED),
+    (" ORDER BY u.name LIMIT 1", NARROWED),
+    (" LIMIT 1", NARROWED),
 ])
 def test_main_query_narrowing_the_scope(tail, why):
     sql = ("WITH st AS (" + PER_USER + ") SELECT u.name, st.rev FROM users u "
@@ -902,11 +907,13 @@ def test_main_query_narrowing_the_scope(tail, why):
 
 
 @pytest.mark.parametrize("sql,why", [
-    # an enclosing SELECT with HAVING, QUALIFY, DISTINCT ON, TOP
+    # an enclosing SELECT with HAVING, QUALIFY or DISTINCT ON on more than
+    # the total
     (f"SELECT d.user_id, SUM(d.rev) AS r FROM ({PER_USER}) d "
-     "GROUP BY d.user_id HAVING SUM(d.rev) > 0", NARROWED),
+     "GROUP BY d.user_id HAVING d.user_id > 2", NARROWED),
     (f"SELECT d.user_id, d.rev FROM ({PER_USER}) d "
-     "QUALIFY ROW_NUMBER() OVER (ORDER BY d.rev) = 1", NARROWED),
+     "QUALIFY ROW_NUMBER() OVER (PARTITION BY d.user_id ORDER BY d.rev) = 1",
+     NARROWED),
     (f"SELECT DISTINCT ON (d.user_id) d.user_id, d.rev FROM ({PER_USER}) d",
      NARROWED),
     # a join of the scope on something other than its group columns
@@ -914,10 +921,6 @@ def test_main_query_narrowing_the_scope(tail, why):
      "ON d.rev > u.id", NARROWED),
     (f"SELECT u.name, d.rev FROM users u JOIN ({PER_USER}) d "
      "ON d.user_id = u.id AND d.rev > 10", NARROWED),
-    (f"SELECT u.name, d.rev FROM users u RIGHT JOIN ({PER_USER}) d "
-     "ON d.user_id = u.id", NARROWED),
-    (f"SELECT u.name, d.rev FROM users u FULL JOIN ({PER_USER}) d "
-     "ON d.user_id = u.id", NARROWED),
     (f"SELECT u.name, d.rev FROM users u, ({PER_USER}) d", NARROWED),
     (f"SELECT d.rev FROM ({PER_USER}) d SEMI JOIN users u "
      "ON u.id = d.user_id", NARROWED),
@@ -958,6 +961,11 @@ def test_scopes_whose_total_does_not_reach_the_answer(sql, why):
     # a CTE read through another, and through DISTINCT (not DISTINCT ON)
     f"WITH st AS ({PER_USER}), s2 AS (SELECT * FROM st) "
     "SELECT DISTINCT s2.rev FROM s2",
+    # the preserved side of a RIGHT or FULL join (round 4)
+    f"SELECT u.name, d.rev FROM users u RIGHT JOIN ({PER_USER}) d "
+    "ON d.user_id = u.id",
+    f"SELECT u.name, d.rev FROM users u FULL JOIN ({PER_USER}) d "
+    "ON d.user_id = u.id",
     # a UNION ALL branch, and a UNION inside a derived table
     f"{PER_USER} UNION ALL SELECT 0, 0",
     f"SELECT * FROM ({PER_USER} UNION SELECT 0, 0) u",
@@ -1119,3 +1127,113 @@ def test_select_alias_in_partition_by_is_not_checked(monkeypatch, shop):
     assert fs[0]["why"] == ("its window partitions by uid, a name from its own "
                             "SELECT list, which the counting query can't read, "
                             "so that window aggregate isn't measured")
+
+
+# -- fix round 4 ---------------------------------------------------------------------
+PU = ("pu AS (SELECT u.id, SUM(o.amount) AS s FROM users u JOIN orders o "
+      "ON o.user_id = u.id JOIN order_items i ON i.order_id = o.id "
+      "GROUP BY u.id)")
+
+
+# B3: a join to a filtered side keeps only some of the scope's groups.
+@pytest.mark.parametrize("sql", [
+    # N4, N5: a filtered CTE joined on the group
+    f"WITH {PU}, vip AS (SELECT id FROM users WHERE name = 'Cy') "
+    "SELECT pu.s FROM pu JOIN vip ON vip.id = pu.id",
+    f"WITH {PU}, vip AS (SELECT id FROM users WHERE name = 'Cy') "
+    "SELECT pu.s FROM pu JOIN vip USING (id)",
+    # N1, N2: a filtered derived table, either order
+    f"WITH {PU} SELECT pu.s FROM pu JOIN (SELECT id FROM users WHERE id = 3) v "
+    "ON v.id = pu.id",
+    f"WITH {PU} SELECT pu.s FROM (SELECT id FROM users WHERE name = 'Cy') v "
+    "JOIN pu ON pu.id = v.id",
+    # N3, N12, N20: a literal or IN in a join's ON
+    f"WITH {PU} SELECT pu.s FROM pu JOIN users u ON u.id = pu.id "
+    "AND u.name = 'Cy'",
+    f"WITH {PU} SELECT pu.s FROM pu JOIN users u ON u.id = pu.id "
+    "AND u.id IN (3)",
+    f"WITH {PU} SELECT pu.s FROM users st JOIN pu ON pu.id = 3",
+    # N17: a CTE whose WHERE picks groups
+    f"WITH {PU}, c AS (SELECT user_id FROM orders WHERE status = 'void' "
+    "GROUP BY user_id) SELECT pu.s FROM c JOIN pu ON pu.id = c.user_id",
+    # N18: LEFT JOIN with the scope on the right of a one-literal source
+    f"WITH {PU} SELECT pu.s FROM (SELECT 3 AS id) k LEFT JOIN pu "
+    "ON pu.id = k.id",
+    # N19: NATURAL
+    f"WITH {PU}, vip AS (SELECT 3 AS id) SELECT s FROM pu NATURAL JOIN vip",
+    # another join filters the FROM source's partner
+    f"WITH {PU}, vip AS (SELECT id FROM users WHERE name = 'Cy') "
+    "SELECT pu.s FROM pu JOIN users u ON u.id = pu.id JOIN vip "
+    "ON vip.id = u.id",
+    # a VALUES source, and a one-row total on the other side
+    f"WITH {PU} SELECT pu.s FROM (VALUES (3)) AS k(id) JOIN pu ON pu.id = k.id",
+    f"WITH {PU}, t AS (SELECT MAX(id) AS id FROM users) "
+    "SELECT pu.s FROM pu JOIN t ON t.id = pu.id",
+    # an EXISTS in the ON
+    f"WITH {PU} SELECT pu.s FROM pu JOIN users u ON u.id = pu.id AND EXISTS "
+    "(SELECT 1 FROM orders o WHERE o.user_id = u.id)",
+    # a filtered side reached through a chain of CTEs
+    f"WITH {PU}, v0 AS (SELECT id FROM users WHERE id < 3), v1 AS "
+    "(SELECT id FROM v0) SELECT pu.s FROM pu JOIN v1 ON v1.id = pu.id",
+])
+def test_join_to_a_filtered_side_narrows_the_scope(sql):
+    assert _reach(sql) == [("the CTE `pu`", NARROWED)], sql
+
+
+@pytest.mark.parametrize("sql", [
+    # the preserved side of a LEFT JOIN, whatever the other side holds
+    f"WITH {PU}, vip AS (SELECT id FROM users WHERE name = 'Cy') "
+    "SELECT pu.id, pu.s, vip.id AS v FROM pu LEFT JOIN vip ON vip.id = pu.id",
+    # unfiltered other sides: a table, a grouped CTE, a CTE over a table
+    f"WITH {PU} SELECT u.name, pu.s FROM users u JOIN pu ON pu.id = u.id",
+    f"WITH {PU}, n AS (SELECT o.user_id, COUNT(*) AS c FROM orders o "
+    "GROUP BY o.user_id) SELECT pu.s, n.c FROM pu JOIN n ON n.user_id = pu.id",
+    f"WITH {PU}, uu AS (SELECT id, name FROM users) "
+    "SELECT uu.name, pu.s FROM uu JOIN pu ON pu.id = uu.id",
+    # a later LEFT JOIN of a filtered side doesn't drop the scope's rows
+    f"WITH {PU}, vip AS (SELECT id FROM users WHERE name = 'Cy') "
+    "SELECT u.name, pu.s FROM users u JOIN pu ON pu.id = u.id "
+    "LEFT JOIN vip ON vip.id = u.id",
+])
+def test_join_to_an_unfiltered_side_keeps_the_scope(sql):
+    assert _reach(sql) == [("the CTE `pu`", None)], sql
+
+
+def test_filtered_join_is_not_a_finding_live(monkeypatch, shop, conn):
+    sql = (f"WITH {PU}, vip AS (SELECT id FROM users WHERE name = 'Cy') "
+           "SELECT pu.s FROM pu JOIN vip ON vip.id = pu.id")
+    code, doc, _ = q(sql, monkeypatch, shop, conn)
+    (f,) = by_rule(doc, "result/join-fanout")
+    assert f["status"] == "not_applicable", f
+    assert f["why"] == f"{NARROWED} (in the CTE `pu`)"
+    assert code == 0
+
+
+# F4: a condition or an ordering on the total itself keeps it measured.
+@pytest.mark.parametrize("sql,why", [
+    (f"WITH {PU} SELECT id, s FROM pu ORDER BY s DESC LIMIT 1", None),
+    (f"WITH {PU} SELECT id, s FROM pu WHERE s > 100", None),
+    (f"WITH {PU} SELECT id, s FROM pu WHERE pu.s > 100 AND pu.s < 900", None),
+    (f"WITH {PU} SELECT p.id, SUM(p.s) AS t FROM pu p GROUP BY p.id "
+     "HAVING SUM(p.s) > 10", None),
+    (f"WITH {PU} SELECT id, s FROM pu QUALIFY ROW_NUMBER() OVER "
+     "(ORDER BY s DESC) = 1", None),
+    (f"WITH {PU} SELECT id, s AS total FROM pu ORDER BY total DESC LIMIT 1",
+     None),
+    # mixed with another column, or ordered by something else
+    (f"WITH {PU} SELECT id, s FROM pu WHERE s > 100 AND id = 3", NARROWED),
+    (f"WITH {PU} SELECT id, s FROM pu ORDER BY id LIMIT 1", NARROWED),
+    (f"WITH {PU} SELECT id, s FROM pu ORDER BY s, id LIMIT 1", NARROWED),
+    (f"WITH {PU} SELECT id, s FROM pu WHERE s > (SELECT AVG(o.amount) "
+     "FROM orders o)", NARROWED),
+    # a scalar subquery over the total: not followed (a follow-up)
+    (f"WITH {PU} SELECT (SELECT MAX(s) FROM pu) AS m", RC_UNFOLLOWED),
+])
+def test_condition_on_the_total_keeps_it_measured(sql, why):
+    assert _reach(sql) == [("the CTE `pu`", why)], sql
+
+
+def test_top_customer_by_revenue_fires_live(monkeypatch, shop, conn):
+    sql = f"WITH {PU} SELECT id, s FROM pu ORDER BY s DESC LIMIT 1"
+    (f,) = fanout(sql, monkeypatch, shop, conn)
+    assert f["status"] == "fail" and f["metrics"]["scope"] == "the CTE `pu`"
