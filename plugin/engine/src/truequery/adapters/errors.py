@@ -70,11 +70,14 @@ class QueryRefused(AdapterError):
 
 
 class QueryFailed(AdapterError):
-    """The database raised an error; the message is `scrub`bed."""
+    """The database raised an error; the message is `scrub`bed. `unknown`
+    is what `unknown_name` found in it."""
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    def __init__(self, message: str, *, code: str | None = None,
+                 unknown: tuple[str, str] | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.unknown = unknown
 
 
 class QueryTimeout(QueryFailed):
@@ -150,6 +153,29 @@ def scrub_text(message: str, *, mysql: bool = False) -> str:
     if len(text) > MAX_SCRUBBED_CHARS:
         text = text[:MAX_SCRUBBED_CHARS].rstrip() + " …"
     return text
+
+
+# MySQL's ER_BAD_FIELD_ERROR (`Unknown column 'o.custid' in 'field list'`)
+# and ER_NO_SUCH_TABLE (`Table 'shop.odrers' doesn't exist`).
+_MYSQL_UNKNOWN = {"1054": ("column", re.compile(r"\AUnknown column '(.+?)' in '")),
+                  "1146": ("table", re.compile(r"\ATable '(.+)' doesn't exist"))}
+_SQLITE_UNKNOWN = re.compile(r"\Ano such (table|column): (.+)\Z")
+
+
+def unknown_name(exc: BaseException, sql: str) -> tuple[str, str] | None:
+    """("table" or "column", the name) when the database says the query
+    names something that doesn't exist. Only a name the query itself
+    holds: whatever else an error quotes stays out."""
+    if _is_mysql(exc):
+        kind, pattern = _MYSQL_UNKNOWN.get(error_code(exc) or "", ("", None))
+        args = getattr(exc, "args", ())
+        m = pattern.search(str(args[1])) if pattern and len(args) > 1 else None
+        name = m.group(1) if m else ""
+    else:
+        m = _SQLITE_UNKNOWN.search(str(exc))
+        kind, name = m.groups() if m else ("", "")
+    last = name.rpartition(".")[2]
+    return (kind, name) if last and last.lower() in sql.lower() else None
 
 
 def scrub(exc: BaseException) -> str:
