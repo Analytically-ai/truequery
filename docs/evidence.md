@@ -266,8 +266,9 @@ at the end of the turn.
   checked: running or
   framed window aggregates, window aggregates over grouped rows or beside
   a function it doesn't know, a CTE, derived table or branch whose total
-  doesn't reach the answer over all its rows (an outer `WHERE`, `LIMIT`
-  or join on other columns, or a total nobody reads), a `SELECT` that
+  doesn't reach the answer over all its rows (an outer `WHERE` or `LIMIT`
+  on more than its totals, a join on other columns or to a filtered side,
+  or a total nobody reads), a `SELECT` that
   reads an outer query's columns, `LATERAL` subqueries, a CTE defined
   after it, a subquery in the `SELECT` list, `ROLLUP`, `CUBE` and
   `GROUPING SETS`, a table with no declared or catalog key, and the

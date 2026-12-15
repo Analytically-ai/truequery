@@ -252,10 +252,13 @@ there.
   only when one of its totals reaches the answer over all of its rows;
   otherwise it is named as not checked: "the outer query keeps only some
   of its rows" (a `WHERE`, `HAVING`, `QUALIFY`, `LIMIT`, `OFFSET` or
-  `DISTINCT ON` in a `SELECT` on the way out, a join of it on anything but
-  equalities of its group columns, a `RIGHT` or `FULL` join, `INTERSECT`
-  or `EXCEPT`), or "its total isn't used in the answer" (an unused CTE, or
-  a total nobody reads). So `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu
+  `DISTINCT ON` in a `SELECT` on the way out, unless it reads only the
+  totals (`WHERE s > 100`, `ORDER BY s DESC LIMIT 1` stay measured); a
+  join of it on anything but equalities of its group columns; an inner
+  join to a filtered side, such as `JOIN vip ON vip.id = pu.id` with `vip`
+  a CTE with a `WHERE`, unless it is the preserved side of an outer join;
+  `INTERSECT` or `EXCEPT`), or "its total isn't used in the answer" (an
+  unused CTE, or a total nobody reads). So `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu
   WHERE id = 3` is not a finding, though `pu` repeats rows for other
   users. Also named as not checked: one that reads a column of an outer
   query, a `LATERAL` subquery (or `APPLY`), one that reads a CTE defined
@@ -287,7 +290,11 @@ there.
   orders o, m`, `COUNT(*)`, `AVG`, `MIN`, `MAX`, `STDDEV` or `VARIANCE` of
   the one-row side (one repeated value gives that value), a `DISTINCT`
   aggregate, and an aggregate that also reads the other side
-  (`SUM(o.amount * m.fx)` counts each order once). A side is at most one row, from the SQL
+  (`SUM(o.amount * m.fx)` counts each order once). A known limit of that:
+  `SUM(CASE WHEN o.status = 'paid' THEN m.c END) FROM orders o, m` is
+  quiet, though it adds `m.c` once per paid order. When the one-row side
+  is a `*` and an unqualified column can't be placed, the rule fires with
+  its general message, not "its value is repeated". A side is at most one row, from the SQL
   alone, when it is a CTE or derived table whose `SELECT` has aggregates and no
   `GROUP BY` (and no window or set-returning function in its `SELECT`
   list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW

@@ -464,6 +464,8 @@ def _one_row_side(join, sel, dialect=None, memo=None):
     if reader is None:
         return True, None
     agg, col = reader
+    if col is None:
+        return False, None   # the general message
     one_name = ", ".join(_alias_display(i) for i in one)
     many_name = ", ".join(_alias_display(i) for i in many)
     agg_sql, col_sql = agg.sql(dialect=dialect), col.sql(dialect=dialect)
@@ -516,19 +518,22 @@ def _aggregate_reads(sel, side, dialect=None):
                     or not _additive(agg, dialect):
                 continue
             mine = None
-            other = False
+            other = unsure = False
             for col in agg.find_all(exp.Column):
                 table = col.table.lower() if col.table else ""
                 if table:
                     ours = table in names
                 else:
                     ours = outputs is None or col.name.lower() in outputs
+                    unsure = unsure or outputs is None
                 if ours:
                     mine = mine or col
                 else:
                     other = True
             if mine is not None and not other:
-                return agg, mine
+                # behind a `*`, an unqualified column may be the other
+                # side's: the finding stands, without claiming whose
+                return agg, (None if unsure else mine)
     return None
 
 
