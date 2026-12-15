@@ -344,7 +344,7 @@ def test_every_number_against_plain_sql(server, seed):
     assert check.seen["rows"] > 1
 
 
-def test_ctrl_c_during_a_query(server, shop_db, monkeypatch):
+def test_ctrl_c_during_a_query(ctrl_c, server, shop_db, monkeypatch):
     """The stop reaches the server too, and the next run goes on."""
     import test_facts_measure as T
     whole = build(server, shop_db, fresh=True)
