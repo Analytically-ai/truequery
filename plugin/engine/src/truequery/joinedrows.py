@@ -44,6 +44,8 @@ class Case:
     # " per group", " per partition" (a window) or "": None reads the
     # query's GROUP BY.
     per: str | None = None
+    # A window measure's PARTITION BY list (its groups); None: GROUP BY.
+    partition: list | None = None
 
 
 class _Data:
@@ -78,7 +80,8 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
         if source is None:
             continue
         if kind and _confirmed(case, kind, data):
-            how = (f"each group is one {case.name} row" if kind == GROUPED
+            group = "group" if case.partition is None else "partition"
+            how = (f"each {group} is one {case.name} row" if kind == GROUPED
                    else f"the WHERE picks one {case.name} row")
             findings[case.index] = replace(
                 found, status="pass", fix="",
@@ -110,7 +113,8 @@ def _sign(case: Case, data) -> str | None:
         return None
     if _grouped_by_key(case, data):
         return GROUPED
-    if _pins(case, data) and (case.shape.grouped or case.distinct == 1):
+    if _pins(case, data) and (case.shape.grouped or case.partition
+                              or case.distinct == 1):
         return PICKED
     return None
 
@@ -146,11 +150,15 @@ def _confirmed(case: Case, kind: str, data) -> bool:
 
 
 def _grouped_by_key(case: Case, data) -> bool:
-    group = case.shape.select.args.get("group")
-    if group is None or any(v for k, v in group.args.items()
-                            if k != "expressions"):
-        return False   # WITH ROLLUP adds a row over every group
-    exprs, _ = RC._group_exprs(case.shape.select)
+    """GROUP BY (or a window's PARTITION BY) holds the table's whole key."""
+    if case.partition is not None:
+        exprs = case.partition
+    else:
+        group = case.shape.select.args.get("group")
+        if group is None or any(v for k, v in group.args.items()
+                                if k != "expressions"):
+            return False   # WITH ROLLUP adds a row over every group
+        exprs, _ = RC._group_exprs(case.shape.select)
     held = {e.name.lower() for e in map(_unparen, exprs or [])
             if isinstance(e, exp.Column) and _owner(e, case, data) == case.alias}
     return {k.lower() for k in case.key} <= held
@@ -198,8 +206,8 @@ def _row_source(case: Case, data) -> str | None:
         key = RC._key_for(name, node, data.contract_keys,
                           data.runner.adapter, data.runner.dialect)
         if not key or data.counts(RC.fanout_sql(
-                case.shape, joined[0], key, data.runner.dialect),
-                case.name) != (case.joined, case.joined):
+                case.shape, joined[0], key, data.runner.dialect,
+                case.partition), case.name) != (case.joined, case.joined):
             return None
     return f"{name} ({joined[0]})" if name == case.name else name
 

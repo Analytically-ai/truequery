@@ -200,7 +200,8 @@ the query gives a sign and the data confirms it:
   must also mostly tell the table's rows apart (fewer than two rows per
   value), so a plan or a country that happens to hold one row isn't enough.
 - **Grouped by the key:** the query groups by the table's key
-  (`GROUP BY u.id`), and that key really is unique in the table.
+  (`GROUP BY u.id`, or a window's `PARTITION BY u.id`), and that key really
+  is unique in the table.
 - **In both:** each joined row is one row of the table joined on that key. A
   second join that repeats the rows again (the items of each order) still
   fails, and so do a join on that key to a CTE or subquery, whose own rows

@@ -217,7 +217,8 @@ there.
   checked": a running or framed window aggregate (`ORDER BY` or a frame in
   `OVER`), and a window aggregate in a query that also groups, which adds
   up group rows, not table rows. The grouped aggregates beside it are
-  checked as before.
+  checked as before. A `COUNT` of a table's key in a window partitioned by
+  that key counts the joined rows, as it does with `GROUP BY` that key.
 - **`result/join-fanout` checks aggregates in CTEs, derived tables and
   set-operation branches.** Before, it looked only at the main `SELECT`:
   an aggregate in a CTE whose outer query only joins or lists its results

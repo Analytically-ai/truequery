@@ -865,7 +865,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                 from truequery import joinedrows
                 cases.append(joinedrows.Case(len(out), shape, alias, name, node,
                                              key, aggs, joined, distinct,
-                                             per=per))
+                                             per=per, partition=window))
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
