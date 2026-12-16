@@ -1438,6 +1438,8 @@ _PII_ELSEWHERE = frozenset({
 _PII_NOT = re.compile(r"(?:^|_)(?:no|non|not|without|safe|free)(?:$|_)")
 _PII_NO = frozenset({"", "false", "no", "n", "off", "0", "none", "null"})
 _PII_SAYS_NO = _PII_NO | {"~"}
+# A column whose name YAML reads as a word of its own: `[No]` is `[False]`.
+_YAML_WORDS = {"true": ("yes", "on"), "false": ("no", "off"), "none": ("null", "~")}
 # In a contract with a mistake: keys whose text is a name, data or a note.
 _PII_NO_MARK = _PII_ELSEWHERE | {
     "relation", "connection", "path", "base", "database", "meaning", "reason",
@@ -1461,7 +1463,8 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
         for part in {text, *re.split(r"[,;\s]+", text)}:
             part = part.strip().strip("`\"'[]").lower()
             if part:
-                names.update((part, part.rpartition(".")[2] or part))
+                names.update((part, part.rpartition(".")[2] or part,
+                              *_YAML_WORDS.get(part, ())))
 
     def named(value) -> None:
         """What stands under a `pii` key that holds names."""
@@ -1488,8 +1491,12 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                 if isinstance(v, (str, list, dict)):
                     named(v)
         elif isinstance(value, (list, tuple)):
-            for v in value:
-                named(v)
+            for v in value:     # in a list, `no` can only be a name
+                if v is None or v is False or (
+                        isinstance(v, str) and v.strip().lower() in _PII_NO):
+                    add(str(v))
+                else:
+                    named(v)
         elif value is not None and value is not False:
             unclear = True
 
@@ -1499,7 +1506,15 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
             unclear = True
         for part in path[1:]:     # `people.shade`, or a name in quotes
             bare = part.replace('"', "").replace("`", "").strip()
-            names.update((part, bare, bare.rpartition(".")[2] or bare))
+            names.update((part, bare, bare.rpartition(".")[2] or bare,
+                          *_YAML_WORDS.get(bare, ())))
+
+    def called(spec: dict) -> list[str]:
+        """The names a column's own entry gives it: `name` may be a label
+        and `column` the column, so both count."""
+        return [str(spec[k]).strip().lower() for k in ("name", "column")
+                if spec.get(k) is not None
+                and not isinstance(spec[k], (dict, list))]
 
     def says_pii(word: str) -> bool:
         return bool(_PII_WORD.search(word.replace("_", " "))) and not (
@@ -1539,13 +1554,11 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                 # `shade: pii`, or `tags: [pii]` under shade
                 marked([*path, word] if text == "pii" else path)
             elif isinstance(value, dict) and len(path) < 12:
-                walk(value, [*path, word])
+                walk(value, [*path, word, *(called(value) if path else [])])
             elif isinstance(value, list) and len(path) < 12:
                 for one in value:    # `columns` written as a list
                     if isinstance(one, dict):
-                        name = one.get("name", one.get("column"))
-                        walk(one, [*path, word] if name is None else
-                             [*path, word, str(name).strip().lower()])
+                        walk(one, [*path, word, *called(one)])
     if isinstance(contract, dict):
         walk(contract, [])
     return frozenset(names), unclear

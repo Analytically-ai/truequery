@@ -210,7 +210,9 @@ renamed: `built_by:` names the files that build a dataset for good. A grain from
 comparison is the owner's: an agent can't ignore it, only file a request,
 and the owner waives it with `exceptions:` in the contract or metric (see
 [Who can waive a finding](checker.md#who-can-waive-a-finding)). It prints
-up to 20 result rows, `pii: true` columns as `<pii>`.
+up to 20 result rows, `pii: true` columns as `<pii>`. A version 1
+contract marks columns in `pii:` at the top (`pii: [email]`) or under
+`columns`; nowhere else.
 
 While a contract that mentions `pii` has a mistake in the file, every value
 is hidden, for every table: the mistake can be in the line that says which

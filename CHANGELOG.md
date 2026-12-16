@@ -62,7 +62,8 @@ there.
     `init --from-db` writes it;
   - a version 1 mark that isn't a plain list: `pii: email`, a map,
     `[{name: email}]`, `[person.email]`, or a quoted or dotted name under
-    `columns` (`person.email: {pii: true}`);
+    `columns` (`person.email: {pii: true}`), a list entry with both `name` and `column`, or a column YAML reads as a
+    word of its own (`pii: [No]`);
   - the query renames the column in a CTE's or subquery's column list,
     takes it from a later branch of a `UNION`, reads it in a CTE named like
     its table (`with person as (select * from raw.person)`), or returns the
@@ -89,7 +90,8 @@ there.
   a contract with the same key twice in one place: YAML keeps the last one,
   which could drop a column or a mark without a word. And so is `pii:` with
   nothing or `null` after it under a column, or version 1 `columns` whose text mentions
-  `pii` (`email: "string, pii"`, `[string, pii]`), or a list entry there that
+  `pii` (`email: "string, pii"`, `[string, pii]`), a `pii` there that is
+  neither yes nor no (`pii: {level: high}`), or a list entry there that
   mentions `pii` and doesn't name its column under `name` or `column`
   (`{field: email, class: pii}`): write `pii: true` or
   `pii: false` under the column. Files ending in

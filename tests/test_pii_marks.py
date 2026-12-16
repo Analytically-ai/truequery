@@ -349,6 +349,29 @@ def test_notes_that_mention_pii_mark_nothing():
         assert pii_marks(contract) == (frozenset(), False), contract
 
 
+@pytest.mark.parametrize("name", ["No", "on", "off", "yes", "null", "none", "false", "True"])
+def test_a_column_whose_name_yaml_reads_as_a_word(tmp_path, name):
+    """`[No]` is `[False]` to YAML; in quotes it is a word the top of the file
+    takes for "none"."""
+    (tmp_path / "contracts").mkdir()
+    for mark in (f"pii: [{name}]", f"pii: ['{name}']", f"columns: {{{name}: {{type: string, pii: true}}}}",
+                 f"columns: {{'{name}': {{type: string, pii: true}}}}",
+                 f"columns: [{{name: {name}, type: string, pii: true}}]"):
+        (tmp_path / "contracts" / "a.yaml").write_text(HEAD + mark + "\n")
+        contracts, _ = P.load_contracts_reporting(tmp_path)
+        assert contracts.unreadable or name.lower() in RC.contract_pii(contracts, ["people"]), mark
+
+
+@pytest.mark.parametrize("contract", [
+    HEAD + "columns: {shade: !pii string}\n",
+    V2P + "location: {connection: shop, relation: people}\ncolumns:\n  shade: {type: string, !pii: true}\n",
+    V2P + "location: {connection: shop, relation: people}\ncolumns:\n  shade: {type: string, &pii: true}\n"])
+def test_a_mark_written_as_a_yaml_tag(shop, capsys, contract):
+    out = shop(contract, capsys)
+    assert "Zsecret" not in out and HIDDEN in out
+    assert cli.main(["contract", "validate"]) == 1
+
+
 def test_a_column_named_like_a_contract_key_in_a_file_with_a_mistake():
     for name in ("notes", "description", "key", "values"):
         assert name in pii_marks({"colums": {name: {"type": "string", "pii": True}}})[0]
@@ -459,6 +482,8 @@ def test_version_1_columns_that_mention_pii_are_a_mistake(shop, capsys, columns)
     (HEAD + "columns:\n- id: integer\n- shade: pii\n", True),
     (HEAD + "columns:\n- {id: {type: integer}, shade: {type: string, pii: true}}\n", True),
     (HEAD + "pii: null\ncolumns: {shade: string}\n", False),
+    (HEAD + "pii: no\n", False), (HEAD + "pii: []\n", False),
+    (HEAD + "columns: [{name: Shade of hair, column: shade, type: string, pii: true}]\n", True),
     (HEAD + "columns:\n- id: integer\n- pii_flag: boolean\n", False),
     (HEAD + "columns: [id, pii_flag, shade]\n", False),
     (HEAD + "columns: {people.shade: {type: string, pii: true}}\n", True),

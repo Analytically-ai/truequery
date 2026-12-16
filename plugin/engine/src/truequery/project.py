@@ -624,6 +624,10 @@ class Contracts(dict):
                 return     # (UTF-16, or an escaped key, is parsed to be sure)
             says = any([contract_v2.mentions_pii(node)
                         for node in yaml.compose_all(text, yaml.SafeLoader)])
+            # `!pii string`, or a stray `!` or `&` before `pii: true`
+            says = says or any(
+                "pii" in str(t.value).lower() for t in yaml.scan(text, yaml.SafeLoader)
+                if isinstance(t, (yaml.TagToken, yaml.AnchorToken)))
         except (OSError, yaml.YAMLError, ValueError, RecursionError):
             says = True
         if says:
