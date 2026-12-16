@@ -151,7 +151,7 @@ def _described(root: str, connection: str) -> tuple[dict, dict]:
     cdir = os.path.join(root, "contracts")
     for name in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else ():
         stem, ext = os.path.splitext(name)
-        if ext not in (".yaml", ".yml"):
+        if ext.lower() not in (".yaml", ".yml"):
             continue
         try:
             with open(os.path.join(cdir, name), encoding="utf-8",
