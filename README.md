@@ -27,6 +27,11 @@ agent.
 [Read the docs →](https://analytically.ai/truequery/docs)
 
 **New:**
+- **0.4: read-only MySQL.** `pip install "truequery[mysql]"`. MySQL 8.0 and
+  later works everywhere Postgres does, from drafting contracts to checking
+  what a query returns. [Databases →](docs/databases.md#mysql-read-only)
+- **0.4: `pii` marks that hid nothing now hide the column.** If your contracts
+  mark personal data, update: [what changed](CHANGELOG.md).
 - **0.3.2: the checks your project declares run without flags.** A
   `.sql` file that builds a confirmed contract's dataset is held to its key and to
   the tables it must agree with (`reconciles_with`); a column named after
@@ -42,7 +47,6 @@ agent.
   queries or tables.
 - **0.3: read-only Postgres.** `pip install "truequery[postgres]"`. A role
   check on every connect refuses a role that can write; `init --from-db` drafts contracts from the catalog.
-  Read-only MySQL is built too and ships in a later release.
   [Databases →](docs/databases.md)
 - **0.3: TrueQuery in any agent that speaks MCP.** `truequery mcp` gives
   Claude Code, Cursor, VS Code with GitHub Copilot, Codex and Antigravity
@@ -157,17 +161,17 @@ Ask in your own words; TrueQuery picks up the task. A few examples:
   becomes a question. Personal data is marked, and its values are never
   written.
 - **"Is the data what the contract says?"** `truequery verify` reads your
-  local files, SQLite or DuckDB databases and Postgres tables, read-only,
+  local files, SQLite or DuckDB databases and Postgres or MySQL tables, read-only,
   and says in plain words what holds and what doesn't, such as duplicate
   keys, an undeclared status or timestamps in the wrong zone.
-- **"What was revenue last month?" on Postgres.** Before the agent gives
+- **"What was revenue last month?" on your database.** Before the agent gives
   you a number, `truequery verify --query` runs its query read-only on
-  your database (Postgres, SQLite or DuckDB) and checks what comes back: a
+  your database (Postgres, MySQL, SQLite or DuckDB) and checks what comes back: a
   join that counts orders twice, a duplicate row where there should be
   one, an empty result, a column that's all NULL, a filter value like
   `'Female'` when the data says `'F'`. The agent fixes what it
-  finds, up to three tries, and tells you what's still open. A Postgres
-  role that can write is refused.
+  finds, up to three tries, and tells you what's still open. A database
+  user that can write is refused.
 - **"Does the new model match the old one?"** `truequery verify
   --reconcile old.sql new.sql --keys order_id --measures amount --expect
   equal` compares the two inside the database: row counts, keys on one
@@ -418,12 +422,12 @@ That installs `truequery` and the short alias `tq`.
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.3.2
+    rev: v0.4.0
     hooks:
       - id: truequery
 ```
 
-**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.3.2` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
+**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.4.0` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
 
 ### Try it on the demo shop
 
@@ -485,7 +489,7 @@ More answers (SQLFluff, dialects, false alarms): [FAQ](docs/faq.md).
 ## Roadmap
 
 - **Next:** read-only checks against BigQuery and Snowflake (local data
-  files, database files and Postgres are checked already: `truequery
+  files, database files, Postgres and MySQL are checked already: `truequery
   verify`); the full skill in Antigravity, Codex, Cursor and GitHub
   Copilot, whose MCP tools are in early access now.
 - **Later:** the rest
