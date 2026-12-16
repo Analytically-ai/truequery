@@ -4,6 +4,8 @@ The measuring itself is tested in tests/test_facts_measure.py."""
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import os
 import re
@@ -48,7 +50,6 @@ class Project:
         self.code, _, self.err = self.run(None, "init", "--from-db", "shop", *measure)
 
     def run(self, capsys, *argv) -> tuple[int, str, str]:
-        import contextlib
         import io
         out, err, old = io.StringIO(), io.StringIO(), os.getcwd()
         before = os.environ.get("XDG_CACHE_HOME")
@@ -1043,7 +1044,7 @@ def test_two_columns_that_share_a_key_never_claim_once_each(tmp_path):
     p = made(tmp_path / "t", tables("TEXT", lambda i: f"k{i:03d}x"))
     out = p.ask("path", "odd", "evr")
     assert "Both point at hub.code" in out and "odd rows may be REPEATED: at most 5 evr rows " \
-        "per value (more where the join calls two texts equal that one table tells apart)" in out
+        "per value (if both columns compare text by one rule, which wasn't checked)" in out
     assert "so check how many rows match.\n" in out
     assert "Whether evr rows repeat too wasn't measured" in out
     assert "evr rows aren't" not in out and "once each" not in out
@@ -2055,6 +2056,194 @@ def test_values_the_shared_key_doesnt_have_are_not_counted(tmp_path):
     assert "One to one" in p.ask("path", "trips", "depot")
 
 
+def two_spellings(folder, form: str, costs: int = 1, notes: bool = True) -> Project:
+    """120 codes that are 60 to the column of `picks`, which is of another type
+    or text rule. `bin_costs` and `bin_notes` hold the same codes as `bins`,
+    `bin_costs` each of them `costs` times."""
+    base = [f"{i}" if form == "zeros" else f"ab{i}x" for i in range(1000, 1060)]
+    codes = base + [f"0{c}" if form == "zeros" else c.upper() for c in base]
+    kind, cast = ("INTEGER", int) if form == "zeros" else ("TEXT COLLATE NOCASE", str)
+    return made(folder, {
+        "bins": ("bin_no TEXT, area REAL", [(c, i / 5) for i, c in enumerate(codes)]),
+        "bin_costs": ("bin_no TEXT, cost REAL", [(c, i / 7) for i, c in enumerate(
+            codes * costs)]),
+        **({"bin_notes": ("bin_no TEXT, height REAL", [
+            (c, i / 9) for i, c in enumerate(codes)])} if notes else {}),
+        "picks": (f"pick INTEGER PRIMARY KEY, bin_no {kind}, qty INTEGER", [
+            (i, cast(base[i % 60]), i % 37) for i in range(500)])})
+
+
+def picked(p: Project, sql: str) -> int:
+    con = sqlite3.connect(p.root / "data" / "shop.sqlite")
+    with contextlib.closing(con):
+        return con.execute(sql).fetchone()[0]
+
+
+@pytest.mark.parametrize("form", ["zeros", "case"])
+def test_two_spellings_of_one_value_repeat_rows_through_the_same_values_too(tmp_path, form):
+    """One pick meets two codes, in the table compared and in those that hold
+    the same codes: the rows those have of their own say nothing about it."""
+    p = two_spellings(tmp_path, form)
+    through = 0
+    for other in ("bins", "bin_costs", "bin_notes"):
+        there, back = p.ask("path", "picks", other), p.ask("path", other, "picks")
+        assert (f"BOTH sides are repeated: 2 {other} rows per value on average, 2 at most; "
+                "8.33 picks rows per value on average, 9 at most.") in there
+        assert ("BOTH sides are repeated: 8.33 picks rows per value on average, 9 at most; "
+                f"2 {other} rows per value on average, 2 at most.") in back
+        through += "the columns here hold the same values as those" in there
+        for out in (there, back):
+            assert "one way to join in one step." in out          # and no better path
+            assert "doesn't: see below" not in out and "come out once" not in out
+            assert "The join calls values equal that are written in different ways" in out
+        assert f"REPEATS the rows here: 2 {other} rows per value on average, 2 at most" in \
+            p.ask("table", "picks")
+        assert "REPEATS the rows here: 8.33 picks rows per value on average, 9 at most" in \
+            p.ask("table", other)
+        # What it says to do, done: aggregating alone doubles the total.
+        assert ("come out too high on both sides. First bring both columns to one type and one "
+                "text rule (with CAST or LOWER, for example): without that, rows can repeat even "
+                f"after aggregating. Then aggregate picks and {other} to one row per join "
+                "column, or use EXISTS if you only check that a match exists.") in there
+        one = "CAST(bin_no AS INTEGER)" if form == "zeros" else "LOWER(bin_no)"
+        total = ("SELECT SUM(p.q) FROM (SELECT {0} AS b, SUM(qty) AS q FROM picks GROUP BY {0}) "
+                 f"p JOIN (SELECT {{0}} AS b FROM {other} GROUP BY {{0}}) o ON p.b = o.b")
+        right = picked(p, "SELECT SUM(qty) FROM picks")
+        assert picked(p, total.format("bin_no")) == 2 * right
+        assert picked(p, total.format(one)) == right
+    assert through == 2
+
+
+@pytest.mark.parametrize("form", ["zeros", "case"])
+def test_a_column_with_several_rows_per_code_wasnt_counted_on_that_join(tmp_path, form):
+    """The same codes, three rows each: the join counted elsewhere doesn't
+    say how many rows these have."""
+    p = two_spellings(tmp_path, form, costs=3)
+    for ends in (("picks", "bin_costs"), ("bin_costs", "picks")):
+        out = p.ask("path", *ends)
+        assert "Rows per value weren't measured, so check whether rows repeat" in out
+        assert "rows aren't" not in out and "at most" not in out and "One to one" not in out
+    for name, on in (("picks", "bin_no = bin_costs.bin_no"), ("bin_costs", "picks.bin_no = ")):
+        [line] = [x for x in p.ask("table", name).splitlines() if x.startswith(f"- {on}")]
+        assert "rows per value not measured" in line
+
+
+@pytest.mark.parametrize("kind, counted, said", [
+    ("INTEGER", True, "rack_log rows are REPEATED: 2 bin_costs rows per value on average, 2 at "
+                      "most. bin_costs rows aren't."),
+    # Another type can compare in another way; and a count that was stopped
+    # says nothing, also not that the two sides agree.
+    ("NUMERIC(10,0)", True, "Rows per value weren't measured"),
+    ("INTEGER", False, "Rows per value weren't measured")])
+def test_both_columns_stand_in_for_the_ones_compared(tmp_path, kind, counted, said):
+    codes = [str(i) for i in range(1000, 1060)]
+    two = codes + [f"0{c}" for c in codes]
+    p = made(tmp_path, {
+        "bins": ("bin_no TEXT, area REAL", [(c, i / 5) for i, c in enumerate(two)]),
+        "bin_costs": ("bin_no TEXT, cost REAL", [(c, i / 7) for i, c in enumerate(two)]),
+        "racks": ("bin_no INTEGER, width REAL", [(int(c), i / 3) for i, c in enumerate(codes)]),
+        "rack_log": (f"bin_no {kind}, depth REAL", [
+            (int(c), i / 9) for i, c in enumerate(codes)])})
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    [link] = [x for x in doc["links"] if {x["from"]["table"], x["to"]["table"]} == {
+        "main.racks", "main.bins"}]
+    assert link["counted_on_join"]
+    if not counted:
+        del link["counted_on_join"], link["rows_per_value"]
+    doc["links"] = [link]
+    doc["groups"] = [{
+        "columns": [{"table": f"main.{t}", "column": "bin_no", "rows_per_value": {
+            "mean": 1, "max": 1, "repeated": 0}} for t in pair],
+        "distinct": n, "source": "measured", "at": link["measured"]["at"], "all_rows": True}
+        for pair, n in ((("racks", "rack_log"), 60), (("bins", "bin_costs"), 120))]
+    p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+    out = p.ask("path", "rack_log", "bin_costs")
+    assert "the columns here hold the same values as those" in out and said in out
+    assert "One to one" not in out
+
+
+def test_a_pair_that_is_no_link_counts_the_join_too(tmp_path):
+    """Most picks name a bin that isn't there; the others meet two codes each,
+    also in the table that wasn't compared."""
+    codes = [str(i) for i in range(1000, 1060)]
+    codes += [f"0{c}" for c in codes]
+    p = made(tmp_path, {
+        "bins": ("bin_no TEXT, area REAL", [(c, i / 5) for i, c in enumerate(codes)]),
+        "bin_costs": ("bin_no TEXT, cost REAL", [(c, i / 7) for i, c in enumerate(codes)]),
+        "picks": ("pick INTEGER PRIMARY KEY, bin_no INTEGER, qty INTEGER", [
+            (i, 1000 + i % 180, i % 37) for i in range(540)])})
+    told = 0
+    for other in ("bins", "bin_costs"):
+        out = p.ask("path", "picks", other)
+        assert (f"33.3% of the values in picks match, 100% of those in {other}; rows per value "
+                f"in both: 3 in picks (at most 3), 2 in {other} (at most 2);") in out
+        told += "which hold the same values" in out
+    assert told == 1
+
+
+@pytest.mark.parametrize("form", ["zeros", "case"])
+def test_two_columns_at_one_key_that_calls_other_values_equal(tmp_path, form):
+    """Each was counted against the key, where one pick meets two codes: that
+    says nothing about the two of them."""
+    p = two_spellings(tmp_path, form, costs=3, notes=False)
+    for ends in (("picks", "bin_costs"), ("bin_costs", "picks")):
+        out = p.ask("path", *ends)
+        assert "Both point at bins.bin_no" in out
+        assert "Rows per value weren't measured, so check whether rows repeat" in out
+        assert "average" not in out and "at most" not in out and "One to one" not in out
+
+
+def test_a_path_nobody_counted_isnt_recommended(tmp_path):
+    """Neither are rows per value that the stored link doesn't have: the count
+    was stopped, so whether the two sides agree on equal values isn't known."""
+    p = two_spellings(tmp_path, "zeros")
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    for link in doc["links"]:
+        if link.pop("counted_on_join", None):
+            del link["rows_per_value"]
+    p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+    for other in ("bins", "bin_costs", "bin_notes"):
+        out = p.ask("path", "picks", other)
+        assert "Rows per value weren't measured" in out and "see below" not in out
+
+
+def test_two_columns_together_may_meet_several_spellings(tmp_path):
+    """`bin_no` and `shelf` are a key of `slots`, and one pick still meets two
+    of its rows."""
+    codes, shelves = [f"{i}" for i in range(1000, 1030)], [100 + i * 37 for i in range(24)]
+    p = made(tmp_path, {
+        "shelves": ("shelf INTEGER PRIMARY KEY, height REAL", [
+            (s, i / 9) for i, s in enumerate(shelves)]),
+        "slots": ("bin_no TEXT, shelf INTEGER, room REAL, PRIMARY KEY (bin_no, shelf)", [
+            (c, s, i / 3) for i, (c, s) in enumerate(itertools.product(
+                codes + [f"0{c}" for c in codes], shelves))]),
+        "picks": ("pick INTEGER PRIMARY KEY, bin_no INTEGER, shelf INTEGER", [
+            (i, int(codes[i % 30]), shelves[i % 24]) for i in range(400)])})
+    assert picked(p, "SELECT COUNT(*) FROM picks JOIN slots USING (bin_no, shelf)") == 800
+    out = p.ask("path", "picks", "slots")
+    assert "bin_no and shelf together have no value twice in slots, but whether one picks row " \
+        "meets more than one wasn't measured" in out
+
+
+def test_hidden_values_are_explained_wherever_they_would_be(tmp_path):
+    """One column, and a word found only as a part of a name, too."""
+    p = made(tmp_path, {"person": ("person_key INTEGER PRIMARY KEY, shade TEXT, tone2 TEXT", [
+        (i, ("teal", "rust")[i % 2], ("dim", "lit")[i % 2]) for i in range(40)])})
+    asked = (("table", "person"), ("table", "person.shade"), ("search", "shade"),
+             ("search", "tone2v"), ("search", "teal"))
+    assert "teal" in p.ask("table", "person.shade")
+    assert all("contracts/" not in p.ask(*q) for q in asked)
+    (p.root / "contracts").mkdir(exist_ok=True)
+    (p.root / "contracts/person.yaml").write_text(
+        "table: person\ngrain: one row per person_key\nkeys: [person_key]\npii: [shade]\n"
+        "colour: 3\n", encoding="utf-8")
+    for q in asked:
+        out = p.ask(*q)
+        assert out.count("no values shown: ") == 1 and "contracts/person.yaml" in out, q
+        assert "colour" in out and "rust" not in out
+    assert "Only names were searched: " in p.ask("search", "tone2v")
+
+
 def test_every_number_about_candidates_is_what_sql_says(tmp_path):
     seen: Counter = Counter()
     for seed in range(12):
@@ -2067,6 +2256,7 @@ def test_every_number_about_candidates_is_what_sql_says(tmp_path):
         seen.update(checked.seen)
     for what in ("rows", "key", "columns here", "only", "match", "dates", "values", "below",
                  "bar", "rows per value", "same name", "not listed above", "repeated",
-                 "not repeated", "at most"):
+                 "not repeated", "at most", "in the list", "come out once",
+                 "come out once over a path"):
         assert seen[what] > 0, (what, seen)
     assert seen["same name"] > 100 and seen["rows per value"] > 100
