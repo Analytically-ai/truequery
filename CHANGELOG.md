@@ -130,9 +130,13 @@
   Draft contracts get the measured key as a question; no value goes into a
   contract. It can take hours on a large database, goes on where it was
   stopped, by you or by a limit, and lists what it didn't reach.
-  `--no-values` keeps no value from the data and is remembered; columns that
-  look personal, or that a contract marks `pii: true`, never get one. Without `--measure`, `init
-  --from-db` reads no rows, as before.
+  The short lists, and the first and last date of date columns, are values
+  from your data, stored by default; no other value is. The command says how many
+  columns that is, how many it left out, where the file is and how to keep
+  none: `--no-values` for one database (remembered), or the config above.
+  Columns that look personal, hold long text, or that a contract marks
+  `pii` never get one. Without `--measure`, `init --from-db` reads no
+  rows, as before.
   [Databases →](docs/databases.md#measured-facts-sqlite-and-mysql)
 - **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
   too) with "stopped" and exit 130. On SQLite it was reported as a failed

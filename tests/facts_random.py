@@ -5,7 +5,10 @@ cell. For SQLite and MySQL; the same seed gives the same database."""
 
 from __future__ import annotations
 
+import os
 import random
+import re
+import sqlite3
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -187,6 +190,11 @@ class Check:
                                      f"NULL ORDER BY LENGTH({x}) DESC LIMIT 1")
                 self.same("max_length", col["max_length"],
                           longest[0][0] if longest else 0)
+            dated = self.doc["tables"][name]["declared"]["columns"][column][
+                "native"].upper().startswith("DATE")
+            assert dated or not {"min", "max"} & col.keys(), (name, column, col)
+            if dated and values and "personal" not in col and all(re.match(r"\d{4}-\d\d-\d\d", str(v)) for v in values):
+                assert {"min", "max"} <= col.keys(), (name, column, col)
             for edge, way in (("min", "ASC"), ("max", "DESC")):
                 if edge in col:
                     self.same(edge, col[edge], self.one(
@@ -291,3 +299,104 @@ class Check:
         for n, other in enumerate(rest):      # any two, not only with the first
             for one in (first, *rest[:n]):
                 self.shares("group", [1, 1], one, other)
+
+
+def values_off_and_on(root, seed: int, run, monkeypatch, steps: int = 14) -> dict:
+    """Random runs of `init --measure` with every way to turn values on and
+    off, two of them at a time, against one rule: after a run, the folder
+    holds a column's values only when the config, the choice for the database
+    and every mark allow it; and until then the store shows none while the
+    config says no. `run(*argv)` gives (exit code, stdout, stderr)."""
+    from truequery import facts as F, measure as M, settings
+    rng = random.Random(seed)
+    root.mkdir(exist_ok=True)
+    (root / "contracts").mkdir()
+    (root / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: sqlite, path: s.db}\n```\n",
+        encoding="utf-8")
+    columns = {f"{t}.{c}": f"zz{t}{c}zz" for t in ("pets", "cars", "toys")
+               for c in ("hue", "mood", "size")}
+    con = sqlite3.connect(root / "s.db")
+    for t in ("pets", "cars", "toys"):
+        con.execute(f"CREATE TABLE {t} (id INTEGER, hue TEXT, mood TEXT, size TEXT)")
+        con.executemany(f"INSERT INTO {t} VALUES (?, ?, ?, ?)", [
+            (i, *(f"{columns[f'{t}.{c}']}{i % n}" for c, n in (
+                ("hue", 3), ("mood", 5), ("size", 2)))) for i in range(40)])
+    con.commit()
+    con.close()
+    config = settings.user_config_path()
+    os.makedirs(os.path.dirname(config), exist_ok=True)
+    monkeypatch.chdir(root)
+    allowed, chosen, marked, now, seen = True, True, set(), set(), {
+        "runs": 0, "with": 0, "without": 0}
+
+    def stored() -> str:
+        found = ""
+        for at, _dirs, names in os.walk(os.path.dirname(F._root())):
+            for name in names:
+                with open(os.path.join(at, name), encoding="utf-8") as handle:
+                    found += handle.read()
+        return found
+    for _ in range(steps):
+        step = rng.random()
+        if step < .35:                                  # the config
+            text, allowed = rng.choice((
+                ("facts_values: false\n", False), ("facts_values: [\n", False),
+                ("facts_values: nope\n", False), ("facts_values: true\n", True),
+                ("rules: {}\n", True), (None, True)))
+            if text is None:
+                if os.path.exists(config):
+                    os.unlink(config)
+            else:
+                with open(config, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+        elif step < .55:                                # a mark, or one less
+            now = set(rng.sample(sorted(columns), rng.randrange(4)))
+            for old in (root / "contracts").glob("m*.yaml"):
+                old.unlink()
+            for i, name in enumerate(sorted(now)):
+                t, c = name.split(".")
+                (root / f"contracts/m{i}.yaml").write_text(rng.choice((
+                    f"table: {t}\ngrain: g\nkeys: [id]\npii: {c}\n",
+                    f"table: main.{t}\npii: {{{c}: hash}}\n",          # not valid
+                    f"version: 2\nlocation: {{relation: {t}}}\n"
+                    f"colums: {{{c}: {{tags: [pii]}}}}\n",
+                )), encoding="utf-8")
+        flags = rng.choice(([], [], [], ["--no-values"], ["--values"], ["--fresh"]))
+        stop = rng.random() < .25
+        real, left = M.measure_table, [rng.randrange(3)]
+
+        def cut(*a, **kw):
+            left[0] -= 1
+            if left[0] < 0:
+                raise M.Stopped("stopped by the test")
+            return real(*a, **kw)
+        before = stored()
+        if stop:
+            monkeypatch.setattr(M, "measure_table", cut)
+        code, out, err = run("init", "--from-db", "shop", "--measure", *flags)
+        monkeypatch.setattr(M, "measure_table", real)
+        refused = flags == ["--values"] and not allowed
+        at = f"seed {seed}: {flags}, config {allowed}, choice {chosen}, {sorted(now)}"
+        assert (code == 2) if refused else code in (0, 2), (at, err)
+        if refused:
+            assert stored() == before, at
+        else:
+            chosen = flags == ["--values"] or chosen and flags != ["--no-values"]
+            marked |= now                               # a mark stays
+            text = stored()
+            for name, value in columns.items():
+                if not allowed or not chosen or name in marked:
+                    assert value not in text, (at, name)
+                elif code == 0:
+                    assert value in text, (at, name)
+            seen["runs"] += 1
+            seen["with" if allowed and chosen else "without"] += 1
+        _code, status, told = run("facts", "status")
+        told += out + err + status          # (a temp folder's name can hold "zz")
+        assert not any(v in told for v in columns.values()), at
+        if not allowed:
+            for store in F.stores():
+                told = repr([store.facts(), store.pieces()])
+                assert not any(v in told for v in columns.values()), at
+    return seen

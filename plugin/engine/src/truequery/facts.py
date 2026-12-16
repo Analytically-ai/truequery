@@ -375,7 +375,8 @@ def kept_out_text(kept: dict) -> str:
 
 
 def to_keep_none() -> str:
-    return f"to keep none: facts_values: false in {settings.user_config_label()}"
+    return ("to keep none: --no-values for this database, or facts_values: false "
+            f"in {settings.user_config_label()} for all")
 
 
 def missing(doc: dict) -> dict:
@@ -968,9 +969,16 @@ def forget(store: Store) -> dict:
     return {"files": removed, "bytes": size, "left": len(other)}
 
 
+def refuse_values() -> None:
+    """`--values` can't turn on what the person's config turned off."""
+    off = settings.facts_values_off()
+    if off:
+        raise FactsError(f"--values can't be used: {off}. Nothing was changed")
+
+
 def remove_values(target: Target) -> str:
-    """What the rules don't allow any more goes first. What the
-    person's config turned off isn't remembered for the database:
+    """What the rules don't allow any more goes first, as for `--no-values`.
+    What the person's config turned off isn't remembered for the database:
     taking the line out of the config is enough to have values again. In
     words, what was removed, or ""."""
     store = Store(target.id, target.root)
@@ -1089,14 +1097,14 @@ def status_lines(name: str, store: Store) -> list[str]:
                      + (f". They aren't shown ({off})" if why_off else ""))
     elif why_off and (has or older):
         lines.append(f"  values    not shown ({off}). Still in the file: "
-                     f"{has or _old_ranges(older)}. The next run removes them first")
+                     f"{has or _old_ranges(older)}. The next --measure removes them first")
     else:
         lines.append(f"  values    stored: {has}" + (f"; {out}" if out else "")
                      if has else "  values    none stored" + (f" ({off})" if off else ""))
         if has:
             lines.append(f"            {to_keep_none()}")
         if older:
-            lines.append(f"            not shown: {_old_ranges(older)}. The next run "
+            lines.append(f"            not shown: {_old_ranges(older)}. The next --measure "
                          "removes them first")
     lines.append(f"  size      {_size(store.size())}")
     lines.append(f"  where     {store.path(FACTS if FACTS in ours else PROGRESS)}")

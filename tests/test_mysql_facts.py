@@ -136,7 +136,9 @@ def test_odd_mysql_columns(server):
     result = build(server, db)
     col = columns(result, "odd")
     assert not [c for c in col.values() if "not_measured" in c]
-    assert col["id"]["max"] == 18446744073709551039 and col["id"]["distinct"] == 40
+    assert col["id"]["distinct"] == 40
+    assert {n for n, c in col.items() if "min" in c or "max" in c} == {"d", "dt"}
+    assert col["id"]["values"][-1] == 18446744073709551039      # its list
     assert col["d"]["min"] == "0000-00-00" and col["d"]["max"] == "2024-03-01"
     assert len(col["d"]["values"]) == 2
     # in the list of values, not in the column's type
@@ -147,7 +149,7 @@ def test_odd_mysql_columns(server):
         assert col[name] == {"nulls": 0}
     assert col["latin"]["distinct"] == 1       # its collation ignores accents
     assert col["blank"]["nulls"] == 40
-    assert col["big"]["max"] == "1234567890123456789012345678901234567.125"
+    assert col["big"]["values"] == ["1234567890123456789012345678901234567.125"]
     bare = build(server, db, values=False)
     assert "zz-" not in Path(bare.path).read_text(encoding="utf-8")
 
@@ -328,12 +330,13 @@ def test_computed_columns(server):
         "SELECT n + 1 FROM r WHERE n < 39) SELECT n, CONCAT('ZSH', n % 3), "
         "CONCAT('k', n % 2) FROM r"])
     col = columns(build(server, db), "f")
-    assert col["norm"]["values"] == ["zsh0", "zsh1", "zsh2"] and col["twice"]["max"] == 78
+    assert col["norm"]["values"] == ["zsh0", "zsh1", "zsh2"] and \
+        col["twice"]["values"][-1] == 78
     marked = build(server, db, private={"f": {"shade"}})
     assert "zsh" not in Path(marked.path).read_text(encoding="utf-8").lower()
     col = columns(marked, "f")
     assert col["norm"]["personal"] == col["twice"]["personal"] == F.COMPUTED
-    assert col["kind"]["values"] == ["k0", "k1"] and col["id"]["max"] == 39
+    assert col["kind"]["values"] == ["k0", "k1"] and len(col["id"]["values"]) == 40
 
 
 @pytest.mark.parametrize("name,a_type,a_value,b_type,b_rows,want", [

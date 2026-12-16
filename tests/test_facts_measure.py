@@ -22,7 +22,7 @@ import pytest
 import yaml
 
 from truequery import (adapters, cli, contract_v2, facts as F, fromdb, measure as M,
-                       measurelinks as L)
+                       measurelinks as L, safewrite, settings)
 from truequery.adapters import errors
 from truequery.adapters.base import ColumnMeta, TableMeta
 from truequery.adapters.sqlite import SQLiteAdapter
@@ -130,8 +130,8 @@ def check_shop(doc: dict, schema: str) -> None:
     assert table("plans")["measured"]["keys"] == []      # six rows prove nothing
     assert table("visits")["measured"]["keys"] == []
     assert col("orders", "total") == {
-        "nulls": 0, "distinct": 1000, "whole": False,
-        "min": col("orders", "total")["min"], "max": col("orders", "total")["max"]}
+        "nulls": 0, "distinct": 1000, "whole": False}
+    assert col("orders", "order_date")["max"] == "2025-12-28"
     assert col("orders", "status")["nulls"] == 200
     assert col("invoices", "po_number") == {
         "nulls": 400, "distinct": 0, "max_length": 0, "digits": False,
@@ -158,7 +158,7 @@ def test_the_shop(shop_db):
     status = column(result, "orders", "status")
     assert status["values"] == ["PAID", "paid", S.LISTED[0], S.LISTED[1]]
     assert status["distinct"] == 4 and status["max_length"] == len(S.LISTED[0])
-    assert column(result, "orders", "customer_id")["max"] == 190
+    assert column(result, "orders", "customer_id").keys() == {"nulls", "distinct", "whole"}
     memo = column(result, "invoices", "memo")
     assert memo["values"] == ["ok", S.LONG[:200]] and memo["values_cut"] == 1
     for table, name, why in (
@@ -348,7 +348,7 @@ def test_a_column_with_no_values_shifts_nothing(tmp_path):
     assert {n: column(result, "t", n).get("distinct") for n in "abcd"} == {
         "a": 60, "b": 7, "c": 60, "d": 60}
     assert column(result, "t", "gone") == {"nulls": 60, "distinct": 0, "whole": False}
-    assert (column(result, "t", "b")["min"], column(result, "t", "b")["max"]) == (100, 106)
+    assert column(result, "t", "b")["values"] == list(range(100, 107))
     assert column(result, "t", "c")["max_length"] == 3
     assert column(result, "t", "d")["nulls"] == 0
 
@@ -494,7 +494,7 @@ def test_generated_columns_are_measured(tmp_path):
     con.commit()
     con.close()
     result = build(db)
-    assert column(result, "g", "twice")["max"] == 58
+    assert column(result, "g", "twice")["values"][-1] == 58
     assert column(result, "g", "low")["distinct"] == 30
     entry = result.doc["tables"]["main.g"]
     assert entry["declared"]["keys"] == [["id"], ["low"]]
@@ -794,7 +794,7 @@ def test_odd_values_in_odd_columns(tmp_path):
     result = build(db)
     assert column(result, "mixed", "blank")["distinct"] == 0
     n = column(result, "mixed", "n")
-    assert n["min"] == 0 and "max" not in n and n["whole"] is False
+    assert n == {"nulls": 0, "distinct": 60, "whole": False}
     assert column(result, "mixed", "f")["values"] == [0.5, "inf"]
     d = column(result, "mixed", "d")
     assert (d["min"], d["max"]) == ("0000-00-00", "2024-02-30")
@@ -1297,7 +1297,7 @@ def test_tables_with_new_rows_are_measured_again(tmp_path, capsys):
     result = build(db, say=said.append)
     assert (result.reused, result.changed) == (13, 1)
     assert "main.stores: the number of rows changed, so it is measured again" in said
-    assert column(result, "stores", "store_no")["max"] == 9999
+    assert 9999 in column(result, "stores", "store_no")["values"]
     assert "1 table measured again (rows changed)" in "\n".join(
         M.summary_lines("x", result))
     lines = F.status_lines("x", F.Store(target(db).id))
@@ -1827,6 +1827,274 @@ def test_no_values_is_remembered_and_removes_them(proj, capsys, isolated_home):
     code, out, err = run(capsys, *base, "--values")
     assert code == 0 and "chosen" not in err
     assert files_holding(isolated_home, S.LISTED) == {"facts.json"}
+
+
+def config(text: str) -> None:
+    path = Path(settings.user_config_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+ALL_VALUES = S.SECRETS + (S.LONG[:40], "2025-12-28")
+
+
+def test_the_persons_config_turns_values_off_for_every_database(
+        proj, capsys, isolated_home):
+    base = ["init", "--from-db", "shop", "--measure"]
+    run(capsys, *base)
+    assert files_holding(isolated_home, S.LISTED)
+    config("facts_values: false\n")
+    off = f"facts_values: false in {settings.user_config_label()}"
+    before = {p: p.read_bytes() for p in Path(F.stores()[0].folder).iterdir()}
+    code, out, err = run(capsys, *base, "--values")
+    assert (code, out) == (2, "") and f"--values can't be used: {off}" in err
+    assert {p: p.read_bytes() for p in Path(F.stores()[0].folder).iterdir()} == before
+
+    code, out, err = run(capsys, *base)
+    assert code == 0 and f"no values stored: {off}" in err
+    assert err.count(off) == 1 and "removed the values stored before" in err
+    assert f"  values       none in the file ({off})\n" in out
+    assert files_holding(isolated_home, ALL_VALUES) == set()
+    doc = F.stores()[0].facts()
+    assert doc["values"] is False and doc["tables"]["main.orders"]["measured"]["rows"]
+    code, out, _err = run(capsys, *base, "--json", "--fresh")
+    assert json.loads(out)["facts"]["values"]["off"] == off
+    assert files_holding(isolated_home, ALL_VALUES) == set()
+    for stdout, stderr in every_command(capsys, proj):
+        assert not any(v in stdout + stderr for v in S.SECRETS)
+
+    # Not remembered for the database: without the line, values are back.
+    config("rules: {}\n")
+    code, out, err = run(capsys, *base)
+    assert code == 0 and "turned off" not in err and "in the file: the list" in out
+    assert files_holding(isolated_home, S.LISTED) == {"facts.json"}
+    # A choice for this database still is.
+    config("facts_values: false\n")
+    run(capsys, *base, "--no-values")
+    config("")
+    _code, out, err = run(capsys, *base)
+    assert "were turned off for this database before" in err
+    assert files_holding(isolated_home, ALL_VALUES) == set()
+
+
+@pytest.mark.parametrize("broken", ["database", "contract", "config"])
+def test_values_turned_off_for_all_go_before_anything_can_fail(
+        proj, capsys, isolated_home, broken):
+    base = ["init", "--from-db", "shop", "--measure"]
+    run(capsys, *base)
+    if broken == "database":
+        (proj / "data/shop.sqlite").write_bytes(b"not a database, at all")
+    elif broken == "contract":
+        (proj / "contracts/bad.yaml").write_text("pii: [", encoding="utf-8")
+    config("facts_values: [" if broken == "config" else "facts_values: false")
+    code, _out, err = run(capsys, *base)
+    assert code == (0 if broken == "config" else 2)
+    assert "removed the values stored before" in err
+    assert files_holding(isolated_home, ALL_VALUES) == set()
+
+
+def test_the_build_itself_obeys_the_persons_config(shop_db, monkeypatch, isolated_home):
+    """Without the command in front of it."""
+    build(shop_db)
+    assert files_holding(isolated_home, S.LISTED)
+    (folder,) = [Path(s.folder) for s in F.stores()]
+    before = {p: p.read_bytes() for p in folder.iterdir()}
+    config("facts_values: false\n")
+    with pytest.raises(F.FactsError, match="--values can't be used"):
+        build(shop_db, values=True)
+    assert {p: p.read_bytes() for p in folder.iterdir()} == before
+
+    def down():
+        raise errors.AdapterError("can't connect")
+    with pytest.raises(errors.AdapterError):        # they go before it connects
+        M.build(target(shop_db), down)
+    assert files_holding(isolated_home, ALL_VALUES) == set()
+    asked = []
+    real = M.measure_table
+    monkeypatch.setattr(M, "measure_table", lambda *a: asked.append(a[4]) or real(*a))
+    build(shop_db, fresh=True)
+    assert asked and not any(asked)                 # no list is even read
+
+
+def test_values_turned_off_during_a_build_arent_stored(shop_db, isolated_home):
+    """A build can run for hours."""
+    def say(line: str) -> None:
+        if line.startswith("[3/"):
+            config("facts_values: false\n")
+    result = build(shop_db, say=say)
+    assert result.doc["values"] is False
+    assert files_holding(isolated_home, ALL_VALUES) == set()
+    assert M.summary(result)["values"]["off"].startswith("facts_values: false in ")
+
+
+def test_the_command_says_what_it_stored(proj, capsys, isolated_home):
+    (proj / "contracts").mkdir(exist_ok=True)
+    (proj / "contracts/stores.yaml").write_text(
+        "table: stores\ngrain: one row per store_no\nkeys: [store_no]\npii: region\n",
+        encoding="utf-8")
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 0
+    doc = F.stores()[0].facts()
+    columns = {f"{t}.{c}": col for t, e in doc["tables"].items()
+               for c, col in e.get("measured", {"columns": {}})["columns"].items()}
+    lists = [n for n, c in columns.items() if "values" in c]
+    dates = [n for n, c in columns.items() if "min" in c]
+    personal = [c["personal"] for c in columns.values() if "personal" in c]
+    marked, long_text = personal.count(F.MARKED), personal.count(F.LONG_TEXT)
+    assert len(lists) > 5 and marked == 1 and len(personal) > marked + 1
+    said = out[out.index("  values "):out.index("  remove it")].splitlines()
+    assert said[0] == (
+        f"  values       in the file: the list of values of {len(lists)} columns (at "
+        f"most 50 different), and the first and last date of {len(dates)} columns")
+    assert said[1].strip() == \
+        f"lists: {', '.join(lists[:5])} and {len(lists) - 5} more"
+    assert said[2].strip().startswith(f"no value of {len(personal)} other columns: ")
+    assert "1 marked pii in a contract" in said[2]
+    assert said[3].strip() == (
+        "to keep none: --no-values for this database, or facts_values: false in "
+        f"{settings.user_config_label()} for all")
+    assert F.stores()[0].path(F.FACTS) in said[4]
+    _code, out, _err = run(capsys, "init", "--from-db", "shop", "--measure", "--json")
+    facts = json.loads(out)["facts"]
+    assert facts["values"] == {
+        "lists": len(lists), "dates": len(dates), "marked": 1, "long_text": long_text,
+        "personal": len(personal) - 1 - long_text, "off": "", "list_columns": lists}
+    assert facts["file"] == F.stores()[0].path(F.FACTS)
+    _code, out, _err = run(capsys, "facts", "status", "--connection", "shop")
+    assert f"stored: the list of values of {len(lists)} columns" in out
+
+
+def numbers_everywhere(tmp_path: Path) -> tuple[Path, list[str]]:
+    """Number columns of every sort, each with its own extremes: keys,
+    links, a group, one that can't be settled, computed, with fractions,
+    with empty cells, dates as numbers. (the file, the extremes)"""
+    ids = [70012345 + 1013 * i for i in range(80)]
+    db = database(tmp_path / "x.sqlite",
+                  "CREATE TABLE made (made_id INTEGER, twice INTEGER AS (made_id * 2))",
+                  people=("person_id INTEGER, joined DATE, birth_date DATE, seen TIMESTAMP, "
+                          "epoch INTEGER, day_no INTEGER, day TEXT",
+                          [(n, f"2021-03-{1 + i % 28:02d}" if i else "1987-06-05",
+                            f"1971-02-{1 + i % 28:02d}", f"2022-01-01 10:00:{i % 60:02d}",
+                            1600012345 + 86400 * i, 20240131 + 100 * i,
+                            f"2019-{1 + i % 12:02d}-{1 + i % 28:02d}")
+                           for i, n in enumerate(ids)]),
+                  trips=("trip_id INTEGER, person_id INTEGER, fare DECIMAL(9,2), km REAL, "
+                         "gap INTEGER, flag INTEGER",
+                         [(91230001 + i, ids[i * 3 % 70], 5555.25 + i, 3.0625 + i / 8,
+                           None if i % 3 else 6660001 + i, i % 2) for i in range(400)]),
+                  homes=("person_id INTEGER, area INTEGER",
+                         [(n, 8880003 + i) for i, n in enumerate(ids)]),
+                  line=("row_no INTEGER", [(i,) for i in range(40001, 40081)]),
+                  part=("row_no INTEGER", [(i,) for i in range(40001, 40071)]))
+    con = sqlite3.connect(db)
+    con.executemany("INSERT INTO made (made_id) VALUES (?)",
+                    [(45450001 + i,) for i in range(90)])
+    con.commit()
+    out = []
+    for (table,) in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'"):
+        for _n, col, kind, *_rest in con.execute(f"PRAGMA table_xinfo({table})").fetchall():
+            if kind in ("DATE", "TIMESTAMP") and col != "birth_date" or col == "flag":
+                continue
+            out += map(str, con.execute(f"SELECT MIN({col}), MAX({col}) FROM {table}")
+                       .fetchone())
+    con.close()
+    return db, out
+
+
+def test_the_extremes_of_numbers_are_in_no_file(tmp_path, monkeypatch, isolated_home):
+    """In none the build writes, at no moment, and in no message. The
+    first and last date are kept for a date's type only."""
+    db, extremes = numbers_everywhere(tmp_path)
+    assert len(set(extremes)) > 20
+    written, said = [], []
+    real_text, real_open = safewrite.replace_text, safewrite.open_text
+
+    def replace_text(base, path, text, **kw):
+        text = text if isinstance(text, str) else "".join(text)
+        written.append((path, text))
+        return real_text(base, path, text, **kw)
+
+    def open_text(base, path, *a, **kw):
+        handle = real_open(base, path, *a, **kw)
+        write = handle.write
+        handle.write = lambda text: written.append((path, text)) or write(text)
+        return handle
+    monkeypatch.setattr(F.safewrite, "replace_text", replace_text)
+    monkeypatch.setattr(F.safewrite, "open_text", open_text)
+    result = build(db, say=said.append)
+    assert {Path(p).name for p, _text in written if not p.endswith(".tmp")} == {"facts.json", "store.json",
+                                                      "progress.jsonl"}
+    said += [*M.summary_lines("x", result), json.dumps(M.summary(result)),
+             *F.status_lines("x", F.stores()[0])]
+    for where, text in [*written, *(("said", line) for line in said)]:
+        assert not [v for v in extremes if v in text], (where, text[:300])
+    assert files_holding(isolated_home, extremes) == set()
+    assert {(t, c) for t, e in result.doc["tables"].items()
+            for c, col in e["measured"]["columns"].items() if "min" in col} == {
+        ("main.people", "joined"), ("main.people", "seen")}
+    assert column(result, "people", "joined")["min"] == "1987-06-05"
+    assert "1971-02-" not in Path(result.path).read_text(encoding="utf-8")
+    # What needs the numbers' range still has it.
+    assert len(links(result)) >= 2 and result.doc["groups"]
+    again = build(db)                            # nothing has to be read again
+    assert again.reused == len(result.doc["tables"]) and again.doc == result.doc
+
+
+def test_a_file_with_the_ranges_of_numbers_loses_them_and_isnt_measured_again(
+        shop_db, proj, capsys, monkeypatch, isolated_home):
+    """As an earlier version left it: facts.json and a build that was stopped."""
+    with monkeypatch.context() as earlier:
+        earlier.setattr(F, "keeps_range", lambda type_: True)
+        run(capsys, "init", "--from-db", "shop", "--measure")
+        old = F.stores()[0].facts()
+    store = F.stores()[0]
+    with monkeypatch.context() as earlier:          # the build without the command
+        earlier.setattr(F, "keeps_range", lambda type_: True)
+        build(shop_db)
+    other = next(s for s in F.stores() if s.folder != store.folder)
+
+    def down():
+        raise errors.AdapterError("can't connect")
+    said: list[str] = []
+    with pytest.raises(errors.AdapterError):
+        M.build(target(shop_db), down, say=said.append)
+    assert F.strip_ranges(other.facts_as_stored()) == 0 and F.REMOVED_RANGES in said
+    numbers = {(t, c): col["max"] for t, e in old["tables"].items()
+               for c, col in e.get("measured", {"columns": {}})["columns"].items()
+               if type(col.get("max")) in (int, float) and "values" not in col}
+    assert len(numbers) > 5
+    _code, out, _err = run(capsys, "facts", "status", "--connection", "shop")
+    assert "stored by an earlier version. The next --measure removes them first" in out
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 0 and err.count("smallest") == 1 and f"truequery: {F.REMOVED_RANGES}" in err
+    assert "only the row counts" in out
+    new = json.loads(Path(store.path(F.FACTS)).read_text(encoding="utf-8"))
+    for (t, c) in numbers:
+        assert not {"min", "max"} & new["tables"][t]["measured"]["columns"][c].keys()
+    assert F.strip_ranges(new) == 0 and F.strip_ranges(old) >= len(numbers)
+    for key in ("links", "near_copies", "groups", "cant_tell", "tables"):
+        assert new[key] == old[key], key
+    _code, out, _err = run(capsys, "facts", "status", "--connection", "shop")
+    assert "earlier version" not in out
+
+
+def test_a_stopped_build_says_where_to_see_what_is_stored(proj, capsys, monkeypatch,
+                                                          ctrl_c):
+    real, calls = M.measure_table, []
+
+    def stop(*a, **kw):
+        calls.append(1)
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+        return real(*a, **kw)
+    monkeypatch.setattr(M, "measure_table", stop)
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 130 and "truequery facts status says what is stored" in err
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_no_value_where_none_may_be(tmp_path, seed, capsys, monkeypatch, isolated_home):
+    R.values_off_and_on(tmp_path, seed, lambda *argv: run(capsys, *argv), monkeypatch)
 
 
 def test_no_values_takes_them_away_even_if_the_build_cant_start(
