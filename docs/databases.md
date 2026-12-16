@@ -212,7 +212,7 @@ and the owner waives it with `exceptions:` in the contract or metric (see
 [Who can waive a finding](checker.md#who-can-waive-a-finding)). It prints
 up to 20 result rows, `pii: true` columns as `<pii>`. A version 1
 contract marks columns in `pii:` at the top (`pii: [email]`) or under
-`columns`; nowhere else.
+`columns`.
 
 While a contract that mentions `pii` has a mistake in the file, every value
 is hidden, for every table: the mistake can be in the line that says which

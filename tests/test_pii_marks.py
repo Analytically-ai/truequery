@@ -5,6 +5,7 @@ import os
 import sqlite3
 
 import pytest
+import yaml
 
 from truequery import cli
 from truequery import project as P
@@ -362,6 +363,25 @@ def test_a_column_whose_name_yaml_reads_as_a_word(tmp_path, name):
         assert contracts.unreadable or name.lower() in RC.contract_pii(contracts, ["people"]), mark
 
 
+@pytest.mark.parametrize("name", ["shade ", " shade", '"shade"', "[shade]", "x", "y", "1", "on", "yes"])
+def test_a_column_name_as_it_is_written(tmp_path, name):
+    """Names from a spreadsheet can end in a space, and `y` in a list is a
+    column, not a yes."""
+    (tmp_path / "contracts").mkdir()
+    for mark in ({"pii": ["town", name]}, {"columns": {name: {"type": "string", "pii": True}}},
+                 {"columns": [{"name": name, "pii": True}]}):
+        (tmp_path / "contracts" / "a.yaml").write_text(HEAD + yaml.safe_dump(mark))
+        contracts, problems = P.load_contracts_reporting(tmp_path)
+        assert not problems and not contracts.unreadable, (mark, problems)
+        assert name in RC.contract_pii(contracts, ["people"]), mark
+
+
+def test_a_list_that_says_all_columns_is_a_mistake(shop, capsys):
+    for word in ("all", "any", "'*'"):
+        out = shop(HEAD + f"pii: [{word}]\n", capsys)
+        assert "Zsecret" not in out and HIDDEN in out, word
+
+
 @pytest.mark.parametrize("contract", [
     HEAD + "columns: {shade: !pii string}\n",
     V2P + "location: {connection: shop, relation: people}\ncolumns:\n  shade: {type: string, !pii: true}\n",
@@ -483,6 +503,8 @@ def test_version_1_columns_that_mention_pii_are_a_mistake(shop, capsys, columns)
     (HEAD + "columns:\n- {id: {type: integer}, shade: {type: string, pii: true}}\n", True),
     (HEAD + "pii: null\ncolumns: {shade: string}\n", False),
     (HEAD + "pii: no\n", False), (HEAD + "pii: []\n", False),
+    (HEAD + "columns: {shade: {type: string, label: piiri}}\n", False),
+    (HEAD + "pii: [x, shade, y]\ncolumns: {shade: 'string, pii'}\n", True),
     (HEAD + "columns: [{name: Shade of hair, column: shade, type: string, pii: true}]\n", True),
     (HEAD + "columns:\n- id: integer\n- pii_flag: boolean\n", False),
     (HEAD + "columns: [id, pii_flag, shade]\n", False),

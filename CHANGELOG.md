@@ -85,7 +85,7 @@ there.
   column still needs its own contract.
 
   **Behaviour change:** a version 1 contract whose `pii` key names no
-  column (`pii: true`, `pii: all`, `pii: 3`) is now an error: `contract validate` fails on
+  column (`pii: true`, `pii: all`, `pii: [all]`, `pii: 3`) is now an error: `contract validate` fails on
   it, its checks don't run, and values stay hidden until it's fixed. So is
   a contract with the same key twice in one place: YAML keeps the last one,
   which could drop a column or a mark without a word. And so is `pii:` with

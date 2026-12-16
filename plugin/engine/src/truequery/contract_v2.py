@@ -1429,7 +1429,10 @@ def check_metric_against_contracts(
 
 
 _PII_WORD = re.compile(r"(?:^|[^a-z0-9])pii(?:$|[^a-z0-9])")
-_PII_YES = frozenset({"true", "yes", "y", "on", "1", "all", "any", "*"})
+_PII_ALL = frozenset({"all", "any", "*"})
+_PII_YES = _PII_ALL | {"true", "yes", "y", "on", "1"}
+# In a contract that is fine otherwise, `piiri` (Finnish: district) isn't `pii`.
+_PII_MENTION = re.compile(r"PII|[Pp][Ii][Ii](?![a-z])")
 # Keys whose values are data, names or notes, not marks on a column.
 _PII_ELSEWHERE = frozenset({
     "allowed_values", "values", "keys", "key", "table", "dataset", "grain",
@@ -1460,18 +1463,20 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
     unclear = False
 
     def add(text: str) -> None:
+        names.add(text.lower())     # as written: a name can end in a space
         for part in {text, *re.split(r"[,;\s]+", text)}:
             part = part.strip().strip("`\"'[]").lower()
             if part:
                 names.update((part, part.rpartition(".")[2] or part,
                               *_YAML_WORDS.get(part, ())))
 
-    def named(value) -> None:
-        """What stands under a `pii` key that holds names."""
+    def named(value, inside: bool = False) -> None:
+        """What stands under a `pii` key that holds names. `inside` a list
+        or a map, `y` is a name (`pii: [x, y]`), not a yes."""
         nonlocal unclear
         if isinstance(value, str):
             word = value.strip().lower()
-            if word in _PII_YES:
+            if word in (_PII_ALL if inside else _PII_YES):
                 unclear = True
             elif word not in _PII_NO:
                 add(value)
@@ -1480,7 +1485,7 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                 "column", "columns", "field", "fields")]
             if under:      # {column: email, masking: hash}
                 for v in under:
-                    named(v)
+                    named(v, True)
                 return
             for k, v in value.items():
                 if v is not False:
@@ -1489,14 +1494,14 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                         len(v.split()) > 1 or v.strip().lower() in _PII_YES):
                     continue                # {email: hash by id}
                 if isinstance(v, (str, list, dict)):
-                    named(v)
+                    named(v, True)
         elif isinstance(value, (list, tuple)):
             for v in value:     # in a list, `no` can only be a name
                 if v is None or v is False or (
                         isinstance(v, str) and v.strip().lower() in _PII_NO):
                     add(str(v))
                 else:
-                    named(v)
+                    named(v, True)
         elif value is not None and value is not False:
             unclear = True
 
@@ -1512,7 +1517,7 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
     def called(spec: dict) -> list[str]:
         """The names a column's own entry gives it: `name` may be a label
         and `column` the column, so both count."""
-        return [str(spec[k]).strip().lower() for k in ("name", "column")
+        return [str(spec[k]).lower() for k in ("name", "column")
                 if spec.get(k) is not None
                 and not isinstance(spec[k], (dict, list))]
 
@@ -1522,7 +1527,8 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
 
     def walk(node: dict, path: list[str]) -> None:
         for key, value in node.items():
-            word = str(key).strip().lower()
+            raw = str(key).lower()
+            word = raw.strip()
             text = value.strip().lower() if isinstance(value, str) else value
             if not path and word in ("contract", "contracts"):
                 for one in value if isinstance(value, list) else [value]:
@@ -1530,14 +1536,14 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                         walk(one, [])
             elif word == "pii" and not path:
                 named(value)
-            elif word in _PII_ELSEWHERE and path[-1:] != ["columns"]:
+            elif word in _PII_ELSEWHERE and [p.strip() for p in path[-1:]] != ["columns"]:
                 # ... unless it is a column of that name, in a file that isn't
                 # valid: `colums: {notes: {pii: true}}`.
                 if isinstance(value, dict) and any(
                         str(k).strip().lower() == "pii" and (
                             v is True or str(v).strip().lower() == "true")
                         for k, v in value.items()):
-                    names.update([*path[1:], word])
+                    names.update([*path[1:], raw, word])
             elif word == "pii" and isinstance(value, dict):   # a column's name
                 walk(value, [*path, word])
             elif word == "pii" and isinstance(value, list):
@@ -1552,13 +1558,13 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
             elif text == "pii" or isinstance(value, list) and any(
                     isinstance(v, str) and v.strip().lower() == "pii" for v in value):
                 # `shade: pii`, or `tags: [pii]` under shade
-                marked([*path, word] if text == "pii" else path)
+                marked([*path, raw] if text == "pii" else path)
             elif isinstance(value, dict) and len(path) < 12:
-                walk(value, [*path, word, *(called(value) if path else [])])
+                walk(value, [*path, raw, *(called(value) if path else [])])
             elif isinstance(value, list) and len(path) < 12:
                 for one in value:    # `columns` written as a list
                     if isinstance(one, dict):
-                        walk(one, [*path, word, *called(one)])
+                        walk(one, [*path, raw, *called(one)])
     if isinstance(contract, dict):
         walk(contract, [])
     return frozenset(names), unclear
@@ -1653,7 +1659,8 @@ def unclear_mark(raw: dict) -> str | None:
                 if not re.fullmatch(r"\w+", str(v)) or str(v).lower() == "pii":
                     entries.append((str(v), v, {"columns": [v]}))
             elif "name" in v or "column" in v:
-                entries.append((str(v.get("name", v.get("column"))),
+                entries.append((str(v.get("column") if v.get("name") is None
+                                    else v["name"]),
                                 {k: x for k, x in v.items() if k not in ("name", "column")},
                                 {"columns": [v]}))
             elif len(v) == 1 or all(isinstance(x, dict) for x in v.values()):
@@ -1669,7 +1676,8 @@ def unclear_mark(raw: dict) -> str | None:
         if says.get("pii") is False or name.lower() in listed:
             continue
         marks, unclear = pii_marks(alone)
-        if unclear or name.lower() not in marks and mentions_pii(
+        if unclear or name.lower() not in marks and _PII_MENTION.search(
+                str(value)) and mentions_pii(
                 yaml.compose(yaml.safe_dump({"type": no_none(value)}),
                              yaml.SafeLoader)):
             how = ("write `pii: true` or `pii: false` under the column, or "
