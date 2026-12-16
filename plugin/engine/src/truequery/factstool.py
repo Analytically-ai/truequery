@@ -460,6 +460,16 @@ def _numbers(link: dict, side: str) -> tuple:
             *(shares if side == "from" else shares[::-1]))
 
 
+ONE = {"mean": 1, "max": 1, "repeated": 0}        # rows per value
+
+
+def _most(rows: dict | None, share: float | None = None) -> dict | None:
+    """What is left of rows per value that were counted over more values
+    than a join meets (its `share` of them): the most there can be."""
+    return rows if not rows or rows["max"] <= 1 or share == 1 else \
+        {"mean": None, "max": rows["max"]}
+
+
 def _link_rank(link: dict) -> int:
     return DECLARED if link["source"] == "declared" else \
         WEAK if link["kind"] == "no key" else MEASURED
@@ -506,8 +516,10 @@ def _ways(t: Table) -> dict[str, list[Way]]:
                 if whole or _link_rank(link) != WEAK:
                     add(Way(t, by_name[m["table"]], [column], [m["column"]],
                             _link_rank(link) if whole else LIFTED, link,
-                            a_rows if direct else mine,
-                            b_rows if whole else m.get("rows_per_value", b_rows),
+                            a_rows if direct else _most(mine, share),
+                            b_rows if (there["table"], there["columns"][0]) == (
+                                m["table"], m["column"]) else
+                            _most(m["rows_per_value"], back),
                             share, back, via="" if whole else
                             f"{by_name[here['table']].dot(here['columns'][0])} = "
                             f"{by_name[there['table']].dot(there['columns'][0])}",
@@ -534,7 +546,8 @@ def _ways(t: Table) -> dict[str, list[Way]]:
 
 
 def _points_at(t: Table) -> dict:
-    """{a key: [(this table's column, its rows per value)]} for the keys its
+    """{a key: [(this table's column, its rows per value of the key, the
+    share of its values the key has, of the key's it has)]} for the keys its
     columns point at, the groups they are in included."""
     out: dict = {}
     for column in t.columns:
@@ -548,8 +561,9 @@ def _points_at(t: Table) -> dict:
                 rows = (link.get("rows_per_value") or {}).get("from") if own else \
                     next((m["rows_per_value"] for m in t.db.members(end)
                           if (m["table"], m["column"]) == (t.name, column)), None)
-                if (column, rows) not in out.setdefault(key, []):
-                    out[key].append((column, rows))
+                found = (column, rows, *_numbers(link, side)[2:])
+                if found not in out.setdefault(key, []):
+                    out[key].append(found)
     return out
 
 
@@ -570,14 +584,18 @@ def _shared(a: Table, b: Table, known: Iterable[Way]) -> list[Way]:
         at = next((t for m in spelled for t in a.db.tables if t.name == m["table"]), None)
         if at is None:
             continue
-        for (x, xr), (y, yr) in itertools.product(mine[key], theirs[key]):
+        for (x, xr, *xs), (y, yr, *ys) in itertools.product(mine[key], theirs[key]):
             if (x, y) not in seen:
                 seen.add((x, y))
-                out.append(Way(a, b, [x], [y], SHARED, None, xr, yr,
-                               via=at.dot(spelled[0]["column"]),
-                               loose=not (_exact(a, x) and _exact(b, y)),
-                               mixed=len({t.columns[c]["type"] for t, c in (
-                                   (a, x), (b, y), (at, spelled[0]["column"]))}) > 1))
+                mixed = len({t.columns[c]["type"] for t, c in (
+                    (a, x), (b, y), (at, spelled[0]["column"]))}) > 1
+                if mixed or 1 not in (xs[0], ys[0]):
+                    # They may share values the key doesn't have: not counted.
+                    xr, yr = (ONE if _alone(t, c) else None for t, c in ((a, x), (b, y)))
+                # Who has every value of the key meets all of the other's.
+                out.append(Way(a, b, [x], [y], SHARED, None, _most(xr, ys[1]), _most(yr, xs[1]),
+                               via=at.dot(spelled[0]["column"]), mixed=mixed,
+                               loose=not (_exact(a, x) and _exact(b, y))))
     return sorted(out, key=lambda w: w.order)
 
 
@@ -594,13 +612,12 @@ def _together(a: Table, b: Table, ways: list[Way]) -> Way | None:
                 if mine:
                     found[column] = mine
             if len(key) > 1 and len(found) == len(key):
-                one = {"mean": 1, "max": 1, "repeated": 0}
                 many = None if sorted(found.values()) not in [
-                    sorted(k) for k, _ in x.keys] else one
+                    sorted(k) for k, _ in x.keys] else ONE
                 first = next(w for w in ways if (found[key[0]], key[0]) in (
                     (w.a_cols[0], w.b_cols[0]), (w.b_cols[0], w.a_cols[0])))
                 way = Way(x, y, list(found.values()), list(found), SHARED,
-                          a_rows=many, b_rows=one, unique=True,
+                          a_rows=many, b_rows=ONE, unique=True,
                           turned=first.turned is (x is a),
                           loose=any(w.loose for w in ways if {
                               (w.a_cols[0], w.b_cols[0]), (w.b_cols[0], w.a_cols[0])}
@@ -664,13 +681,20 @@ def _names(path: list[Way]) -> list[str]:
 
 
 def _per(rows: dict, name_: str) -> str:
-    return (f"{_n(rows['mean'])} {name_} rows per value on average, "
-            f"{_n(rows['max'])} at most")
+    return f"at most {_n(rows['max'])} {name_} rows per value" if rows["mean"] is None else \
+        (f"{_n(rows['mean'])} {name_} rows per value on average, {_n(rows['max'])} at most")
+
+
+def _may(rows: dict) -> str:
+    """They may be repeated, or they are."""
+    return "may be" if rows["mean"] is None else "are"
 
 
 def _repeats(w: Way) -> str:
     """What one step does to the rows of both sides."""
     a, b, (one, two) = w.a_rows, w.b_rows, _names([w])
+    unless = " (more where the join calls two texts equal that one table tells apart)" \
+        if w.loose else ""
     if w.unique:
         key, of, other = (w.b_cols, w.b, one) if b else (w.a_cols, w.a, two)
         return (f"{' and '.join(of.col(c) for c in key)} together have no value twice in "
@@ -685,10 +709,11 @@ def _repeats(w: Way) -> str:
                 "wasn't measured" if w.loose else "One to one: no rows are repeated")
     for rows, many, few, per in ((b, two, one, a), (a, one, two, b)):
         if rows["max"] <= 1:
-            return f"{many} rows are REPEATED: {_per(per, few)}. " + (
+            return f"{many} rows {_may(per)} REPEATED: {_per(per, few)}{unless}. " + (
                 f"Whether {few} rows repeat too wasn't measured" if w.loose else
                 f"{few} rows aren't")
-    return f"BOTH sides are repeated: {_per(b, two)}; {_per(a, one)}"
+    return f"BOTH sides {_may(a if a['mean'] is None else b)} repeated: " \
+        f"{_per(b, two)}; {_per(a, one)}{unless}"
 
 
 def _found(w: Way) -> str:
@@ -783,7 +808,9 @@ def _bad_sums(path: list[Way]) -> str:
     exists = "or use EXISTS if you only check that a match exists"
     once = [n for i, n in enumerate(names) if i not in more]
     if not once:
-        return ("So sums and counts come out too high on both sides: aggregate "
+        may = "can " if any(r["mean"] is None for w in path for r in (w.a_rows, w.b_rows)
+                            if r) else ""
+        return (f"So sums and counts {may}come out too high on both sides: aggregate "
                 f"{names[0]} and {names[-1]} to one row per join column first, {exists}")
     if any(w.loose for w in path):
         return (f"So don't sum or count {' and '.join(names[i] for i in more)} rows after "
@@ -1649,10 +1676,11 @@ def _join_line(w: Way) -> str:
         what = "rows per value not measured"
     elif b["max"] <= 1:
         what = "one to one" if a["max"] <= 1 else \
-            f"one {w.b.shown} row for up to {_n(a['max'])} rows here ({_n(a['mean'])} " \
-            "on average)"
+            f"one {w.b.shown} row for up to {_n(a['max'])} rows here" + (
+                "" if a["mean"] is None else f" ({_n(a['mean'])} on average)")
     else:
-        what = f"REPEATS the rows here: {_per(b, w.b.shown)}"
+        what = (f"{'may REPEAT' if b['mean'] is None else 'REPEATS'} the rows here: "
+                + _per(b, w.b.shown))
     source = "declared" if w.rank == DECLARED else {
         "values": "by the values alone", "part of the name": "by a part of the name"
     }.get(((w.link or {}).get("why") or [""])[0], "")
