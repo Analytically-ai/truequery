@@ -33,6 +33,7 @@ from truequery import contract_v2
 from truequery import facts as F
 from truequery import initfrom as IF
 from truequery import project as P
+from truequery import resultcheck as RC
 from truequery import settings
 from truequery.adapters import errors
 from truequery.measuresql import DATE, DIALECTS, NUMBER, OTHER, TEXT
@@ -592,12 +593,12 @@ class Result:
 def private_columns(root: str, connections: dict, target: F.Target
                     ) -> dict[str, set[str]]:
     """{table name: columns, lower case} the project's contracts mark `pii`.
-    Marks that can't be read could mean any column, so they stop the build."""
+    Marks that can't be relied on could mean any column of any table, so they
+    stop the build before it stores a value."""
     marks, problem = contract_marks(root, connections, target)
     if problem:
-        raise F.FactsError(
-            "a contract's pii marks can't be read, so TrueQuery can't tell "
-            f"which columns to leave out; nothing was measured: {problem}")
+        raise F.FactsError(f"TrueQuery can't tell which columns to leave out: {problem}. "
+                           "Nothing was measured")
     return marks
 
 
@@ -606,28 +607,21 @@ def contract_marks(root: str, connections: dict, target: F.Target
     """(`private_columns`, or why they can't be told). A mark means what it
     means everywhere (`contract_v2.pii_marks`), also in a contract that
     isn't used, and whatever the contract calls the connection, unless that
-    surely is another database."""
+    surely is another database. A contract with a mistake that says anything
+    about pii speaks for every table: the mistake can be in the line that
+    names its own."""
     contracts, problems = P.load_contracts_reporting(root)
-    if contracts.unreadable:
-        file = contracts.unreadable[0]
-        return {}, next((p for p in problems if p.startswith(file) and any(
-            why in p for why in ("pii must", "not valid YAML", "cannot read"))),
-            f"{file}: a pii mark there names no column, or the file is a link out "
-            "of the project")
+    if unreliable := RC.marks_unreadable(contracts):
+        said = [p for p in problems if p.startswith(tuple(unreliable))]
+        return {}, RC.unreliable(contracts) + "".join(f" ({p})" for p in said[:1])
     out: dict[str, set[str]] = {}
     for contract in (*contracts.values(), *contracts.left_out):
         loc = contract.get("location")
-        loc = loc if isinstance(loc, dict) else {}
         marked = contract_v2.pii_marks(contract)[0]
-        if not marked or _elsewhere(root, connections, loc.get("connection"), target):
+        if not marked or _elsewhere(root, connections, loc.get("connection") if isinstance(
+                loc, dict) else None, target):
             continue
-        names = contract_v2.dataset_names(contract)
-        # The mistake in a contract that isn't valid can be in the line that
-        # names the table: then its marks count for every table.
-        if any(contract is c for c in contracts.left_out) and not (
-                contract.get("table") or loc.get("relation") or loc.get("path")):
-            names = set()
-        for name in names or {F.EVERY_TABLE}:
+        for name in contract_v2.dataset_names(contract) or {F.EVERY_TABLE}:
             out.setdefault(name, set()).update(marked)
     return out, ""
 

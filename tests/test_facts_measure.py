@@ -2125,7 +2125,7 @@ def test_a_contract_can_mark_a_column(proj, capsys, isolated_home):
     # One whose marks can't be read could have marked anything.
     draft.write_text("version: 2\ncolumns: [pii", encoding="utf-8")
     code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure", "--fresh")
-    assert code == 2 and "nothing was measured: contracts/orders.yaml: " in err
+    assert code == 2 and "(contracts/orders.yaml: not valid YAML" in err
 
 
 def test_another_project_cant_bring_a_marked_column_back(proj, tmp_path, capsys, shop_db):
@@ -2208,7 +2208,8 @@ def test_a_version_1_contract_lists_its_pii_columns(tmp_path, capsys, monkeypatc
     monkeypatch.chdir(root)
     code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
     if hidden is None:
-        assert code == 2 and "nothing was measured: contracts/people.yaml: pii " in err
+        assert code == 2 and "Nothing was measured" in err
+        assert "(contracts/people.yaml: pii must be a list of column names)" in err
         assert files_holding(isolated_home, ["teal"]) == set()
         return
     assert code == 0
@@ -2222,19 +2223,22 @@ V2 = CONTRACT.replace("  shade: {{type: string, pii: true}}\n", "{more}")
 
 
 @pytest.mark.parametrize("text, hidden", [
-    # Not valid, or the second file for the table: not used, its marks are.
-    (CONTRACT + "colour: 3\n", True),
-    ("table: people\npii: [shade]\n", True),
+    # The second file for the table: not used, its marks are.
+    (CONTRACT, True), ("table: people\ngrain: one row per id\nkeys: [id]\npii: [shade]\n", True),
+    # With a mistake and a mark: it could mean any column of any table.
+    (CONTRACT + "colour: 3\n", None),
+    ("table: people\npii: [shade]\n", None),
     (V2.replace("\ncolumns:", "\ncolums:") + "", False),
     (V2, False),
-    ("version: 2\ncolums: {{shade: {{pii: true}}}}\n", True),      # names no table
+    ("version: 2\ncolums: {{shade: {{pii: true}}}}\n", None),
     ("version: 2\ndataset: crm\nlocation: {{relaton: people}}\n"
-     "columns: {{shade: {{tags: [pii]}}}}\n", True),                # nor does this
+     "columns: {{shade: {{tags: [pii]}}}}\n", None),
     ("version: 2\ndataset: crm\nlocation: {{path: crm.csv}}\n"
-     "colums: {{shade: {{pii: true}}}}\n", False),                  # a file's
-    ("table: pets\npii: [shade]\n", False),
-    ("version: 2\ndataset: crm\nlocation: {{relation: people, connection: [x]}}\n"
-     "colums: {{shade: {{pii: true}}}}\n", True),
+     "colums: {{shade: {{pii: true}}}}\n", None),
+    ("table: pets\npii: [shade]\n", None),
+    ("table: people\ngrain: one row per id\nkeys: [id]\npii: [shade]\npii: []\n", None),
+    ("table: pets\ngrain: one row per id\nkeys: [id]\npii: [shade]\n", False),
+    ("version: 2\ndataset: people\ncolums: {{shade: {{pii: false}}}}\n", False),
     ("table: people\ncolumns: [pii", None),                        # not YAML
     ("table: people\ncolumns: [", False),                          # no mark in it
 ])
@@ -2260,13 +2264,20 @@ def test_marks_are_read_as_everywhere_else(tmp_path, capsys, monkeypatch, isolat
     assert (files_holding(isolated_home, ["teal"]) == set()) is (hidden is not False)
 
 
-def test_the_error_is_about_the_mark_not_the_contracts_other_mistakes(proj, capsys):
+def test_the_error_names_the_file_and_its_mistake(proj, capsys, isolated_home):
+    """And the values stored before stay where they are, unread."""
+    run(capsys, "init", "--from-db", "shop", "--measure")
+    before = files_holding(isolated_home, S.LISTED)
     (proj / "contracts").mkdir(exist_ok=True)
-    (proj / "contracts/stores.yaml").write_text(
-        "table: stores\npii: yes\n", encoding="utf-8")
-    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
-    assert code == 2 and "missing keys" not in err
-    assert "contracts/stores.yaml: a pii mark there names no column" in err
+    (proj / "contracts/depots.YAML").write_text(
+        "table: depots\npii: [x]\n", encoding="utf-8")
+    code, out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2 and not out
+    assert err.strip().endswith(
+        "TrueQuery can't tell which columns to leave out: the pii marks of "
+        "contracts/depots.YAML can't be read, or can't be relied on while the file has a "
+        "mistake (contracts/depots.YAML: missing keys ['grain', 'keys']). Nothing was measured")
+    assert files_holding(isolated_home, S.LISTED) == before
 
 
 def test_a_contracts_folder_that_cant_be_read_stops_the_build(
@@ -2280,7 +2291,7 @@ def test_a_contracts_folder_that_cant_be_read_stops_the_build(
         return real(path)
     monkeypatch.setattr(os, "listdir", listdir)
     code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
-    assert code == 2 and "nothing was measured: contracts/: cannot read" in err
+    assert code == 2 and "(contracts/: cannot read directory" in err
     assert files_holding(isolated_home, S.SECRETS) == set()
 
 
@@ -2689,7 +2700,7 @@ def test_a_day_that_doesnt_exist_is_reported_with_its_file(proj, capsys):
     bad.write_text("table: sales\npii: [x]\nupdated: 2026-02-31\n", encoding="utf-8")
     code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
     assert code == 2
-    assert "nothing was measured: contracts/sales.yaml: not valid YAML: day is" in err
+    assert "a mistake (contracts/sales.yaml: not valid YAML: day is" in err
     metric = proj / "metrics/m.yaml"
     metric.parent.mkdir()
     metric.write_text("name: m\nupdated: 2026-02-31\n", encoding="utf-8")
