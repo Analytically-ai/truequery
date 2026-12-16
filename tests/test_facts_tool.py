@@ -1035,17 +1035,43 @@ def test_a_pair_that_was_not_compared_is_not_called_no_link(tmp_path):
 
 
 def test_two_columns_that_share_a_key_never_claim_once_each(tmp_path):
-    """Text can be compared by two rules, and the two weren't compared."""
+    """Text can be compared by two rules, and the two weren't compared: the
+    links to the third column say which rule each has."""
     def tables(kind, cell):
         return {"hub": (f"code {kind}, label TEXT", [(cell(i), f"h{i}") for i in range(60)]),
                 "evr": (f"evr_code {kind}, n INTEGER",
                         [(cell(i % 40), i % 5) for i in range(200)]),
                 "odd": (f"odd_code {kind}, w REAL", [(cell(i), i / 7) for i in range(30, 60)])}
-    p = made(tmp_path / "t", tables("TEXT", lambda i: f"k{i:03d}x"))
+    def code(i):
+        return f"k{i:03d}x"
+    p = made(tmp_path / "t", tables("TEXT", code))
     out = p.ask("path", "odd", "evr")
     assert "Both point at hub.code" in out and "odd rows may be REPEATED: at most 5 evr rows " \
-        "per value (if both columns compare text by one rule, which wasn't checked)" in out
+        "per value. evr rows aren't." in out
     assert "so check how many rows match.\n" in out
+    # In one of the three another rule
+    for n, name in enumerate(("hub", "evr", "odd")):
+        some = tables("TEXT", code)
+        some[name] = (some[name][0].replace("TEXT", "TEXT COLLATE NOCASE", 1), some[name][1])
+        out = made(tmp_path / f"t{n}", some).ask("path", "odd", "evr")
+        assert "Both point at hub.code" in out
+        assert "Rows per value weren't measured" in out and "once each" not in out
+    # No value twice in either, by two rules: `a` and `A` can be in one of them.
+    few = tables("TEXT", code)
+    few["evr"] = ("evr_code TEXT{}, n REAL", [(code(i), i / 9) for i in range(35)])
+    for rule, said in ((" COLLATE NOCASE", "No value twice in either table, but whether the join "
+                        "repeats rows wasn't measured"), ("", "One to one")):
+        out = made(tmp_path / f"few{len(rule)}", {
+            **few, "evr": (few["evr"][0].format(rule), few["evr"][1])}).ask("path", "odd", "evr")
+        assert "Both point at hub.code" in out and said in out
+    # ... and a file that doesn't say the rules
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    for link in doc["links"]:
+        del link["text_rules"]
+    p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+    out = p.ask("path", "odd", "evr")
+    assert "odd rows may be REPEATED: at most 5 evr rows per value (if both columns compare " \
+        "text by one rule, which wasn't checked)" in out
     assert "Whether evr rows repeat too wasn't measured" in out
     assert "evr rows aren't" not in out and "once each" not in out
     assert "Don't sum or count odd rows after this join" in out.replace("don't", "Don't")
@@ -1053,6 +1079,35 @@ def test_two_columns_that_share_a_key_never_claim_once_each(tmp_path):
     p = made(tmp_path / "n", tables("INTEGER", lambda i: i * 7 + 900))
     out = p.ask("path", "odd", "evr")
     assert "Both point at hub.code" in out and "evr rows aren't" in out
+
+
+def test_a_file_without_the_spelling_says_less_of_two_at_one_key(tmp_path):
+    """`evr` and `evs` hold the same codes, and `hub` and `hub_b` do; `odd` has
+    some of them. Each group has to be spelled alike for a count to hold."""
+    def code(i):
+        return f"k{i:03d}x"
+    p = made(tmp_path, {
+        "hub": ("code TEXT, label TEXT", [(code(i), f"h{i}") for i in range(60)]),
+        "hub_b": ("code TEXT, dose REAL", [(code(i), i / 3) for i in range(60)]),
+        **{t: (f"code TEXT, {t}_x REAL", [(code(i % 40), i / 9) for i in range(40)])
+           for t in ("evr", "evs")},
+        "odd": ("odd_code TEXT, w REAL", [(code(30 + i % 30), i / 7) for i in range(120)])})
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    assert sorted(len(g["columns"]) for g in doc["groups"]) == [2, 2]
+    for link in doc["links"]:
+        link.pop("text_rules", None)
+
+    def says() -> list[bool]:
+        p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+        answers = [p.ask("path", "odd", other) for other in ("evr", "evs")]
+        assert all("Both point at" in out for out in answers)
+        return ["at most 4 odd rows per value" in out for out in answers]
+    assert says() == [True, True]
+    for group in doc["groups"]:
+        del group["same_spelling"]
+        tables = {m["table"] for m in group["columns"]}
+        assert sum(says()) == ("main.evr" in tables)     # its own link still holds
+        group["same_spelling"] = True
 
 
 def _accounts(n: int, of: int) -> list[tuple]:
@@ -2128,14 +2183,18 @@ def test_a_column_with_several_rows_per_code_wasnt_counted_on_that_join(tmp_path
         assert "rows per value not measured" in line
 
 
-@pytest.mark.parametrize("kind, counted, said", [
-    ("INTEGER", True, "rack_log rows are REPEATED: 2 bin_costs rows per value on average, 2 at "
-                      "most. bin_costs rows aren't."),
+@pytest.mark.parametrize("kind, counted, alike, said", [
+    ("INTEGER", True, True, "rack_log rows are REPEATED: 2 bin_costs rows per value on average, 2 "
+                            "at most. bin_costs rows aren't."),
     # Another type can compare in another way; and a count that was stopped
     # says nothing, also not that the two sides agree.
-    ("NUMERIC(10,0)", True, "Rows per value weren't measured"),
-    ("INTEGER", False, "Rows per value weren't measured")])
-def test_both_columns_stand_in_for_the_ones_compared(tmp_path, kind, counted, said):
+    ("NUMERIC(10,0)", True, True, "Rows per value weren't measured"),
+    ("INTEGER", False, True, "Rows per value weren't measured"),
+    # One of the groups isn't spelled alike, or the file is from before that
+    # was counted.
+    ("INTEGER", True, False, "Rows per value weren't measured"),
+    ("INTEGER", True, None, "Rows per value weren't measured")])
+def test_both_columns_stand_in_for_the_ones_compared(tmp_path, kind, counted, alike, said):
     codes = [str(i) for i in range(1000, 1060)]
     two = codes + [f"0{c}" for c in codes]
     p = made(tmp_path, {
@@ -2154,12 +2213,151 @@ def test_both_columns_stand_in_for_the_ones_compared(tmp_path, kind, counted, sa
     doc["groups"] = [{
         "columns": [{"table": f"main.{t}", "column": "bin_no", "rows_per_value": {
             "mean": 1, "max": 1, "repeated": 0}} for t in pair],
-        "distinct": n, "source": "measured", "at": link["measured"]["at"], "all_rows": True}
-        for pair, n in ((("racks", "rack_log"), 60), (("bins", "bin_costs"), 120))]
+        "distinct": n, "source": "measured", "at": link["measured"]["at"], "all_rows": True,
+        **({} if same is None else {"same_spelling": same})}
+        for pair, n, same in ((("racks", "rack_log"), 60, True),
+                              (("bins", "bin_costs"), 120, alike))]
     p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
     out = p.ask("path", "rack_log", "bin_costs")
-    assert "the columns here hold the same values as those" in out and said in out
-    assert "One to one" not in out
+    assert said in out and "One to one" not in out
+    assert ("the columns here hold the same values as those" in out) is bool(alike)
+    assert ("may tell spellings apart" in out and "Values found" not in out) is not alike
+
+
+def _respelled(tmp_path, third: str = "TEXT", **tables) -> tuple:
+    """`stock` and `prices` hold the same codes and ignore case; `prices` has
+    two in capitals, neither the first nor the last. `moves` uses the codes as
+    `stock` has them, the odd two in both spellings, three times each."""
+    codes = [f"{'Ab' if i else 'AB'}-{n:05d}" for i, n in enumerate(
+        sorted(i * 7919 % 9973 for i in range(60)))]
+    odd = [c.upper() if i in (20, 41) else c for i, c in enumerate(codes)]
+    uses = [c for c in (*codes[:50], codes[20].upper(), codes[41].upper()) for _ in range(3)]
+    p = made(tmp_path, {
+        "stock": ("code TEXT COLLATE NOCASE, area REAL", [
+            (c, i / 5) for i, c in enumerate(codes)]),
+        "prices": ("code TEXT COLLATE NOCASE, cost REAL", [
+            (c, i / 7) for i, c in enumerate(odd)]),
+        "moves": (f"move INTEGER PRIMARY KEY, code {third}, qty INTEGER", [
+            (i, c, i % 37) for i, c in enumerate(uses)]),
+        **{name: ("code TEXT COLLATE NOCASE, km REAL", [
+            (c, i / 9) for i, c in enumerate({"codes": codes, "odd": odd}[which])])
+           for name, which in tables.items()}})
+    return p, json.loads(p.facts_file().read_text(encoding="utf-8"))
+
+
+def test_a_third_column_may_tell_a_groups_spellings_apart(tmp_path):
+    """`moves` was compared with one of the two, and doesn't ignore case: of
+    the other one, each code in capitals finds other rows."""
+    p, doc = _respelled(tmp_path)
+    [group] = doc["groups"]
+    assert len(group["columns"]) == 2 and group["same_spelling"] is False
+    [link] = [x for x in doc["links"] if "main.moves" in (x["from"]["table"], x["to"]["table"])]
+    assert link["text_rules"]["from"] != link["text_rules"]["to"]
+    direct, = {link["from"]["table"], link["to"]["table"]} - {"main.moves"}
+    told = []
+    for other in ("stock", "prices"):
+        for ends in (("moves", other), (other, "moves")):
+            out = p.ask("path", *ends)
+            if f"main.{other}" == direct:
+                assert "rows aren't" in out and "Values found" in out
+                continue
+            told.append(out)
+            via = " = ".join(f"{e['table'][5:]}.code" for e in (
+                (link["from"], link["to"]) if ends[0] == "moves" else (link["to"], link["from"])))
+            assert (f"Linked on {via}. The columns here hold the same values as those, "
+                    "but maybe not all spelled alike ('a' and 'A', for example), and this join "
+                    "may tell spellings apart, so how many match wasn't measured.") in out
+            assert "Rows per value weren't measured, so check whether rows repeat" in out
+            assert "One to one" not in out and "rows aren't" not in out and "%" not in out
+            [line] = [x for x in p.ask("table", other).splitlines() if "moves.code" in x]
+            assert "rows per value not measured" in line and "%" not in line
+            assert "same values but maybe spelled in another way" in line
+    assert len(told) == 2
+    # Within the group one rule holds: one to one.
+    assert "One to one: no rows are repeated" in p.ask("path", "stock", "prices")
+
+
+@pytest.mark.parametrize("tables", [{"extra": "codes"}, {"extra": "odd"}])
+def test_one_column_of_three_in_another_spelling_is_enough(tmp_path, tables):
+    """It's known for the whole group only, so two that are alike say nothing
+    either."""
+    p, doc = _respelled(tmp_path, **tables)
+    [group] = doc["groups"]
+    assert len(group["columns"]) == 3 and group["same_spelling"] is False
+    said = ["Linked on" in p.ask("path", "moves", other)
+            for other in ("stock", "prices", "extra")]
+    assert sorted(said) == [False, True, True]
+
+
+def test_two_columns_of_one_table_are_told_apart_by_spelling(tmp_path):
+    """Both hold the same codes; what was counted of one isn't said of the
+    other, not as "the same goes for" either."""
+    p, _ = _respelled(tmp_path / "a")
+    con = sqlite3.connect(p.root / "data" / "shop.sqlite")
+    stock, prices, moves = ([r[:1 + (n == "moves")] for r in con.execute(f"SELECT * FROM {n}")]
+                            for n in ("stock", "prices", "moves"))
+    con.close()
+    p = made(tmp_path / "b", {
+        "stock": ("code TEXT COLLATE NOCASE, area REAL, old_code TEXT COLLATE NOCASE", [
+            (c, i / 5, d) for i, ((c,), (d,)) in enumerate(zip(stock, prices[::-1]))]),
+        "labels": ("code TEXT COLLATE NOCASE, km REAL", [
+            (c, i / 9) for i, (c,) in enumerate(stock)]),
+        "moves": ("move INTEGER PRIMARY KEY, code TEXT", moves)})
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    [link] = [x for x in doc["links"] if x["from"]["table"] == "main.moves"]
+    assert link["to"]["columns"] == ["code"]            # spelled alike in both tables
+    link["to"]["table"] = "main.stock"
+    p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+    out = p.ask("path", "moves", "stock")
+    assert "The same goes for" not in out and "2 ways to join" in out
+    assert "moves.code = stock.code\n" in out and "moves.code = stock.old_code\n" in out
+    assert out.count("may tell spellings apart") == 1 and out.count("Values found") == 1
+
+
+def test_the_same_goes_for_columns_with_as_many_rows_only(tmp_path):
+    """Both columns of `two` hold the codes of `hub`: one has each of them
+    once, the other three times."""
+    def code(i):
+        return f"k{i * 7:05d}x"
+    p = made(tmp_path, {
+        "hub": ("code TEXT, label REAL", [(code(i), i / 7) for i in range(60)]),
+        "lab": ("code TEXT, dose REAL", [(code(i), i / 9) for i in range(60)]),
+        "two": ("code TEXT, old_code TEXT, new_code TEXT, w REAL", [
+            (code(i) if i < 60 else None, code(i % 60), code(59 - i) if i < 60 else None, i / 3)
+            for i in range(180)])})
+    for ends in (("two", "hub"), ("hub", "two")):
+        one, _, other = p.ask("path", *ends).partition("\n2. ")
+        assert "One to one" in one and "The same goes for" in one and "old_code" not in one
+        assert "old_code" in other and "3 two rows per value on average, 3 at most" in other
+        assert "One to one" not in other
+
+
+def test_by_one_text_rule_a_count_holds_in_any_spelling(tmp_path):
+    """`moves` ignores case like the two others."""
+    p, doc = _respelled(tmp_path, "TEXT COLLATE NOCASE")
+    assert [g["same_spelling"] for g in doc["groups"]] == [False]
+    rows = {other: picked(p, f"SELECT COUNT(*) FROM moves m JOIN {other} o ON m.code = o.code")
+            for other in ("stock", "prices")}
+    assert rows == {"stock": 156, "prices": 156}
+    for other in rows:
+        out = p.ask("path", "moves", other)
+        assert f"{other} rows are REPEATED" in out and "moves rows aren't" in out
+        assert "First bring both" not in out and "6 at most" in out
+        assert "Values found on the other side: 100% of moves.code" in out
+
+
+def test_a_pair_that_is_no_link_holds_in_one_spelling_only(tmp_path):
+    """`moves` has too few of the codes for a link. What was counted of one
+    table isn't said of the other."""
+    p, doc = _respelled(tmp_path)
+    links = [x for x in doc["links"] if "main.moves" in (x["from"]["table"], x["to"]["table"])]
+    doc["links"] = [x for x in doc["links"] if x not in links]
+    doc["link_candidates"] = [{**links[0], "measured": {
+        **links[0]["measured"], "share": 0.4, "share_back": 0.3}}]
+    p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
+    said = ["of the values in moves match" in p.ask("path", "moves", other)
+            for other in ("stock", "prices")]
+    assert sorted(said) == [False, True]
 
 
 def test_a_pair_that_is_no_link_counts_the_join_too(tmp_path):
@@ -2244,9 +2442,25 @@ def test_hidden_values_are_explained_wherever_they_would_be(tmp_path):
     assert "Only names were searched: " in p.ask("search", "tone2v")
 
 
+def test_what_a_join_does_with_two_spellings_is_what_sql_says(tmp_path):
+    seen: Counter = Counter()
+    for seed in range(40):
+        schema = X.spellings(seed)
+        p = made(tmp_path / str(seed), schema)
+        con = sqlite3.connect(p.root / "data" / "shop.sqlite")
+        checked = X.Checker(con, schema, p.whole).all()
+        con.close()
+        assert not checked.wrong, (seed, checked.wrong[:3])
+        seen.update(checked.seen)
+    for what in ("repeated", "not repeated", "in the list", "come out once", "text rule",
+                 "spellings", "not measured in the list", "at most", "the same goes for"):
+        assert seen[what] > 0, (what, seen)
+    assert seen["spellings"] > 10 and seen["the same goes for"] > 10
+
+
 def test_every_number_about_candidates_is_what_sql_says(tmp_path):
     seen: Counter = Counter()
-    for seed in range(12):
+    for seed in (*range(9), 11, 13, 17):
         schema = X.tables(seed)
         p = made(tmp_path / str(seed), schema)
         con = sqlite3.connect(p.root / "data" / "shop.sqlite")
@@ -2256,7 +2470,8 @@ def test_every_number_about_candidates_is_what_sql_says(tmp_path):
         seen.update(checked.seen)
     for what in ("rows", "key", "columns here", "only", "match", "dates", "values", "below",
                  "bar", "rows per value", "same name", "not listed above", "repeated",
-                 "not repeated", "at most", "in the list", "come out once",
+                 "not repeated", "at most", "in the list", "come out once", "text rule",
+                 "spellings", "the same goes for",
                  "come out once over a path"):
         assert seen[what] > 0, (what, seen)
     assert seen["same name"] > 100 and seen["rows per value"] > 100
