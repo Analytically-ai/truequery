@@ -1673,7 +1673,12 @@ def ends_the_same(db: Path, whole, what: str, limit: int, monkeypatch) -> list:
         runs.append(build(db))
         assert len(runs) < 40, (what, limit)
     monkeypatch.undo()
-    assert same(runs[-1].doc) == same(whole.doc), (what, limit)
+    last, all_of_it = same(runs[-1].doc), same(whole.doc)
+    # A run that a limit stops while it reads columns to compare, with all its
+    # links found, has no share for the rest: fewer, never others.
+    some, every = last.pop("same_names"), all_of_it.pop("same_names")
+    assert all(s in every for s in some), (what, limit)
+    assert last == all_of_it, (what, limit)
     return runs
 
 
@@ -3018,3 +3023,45 @@ def test_amounts_under_one_name_are_no_candidates(tmp_path):
     con.close()
     doc = build(db).doc
     assert doc["link_candidates"] == [] == doc["links"]
+
+
+def test_the_share_of_two_columns_of_one_name_costs_no_query(tmp_path, monkeypatch):
+    """Kept apart from the links: about how many values each has of the other."""
+    def name(i):
+        return f"N{i * 7919 % 1000003:07d}"
+    db = database(
+        tmp_path / "x.sqlite",
+        a=("a_id INTEGER, label TEXT", [(i * 31, name(i)) for i in range(400)]),
+        b=("b_id INTEGER, label TEXT", [(i * 37 + 9 ** 6, name(i + 380)) for i in range(100)]),
+        c=("c_id INTEGER, label TEXT", [(i * 41 + 9 ** 7, f"z{i}") for i in range(50)]))
+    doc = build(db).doc
+    got = {tuple(s["tables"]): s for s in doc["same_names"] if s["column"] == "label"}
+    assert got["main.a", "main.b"]["share"] == [0.05, 0.2]
+    assert got["main.a", "main.c"]["share"] == [0, 0]
+    assert all(s["exact"] for s in got.values()) and not links(build(db))
+    monkeypatch.setattr(L, "SAME_NAMES", 0)
+    none = build(db, fresh=True).doc
+    assert none["same_names"] == [] and none["read"] == doc["read"]
+    monkeypatch.undo()
+    # A name in many tables: only against a key.
+    db = database(tmp_path / "y.sqlite", **{
+        t: (f"{t}_id INTEGER, label TEXT", [
+            (i * 31 + n * 10 ** 6, name(i // per + n * 320)) for i in range(400)])
+        for n, (t, per) in enumerate((("a", 1), ("b", 2), ("c", 2)))})
+
+    def pairs():
+        return {tuple(s["tables"]) for s in build(db, fresh=True).doc["same_names"]
+                if s["column"] == "label"}
+    assert ("main.b", "main.c") in pairs()
+    monkeypatch.setattr(L, "SAME_TABLES", 2)
+    assert pairs() == {("main.a", "main.b"), ("main.a", "main.c")}
+
+
+def test_a_share_from_a_part_of_the_values_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(L, "SKETCH", 500)
+    db = database(tmp_path / "x.sqlite", **{
+        t: (f"{t}_id INTEGER, label TEXT", [
+            (i * 31 + at, f"N{(i + at) * 7919 % 1000003:07d}") for i in range(3_000)] * 2)
+        for t, at in (("a", 0), ("b", 1_800))})
+    [same] = [s for s in build(db).doc["same_names"] if s["column"] == "label"]
+    assert same["exact"] is False and all(0.3 < x < 0.5 for x in same["share"])

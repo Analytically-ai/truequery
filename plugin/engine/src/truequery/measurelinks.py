@@ -73,6 +73,8 @@ PER_COLUMN = 2             # candidates kept
 PER_TABLE = 6
 CANDIDATE_COST = 1         # extra queries for them, per table
 CANDIDATE_QUERIES = 30     # ... and as many at least
+SAME_NAMES = 10            # pairs of one name whose share is kept, per table
+SAME_TABLES = 12           # a name in more tables: only against a key
 
 COPY_SCORE = 0.65          # columns in common / columns in either: one of
                            # five renamed still counts
@@ -151,6 +153,7 @@ class Found:
     cant_tell_more: int = 0
     link_candidates: list[dict] = field(default_factory=list)
     link_candidates_more: int = 0
+    same_names: list[dict] = field(default_factory=list)
     digest: str = ""
     reused: bool = False
     # A limit was reached: the pieces the next run goes on from.
@@ -1402,6 +1405,37 @@ def _candidate(x: Column, k: Column, why: str | None, by_name: bool,
                     kind="to a key" if k.is_key else "no key", why=[why or "values"])
 
 
+def _same_names(cols: list[Column], linked: set, end) -> list[dict]:
+    """For columns of one name that are no link, nor in one group (`end`):
+    about how many of each one's values the other has. From the sketches, so without a query; the names in
+    the fewest tables first."""
+    by_name: dict[str, list[Column]] = {}
+    for c in cols:
+        if c.sketch:
+            by_name.setdefault(c.name.lower(), []).append(c)
+    pairs = []
+    for name, same in by_name.items():
+        for n, a in enumerate(same):
+            mine = None
+            for b in same[n + 1:]:
+                if not _comparable(a, b) or end(a) == end(b) or frozenset(
+                        (c.table.name, c.name) for c in (a, b)) in linked or \
+                        len(same) > SAME_TABLES and not (a.is_key or b.is_key):
+                    continue
+                mine = set(a.sketch) if mine is None else mine
+                part = _estimate(a, mine, b)
+                if part is not None:
+                    pairs.append((len(same), name, a, b, part))
+    pairs.sort(key=lambda p: (*p[:2], p[2].table.name, p[3].table.name))
+    out = []
+    for *_, a, b, part in pairs[:SAME_NAMES * len({c.table.name for c in cols})]:
+        met = part * min(a.distinct, b.distinct)
+        out.append({"column": a.name, "tables": [a.table.name, b.table.name],
+                    "share": [min(1, round(met / x.distinct, 4)) for x in (a, b)],
+                    "exact": not a.cut and not b.cut})
+    return out
+
+
 def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store,
           names: set[str], database: str, pieces: list[dict], old: dict,
           say) -> Found:
@@ -1414,7 +1448,8 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
     if old.get("links_digest") == found.digest and not done and not F.limited(
             {k: old[k] for k in ("links", "near_copies", "not_checked")}):
         for name in ("links", "groups", "near_copies", "cant_tell",
-                     "cant_tell_more", "link_candidates", "link_candidates_more"):
+                     "cant_tell_more", "link_candidates", "link_candidates_more",
+                     "same_names"):
             setattr(found, name, old[name])
         found.missed = [m for m in old["not_checked"] if m["what"] in LINK_WHATS]
         found.reused = True
@@ -1606,6 +1641,10 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
                left, found)
     found.links.sort(key=lambda x: (x["from"]["table"], x["from"]["columns"],
                                     x["to"]["table"], x["to"]["columns"]))
+    # From what is kept, so that a build that was stopped ends with the same
+    # ones. After a limit on queries there can be fewer.
+    found.same_names = _same_names(cols, {frozenset(_ends_of(x)) for x in found.links},
+                                   end)
     # All of a table's, when one was cut: what the first left for later, the
     # others took as compared.
     late_tables = {p["name"] for p in done.values() if p is not got and F.limited(p)}

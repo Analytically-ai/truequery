@@ -243,6 +243,10 @@ _FACTS = {
     # Pairs of columns below the bar for a link: for a reader to judge,
     # never used as one. And how many more there are.
     "link_candidates": [_LINK], "link_candidates_more": _is_count,
+    # About the share of each one's values that the other has, for columns
+    # of one name that are no link; `exact` where every value was compared.
+    "same_names": [{"column": _Name, "tables": [_Name], "share": [_is_number],
+                    "exact": _is_flag}],
     "near_copies": [_NEAR_COPY],
     "not_checked": [_NOT_CHECKED], "read": _COST, "links_digest": _HEX,
     "digests": _Map(_HEX),
