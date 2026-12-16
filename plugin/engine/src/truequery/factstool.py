@@ -783,11 +783,17 @@ def _repeats(w: Way) -> str:
         f"{_per(b, two)}; {_per(a, one)}{unless}"
 
 
+def _said(t: Table, cols: list[str]) -> str:
+    """What a share is of: every column of the link, since a pair can be
+    missing where each of its two values is found."""
+    return " and ".join(map(t.dot, cols)) + (" together" if len(cols) > 1 else "")
+
+
 def _found(w: Way) -> str:
     if w.share is None or w.rank == SAME:
         return ""
     return (f"Values found on the other side: {_pct(w.share)} of "
-            f"{w.a.dot(w.a_cols[0])}, {_pct(w.back)} of {w.b.dot(w.b_cols[0])}")
+            f"{_said(w.a, w.a_cols)}, {_pct(w.back)} of {_said(w.b, w.b_cols)}")
 
 
 def _why(w: Way) -> str:
@@ -834,18 +840,21 @@ def _notes(w: Way) -> list[str]:
         out.append(f"{w.b.shown if link['to']['table'] == w.b.name else w.a.shown} has "
                    "under 20 rows, too few to prove a key")
     if link.get("counted_on_join") and not w.unsure:
-        # Two spellings in one column, or two sides that compare differently.
-        out.append("The join calls values equal that are written in different ways (such "
-                   "as 'a' and 'A', or '1' and '01')" + (
+        # Two spellings in one column, or two sides that compare differently: the
+        # file doesn't say which, and the join itself may tell them apart.
+        out.append("The join, or one of its columns by itself, calls values equal that are "
+                   "written in different ways (such as 'a' and 'A', or '1' and '01')" + (
                        ", so the rows are those the join gives" if w.a_rows and w.b_rows else ""))
     if any(not c.isprintable() for t, cols in ((w.a, w.a_cols), (w.b, w.b_cols))
            for c in (t.bare, *cols)):
         out.append(UNPRINTABLE[0].upper() + UNPRINTABLE[1:])
     for t, cols in ((w.a, w.a_cols), (w.b, w.b_cols)):
-        nulls = max((t.facts(c).get("nulls") or 0 for c in cols), default=0)
-        if nulls:
-            out.append(f"{_n(nulls)} of {_n(t.rows or 0)} {t.shown} rows have no "
-                       f"{' or '.join(t.col(c) for c in cols)} and never join")
+        empty = {c: n for c in cols if (n := t.facts(c).get("nulls") or 0)}
+        if empty:
+            # Counted column by column: the empty rows of two may not be the same ones.
+            out.append(("At least " if len(empty) > 1 else "")
+                       + f"{_n(max(empty.values()))} of {_n(t.rows or 0)} {t.shown} rows have "
+                       f"no {' or '.join(map(t.col, empty))} and never join")
     return out
 
 
@@ -2392,8 +2401,8 @@ def _differ(paths: list[list[Way]]) -> list[str]:
         names = "the column names fit" if min(fit) > 1 else \
             "the column names fit in part" if max(fit) else "on the values alone"
         shares = "" if p[0].share is None or p[-1].back is None else (
-            f"; finds {_pct(p[0].share)} of {p[0].a.dot(p[0].a_cols[0])} and "
-            f"{_pct(p[-1].back)} of {p[-1].b.dot(p[-1].b_cols[0])}")
+            f"; finds {_pct(p[0].share)} of {_said(p[0].a, p[0].a_cols)} and "
+            f"{_pct(p[-1].back)} of {_said(p[-1].b, p[-1].b_cols)}")
         said.append((" -> ".join(w.b.shown for w in p[:-1]),
                      ", ".join(_size(w.b) for w in p[:-1]) + f"; {names}{shares}"))
     return ["What differs:" if len({what for _, what in said}) > 1 else
