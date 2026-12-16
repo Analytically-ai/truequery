@@ -627,6 +627,14 @@ project is refused. The file holds:
   the columns in either), and how they differ. Also tables cut down from a
   larger one: at least 8 columns in common, and 90% of the smaller table's.
   At most 5 pairs per table;
+- link candidates: pairs of columns below the bar for a link with something
+  to them. Either the names fit and at least 10% of the values are found, or
+  the names say nothing and at least half are, more than by accident. They
+  are in a list of their own (`link_candidates`), with the same numbers as a
+  link. TrueQuery never joins on them, works nothing out from them and
+  leaves them out of the draft contracts. At most 2 per column (4 for a key)
+  and 6 per table, and for all of them together at most one query per table
+  of the database (30 in a small one). The rest are counted;
 - what wasn't measured, and why, with one count of it (`missing`). The
   summary and `truequery facts status` show it too, apart from the pairs
   left out by choice (only the likeliest few per column or table are looked
@@ -753,6 +761,14 @@ truequery facts name custmer_id                  # the closest real names
 - `table` shows keys, look-alikes and joins first, then every column. "One
   row per X" is said only of a key with no empty cells. A unique column with
   empty cells reads "no value twice where filled", with how many are empty.
+- `search` and `table` also name tables that **may hold the same thing**: up
+  to 8 that share rare words of their name, or many of their columns, with
+  the table, without being near-copies. A word or a column that half the
+  tables have says nothing. `table` puts the differences beside each: rows,
+  what one row is, the columns only one of them has, dates and short lists
+  of values that differ. These are candidates from names, types and
+  keys: TrueQuery doesn't know what a name means, so you (or the agent)
+  choose.
 - `path` writes the join out and says whose rows it repeats, how many times,
   and what to do about it. It says what each link is based on: declared,
   measured, or columns that hold the same values. A join that returns no
@@ -760,7 +776,10 @@ truequery facts name custmer_id                  # the closest real names
   it finds none it says what wasn't measured anywhere in the database. "No
   path" never means there is none. A column that fits another by name only,
   where the other just counts rows (a `sort_order`), is named as a guess to
-  check, not as a link; `table` lists it under "Can't tell".
+  check, not as a link; `table` lists it under "Can't tell". A link candidate
+  is shown under "Below the usual bar for a link", with the share of values
+  found each way, the rows per value and the share a link would need. It
+  never becomes a path.
 - `name` finds the real name behind a wrong one.
 
 `path` lists links in one step first. When each of them repeats rows of
