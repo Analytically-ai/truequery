@@ -399,12 +399,17 @@ class Way:
     # ... and the key is of another type: the texts 01001 and 1001 both equal
     # the number 1001, not each other.
     mixed: bool = False
+    # The columns hold the same values as the two that were compared, but maybe
+    # not all in the same spelling, and this join may tell spellings apart: what
+    # was counted for those two doesn't hold here.
+    unsure: bool = False
 
     @property
     def flipped(self) -> "Way":
         return Way(self.b, self.a, self.b_cols, self.a_cols, self.rank, self.link,
                    self.b_rows, self.a_rows, self.back, self.share, self.via, self.group,
-                   turned=not self.turned, loose=self.loose, mixed=self.mixed)
+                   turned=not self.turned, loose=self.loose, mixed=self.mixed,
+                   unsure=self.unsure)
 
     @functools.cached_property
     def nothing(self) -> str:
@@ -426,7 +431,7 @@ class Way:
     def order(self) -> tuple:
         at = [list(t.columns).index(c) if c in t.columns else 0 for t, c in (
             (self.a, self.a_cols[0]), (self.b, self.b_cols[0]))]
-        return (bool(self.nothing), self.rank,
+        return (bool(self.nothing), self.rank, self.unsure,
                 -_fit(self.a, self.a_cols[0], self.b, self.b_cols[0]),
                 -(self.share or 0) - (self.back or 0), sum(at), at)
 
@@ -470,17 +475,37 @@ def _most(rows: dict | None, share: float | None = None) -> dict | None:
         {"mean": None, "max": rows["max"]}
 
 
+def _one_rule(link: dict) -> bool:
+    """Both columns are text and call the same texts equal. All of a group
+    have one rule, so any two that stand in for them do too."""
+    rules = link.get("text_rules")
+    return bool(rules) and rules["from"] == rules["to"]
+
+
 def _agree(link: dict) -> bool:
     """Both columns call the same values equal, as far as they met: counted,
-    and not `counted_on_join`. Else one value can meet several there that
-    are different values in their own table."""
-    return bool(link.get("rows_per_value")) and not link.get("counted_on_join")
+    and not `counted_on_join` unless by one rule. Else one value can meet
+    several there that are different values in their own table."""
+    return bool(link.get("rows_per_value")) and (
+        not link.get("counted_on_join") or _one_rule(link))
+
+
+def _holds_for(db: Database, link: dict, *ends: tuple) -> bool:
+    """What was counted for a link holds for `ends` in the place of its own
+    columns, whose values they hold: by one rule, or when all of the group are
+    spelled alike. A file that doesn't say so is one from before that was
+    counted."""
+    own = [(link[e]["table"], link[e]["columns"][0]) for e in ("from", "to")]
+    return _one_rule(link) or all(
+        end in own or not isinstance(at := db.end(*end), int)
+        or db.doc["groups"][at].get("same_spelling") is True for end in ends)
 
 
 def _stand_in(db: Database, link: dict, side: str, table: str, column: str,
               share: float | None) -> dict | None:
     """Rows per value of a column where it joins for the link's own column
-    on that side, whose values it holds. None: that wasn't counted."""
+    on that side, whose values it holds (and `_holds_for` it). None: that
+    wasn't counted."""
     own = link[side]["table"], link[side]["columns"][0]
     counted = (link.get("rows_per_value") or {}).get(side)
     if (table, column) == own:
@@ -541,24 +566,28 @@ def _ways(t: Table) -> dict[str, list[Way]]:
                         not whole or side != "from"):
                     continue
                 if whole or _link_rank(link) != WEAK:
+                    counted = (_stand_in(db, link, side, t.name, column, share),
+                               _stand_in(db, link, "to" if side == "from" else "from",
+                                         m["table"], m["column"], back), share, back) \
+                        if (holds := _holds_for(db, link, (t.name, column),
+                                                (m["table"], m["column"]))) else ()
                     add(Way(t, by_name[m["table"]], [column], [m["column"]],
-                            _link_rank(link) if whole else LIFTED, link,
-                            _stand_in(db, link, side, t.name, column, share),
-                            _stand_in(db, link, "to" if side == "from" else "from",
-                                      m["table"], m["column"], back),
-                            share, back, via="" if whole else
+                            _link_rank(link) if whole else LIFTED, link, *counted,
+                            via="" if whole else
                             f"{by_name[here['table']].dot(here['columns'][0])} = "
                             f"{by_name[there['table']].dot(there['columns'][0])}",
-                            turned=side == "to"))
+                            turned=side == "to", unsure=not holds))
     for other, ways in out.items():
-        # The best of each pair of columns, and one for each group: what it
-        # says holds for every pair in it.
+        # The best of each pair of columns, and one for each group and number of
+        # rows per value: what it says holds for every pair in it.
         kept: dict[tuple, Way] = {}
         through: dict[tuple, Way] = {}
         for w in sorted(ways, key=lambda w: w.order):
             pair = (*w.a_cols, *w.b_cols)
-            ends = tuple(db.end(t.name, c) for t, c in (
-                (t, w.a_cols[0]), (w.b, w.b_cols[0])))
+            ends = (w.unsure, *(rows and (rows["mean"], rows["max"])
+                                for rows in (w.a_rows, w.b_rows)),
+                    *(db.end(t.name, c) for t, c in (
+                        (t, w.a_cols[0]), (w.b, w.b_cols[0]))))
             if pair in kept:
                 continue
             if w.rank in (SAME, LIFTED) and ends in through and not w.nothing:
@@ -574,21 +603,27 @@ def _ways(t: Table) -> dict[str, list[Way]]:
 def _points_at(t: Table) -> dict:
     """{a key: [(this table's column, its rows per value of the key, the
     share of its values the key has, of the key's it has, whether the two
-    agree on equal values)]} for the keys its columns point at, the groups
-    they are in included."""
+    agree on equal values, their text rules)]} for the keys its columns point
+    at, the groups they are in included."""
     out: dict = {}
     for column in t.columns:
         end = t.db.end(t.name, column)
         for link, side in t.db.at.get(end, ()):
             if side == "from" and link["kind"] != "no key":
                 key = t.db.end(link["to"]["table"], link["to"]["columns"][0])
+                # Another link may be to another column of the key's group.
+                sure = _agree(link) and _holds_for(t.db, link, (t.name, column)) and (
+                    not isinstance(key, int) or _one_rule(link)
+                    or t.db.doc["groups"][key].get("same_spelling") is True)
+                rules = link.get("text_rules")
                 # through its group only when the link isn't its own
                 own = (link["from"]["table"], link["from"]["columns"][0]) == (
                     t.name, column)
                 rows = (link.get("rows_per_value") or {}).get("from") if own else \
                     next((m["rows_per_value"] for m in t.db.members(end)
                           if (m["table"], m["column"]) == (t.name, column)), None)
-                found = (column, rows, *_numbers(link, side)[2:], _agree(link))
+                found = (column, rows, *_numbers(link, side)[2:], sure,
+                         rules and (rules["from"], rules["to"]))
                 if found not in out.setdefault(key, []):
                     out[key].append(found)
     return out
@@ -616,14 +651,17 @@ def _shared(a: Table, b: Table, known: Iterable[Way]) -> list[Way]:
                 seen.add((x, y))
                 mixed = len({t.columns[c]["type"] for t, c in (
                     (a, x), (b, y), (at, spelled[0]["column"]))}) > 1
-                if mixed or 1 not in (xs[0], ys[0]) or not (xs[2] and ys[2]):
+                rules = xs[3] and ys[3] and (*xs[3], *ys[3])
+                if mixed or 1 not in (xs[0], ys[0]) or not (xs[2] and ys[2]) or \
+                        rules and len(set(rules)) > 1:
                     # They may share values the key doesn't have, or call others
                     # equal than it does: not counted.
                     xr, yr = (ONE if _alone(t, c) else None for t, c in ((a, x), (b, y)))
                 # Who has every value of the key meets all of the other's.
                 out.append(Way(a, b, [x], [y], SHARED, None, _most(xr, ys[1]), _most(yr, xs[1]),
                                via=at.dot(spelled[0]["column"]), mixed=mixed,
-                               loose=not (_exact(a, x) and _exact(b, y))))
+                               loose=not (_exact(a, x) and _exact(b, y)
+                                          or rules and rules[0] == rules[2])))
     return sorted(out, key=lambda w: w.order)
 
 
@@ -647,9 +685,10 @@ def _together(a: Table, b: Table, ways: list[Way]) -> Way | None:
                 way = Way(x, y, list(found.values()), list(found), SHARED,
                           a_rows=many, b_rows=ONE, unique=True,
                           turned=first.turned is (x is a),
-                          loose=any(w.loose or w.link and not _agree(w.link) for w in ways if {
-                              (w.a_cols[0], w.b_cols[0]), (w.b_cols[0], w.a_cols[0])}
-                              & {(p, q) for q, p in found.items()}))
+                          loose=any(w.loose or w.unsure or w.link and not _agree(w.link)
+                                    for w in ways if {(w.a_cols[0], w.b_cols[0]),
+                                                      (w.b_cols[0], w.a_cols[0])}
+                                    & {(p, q) for q, p in found.items()}))
                 if x is a:
                     return way
                 back = way.flipped
@@ -768,6 +807,10 @@ def _why(w: Way) -> str:
             "; the two weren't compared with each other, so check how many rows match" + (
                 ". They aren't of one type with it, so they may write one value in two "
                 f"ways: if few match, join each to {w.via} instead" if w.mixed else "")
+    if w.unsure:
+        return (f"Linked on {w.via}. The columns here hold the same values as those, but "
+                "maybe not all spelled alike ('a' and 'A', for example), and this join may "
+                "tell spellings apart, so how many match wasn't measured")
     if w.rank == LIFTED:
         return f"Measured on {w.via}; the columns here hold the same values as those"
     why = (w.link.get("why") or [""])[0]
@@ -790,7 +833,7 @@ def _notes(w: Way) -> list[str]:
     if link.get("small_table"):
         out.append(f"{w.b.shown if link['to']['table'] == w.b.name else w.a.shown} has "
                    "under 20 rows, too few to prove a key")
-    if link.get("counted_on_join"):
+    if link.get("counted_on_join") and not w.unsure:
         # Two spellings in one column, or two sides that compare differently.
         out.append("The join calls values equal that are written in different ways (such "
                    "as 'a' and 'A', or '1' and '01')" + (
@@ -836,7 +879,8 @@ def _bad_sums(path: list[Way]) -> str:
     if not more or any(not w.unique and not (w.a_rows and w.b_rows) for w in path):
         return ""
     exists = "or use EXISTS if you only check that a match exists"
-    apart = [i for i, w in enumerate(path, 1) if (w.link or {}).get("counted_on_join")]
+    apart = [i for i, w in enumerate(path, 1) if (w.link or {}).get("counted_on_join")
+             and not _one_rule(w.link)]
     # One row per join column can still meet several on the other side then.
     one_rule = "" if not apart else "First bring " + (
         "both columns" if len(path) == 1 else
@@ -1729,7 +1773,8 @@ def _join_line(w: Way) -> str:
         "values": "by the values alone", "part of the name": "by a part of the name"
     }.get(((w.link or {}).get("why") or [""])[0], "")
     if w.rank == LIFTED:
-        source = f"measured on {w.via}, same values"
+        source = f"linked on {w.via}, same values but maybe spelled in another way" \
+            if w.unsure else f"measured on {w.via}, same values"
     share = "" if w.share is None else \
         f"matched: {_pct(w.share)} of the values here, {_pct(w.back)} of theirs"
     notes = [f"the same for {len(w.others)} more pairs"] if w.others else []
@@ -2106,6 +2151,8 @@ def _candidates(t: Table) -> list[Way]:
                         continue
                     at = [(x["table"], x["column"]) == (e["table"], e["columns"][0])
                           for x, e in ((m, here), (o, there))]
+                    if not _holds_for(db, link, *((x["table"], x["column"]) for x in (m, o))):
+                        continue
                     out.append(Way(
                         t, by_name[o["table"]], [m["column"]], [o["column"]],
                         MEASURED if all(at) else LIFTED, link,
@@ -2442,11 +2489,10 @@ def _in_common(a: Table, c: str, b: Table, its: str
     database counted them, as a join compares them; else None twice. Neither
     lists of values nor ranges say it: what the database calls equal can be
     spelled in two ways."""
-    ends = a.db.end(a.name, c), b.db.end(b.name, its)
+    on = {f"{a.dot(c)} = {b.dot(its)}", f"{b.dot(its)} = {a.dot(c)}"}
     for w in [*_ways(a).get(b.name, ()), *(w for w in _candidates(a) if w.b is b)]:
         if len(w.a_cols) == 1 and None not in (w.share, w.back) and (
-                (w.a_cols[0], w.b_cols[0]) == (c, its) or w.others and ends == (
-                a.db.end(a.name, w.a_cols[0]), b.db.end(b.name, w.b_cols[0]))):
+                (w.a_cols[0], w.b_cols[0]) == (c, its) or on & set(w.others)):
             return w.share, w.back
     for s in a.db.doc["same_names"]:
         if s["column"].lower() == c.lower() and set(s["tables"]) == {a.name, b.name}:

@@ -87,29 +87,40 @@ def tables(seed: int) -> dict:
 
 def codes(rng: random.Random) -> dict:
     """Codes that are two texts, and one value in a column of another type or
-    text rule; and one or two tables that hold the same codes."""
-    form = rng.choice(("zeros", "case", "spaces"))
+    text rule; and one or two tables that hold the same codes, some of them in
+    another spelling where their column calls the two equal."""
+    form = rng.choice(("zeros", "case", "case", "case", "spaces"))
     some = rng.sample(range(1000, 9999), rng.choice((12, 60, 90)))
     base = [str(i) if form == "zeros" else f"ab{i}x" for i in some]
 
     def twin(code: str) -> str:
-        return {"zeros": f"0{code}", "case": code.upper(), "spaces": f"{code} "}[form]
+        return {"zeros": f"0{code}", "case": f"{code[:-1]}X", "spaces": f"{code} "}[form]
     loose = {"zeros": "INTEGER", "case": "TEXT COLLATE NOCASE", "spaces": "TEXT COLLATE RTRIM"}[
         form]
     two = base + [twin(c) for c in base if rng.random() < rng.choice((0.1, 1))]
     # Which side tells the two apart: the tables that list the codes, or the one
     # that uses them. One more rule, and neither does.
     lists, uses = rng.choice((("TEXT", loose), ("TEXT", loose), (loose, "TEXT"),
-                              ("TEXT", "TEXT"), (loose, loose)))
+                              (loose, "TEXT"), ("TEXT", "TEXT"), (loose, loose)))
     listed = two if lists == "TEXT" else base
     cast = int if form == "zeros" else str
     out = {}
+
+    def respelled(codes: list[str], rule: str) -> list[str]:
+        """Not the first and the last: those decide what is compared."""
+        ends, part = (min(codes), max(codes)), rng.choice((0, 0.05, 0.5, 0.5))
+        return [twin(c) if " COLLATE " in rule and c not in ends and rng.random() < part
+                else c for c in codes]
     for name, per in (("bins", 1), ("bin_costs", rng.choice((1, 1, 1, 3))), ("bin_notes", 1)):
         if name != "bin_notes" or rng.random() < 0.5:
-            rows = [(cast(c) if lists == "INTEGER" else c, i / 7)
-                    for i, c in enumerate(listed * per)]
+            # A second column of the same codes, in other rows.
+            both = name == "bin_notes" and rng.random() < 0.5
+            rows = [(cast(c) if lists == "INTEGER" else c, i / 7, *(
+                [cast(d) if lists == "INTEGER" else d] if both else []))
+                    for i, (c, d) in enumerate(zip(respelled(listed, lists) * per,
+                                                   respelled(listed, lists)[::-1] * per))]
             rng.shuffle(rows)
-            out[name] = (f"bin_no {lists}, {name}_x REAL", rows)
+            out[name] = (f"bin_no {lists}, {name}_x REAL" + f", old_bin {lists}" * both, rows)
     of = rng.sample(two, rng.choice((len(two), len(two) // 2)))
     often = rng.choice((0, 150, 300))          # 0: each of them once
     if not often and uses != "TEXT":
@@ -118,8 +129,42 @@ def codes(rng: random.Random) -> dict:
         (i, cast(c) if uses == "INTEGER" else c, i % 37) for i, c in enumerate(
             rng.choices(of, k=often) if often else of)])
     if not often:                              # the same ones again, once each too
+        again = [c for _, c, _ in reversed(out["picks"][1])]
         out["hauls"] = (f"bin_no {uses}, km REAL", [
-            (c, i / 3) for i, (_, c, _) in enumerate(reversed(out["picks"][1]))])
+            (c, i / 3) for i, c in enumerate(respelled(again, uses))])
+    return out
+
+
+def spellings(seed: int) -> dict:
+    """Three to five tables with codes of one list, each with a text rule of
+    its own, all of the codes or some, once or often, and some of them written
+    in another way (not the first and the last)."""
+    rng = random.Random(seed)
+    codes = [f"{'Ab' if i else 'AB'}-{n:05d}" for i, n in enumerate(
+        sorted(rng.sample(range(10 ** 5), 60)))]
+    rules = rng.choice((("", "NOCASE"), ("", "NOCASE"), ("", "RTRIM"), ("", "NOCASE", "RTRIM")))
+    other = (lambda c: f"{c} ") if rules[1] == "RTRIM" else str.upper
+    out = {}
+    for name in rng.sample(("stock", "prices", "moves", "counts", "labels"), rng.randrange(3, 6)):
+        rule, odd = rng.choice(rules), rng.choice((0, 0.05, 0.5))
+        mine = [c if not 0 < i < 59 or rng.random() >= odd else other(c)
+                for i, c in enumerate(codes)]
+        if not rule and rng.random() < 0.3:          # in both spellings
+            mine = list(dict.fromkeys(mine + codes))
+        mine = mine if rng.random() < 0.75 else [mine[0], *rng.sample(mine[1:], 40)]
+        rows = [c for c in mine for _ in range(rng.choice((1, 1, 1, 3)))] \
+            if rng.random() < 0.3 else mine
+        rng.shuffle(rows)
+        kind = f"TEXT{rule and ' COLLATE ' + rule}"
+        two = rng.random() < 0.3                     # a second column of the same codes
+        base = [c for c in dict.fromkeys(rows) if c in codes]
+        again = [*base, *rng.choices(base, k=len(rows) - len(base))]
+        again = [other(c) if 0 < codes.index(c) < 59 and rng.random() < odd else c
+                 for c in again]
+        if two and rng.random() < 0.5:               # once here, repeated there
+            rows = [c if c not in rows[:i] else None for i, c in enumerate(rows)]
+        out[name] = (f"code {kind}, {name}_x REAL" + f", old_code {kind}" * two, [
+            (c, i / 7, d)[:2 + two] for i, (c, d) in enumerate(zip(rows, again))])
     return out
 
 
@@ -131,7 +176,7 @@ class Checker:
         self.con, self.ask = con, ask
         self.columns = {t: [c.split()[0] for c in cols.split(", ")]
                         for t, (cols, _) in schema.items()}
-        self.rule = {f"{t}.{c.split()[0]}": c.partition(" COLLATE ")[2]
+        self.rule = {f"{t}.{c.split()[0]}": c.split(" ", 1)[1]
                      for t, (cols, _) in schema.items() for c in cols.split(", ")}
         self.wrong: list[str] = []
         self.seen: dict[str, int] = {}
@@ -190,6 +235,8 @@ class Checker:
         if not m or bool(m[2]) == bool(m[4]):
             return
         other = (m[2] or m[4])[:-1]
+        if other == t:
+            return
         on = f"{m[2] or t + '.'}{m[3]} = {m[4] or t + '.'}{m[5]}"
         here, there = self.join(t, other, on)      # rows here for a value there, and back
         if here[1] is None:
@@ -199,10 +246,10 @@ class Checker:
         if m[6] == "one to one":
             right = here[1] == there[1] == 1
         elif up_to:
-            right = there[1] == 1 and (here[1] == up_to and self.near(mean, here[0]) if mean
-                                       else here[1] <= up_to)
+            right = there[1] == 1 and (here[1] == up_to and self.mean(
+                mean, t, other, on, t) if mean else here[1] <= up_to)
         elif most_there:
-            right = there[1] == most_there and self.near(mean_there, there[0])
+            right = there[1] == most_there and self.mean(mean_there, t, other, on, other)
         else:
             right = not at_most or there[1] <= at_most
         self.say("not measured in the list" if m[6].endswith("measured") else "in the list",
@@ -299,7 +346,7 @@ class Checker:
             self.say("rows per value", abs(got[0] - mean) <= (0.006 if mean < 10 else 0.51)
                      and got[1] == most, line, where, mean, most)
 
-    def join(self, a: str, b: str, on: str) -> tuple:
+    def join(self, a: str, b: str, on: str, by: str = " COLLATE BINARY") -> tuple:
         """(how many rows of `a` a value of `b` meets on average, the most),
         and the same of `b`, from the join."""
         def rows(of: str, per: str) -> tuple[float, int]:
@@ -308,8 +355,15 @@ class Checker:
             return self.one(
                 f"SELECT avg(n), max(n) FROM (SELECT count(DISTINCT {of}.rowid) AS n FROM "
                 f"{on.split('.')[0]} JOIN {on.split(' = ')[1].split('.')[0]} ON {on} "
-                f"GROUP BY {per}.{column} COLLATE BINARY)")
+                f"GROUP BY {per}.{column}{by})")
         return rows(a, b), rows(b, a)
+
+    def mean(self, said: float, a: str, b: str, on: str, of: str) -> bool:
+        """The average over the spellings or, where both columns compare by one
+        rule, over the values: `a` and `A` are one then."""
+        return any(self.near(said, dict(zip((a, b), self.join(a, b, on, by)))[of][0])
+                   for by in (" COLLATE BINARY", *[""] * (
+                       len({self.rule[end] for end in on.split(" = ")}) == 1)))
 
     def repeats(self, a: str, b: str, on: str, said: str) -> None:
         """What one join does to the rows of both sides."""
@@ -318,23 +372,25 @@ class Checker:
             self.say("no rows", "returns no rows" in said or "the two weren't compared" in said,
                      on, said)
             return
+        if "may tell spellings apart" in said:
+            # Two columns of one text rule can't: then the numbers are given.
+            self.say("spellings", len({self.rule[end] for end in on.split(" = ")}) > 1 and
+                     "weren't measured" in said and "%" not in said, on, said)
         once = [t for t in (a, b) if re.search(rf"\b{t} rows aren't", said) or
                 "One to one" in said]
         for t in once:
             other, = {a, b} - {t}
             self.say("not repeated", truth[other][1] == 1, on, said, truth)
         sure = "are REPEATED" in said or "sides are repeated" in said
-        if "if both columns compare text by one rule" in said and len(
-                {self.rule[end] for end in on.split(" = ")}) > 1:
-            self.seen["another text rule"] = self.seen.get("another text rule", 0) + 1
-            return
+        # These are whole numbers and texts, and the facts have the rules of both.
+        self.say("text rule", "which wasn't checked" not in said, on, said)
         for mean, of, most in re.findall(
                 r"([\d.,]+) (\w+) rows per value on average, ([\d,]+) at most", said):
-            got, top = truth[of]
+            top = truth[of][1]
             # Of both sides, one can be counted and the other a bound.
             self.say("repeated", (sure or "BOTH sides may be" in said) and
                      top == int(most.replace(",", "")) and
-                     self.near(float(mean.replace(",", "")), got), on, said, truth)
+                     self.mean(float(mean.replace(",", "")), a, b, on, of), on, said, truth)
         for most, of in re.findall(r"at most ([\d,]+) (\w+) rows per value", said):
             self.say("at most", not sure and truth[of][1] <= int(most.replace(",", "")),
                      on, said, truth)
@@ -365,6 +421,10 @@ class Checker:
             if not x and not y:
                 self.repeats(a, b, on, said)
                 self.sums([a, b], [on], said)
+                more = re.search(r"The same goes for (.*?)(?: and \d+ more)?\. ", said)
+                for other in more[1].split(", ") if more else ():
+                    self.seen["the same goes for"] = self.seen.get("the same goes for", 0) + 1
+                    self.repeats(a, b, other, said)
         first = re.search(r"A path through (.*) doesn't: see below", out)
         for n, (said, block) in enumerate(re.findall(
                 r"^\d+\. (\w+(?: -> \w+)+)\n((?:   .+\n)+)", out, re.M)):

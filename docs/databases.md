@@ -791,7 +791,10 @@ truequery facts name custmer_id                  # the closest real names
   written in different ways (`a` and `A`, or `1` and `01`), it says so, and to
   bring both columns to one type and one text rule before you aggregate. For a
   column that only holds the same values as the one compared, the rows per
-  value of such a join "weren't measured", unless both have each value once.
+  value of such a join "weren't measured", unless both have each value once or
+  compare text by one rule. They weren't either when the two may not spell all
+  the values alike and the join may tell spellings apart; then it doesn't say
+  how many values match.
   It says what each link is based on: declared, measured, or columns that hold
   the same values. A join that returns no rows, such as a declared link nobody
   filled, says so and comes last. When it finds none it says what wasn't
