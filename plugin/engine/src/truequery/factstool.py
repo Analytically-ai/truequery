@@ -20,13 +20,15 @@ import itertools
 import math
 import os
 import re
+import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 
 from truequery import facts as F
 from truequery import settings
 from truequery.measure import ID_WORDS, contract_marks, idish, words
-from truequery.measurelinks import NAMED_SHARE, OVERLAP, VALUES_SHARE, core
+from truequery.measurelinks import (
+    NAMED_SHARE, OVERLAP, PART_COVERS, VALUES_SHARE, core)
 
 PAGE_CHARS = 4_000       # an answer, its first and last line included
 MAX_QUESTION = 500       # characters of a question that are read
@@ -46,6 +48,7 @@ MANY = 40                # tables with a column: it can't tell a few of them apa
 ENOUGH = 0.8             # shared columns' weight that counts half
 BY_NAME = 0.35           # the same name, no column in common; 0.65 with some
 AGREE = 3                # columns that links between two tables are on
+MATCHES = 0.5            # ... each with so much of one side's values in the other
 AGREED = 0.5             # ... what so many say, and 0.1 for each one more
 TWO = 0.25               # ... and what two do
 ONE_ROW = 0.4            # a link on a column without repeats in either table
@@ -53,7 +56,8 @@ LIKE_BEST = 0.4          # ... and against the best one's
 LIKES_FOR = 10           # tables of a search that get a line of them
 FEW_KINDS = 20           # values of a column that tells two such tables apart
 MAX_LIKE = 8             # of them, for one table
-IN_MOST = 0.5            # of the tables have a name that says nothing
+FEW_LIKE = 4             # up to so many get a line with every difference
+IN_MOST = 0.5            # a name that more of the tables have says nothing
 IN_MOST_IDS = 0.9        # ... when it is an id's
 MAX_SAME = 8             # names in both tables that `path` lists
 SMALL_SCHEMA = 12        # in fewer tables than this, what two share is no rarer
@@ -726,7 +730,7 @@ def _notes(w: Way) -> list[str]:
     out = []
     link = w.link or {}
     if w.others:
-        out.append(f"The same goes for {_some(w.others, 3)}. The columns hold the same "
+        out.append(f"The same goes for {_some(w.others, BEST)}. The columns hold the same "
                    "values, but not always in the same row, so choose by what they mean")
     if link.get("not_measured"):
         out.append(f"Not measured ({_reason(link['not_measured'])})")
@@ -1195,12 +1199,14 @@ class _Alike:
             w.rank in (DECLARED, MEASURED, LIFTED) and w.a_rows and w.b_rows
             and (w.a_rows["max"] > 1) != (w.b_rows["max"] > 1) for w in ways)}
 
-    def _agree(self, n: int) -> dict[str, tuple[list[str], bool]]:
-        """{another table: (the columns whose values links find there,
-        whether one of them has no value twice in either table)}. An id alone
-        says that one points at the other, unless both have one row for it;
-        an id, a name and an old code that all agree, that both describe the
-        same thing. Dates, flags and short lists agree by accident."""
+    def _agree(self, n: int) -> dict[str, tuple[list[str], bool, float]]:
+        """{another table: (the columns that match one there, whether one of
+        them has no value twice in either table, the lowest share)}. Two
+        columns match when `MATCHES` of one side's values are in the other.
+        An id alone says that one points at the other, unless both have one
+        row for it; an id, a name and an old code that all match, that both
+        describe the same thing. Dates, flags and short lists match by
+        accident."""
         if n in self.agreed:
             return self.agreed[n]
         t, out = self.tables[n], {}
@@ -1211,16 +1217,19 @@ class _Alike:
         for name, ways in _ways(t).items():
             pairs = {(t.db.end(t.name, w.a_cols[0]), t.db.end(name, w.b_cols[0])): w
                      for w in ways if len(w.a_cols) == 1 and not w.nothing
+                     and max(w.share or 0, w.back or 0) >= MATCHES
                      and says(t, w.a_cols[0]) and says(w.b, w.b_cols[0])}
             # One column that fits two of the other's is one.
             side = min((0, 1), key=lambda i: len({p[i] for p in pairs}))
-            cols = {p[side]: w.a_cols[0] for p, w in sorted(
+            cols = {p[side]: w for p, w in sorted(
                 pairs.items(), key=lambda x: (x[1].order, x[1].on()), reverse=True)}
             if cols:
                 out[name] = (
-                    sorted(set(cols.values()), key=list(t.columns).index),
+                    sorted({w.a_cols[0] for w in cols.values()},
+                           key=list(t.columns).index),
                     any(w.a_rows and w.b_rows and w.a_rows["max"] == 1 == w.b_rows["max"]
-                        for w in pairs.values()))
+                        for w in pairs.values()),
+                    min(max(w.share or 0, w.back or 0) for w in cols.values()))
         self.agreed[n] = out
         return out
 
@@ -1237,8 +1246,8 @@ class _Alike:
         some = min(1.0, part / 0.15)
         one_db = self.tables[n].db is self.tables[m].db
         key = one_db and bool(self.keys[n] & self.keys[m])
-        links, same_rows = agree.get(self.tables[m].name, ((), False)) if one_db \
-            else ((), False)
+        links, same_rows, _ = agree.get(self.tables[m].name, ((), False, 0)) \
+            if one_db else ((), False, 0)
         links = len(links)
         # Fewer links say nothing alone: tables that each hold a part of one
         # thing, or a lookup and what uses it, have them too.
@@ -1301,12 +1310,12 @@ class _Alike:
                          for m, via in out[:MAX_LIKE]]
         return self.found[n]
 
-    def agree(self, t: Table, other: Table) -> list[str]:
-        """The columns of `t`, when several, whose values match one of the
-        other's, unique there or not."""
-        cols = self._agree(self.at[id(t)]).get(other.name, ((), 0))[0] \
-            if t.db is other.db else ()
-        return [t.col(c) for c in cols] if len(cols) > 1 else []
+    def agree(self, t: Table, other: Table) -> tuple[list[str], float]:
+        """The columns of `t`, when several, that match one of the other's,
+        unique there or not, and the lowest share."""
+        cols, _, least = self._agree(self.at[id(t)]).get(other.name, ((), 0, 0)) \
+            if t.db is other.db else ((), 0, 0)
+        return ([t.col(c) for c in cols], least) if len(cols) > 1 else ([], 0)
 
     def telling(self, t: Table, other: Table) -> tuple[list[str], list[str]]:
         """(columns of `t` that `other` has too, those it hasn't, the rarest
@@ -1318,21 +1327,35 @@ class _Alike:
             if c.lower() not in its)])
 
 
+def _loose(v):
+    """A value without what some databases leave out when they compare: case,
+    accents, spaces at the end, a time of midnight."""
+    if not isinstance(v, str):
+        return v
+    v = re.sub(r"(?<=\d)[ T]00:00(:00(\.0+)?)?$", "", v.rstrip())
+    return "".join(c for c in unicodedata.normalize("NFKD", v.casefold())
+                   if not unicodedata.combining(c))
+
+
 def _unlike(t: Table, other: Table, shared: list[str]) -> list[str]:
     """How the values of two tables' shared columns differ: the first date
-    column's range, and the list of values that differs most."""
+    column's range, and the list of values that differs most. Nothing that
+    the database could call equal."""
     out, lists = [], []
     for c in shared:
-        mine, its = t.facts(c), other.facts(other.column(c))
-        if not out and all(isinstance(x.get("min"), str) for x in (mine, its)) and (
-                mine["min"], mine["max"]) != (its["min"], its["max"]):
-            out.append(f"{t.col(c)} {_range(other, other.column(c))} there, "
-                       f"{_range(t, c)} here")
+        o = other.column(c)
+        mine, its = t.facts(c), other.facts(o)
+        kinds = {_KINDS.get(k, k) for k in (t.columns[c]["type"], other.columns[o]["type"])}
+        if len(kinds) > 1:
+            continue
+        if not out and kinds == {"date"} and "min" in mine and "min" in its and any(
+                _loose(mine[e]) != _loose(its[e]) for e in ("min", "max")):
+            out.append(f"{t.col(c)} {_range(other, o)} there, {_range(t, c)} here")
         # A list of kinds, not of things: few values, each in many rows.
         if not isinstance(mine.get("min"), str) and all(0 < len(x.get("values") or ()) <= FEW_KINDS
                and len(x["values"]) * 2 <= (y.rows or 0) for x, y in ((mine, t), (its, other))):
             here, there = (  # texts and numbers have no common order
-                [v for v in x["values"] if v not in y["values"]]
+                [v for v in x["values"] if _loose(v) not in set(map(_loose, y["values"]))]
                 for x, y in ((mine, its), (its, mine)))
             if here or there:
                 every = len(here) + len(its["values"])
@@ -1347,26 +1370,34 @@ def _unlike(t: Table, other: Table, shared: list[str]) -> list[str]:
 
 MAY_BE_SAME = ("May hold the same thing (names, columns or values in common; not checked "
                "what they mean)")
+MATCHING = '. "Match": at least that share of one side\'s values is in the other'
 
 
-def _like_lines(facts: Facts, t: Table) -> list[str]:
-    """One line for each table that may hold the same thing as `t`."""
-    out = []
-    for x, via in facts.alike.of(t):
+def _like_lines(facts: Facts, t: Table) -> list[list[str]]:
+    """One line for each table that may hold the same thing as `t`. With
+    more than a few of them shorter ones: how many columns match, not which,
+    and not which ones only `t` has, the same ones again and again."""
+    out, likes, title = [], facts.alike.of(t), MAY_BE_SAME
+    few = len(likes) <= FEW_LIKE
+    for x, via in likes:
         shared, here = facts.alike.telling(t, x)
-        _, there = facts.alike.telling(x, t)
-        parts = [f"{_n(len(shared))} of its {F._plural(len(x.columns), 'column')} "
-                 f"{'is' if len(shared) == 1 else 'are'} here too"]
-        agree = facts.alike.agree(t, x)
+        there = [x.col(c) for c in facts.alike.telling(x, t)[1]]
+        agree, least = facts.alike.agree(t, x)
+        its = f"{_n(len(shared))} of its {F._plural(len(x.columns), 'column')} here"
+        match = f"{len(agree)} match ({_pct(least)}{'' if least == 1 else ' up'})"
         if agree:
-            parts.append(f"values match on {len(agree)} columns: {_some(agree, 3)}")
-        if via:
-            parts.insert(0, f"both resemble {via.shown}")
-        parts += [f"only {where}: {_some([y.col(c) for c in some], 3)}"
-                  for where, y, some in (("there", x, there), ("here", t, here)) if some]
-        out.append(f"- {x.shown} ({', '.join(filter(None, (_size(x), _key_text(x))))}): "
-                   + "; ".join([*parts, *_unlike(t, x, shared)]))
-    return out
+            title = MAY_BE_SAME + MATCHING
+        if few:
+            parts = [its, agree and f"{match}: {_some(agree, 3)}",
+                     there and f"only there: {_some(there, 3)}",
+                     here and f"only here: {_some([t.col(c) for c in here], 3)}"]
+        else:
+            parts = [its + (f", not {', '.join(there[:2])}" if there else "")
+                     + (", ..." if there[2:] else ""), agree and match]
+        size = ", ".join(filter(None, (_size(x), _key_text(x).replace("one row", "one", 1))))
+        out.append(f"- {x.shown} ({size}): " + "; ".join(filter(None, (
+            via and f"like {via.shown}", *parts, *_unlike(t, x, shared)))))
+    return _listed(title, out) if out else []
 
 
 def _hit_lines(h: Hit) -> list[str]:
@@ -1440,10 +1471,10 @@ def search(facts: Facts, text: str) -> list[list[str]]:
             if rest:
                 block.append("  " + rest)
             # Those the words don't find: the reader can't know of them.
-            more = [x for x, _ in facts.alike.of(t) if id(x) not in told
-                    and x.name not in rest] if shown <= LIKES_FOR else []
+            more = [x for x, _ in facts.alike.of(t) if id(x) not in told] \
+                if shown <= LIKES_FOR else []
             if more:
-                told |= set(map(id, more))
+                told |= set(map(id, more[:3]))       # the rest is only counted
                 block.append("  may hold the same thing: " + _some(
                     [f"{x.shown} ({_size(x)})" for x in more], 3))
             if len(close) > 1 and h in close:
@@ -1782,8 +1813,8 @@ def _uncounted(db: Database) -> str:
 
 def _unlooked(db: Database) -> str:
     n = db.doc["link_candidates_more"]
-    return f"{F._plural(n, 'more pair')} of columns with something to " \
-        f"{'it' if n == 1 else 'them'}, but below the bar for a link, " \
+    return f"{F._plural(n, 'more pair')} of columns that may have something " \
+        f"to {'it' if n == 1 else 'them'}, but less than a link takes, " \
         f"{'was' if n == 1 else 'were'} only counted ({BY_CHOICE})." if n else ""
 
 
@@ -1845,9 +1876,7 @@ def table(facts: Facts, name: str) -> list[list[str]]:
              for line in _copy_lines(t, c, by_name)]
     if alike:
         blocks += _listed("Look-alikes", alike)
-    likes = _like_lines(facts, t)
-    if likes:
-        blocks += _listed(MAY_BE_SAME, likes)
+    blocks += _like_lines(facts, t)
     ways = _ways(t)
     joins = [w for name_, each in ways.items() for w in each if w.rank != SAME
              and name_ != t.name] + ways.get(t.name, [])
@@ -1926,9 +1955,10 @@ def _same_values(t: Table, by_name: dict) -> list[str]:
 
 
 def _candidates(t: Table) -> list[Way]:
-    """The pairs of columns with something to them that are below the bar for
-    a link, from this table's side, best first. A column that holds the same
-    values as the one compared counts as that one."""
+    """The pairs of columns with something to them that are not counted as
+    links, from this table's side, best first. A column that holds the same
+    values as the one compared counts as that one, but how many rows it has
+    for those in both isn't known, unless it has no value twice."""
     db, out = t.db, []
     by_name = {x.name: x for x in db.tables}
     for link in db.doc["link_candidates"]:
@@ -1946,8 +1976,11 @@ def _candidates(t: Table) -> list[Way]:
                     out.append(Way(
                         t, by_name[o["table"]], [m["column"]], [o["column"]],
                         MEASURED if all(at) else LIFTED, link,
-                        mine if at[0] else m["rows_per_value"],
-                        its if at[1] else o["rows_per_value"], share, back,
+                        *(rows if its_own or rows and rows["max"] <= 1 else None
+                          for rows, its_own in (
+                              (mine if at[0] else m["rows_per_value"], at[0]),
+                              (its if at[1] else o["rows_per_value"], at[1]))),
+                        share, back,
                         via="" if all(at) else " = ".join(
                             by_name[e["table"]].dot(e["columns"][0]) for e in (here, there)),
                         turned=side == "to"))
@@ -1955,34 +1988,32 @@ def _candidates(t: Table) -> list[Way]:
 
 
 def _bar(link: dict) -> str:
-    """Why the pair was looked at, and what it would take."""
-    said, share = {"values": ("the names say nothing", VALUES_SHARE),
-                   "part of the name": ("the names fit in part", VALUES_SHARE)}.get(
-        link["why"][0], ("the names fit", OVERLAP if link["kind"] == "no key" else
-                         NAMED_SHARE))
-    return f"{said}, so a link needs {_pct(share)}"
+    """Why the pair was looked at, and what a link would take."""
+    why, to_key = link["why"][0], link["kind"] != "no key"
+    said, need = {"values": ("the names say nothing", VALUES_SHARE),
+                  "part of the name": ("the names fit in part", VALUES_SHARE)}.get(
+        why, ("the names fit", NAMED_SHARE if to_key else OVERLAP))
+    share, back = (link["measured"][k] for k in ("share", "share_back"))
+    if (share if to_key else max(share, back)) < need:
+        return f"{said}; a link needs {_pct(need)}"
+    if why == "part of the name" and back < PART_COVERS:
+        return f"{said}; a link needs {_pct(PART_COVERS)} of the key's values too"
+    return f"{said}; enough for a link, but not among the likeliest few"
 
 
-BELOW = "Below the usual bar for a link, so check that the columns mean the same"
+BELOW = "Not counted as links, so check that the columns mean the same"
 
 
-def _each(rows: dict, where: str) -> str:
-    return f"1 {where}" if rows["max"] <= 1 else \
-        f"{_n(rows['mean'])} on average and {_n(rows['max'])} at most {where}"
-
-
-def _below_line(w: Way, here: str = "here", there: str = "there") -> str:
-    """One pair below the bar, in numbers only: what a join on it does is for
-    when the reader has judged it to be one."""
-    if here == "here":
-        found = f"{_pct(w.share)} of the values here are there, {_pct(w.back)} of theirs here"
-    else:
-        one, two = w.a.dot(w.a_cols[0]), w.b.dot(w.b_cols[0])
-        found = (f"{_pct(w.share)} of the values of {one} are in {two}, and "
-                 f"{_pct(w.back)} the other way")
+def _below_line(w: Way, named: bool = False) -> str:
+    """One pair that is no link, in numbers only: what a join on it does is for
+    when the reader has judged it to be one. `named`: the two tables by name,
+    else the one asked about is "here"."""
+    a, b = (f"in {w.a.shown}", f"in {w.b.shown}") if named else ("here", "there")
+    rows = [f"{_n(r['mean'])} {where}" + (f" (at most {_n(r['max'])})" if r["max"] > 1 else "")
+            for r, where in ((w.a_rows, a), (w.b_rows, b)) if r]
     return f"- {w.on()}: " + "; ".join(filter(None, (
-        found, w.a_rows and w.b_rows and "rows for each value in both: "
-        + f"{_each(w.a_rows, here)}, {_each(w.b_rows, there)}",
+        f"{_pct(w.share)} of the values {a} match, {_pct(w.back)} of those {b}",
+        rows and "rows per value in both: " + ", ".join(rows),
         _bar(w.link), w.via and f"measured on {w.via}, which hold the same values")))
 
 
@@ -2071,8 +2102,20 @@ def path(facts: Facts, one: str, two: str) -> list[list[str]]:
         # Said first: what follows can fill a page.
         blocks.append([f"{a.shown} to {b.shown}: {_some([w.on() for w in nothing], BEST)} "
                        f"return{'s' if len(nothing) == 1 else ''} no rows (why: at the end)."])
+    # Short, and before the paths: those can fill pages.
+    short: list[list[str]] = []
+    if a is not b:
+        below = [w for w in _candidates(a) if w.b is b]
+        if below:
+            short.append([BELOW + ":", *(_below_line(w, True) for w in below[:BEST])])
+        short += _same_name(a, b, [*strong, *shared][:BEST + 6] + worse[:BEST]
+                            + weak[:BEST] + nothing[:BEST] + below[:BEST])
     if paths:
-        blocks += _paths_blocks(a, b, paths, count, bool(strong or shared or nothing))
+        more = _paths_blocks(a, b, paths, count, bool(strong or shared or nothing))
+        first = 2 if count > 1 else 1       # what was found, and what tells them apart
+        blocks += [*more[:first], *short, *more[first:]]
+    elif strong or shared:
+        blocks += short
     if worse:
         blocks.append(["Both tables also have a column for the same key, which repeats "
                        "rows on both sides: " + _some([w.on() for w in worse], BEST)
@@ -2083,22 +2126,11 @@ def path(facts: Facts, one: str, two: str) -> list[list[str]]:
             blocks.append([f"Also {said}: {_some([w.on() for w in weak], BEST)}."])
         else:
             blocks.append([f"{a.shown} to {b.shown}: only columns with {said}:"])
-            blocks += [_way_block(w, n) for n, w in enumerate(weak[:BEST], 1)]
+            blocks += [_way_block(w, n) for n, w in enumerate(weak[:BEST], 1)] + short
     missing = list(dict.fromkeys(_missing_lines(a, True) + _missing_lines(b, True)))
-    below = [_below_line(w, f"in {a.shown}", f"in {b.shown}")
-             for w in _candidates(a) if w.b is b and a is not b][:BEST]
-    below = [[BELOW + ":", *below]] if below else []
     if not (strong or shared or paths or weak):
         [said] = _no_path(a, b, missing, nothing)
-        blocks += [said[:1], *below, said[1:]] if below else [said]
-    else:
-        blocks += below
-    if a is not b:
-        # What is written out above, at its length there.
-        told = [*[*strong, *shared][:BEST + 6], *worse[:BEST], *weak[:BEST],
-                *nothing[:BEST], *[w for w in _candidates(a) if w.b is b][:BEST]]
-        blocks += _same_name(a, b, {pair for w in told
-                                    for pair in zip(w.a_cols, w.b_cols)})
+        blocks += [said[:1], *short, said[1:]]
     if (strong or shared or paths or weak) and missing:
         blocks.append(["There may be more than this:", *missing])
     if not strong and (shared or paths or weak) and (guesses := _guesses(a, b)):
@@ -2194,12 +2226,13 @@ def _no_path(a: Table, b: Table, missing: list[str], nothing: list[Way]) -> list
                + f" was found in up to {MAX_STEPS} steps."]
     missing = missing + _gaps(a.db, (a, b))
     if missing:
-        out += ["That doesn't mean there is no more, because not everything was measured:"
+        out += ["There may be another, because not everything was measured:"
                 if any(w.b is b for w in _candidates(a)) else
-                "That doesn't mean there is none, because not everything was measured:",
+                "There may be one all the same, because not everything was measured:",
                 *missing]
     else:
-        out.append("Everything was measured.")
+        out.append("Every table and column was measured, and the likeliest pairs "
+                   "of columns compared.")
     out.append("A link the values and the names don't show is still possible, and so is "
                "one of two columns together that isn't declared.")
     unsure = [c for c in a.db.doc["cant_tell"] if c["table"] not in (a.name, b.name)]
@@ -2215,65 +2248,67 @@ def _no_path(a: Table, b: Table, missing: list[str], nothing: list[Way]) -> list
     return [out]
 
 
-def _same_name(a: Table, b: Table, told: set[tuple[str, str]]) -> list[list[str]]:
-    """The columns of one name in both tables that the joins shown don't use:
-    a reader would think of them first."""
-    # A guess for these two is spoken of as one.
-    told = told | {(a.column(c["column"]), b.column(c["column"]))
-                   for t, other in ((a, b), (b, a)) for c in a.db.doc["cant_tell"]
-                   if c["table"] == t.name and c["why"] == F.ROW_NUMBERS
-                   and (not (fits := _row_numbers(t, c)) or other in [k for k, _ in fits])}
-    both = [(c, its) for c in a.columns if (its := b.column(c)) and (c, its) not in told]
+def _same_name(a: Table, b: Table, shown: list[Way]) -> list[list[str]]:
+    """The columns of one name in both tables that the rest of the answer
+    (the joins `shown`, what it says of near-copies, a guess) doesn't speak
+    of: a reader would think of them first."""
+    told = {pair for w in shown for pair in zip(w.a_cols, w.b_cols)}
+    told |= {(a.column(k), b.column(k)) for c in a.db.copies.get(a.name, ())
+             if b.name in c["tables"] and "key" in c
+             and len(c["key"]["columns"]) == 1 for k in c["key"]["columns"]}
+    told |= {(a.column(c["column"]), b.column(c["column"]))
+             for t, other in ((a, b), (b, a)) for c in a.db.doc["cant_tell"]
+             if c["table"] == t.name and c["why"] == F.ROW_NUMBERS
+             and (not (fits := _row_numbers(t, c)) or other in [k for k, _ in fits])}
+    named = {on for w in shown[:BEST] for on in w.others[:BEST]}    # "the same goes for"
     n, usual, found = len(a.db.tables), 0, []
-    for c, its in both:
+    for c in a.columns:
+        its = b.column(c)
+        if its is None or (c, its) in told or {
+                f"{a.dot(c)} = {b.dot(its)}", f"{b.dot(its)} = {a.dot(c)}"} & named:
+            continue
         tables = sum(t.column(c) is not None for t in a.db.tables)
         # A load date is in both because it is everywhere; an id may be so too
         # and still be the join.
-        if tables >= max(n, SMALL_SCHEMA) * (IN_MOST_IDS if idish(c) else IN_MOST):
+        if tables > max(n, SMALL_SCHEMA) * (IN_MOST_IDS if idish(c) else IN_MOST):
             usual += 1
             continue
-        share, back, about = _in_common(a, c, b, its)
-        said = "not compared"
+        share, back = _in_common(a, c, b, its)
+        said = a.col(c)
         if share is not None:
-            said = f"{about}{_pct(share)} of {a.shown}'s values are in {b.shown}"
+            said += f" {_pct(share)}"
             if back >= 2 * share and back - share >= 0.05:
-                said += f", {about}{_pct(back)} the other way"
+                said += f" ({_pct(back)} the other way)"
         found.append((share is None, not idish(c), -max(share or 0, back or 0), tables,
-                      len(found), f"{a.col(c)} ({said})"))
+                      len(found), said))
     if not found:
         return []
     found.sort()
-    line = "Same name in both, not listed above: " + _some([f[-1] for f in found], MAX_SAME)
-    return [[line + (f". Left out: {F._plural(usual, 'name')} that most tables have"
-                     if usual else "") + "."]]
+    listed, left = found[:MAX_SAME], len(found) - MAX_SAME
+    known, unknown = ([f[-1] for f in listed if f[0] is which] for which in (False, True))
+    parts = [f"share of the values in {a.shown} that {b.shown} has: {', '.join(known)}"
+             if known else "", f"share not known: {', '.join(unknown)}" if unknown else "",
+             f"{left:,} more" if left > 0 else "",
+             f"left out: {F._plural(usual, 'name')} that most tables have" if usual else ""]
+    return [["Same name in both, not listed above; " + "; ".join(filter(None, parts)) + "."]]
 
 
 def _in_common(a: Table, c: str, b: Table, its: str
-               ) -> tuple[float | None, float | None, str]:
-    """(the share of a's values in b, the share of b's in a, "about " for an
-    estimate), or None twice: not known from the facts."""
+               ) -> tuple[float | None, float | None]:
+    """(the share of a's values in b, the share of b's in a) where the
+    database counted them, as a join compares them; else None twice. Neither
+    lists of values nor ranges say it: what the database calls equal can be
+    spelled in two ways."""
+    ends = a.db.end(a.name, c), b.db.end(b.name, its)
     for w in [*_ways(a).get(b.name, ()), *(w for w in _candidates(a) if w.b is b)]:
-        if (w.a_cols, w.b_cols) == ([c], [its]) and None not in (w.share, w.back):
-            return w.share, w.back, ""
+        if len(w.a_cols) == 1 and None not in (w.share, w.back) and (
+                (w.a_cols[0], w.b_cols[0]) == (c, its) or w.others and ends == (
+                a.db.end(a.name, w.a_cols[0]), b.db.end(b.name, w.b_cols[0]))):
+            return w.share, w.back
     for s in a.db.doc["same_names"]:
         if s["column"].lower() == c.lower() and set(s["tables"]) == {a.name, b.name}:
-            share, back = s["share"] if s["tables"][0] == a.name else s["share"][::-1]
-            return share, back, "" if s["exact"] else "about "
-    x, y = a.facts(c), b.facts(its)
-    kinds = {_KINDS.get(k, k) for k in (a.columns[c]["type"], b.columns[its]["type"])}
-    if len(kinds) == 1:
-        if x.get("values") and y.get("values") and not (
-                x.get("values_cut") or y.get("values_cut")):
-            # MySQL compares text without its case.
-            one, two = ({v.lower().rstrip() if isinstance(v, str) and a.db.kind == "mysql"
-                         else v for v in z["values"]} for z in (x, y))
-            return len(one & two) / len(one), len(one & two) / len(two), ""
-        ends = [z.get(e) for z in (x, y) for e in ("min", "max")]
-        if len({str if isinstance(v, str) else float for v in ends
-                if v is not None}) == 1 and None not in ends and (
-                kinds != {"text"}) and (ends[1] < ends[2] or ends[3] < ends[0]):
-            return 0.0, 0.0, ""
-    return None, None, ""
+            return tuple(s["share"] if s["tables"][0] == a.name else s["share"][::-1])
+    return None, None
 
 
 # -- an unknown name -------------------------------------------------------------------------

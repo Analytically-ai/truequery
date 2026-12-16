@@ -11,12 +11,14 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
+import facts_lines as X
 import facts_shop as S
 import pytest
 
-from truequery import cli, facts as F, factstool as T, mcp_server, project as P
+from truequery import cli, facts as F, factstool as T, mcp_server, measurelinks as L, project as P
 from truequery.adapters import errors
 
 AT = "2026-01-02T03:04:05+00:00"
@@ -617,7 +619,7 @@ def test_a_path_next_to_a_table_not_measured_says_so(shop, tmp_path):
     facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
     text = "\n".join(x for block in T.path(facts, "plans", "customers") for x in block)
     assert "No path from plans to customers was found" in text
-    assert ("That doesn't mean there is none, because not everything was measured:\n"
+    assert ("There may be one all the same, because not everything was measured:\n"
             "customers wasn't measured: the limit on queries was reached.") in text
 
 
@@ -667,7 +669,7 @@ def test_no_path_names_what_was_not_measured_anywhere(tmp_path):
              measure=("--measure", "--tables", "left_side,right_side"))
     out = p.ask("path", "left_side", "right_side")
     assert "No path from left_side to right_side was found" in out
-    assert "That doesn't mean there is none, because not everything was measured:" in out
+    assert "There may be one all the same, because not everything was measured:" in out
     assert "middle (not asked for)" in out and "both_sides (a view)" in out
     assert "Every pair" not in out and "Everything was measured" not in out
     alone = p.ask("table", "left_side")
@@ -1024,8 +1026,7 @@ def test_a_pair_that_was_not_compared_is_not_called_no_link(tmp_path):
     F.check(doc, None)
     facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
     said = "\n".join(x for b in T.path(facts, "m", "b") for x in b)
-    assert "Same name in both, not listed above: " in said
-    assert "b_id (not compared)" in said and "z_id (" in said
+    assert SAME in said and "share not known: " in said and "b_id" in said.split(SAME)[1]
     for name in ("m", "b"):
         alone = "\n".join(x for b in T.table(facts, name) for x in b)
         assert "No links found to or from this table. That doesn't mean there are none" \
@@ -1085,7 +1086,7 @@ def test_a_guess_is_said_of_one_column_and_only_of_the_table_it_fits(tmp_path):
     assert "Joining on it is a guess" in p.ask("table", "ledger.gl")
     assert "guess" not in p.ask("table", "ledger.entry")
     out = p.ask("path", "ledger", "plan")
-    assert "Same name in both, not listed above: gl (12% of ledger's values are in plan)." in out
+    assert SAME + "share of the values in ledger that plan has: gl 12%." in out
     assert "Same name in both" not in p.ask("path", "ledger", "chart")
 
 
@@ -1445,9 +1446,9 @@ def test_a_look_alike_of_a_look_alike_comes_last_and_says_so():
     facts = catalog(tables)
     assert alike(facts, "orders") == ["web_sales", "till_log"]
     out = "\n".join("\n".join(b) for b in T.table(facts, "orders"))
-    assert "- till_log (not measured (not asked for)): both resemble web_sales; 2 of its 5 columns are " \
-        "here too" in out
-    assert out.count("both resemble") == 1
+    assert "- till_log (not measured (not asked for)): like web_sales; 2 of its 5 columns " \
+        "here" in out
+    assert out.count(": like ") == 1
     # One column of its own in common isn't enough.
     del tables["till_log"], tables["till_note"]
     one = catalog({**tables, "orders_web_till": columns_("page", "till", "clerk", "buyer")})
@@ -1483,7 +1484,7 @@ def test_tables_that_agree_on_several_columns_are_candidates(tmp_path):
     out = p.ask("table", "members")
     said = out[out.index(T.MAY_BE_SAME):]
     assert "- club (280 rows" in said
-    assert "values match on 3 columns: ref, label, former_id" in said
+    assert "3 match (100%): ref, label, former_id" in said and T.MATCHING in said
     # Two: as in an order and its lines.
     out = agreeing(tmp_path / "2", 2).ask("table", "members")
     assert "Joins:" in out and T.MAY_BE_SAME not in out
@@ -1499,7 +1500,7 @@ def test_tables_that_agree_on_several_columns_are_candidates(tmp_path):
         assert alike(facts, "members") == [], change
 
 
-SAME = "Same name in both, not listed above: "
+SAME = "Same name in both, not listed above; "
 
 
 def test_path_names_the_columns_of_one_name_it_doesnt_list(tmp_path):
@@ -1523,20 +1524,23 @@ def test_path_names_the_columns_of_one_name_it_doesnt_list(tmp_path):
     out = p.ask("path", "ledger", "shops")
     [line] = [x for x in out.split("\n") if x.startswith(SAME)]
     assert "shop_id" in out.split(SAME)[0] and "shop_id" not in line
-    assert "label (0.75% of ledger's values are in shops, 7.5% the other way)" in line
-    assert "state (50% of ledger's values are in shops)" in line
-    assert "booked (0% of ledger's values are in shops)" in line
+    assert line.startswith(SAME + "share of the values in ledger that shops has: ")
+    # 3 of 400 and of 40, 1 of 2, 2 of 400. Days aren't compared.
+    assert "label 0.75% (7.5% the other way)" in line and "state 50%" in line
+    assert "share not known: booked; " in line
     # Every table has it; personal columns show a share at most.
-    assert "load_day" not in line and "Left out: 1 name that most tables have." in line
-    assert "member_email (" in line and "@" not in out and "u1" not in out
+    assert "load_day" not in line and "left out: 1 name that most tables have." in line
+    assert "member_email 0.5%;" in line
+    assert "@" not in out and "u1" not in out
     assert SAME not in p.ask("table", "ledger")
     assert SAME not in p.ask("path", "ledger", "ledger")
-    # Files measured before don't have the share: not known, not 0.
+    # Files measured before don't have the share: it may have been counted.
     doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
     old = {**doc, "same_names": []}
     facts = T.Facts("shop", [T._database({**T._EMPTY, **old}, "sqlite", "main", True)])
     said = "\n".join(x for b in T.path(facts, "ledger", "shops") for x in b)
-    assert "label (not compared)" in said
+    [line] = [x for x in said.split("\n") if x.startswith(SAME)]
+    assert "%" not in line and "label" in line.split("share not known: ")[1]
 
 
 def test_path_lists_eight_names_and_counts_the_rest():
@@ -1545,7 +1549,8 @@ def test_path_lists_eight_names_and_counts_the_rest():
         "row_id", *names)})
     out = "\n".join("\n".join(b) for b in T.path(facts, "one", "two"))
     [line] = [x for x in out.split("\n") if x.startswith(SAME)]
-    assert line.count("(not compared)") == T.MAX_SAME == 8 and "and 3 more" in line
+    assert line == SAME + "share not known: c0, c1, c2, c3, c4, c5, c6, c7; 3 more; "\
+        "left out: 1 name that most tables have."
 
 
 def test_a_column_that_points_at_a_table_makes_it_no_candidate(tmp_path):
@@ -1596,14 +1601,46 @@ def test_a_pair_below_the_bar_is_shown_with_its_numbers(tmp_path):
         share = T._pct(measured["share"])
         for out in (p.ask("path", name, "customers"), p.ask("table", name)):
             line = out.splitlines()[out.splitlines().index(T.BELOW + ":") + 1]
-            assert line.startswith(f"- {name}.{column} = customers.customer_no: {share} of ")
+            assert line.startswith(f"- {name}.{column} = customers.customer_no: {share} of the values ")
         out = p.ask("path", name, "customers")
         assert out.splitlines()[1].startswith(f"No path from {name} to customers")
-        assert "That doesn't mean there is no more" in out or "Everything was" in out
+        assert "There may be another" in out or "Every table and" in out
     con.close()
-    assert "the names fit, so a link needs 50%" in p.ask("path", "calls", "customers")
-    assert "the names say nothing, so a link needs 95%" in p.ask("path", "visits", "customers")
+    assert "the names fit; a link needs 50%" in p.ask("path", "calls", "customers")
+    assert "the names say nothing; a link needs 95%" in p.ask("path", "visits", "customers")
     assert T.BELOW not in p.ask("table", "machines")
+
+
+@pytest.mark.parametrize("why, kind, share, back, said", [
+    ("name", "many to one", 0.49, 0.9, "the names fit; a link needs 50%"),
+    ("name", "many to one", 0.885, 0.1,
+     "the names fit; enough for a link, but not among the likeliest few"),
+    ("name", "no key", 0.3, 0.59, "the names fit; a link needs 60%"),
+    ("name", "no key", 0.3, 0.6,
+     "the names fit; enough for a link, but not among the likeliest few"),
+    ("values", "many to one", 0.9, 0.9, "the names say nothing; a link needs 95%")])
+def test_what_a_link_would_take_is_said_only_when_the_pair_has_less(
+        why, kind, share, back, said):
+    assert T._bar({"why": [why], "kind": kind,
+                   "measured": {"share": share, "share_back": back}}) == said
+
+
+def test_rows_per_value_of_a_column_that_only_holds_the_same_values(tmp_path):
+    """The pair was counted for `zones`. `stock` holds the same values, most
+    of them for the one value that `walks` hasn't: its rows for those in both
+    aren't known."""
+    ids = [i * 7919 + 10 ** 6 for i in range(60)]
+    p = made(tmp_path, {
+        "zones": ("zone_id INTEGER PRIMARY KEY, label TEXT", [(i, f"a{i}") for i in ids]),
+        "areas": ("zone_id INTEGER PRIMARY KEY, size INTEGER", [(i, i % 7) for i in ids]),
+        "stock": ("zone_id INTEGER, qty INTEGER", [
+            (i, n) for n, i in enumerate(ids + ids[-1:] * 500)]),
+        "walks": ("walk INTEGER PRIMARY KEY, zone_id INTEGER", [
+            (n, (ids[n % 20] if n % 80 < 20 else 9 * 10 ** 8 + n % 80)) for n in range(240)])})
+    line = said_of(p.ask("path", "walks", "zones"), "- walks.zone_id = zones.zone_id")
+    assert "; rows per value in both: 3 in walks (at most 3), 1 in zones; " in line
+    line = said_of(p.ask("path", "walks", "stock"), "- walks.zone_id = stock.zone_id")
+    assert "; rows per value in both: 3 in walks (at most 3); " in line
 
 
 def test_a_candidate_joins_nothing(tmp_path):
@@ -1651,12 +1688,12 @@ def test_the_differences_are_put_beside_a_look_alike(tmp_path):
     assert title == T.MAY_BE_SAME + ":"
     [old] = [x for x in lines[:2] if x.startswith("- old_sales ")]
     [plan] = [x for x in lines[:2] if x.startswith("- planned_sales ")]
-    assert old.startswith("- old_sales (90 rows, one row per ticket): 3 of its 7 columns are "
-                          "here too; only there: ticket, voucher, shelf and 1 more; only "
+    assert old.startswith("- old_sales (90 rows, one per ticket): 3 of its 7 columns "
+                          "here; only there: ticket, voucher, shelf and 1 more; only "
                           "here: clerk, sale_no, amount; ")
     assert "sold_on '2019-01-03' to '2019-12-03' there, '2025-01-03' to '2025-12-03' here" in old
     assert old.endswith("till 'c' only there and 'b' only here")
-    assert plan == ("- planned_sales (EMPTY, no rows): 3 of its 4 columns are here too; "
+    assert plan == ("- planned_sales (EMPTY, no rows): 3 of its 4 columns here; "
                     "only there: plan; only here: clerk, buyer, sold_on")
     # Without values: what differs is named, not shown.
     out = made(tmp_path / "2", tables, measure=("--measure", "--no-values")).ask("table", "sales")
@@ -1703,31 +1740,11 @@ def test_candidates_of_many_tables_dont_take_long():
 
 
 def test_a_stored_share_is_said_from_the_first_table_s_side():
-    tables = {**OTHERS, "one": columns_("memo"), "two": columns_("memo")}
-    facts = catalog(tables, same_names=[{"column": "memo", "tables": ["main.two", "main.one"],
-                                         "share": [0.6, 0.1], "exact": False}])
-    for a, b, said in (("one", "two", "about 10% of one's values are in two, about 60% the "
-                                      "other way"), ("two", "one", "about 60% of two's "
-                                                                   "values are in one")):
+    facts = catalog({**OTHERS, "one": columns_("memo"), "two": columns_("memo")}, same_names=[
+        {"column": "memo", "tables": ["main.two", "main.one"], "share": [0.6, 0.1]}])
+    for a, b, said in (("one", "two", "memo 10% (60% the other way)"), ("two", "one", "memo 60%")):
         out = "\n".join("\n".join(x) for x in T.path(facts, a, b))
-        assert SAME + f"memo ({said})." in out
-    exact = catalog(tables, same_names=[{"column": "memo", "tables": ["main.two", "main.one"],
-                                         "share": [1, 0.1], "exact": True}])
-    assert "memo (10% of one's values are in two, 100% the other way)" in "\n".join(
-        "\n".join(x) for x in T.path(exact, "one", "two"))
-
-
-def test_dates_that_dont_meet_share_nothing_and_others_arent_compared(tmp_path):
-    def day(i, year):
-        return f"{year}-{i % 12 + 1:02d}-{i % 28 + 1:02d}"
-    p = made(tmp_path, {name: (f"{name}_id INTEGER PRIMARY KEY, seen_on DATE, met_on DATE, "
-                               + ", ".join(f"{name}_{n} REAL" for n in range(5)),
-                               rows(200, lambda i: i * 7919 + at, lambda i: day(i, year),
-                                    lambda i: day(i, 2020), *[lambda i: i / 7] * 5))
-                        for name, at, year in (("gulls", 0, 2021), ("terns", 10 ** 8, 2023))})
-    out = p.ask("path", "gulls", "terns")
-    assert "seen_on (0% of gulls's values are in terns)" in out
-    assert "met_on (not compared)" in out
+        assert SAME + f"share of the values in {a} that {b} has: {said}." in out
 
 
 def test_a_column_of_dozens_of_tables_makes_no_family():
@@ -1737,3 +1754,231 @@ def test_a_column_of_dozens_of_tables_makes_no_family():
                         for a in ("kol", "mar", "nis") for b in "abcdefghi"},
                      **{f"single{n}": columns_(f"s{n}", f"t{n}") for n in range(320)}})
     assert alike(facts, "kola_lines") == [] == alike(facts, "nisi_lines")
+
+
+# -- only what the database counted ------------------------------------------------------
+
+def said_of(out: str, start: str) -> str:
+    """The one line of an answer that starts so."""
+    [line] = [x for x in out.splitlines() if x.startswith(start)]
+    return line
+
+
+@pytest.mark.parametrize("asks, said", [
+    (30, "share of the values in intake that outgo has: bin_code 0%, lot_code 0%, delta_id 0%, "
+         "badge_code 0%."), (0, "share not known: bin_code, lot_code, delta_id, badge_code.")])
+def test_values_with_one_hash_dont_count_as_the_same(tmp_path, monkeypatch, asks, said):
+    """What the build compares columns by first takes these for equal; a join
+    doesn't. Without a query to ask with, nothing is said of them."""
+    monkeypatch.setattr(L, "CANDIDATE_QUERIES", asks)
+    monkeypatch.setattr(L, "CANDIDATE_COST", asks and 1)
+
+    def number(i):
+        return i * 7919 % 1000003
+    p = made(tmp_path, {
+        "intake": ("rowno INTEGER PRIMARY KEY, bin_code TEXT, lot_code TEXT, delta_id INTEGER, "
+                   "badge_code TEXT", rows(
+                       600, lambda i: i, lambda i: f"WHSE{number(i % 120):07d}-MAINSITE",
+                       lambda i: f"ab{number(i % 150):07d}x", lambda i: number(i % 150 + 1),
+                       lambda i: f"{number(i % 150 + 1):08d}")),
+        "outgo": ("rowno2 INTEGER PRIMARY KEY, bin_code TEXT, lot_code TEXT, delta_id INTEGER, "
+                  "badge_code TEXT", rows(
+                      600, lambda i: i, lambda i: f"WHSE{number(i % 120 + 500):07d}-MAINSITE",
+                      lambda i: f"AB{number(i % 150):07d}X", lambda i: -number(i % 150 + 1),
+                      lambda i: str(number(i % 150 + 1))))})
+    assert said_of(p.ask("path", "intake", "outgo"), "Same name") == SAME + said
+
+
+def test_lists_and_ranges_dont_say_what_a_join_finds(tmp_path):
+    """`North` and `north` under NOCASE; a day and its midnight, 1.00 and 1 in
+    MySQL; numbers that a facts file holds as text."""
+    p = made(tmp_path, {name: ("depot_id INTEGER PRIMARY KEY, area TEXT COLLATE NOCASE", rows(
+        60, lambda i: i * 7919 + at, lambda i: area[i % 2]))
+        for name, at, area in (("depots", 0, ("North", "South")), ("trips", 5, ("north", "south")))})
+    assert "area 100%" in said_of(p.ask("path", "depots", "trips"), "Same name")
+    old = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    old["same_names"] = []                          # as measured by an older version
+    doc = {**T._EMPTY, **old}
+    assert "share not known: " in "\n".join(T.path(T.Facts("shop", [T._database(
+        doc, "sqlite", "main", True)]), "depots", "trips")[1])
+
+    def table_(kinds: dict, cells: dict) -> dict:
+        return {"type": "table", "declared": {"keys": [], "columns": {
+            c: {"type": k, "native": "x", "nullable": True} for c, k in kinds.items()}},
+            "measured": {"at": AT, "rows": 300, "all_rows": True, "keys": [], "columns": {
+                c: {"nulls": 0, "distinct": len(v), "min": v[0], "max": v[-1], "values": v}
+                for c, v in cells.items()}}}
+    facts = T.Facts("shop", [T._database({**T._EMPTY, "tables": {
+        "shop.line_a": table_({"work_day": "date", "price": "number", "rebate": "number"}, {
+            "work_day": ["2024-01-01", "2024-01-30"], "price": ["5.00", "19.95"],
+            "rebate": ["0.00", "1.00"]}),
+        "shop.line_b": table_({"work_day": "timestamp", "price": "number", "rebate": "integer"}, {
+            "work_day": ["2024-01-01 00:00:00", "2024-01-30 00:00:00"], "price": ["3.00", "14.9"],
+            "rebate": [0, 1]})}}, "mysql", "shop", True)])
+    out = "\n".join("\n".join(b) for b in T.path(facts, "line_a", "line_b"))
+    assert said_of(out, "Same name") == SAME + "share not known: work_day, price, rebate."
+    # Nor is one spelling of a day a difference between two tables.
+    out = "\n".join("\n".join(b) for b in T.table(facts, "line_a"))
+    assert said_of(out, "- line_b") == "- line_b (300 rows): 3 of its 3 columns here"
+
+
+def test_a_share_holds_whichever_column_a_join_names_first(tmp_path):
+    """SQLite compares by the left column's rule: one order finds all, the
+    other nothing."""
+    p = made(tmp_path, {
+        "depots": ("depot_no INTEGER PRIMARY KEY, area TEXT COLLATE NOCASE",
+                   rows(60, lambda i: i * 7919, lambda i: "NS"[i % 2])),
+        "trips": ("trip_no INTEGER PRIMARY KEY, area TEXT",
+                  rows(60, lambda i: i * 7907 + 1, lambda i: "ns"[i % 2]))})
+    con = sqlite3.connect(p.root / "data" / "shop.sqlite")
+    assert [con.execute(f"SELECT count(*) FROM depots JOIN trips ON {on}").fetchone()[0] > 0
+            for on in ("depots.area = trips.area", "trips.area = depots.area")] == [True, False]
+    con.close()
+    assert said_of(p.ask("path", "depots", "trips"), "Same name") == SAME + \
+        "share not known: area."
+
+
+def test_rows_per_value_of_a_candidate_are_those_of_the_values_in_both(tmp_path):
+    """What is found comes once in each table; what isn't, 30 times."""
+    p = made(tmp_path, {
+        "customers": ("customer_no TEXT, city TEXT", rows(
+            300, lambda i: f"K{i * 7919 % 1000003:07d}", lambda i: f"c{i % 60}")),
+        "visits": ("visit_id INTEGER, customer_no TEXT, pages INTEGER", [
+            (i, f"K{i * 7919 % 1000003:07d}", i % 7) for i in range(1, 101)] + [
+            (1000 + i, f"K{(i % 120 + 500) * 7919 % 1000003:07d}", i % 7) for i in range(3600)])})
+    both = "rows per value in both: 1 "
+    assert both + "here, 1 there" in said_of(p.ask("table", "visits"), "- visits.customer_no")
+    assert both + "in visits, 1 in customers" in said_of(
+        p.ask("path", "visits", "customers"), "- visits.customer_no")
+
+
+def test_nothing_is_called_not_listed_that_is_listed_or_measured_above(tmp_path):
+    codes = [f"C{i * 7919 % 1000003:07d}" for i in range(200)]
+    p = made(tmp_path / "groups", {name: (f"ref_code TEXT, mirror_code TEXT, {name}_n INTEGER", [
+        (c, codes[i * by % 200], i % 9) for i, c in enumerate(codes)])
+        for name, by in (("alpha", 7), ("beta", 11))})
+    out = p.ask("path", "alpha", "beta")
+    assert "The same goes for alpha.mirror_code = beta.mirror_code" in out
+    assert "Same name" not in out
+    # The key of near-copies, with its share.
+    people = rows(60, lambda i: i * 7919, lambda i: f"Nm{i * 7907}", lambda i: f"x{i * 104729}")
+    cols = "nr INTEGER, caption TEXT, was_id TEXT"
+    p = made(tmp_path / "copies", {"people": (cols, people), "one_row": (cols, people[:1])})
+    for a, b in (("people", "one_row"), ("one_row", "people")):
+        out = p.ask("path", a, b)
+        assert "  nr: " in out and "of the values here are there too" in out
+        assert "Same name" not in out
+
+
+def test_a_column_matches_only_when_half_of_a_side_does(tmp_path):
+    """Three declared keys, and one value in a hundred that is found."""
+    def club(i):
+        return (i * 7919 + 10 ** 6, f"Nm{i * 7907}", f"x{i * 104729}", i % 3)
+
+    def logs(found: int):
+        return [(i, *(club(i)[:3] if i <= found else (i, f"bad{i}", f"bd{i}")), i % 4)
+                for i in range(1, 101)]
+    for found, said in ((1, ""), (49, ""), (50, "3 match (83.3% up): nr, label, former")):
+        p = made(tmp_path / str(found), {
+            "club": ("nr INTEGER PRIMARY KEY, label TEXT UNIQUE, former TEXT UNIQUE, zeta INTEGER",
+                     rows(60, *[lambda i, at=at: club(i)[at] for at in range(4)])),
+            "gate_log": ("gid INTEGER PRIMARY KEY, visitor INTEGER REFERENCES club(nr), badge TEXT "
+                         "REFERENCES club(label), tagno TEXT REFERENCES club(former), lane INTEGER",
+                         logs(found) if found != 49 else logs(29)),
+            **{f"other{n}": (f"o{n} TEXT", [("x",)] * 30) for n in range(2)}})
+        out = p.ask("table", "club")
+        assert "gate_log.visitor = nr" in out
+        assert (said in said_of(out, "- gate_log (100 rows")) if said else \
+            T.MAY_BE_SAME not in out, found
+
+
+def test_a_whole_database_measured_doesnt_mean_every_pair_compared(tmp_path):
+    p = made(tmp_path, {name: (f"{name}_no INTEGER PRIMARY KEY, seen_on DATE", rows(
+        90, lambda i: i * 7919 + at, lambda i: f"20{20 + at}-01-{i % 28 + 1:02d}"))
+        for name, at in (("gulls", 1), ("terns", 2))})
+    out = p.ask("path", "gulls", "terns")
+    assert "share not known: seen_on" in out and "Everything" not in out
+    assert "Every table and column was measured, and the likeliest pairs of columns compared." \
+        in out
+
+
+def test_the_short_lines_of_a_path_come_before_the_long_list(tmp_path):
+    """Dozens of equal paths fill pages; these are on the first."""
+    ids = [i * 7919 for i in range(1, 61)]
+    p = made(tmp_path, {
+        "orders": ("order_no INTEGER PRIMARY KEY, shop_id INTEGER, label TEXT, card_no TEXT", rows(
+            300, lambda i: i + 10 ** 7, lambda i: ids[i % 60], lambda i: f"L{i % 50}",
+            lambda i: f"K{i % 100 * 6101 % 1000003:07d}")),
+        "cards": ("card_no TEXT PRIMARY KEY, batch_id INTEGER, label TEXT", rows(
+            300, lambda i: f"K{(i + 60) * 6101 % 1000003:07d}", lambda i: ids[i % 60] + 1,
+            lambda i: f"L{i % 50 + 48}")),
+        **{f"shop_{n}": ("shop_id INTEGER PRIMARY KEY, batch_id INTEGER UNIQUE", [
+            (i, i + 1) for i in ids]) for n in range(30)}})
+    first, whole = p.ask("path", "orders", "cards"), p.whole("path", "orders", "cards")
+    assert "30 paths of 2 steps" in first and "Page 1 of " in first and "\n30. orders" in whole
+    for start in (T.BELOW, "- orders.card_no = cards.card_no: ", SAME + "share of "):
+        assert first.index("\n" + start) < first.index("\n1. orders ->")
+
+
+def test_search_names_a_candidate_whatever_its_near_copies_are_called():
+    """`ops.lots` is a part of the name `ops.lots_gadget_runs`."""
+    cols = ("run_ref", "model_ref", "node_ref", "thread_ref")
+    for copy in ("gadget_runs", "lots_gadget_runs"):
+        doc = catalog({"lots": columns_("run_ref", "node_ref", "thread_ref", "zone"),
+                       copy: columns_(*cols, "spare"), "lot_runs": columns_(*cols, "took"),
+                       **{f"f{n}": columns_(f"a{n}", f"b{n}") for n in range(14)}},
+                      near_copies=[{
+                          "kind": F.NEAR_COPY, "tables": [f"main.{copy}", "main.lot_runs"],
+                          "dates": [], "columns": list(cols), "only_in": [["spare"], ["took"]],
+                          "rows": [60, 60]}]).tables[0].db.doc
+        doc = json.loads(json.dumps(doc).replace("main.", "ops."))
+        [hit] = T.search(T.Facts("w", [T._database(doc, "mysql", "ops", False)]), "took")
+        assert any("  may hold the same thing: ops.lots (" in x for x in hit), (copy, hit)
+
+
+def test_search_counts_a_candidate_as_told_only_when_it_names_it():
+    """Five for the first hit: three are named, and the next names the rest."""
+    like = [f"w_{c}" for c in "abcdefgh"]
+    facts = catalog({**{f"f{n}": columns_(f"a{n}", f"b{n}") for n in range(80)},
+                     "gulls": columns_(*like, "gull"), "terns": columns_(*like, "tern"),
+                     **{f"zz{n}": columns_(*like, f"z{n}") for n in range(5)}})
+    out = "\n".join("\n".join(b) for b in T.search(facts, "gull tern"))
+    assert out.count("may hold the same thing: ") == 2 and "and 2 more" in out
+    assert all(f"zz{n} (" in out for n in range(5))
+
+
+def test_a_name_that_half_the_tables_have_isnt_one_that_most_have():
+    tables = {f"t{n}": columns_(f"a{n}", *(["memo"] if n < 7 else [])) for n in range(14)}
+    said = "\n".join("\n".join(b) for b in T.path(catalog(tables), "t0", "t1"))
+    assert SAME + "share not known: memo." in said
+    tables["t7"] = columns_("a7", "memo")
+    assert "Same name" not in "\n".join("\n".join(b) for b in T.path(catalog(tables), "t0", "t1"))
+
+
+def test_many_look_alikes_get_a_shorter_line_each():
+    tables = {f"sales_{n}": columns_("buyer", "till", "clerk", *(f"x{n}_{k}" for k in range(4)))
+              for n in range(6)}
+    rest = {f"f{n}": columns_(f"a{n}", f"b{n}") for n in range(40)}
+    facts = catalog({**rest, **tables})
+    lines = [x for b in T.table(facts, "sales_0") for x in b if x.startswith("- sales_")]
+    assert len(lines) == 5 and all("3 of its 7 columns here, not x" in x and x.endswith(", ...")
+                                   and "only" not in x for x in lines)
+    facts = catalog({**rest, **{n: tables[n] for n in ("sales_0", "sales_1")}})
+    assert "3 of its 7 columns here; only there: x1_0, x1_1, x1_2 and 1 more; only here: " \
+        in "\n".join("\n".join(b) for b in T.table(facts, "sales_0"))
+
+
+def test_every_number_about_candidates_is_what_sql_says(tmp_path):
+    seen: Counter = Counter()
+    for seed in range(12):
+        schema = X.tables(seed)
+        p = made(tmp_path / str(seed), schema)
+        con = sqlite3.connect(p.root / "data" / "shop.sqlite")
+        checked = X.Checker(con, schema, p.whole).all()
+        con.close()
+        assert not checked.wrong, (seed, checked.wrong[:3])
+        seen.update(checked.seen)
+    for what in ("rows", "key", "columns here", "only", "match", "dates", "values", "below",
+                 "bar", "rows per value", "same name", "not listed above"):
+        assert seen[what] > 0, (what, seen)
+    assert seen["same name"] > 100 and seen["rows per value"] > 100

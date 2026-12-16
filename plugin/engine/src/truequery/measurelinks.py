@@ -74,7 +74,8 @@ PER_TABLE = 6
 CANDIDATE_COST = 1         # extra queries for them, per table
 CANDIDATE_QUERIES = 30     # ... and as many at least
 SAME_NAMES = 10            # pairs of one name whose share is kept, per table
-SAME_TABLES = 12           # a name in more tables: only against a key
+MAX_OWN_RULE = 1_000       # tables with a collation of their own that are read
+SAME_TABLES = 12           # a name in more tables: only asked against a key
 
 COPY_SCORE = 0.65          # columns in common / columns in either: one of
                            # five renamed still counts
@@ -458,6 +459,13 @@ class _Asker:
     def __init__(self, reader: Reader, sql, found: Found) -> None:
         self.reader, self.sql, self.found = reader, sql, found
         self.keep = SKETCH
+        # (table, column, table, column) compared as `a = b`: how many
+        # different values of each side the database found in the other. All
+        # of them, and those of the piece being worked on.
+        self.met: dict[tuple, list[int]] = {}
+        self.fresh: dict[tuple, list[int]] = {}
+        # Tables where `a = b` can find other texts than `b = a`.
+        self.ordered: set[str] | None = None
 
     def worked(self) -> None:
         """One thing is finished: what doesn't fit now may the next run."""
@@ -545,7 +553,34 @@ class _Asker:
                     != (facts["distinct"], table.rows - facts["nulls"]) \
                     and table not in self.found.stale:
                 self.found.stale.append(table)
+        if len(a_cols) == 1:
+            pair = (a.name, a_cols[0], b.name, b_cols[0])
+            self.met[pair] = self.fresh[pair] = [got.a.met, got.b.met]
         return got
+
+    def counted(self, x: Column, k: Column) -> list[int] | None:
+        """How many values of each side an earlier comparison of `x` to `k`
+        found in the other."""
+        return self.met.get((x.table.name, x.name, k.table.name, k.name))
+
+    def one_order(self, a: Column, b: Column) -> bool:
+        """Whether comparing the two once, in any order, is enough."""
+        if a.family != TEXT or not self.sql.ordered:
+            return True
+        if self.ordered is None:
+            try:
+                self.ordered = {name for (name,) in self.reader.rows(
+                    self.sql.ordered, 0, max_rows=MAX_OWN_RULE)}
+            except _Failed:
+                return False
+        return len(self.ordered) < MAX_OWN_RULE and not \
+            self.ordered & {a.table.bare, b.table.bare}
+
+    def both_counted(self, a: Column, b: Column) -> list[int] | None:
+        """The same, when it holds whichever column a join names first."""
+        one, two = self.counted(a, b), self.counted(b, a)
+        two = two and two[::-1]
+        return (one or two) if one == two or self.one_order(a, b) else None
 
     def kinds(self, cols: list[Column]) -> list[list[Column]]:
         """Split into columns that compare in one way and spell their values
@@ -1313,20 +1348,25 @@ def _worth(x: Column, k: Column, why: str | None, share: float, met: float,
            chance: float | None = None) -> bool:
     """Whether there is something to a pair under the bar: the names fit and
     some values are found, or most are, more than by accident."""
-    if met < SOME_VALUES:
+    if not _enough(why, share, met):
         return False
     if why not in (None, PART_WHY):
-        return share >= SOME_SHARE
+        return True
     chance = k.distinct / _room(k) if chance is None else chance
-    return share >= MOST_SHARE and chance <= MAX_CHANCE and \
-        _evidence(x.distinct, share, chance) >= EVIDENCE
+    return chance <= MAX_CHANCE and _evidence(x.distinct, share, chance) >= EVIDENCE
+
+
+def _enough(why: str | None, share: float, met: float) -> bool:
+    return met >= SOME_VALUES and share >= (
+        MOST_SHARE if why in (None, PART_WHY) else SOME_SHARE)
 
 
 def _candidates(cols: list[Column], others: _Others, same_name, linked: set,
-                known, join, ask: _Asker, was: dict) -> dict:
+                known, join, end, ask: _Asker, was: dict) -> dict:
     """The likeliest pairs that are no link, each compared in the database,
-    and how many more there are. `known(x, k)`: what is found already joins
-    the two; `join(x, k)` adds to that. Within a number of queries that only
+    and how many more there may be. `known(x, k)`: what is found already
+    joins the two; `join(x, k)` adds to that; `end(c)`: the column or its
+    group. Within a number of queries that only
     the number of tables sets, so that a build cut short ends with the same
     ones, unless it couldn't read every sketch; `was`: what it did."""
     pairs: dict[frozenset, tuple] = {}
@@ -1360,6 +1400,9 @@ def _candidates(cols: list[Column], others: _Others, same_name, linked: set,
     for n, (_rank, x, k, why) in enumerate(todo):
         if known(x, k):
             continue            # both may point at one key: joined through it
+        met = ask.counted(x, k) or ask.both_counted(x, k)
+        if met and not _enough(why, met[0] / x.distinct, met[0]):
+            continue            # the search for links has asked
         by_name = why not in (None, PART_WHY)
         cost = 3 if by_name else 3 + len(SHIFTS)       # at most
         if max(count.get(x.table.name, 0), count.get(k.table.name, 0)) >= PER_TABLE or \
@@ -1380,6 +1423,7 @@ def _candidates(cols: list[Column], others: _Others, same_name, linked: set,
             if exc.why["reason"] in F.LIMITS:     # the next run goes on from here
                 ask.found.missed.append({"what": "links", "table": x.table.name, "columns":
                                          [x.name], "count": len(todo) - n, **exc.why})
+                left = 0
                 break
             more += 1
             link = None
@@ -1390,6 +1434,7 @@ def _candidates(cols: list[Column], others: _Others, same_name, linked: set,
         join(x, k)
         for at in (x.table.name, k.table.name, id(x), id(k)):
             count[at] = count.get(at, 0) + 1
+    _ask_same_names(cols, linked, end, ask, left)
     out.sort(key=lambda c: (c["why"] in (["values"], [PART_WHY]), c["kind"] != "to a key",
                             -c["measured"]["share"], _ends_of(c)))
     return {"link_candidates": out, "link_candidates_more": more, "tried": tried}
@@ -1402,38 +1447,64 @@ def _candidate(x: Column, k: Column, why: str | None, by_name: bool,
                   ask.chance(x, k, got.a.distinct)):
         return None
     return ask.link(x.table, [x.name], k.table, [k.name], got, source="measured",
-                    kind="to a key" if k.is_key else "no key", why=[why or "values"])
+                    kind="to a key" if k.is_key else "no key",
+                    why=[why or "values"])
 
 
-def _same_names(cols: list[Column], linked: set, end) -> list[dict]:
-    """For columns of one name that are no link, nor in one group (`end`):
-    about how many of each one's values the other has. From the sketches, so without a query; the names in
-    the fewest tables first."""
+def _ask_same_names(cols: list[Column], linked: set, end, ask: _Asker,
+                    left: int) -> None:
+    """Compares columns of one name that nothing has compared yet, with the
+    `left` queries that the candidates didn't need: a reader asks about those
+    first. The names in the fewest tables first; not dates, nor numbers that
+    are no id and no table's key: those match by accident."""
     by_name: dict[str, list[Column]] = {}
     for c in cols:
-        if c.sketch:
+        if c.family != DATE:
             by_name.setdefault(c.name.lower(), []).append(c)
-    pairs = []
-    for name, same in by_name.items():
-        for n, a in enumerate(same):
-            mine = None
-            for b in same[n + 1:]:
-                if not _comparable(a, b) or end(a) == end(b) or frozenset(
-                        (c.table.name, c.name) for c in (a, b)) in linked or \
-                        len(same) > SAME_TABLES and not (a.is_key or b.is_key):
-                    continue
-                mine = set(a.sketch) if mine is None else mine
-                part = _estimate(a, mine, b)
-                if part is not None:
-                    pairs.append((len(same), name, a, b, part))
-    pairs.sort(key=lambda p: (*p[:2], p[2].table.name, p[3].table.name))
-    out = []
-    for *_, a, b, part in pairs[:SAME_NAMES * len({c.table.name for c in cols})]:
-        met = part * min(a.distinct, b.distinct)
-        out.append({"column": a.name, "tables": [a.table.name, b.table.name],
-                    "share": [min(1, round(met / x.distinct, 4)) for x in (a, b)],
-                    "exact": not a.cut and not b.cut})
-    return out
+    pairs = [(len(same), name, a.table.name, b.table.name, a, b)
+             for name, same in by_name.items()
+             if idish(name) or any(c.is_key or not c.numeric for c in same)
+             for n, a in enumerate(same) for b in same[n + 1:]
+             if _comparable(a, b) and end(a) != end(b)
+             and frozenset((id(a), id(b))) not in linked
+             and (len(same) <= SAME_TABLES or a.is_key or b.is_key)]
+    for *_, a, b in sorted(pairs, key=lambda p: p[:4]):
+        for x, k in ((a, b), (b, a)):
+            if ask.counted(x, k) or ask.counted(k, x) and ask.one_order(a, b):
+                continue
+            if not left:
+                return
+            left -= 1
+            try:
+                ask.match(x.table, [x.name], k.table, [k.name])
+                ask.worked()
+            except _Failed as exc:
+                if exc.why["reason"] in F.LIMITS:
+                    return      # their share isn't known, and is said to be so
+
+
+def _same_names(cols: list[Column], linked: set, end, ask: _Asker) -> list[dict]:
+    """For columns of one name that are no link, nor in one group (`end`):
+    the share of each one's values that the other has, where the database has
+    counted it. A sketch can't say it: two values of one hash needn't be
+    equal."""
+    at = {(c.table.name, c.name): c for c in cols}
+    tables = Counter(c.name.lower() for c in cols)
+    pairs = {frozenset(((t, c), (u, d))) for t, c, u, d in ask.met
+             if t != u and c.lower() == d.lower() and (t, c) in at and (u, d) in at}
+    found = []
+    for ends in pairs - linked:
+        a, b = (at[e] for e in sorted(ends))
+        if end(a) == end(b) or not (met := ask.both_counted(a, b)):
+            continue
+        try:
+            found.append({"column": a.name, "tables": [a.table.name, b.table.name],
+                          "share": [_share(n, x.distinct) for n, x in zip(met, (a, b))]})
+        except _Failed:
+            continue            # changed while it was measured
+    return sorted(found, key=lambda s: (
+        tables[s["column"].lower()], s["column"].lower(), s["tables"]))[
+        :SAME_NAMES * len({c.table.name for c in cols})]
 
 
 def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store,
@@ -1463,20 +1534,26 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
         """One piece of work, or what a stopped run saved of it. `work`
         gets what is whole of one an earlier build had to cut."""
         saved = done.get((kind, name))
+        ask.fresh = {}
         before, missed = dict(reader.spent), len(found.missed)
         if saved is None:
             was = cut.get((kind, name), {})
+            counted = {tuple(c["pair"]): c["met"] for c in was.get("counted", ())}
+            ask.met.update(counted)
             if was and "links" in was:
                 found.missed += was["not_checked"]
             saved = {"piece": "links", "kind": kind, "name": name,
                      "digest": found.digest, **work(was)}
             saved["not_checked"] = found.missed[missed:]
+            saved["counted"] = [{"pair": list(pair), "met": met} for pair, met in
+                                {**counted, **ask.fresh}.items()]
             saved["read"] = {k: reader.spent[k] - before[k] for k in before}
             store.add_piece(saved, names)
             done[kind, name] = saved
             reader.busy = reader.busy or bool(saved["read"]["queries"])
         else:
             found.missed += saved["not_checked"]
+            ask.met.update((tuple(c["pair"]), c["met"]) for c in saved["counted"])
             reader.replay(saved["read"])
         found.links += saved.get("links", [])
         return saved
@@ -1628,7 +1705,7 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
     unfinished = found.unsure or F.limited({"not_checked": found.missed})
     got = piece("candidates", database, lambda was: {
         "link_candidates": [], "link_candidates_more": 0} if unfinished else
-        _candidates(cols, others, same_name, linked, known, join, ask, was))
+        _candidates(cols, others, same_name, linked, known, join, end, ask, was))
     found.link_candidates = got["link_candidates"]
     found.link_candidates_more = got["link_candidates_more"]
     # What wasn't compared may have more than its values to go by.
@@ -1641,10 +1718,9 @@ def build(tables: list[Table], foreign_keys, reader: Reader, sql, store: F.Store
                left, found)
     found.links.sort(key=lambda x: (x["from"]["table"], x["from"]["columns"],
                                     x["to"]["table"], x["to"]["columns"]))
-    # From what is kept, so that a build that was stopped ends with the same
-    # ones. After a limit on queries there can be fewer.
+    # After a limit on queries there can be fewer.
     found.same_names = _same_names(cols, {frozenset(_ends_of(x)) for x in found.links},
-                                   end)
+                                   end, ask)
     # All of a table's, when one was cut: what the first left for later, the
     # others took as compared.
     late_tables = {p["name"] for p in done.values() if p is not got and F.limited(p)}

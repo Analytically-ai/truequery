@@ -48,21 +48,21 @@
 - **The facts also name what is only likely, as candidates to judge:**
   - `facts table` and `facts search` list up to 8 tables that may hold the
     same thing as one: they share rare words of its name or many of its
-    columns, or their values match on three columns or more, without being
-    near-copies. A table that only resembles one of those comes last and says
-    so. Beside each is what differs: rows, what one row is, columns only one
-    of them has, dates, short lists. Expect wrong ones too, above all in
-    large schemas.
+    columns, or they match on three columns or more (at least half of one
+    side's values are in the other), without being near-copies. A table that
+    only resembles one of those comes last and says so. Beside each is what
+    differs: rows, what one row is, columns only one of them has, dates, short
+    lists. Expect wrong ones too, above all in large schemas.
   - pairs of columns below the bar for a link (the names fit and some values
-    are found, or most are and the names say nothing) are measured and kept
-    in a list of their own. `facts path` and `facts table` show them with
-    the share found each way and the rows per value. They are never used as
-    a link. The build asks at most one more query per table for them (30 in
-    a small database). Facts measured before work out their links once
-    again, and keep their tables.
-  - `facts path` ends with the columns that have the same name in both tables
-    and aren't in the joins it shows, with the share of values in common or
-    "not compared".
+    are found, or most are and the names say nothing) are measured and kept in
+    a list of their own. `facts path` and `facts table` show them with the
+    share found each way and the rows per value in both. They are never used
+    as a link. The build asks at most one more query per table for them (30 in
+    a small database). Facts measured before work out their links once again,
+    and keep their tables.
+  - `facts path` also names the columns that have the same name in both tables
+    and aren't in the joins it shows, with the share of values in common where
+    the database has counted it.
 - **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
   too) with "stopped" and exit 130. On SQLite it was reported as a failed
   query.
