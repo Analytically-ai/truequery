@@ -542,7 +542,7 @@ def _read_contract(path: str):
 def load_contract(path: str) -> dict:
     try:
         return _load_contract(path)
-    except (TypeError, AttributeError, KeyError, RecursionError) as exc:
+    except (TypeError, AttributeError, LookupError, RecursionError) as exc:
         # YAML that Python can't hold or compare (`1:` beside `foo:`)
         raise ContractError(
             f"{path}: can't be read as a contract ({type(exc).__name__}: "
@@ -577,8 +577,9 @@ def _load_contract(path: str) -> dict:
         raise ContractError(f"{path}: table must be a non-empty string")
     if not isinstance(raw["keys"], list):
         raise ContractError(f"{path}: keys must be a list")
-    if contract_v2.pii_marks({"pii": raw.get("pii")})[1]:
-        raise ContractError(f"{path}: pii must be a list of column names")
+    unclear = contract_v2.unclear_mark(raw)
+    if unclear:
+        raise ContractError(f"{path}: {unclear}")
     return raw
 
 
@@ -611,7 +612,8 @@ class Contracts(dict):
         real_root, real = os.path.realpath(root), os.path.realpath(path)
         try:
             if not real.startswith(real_root.rstrip(os.sep) + os.sep):
-                raise OSError("outside the project")
+                self.unreadable.append(f"{rel} (a link out of the project)")
+                return
             with open(path, "rb") as handle:
                 text = handle.read()
             if (b"pii" not in text.lower() and b"\0" not in text
@@ -799,6 +801,14 @@ def _find_project_root(start_path: str, fallback: str) -> str:
         cur = parent
 
 
+def _listed(folder: str, root: str) -> list[str]:
+    try:
+        return sorted(os.listdir(folder))
+    except OSError as exc:
+        raise ContextError(f"{_rel(folder, root)}/: cannot read directory: "
+                           f"{exc.strerror or exc}") from None
+
+
 def validate_contracts_and_metrics(
     root: str,
     paths: list[str] | None = None,
@@ -829,12 +839,7 @@ def validate_contracts_and_metrics(
                     raise ContextError(f"{kind_dir}/: a link that doesn't lead "
                                        "to a folder that can be read")
                 continue
-            try:
-                names = sorted(os.listdir(dpath))
-            except OSError as exc:
-                raise ContextError(f"{kind_dir}/: cannot read directory: "
-                                   f"{exc.strerror or exc}") from None
-            for name in names:
+            for name in _listed(dpath, root):
                 if name.lower().endswith((".yaml", ".yml")):
                     target_files.append((os.path.join(dpath, name), kind))
     else:
@@ -845,7 +850,7 @@ def validate_contracts_and_metrics(
                 base_name = os.path.basename(abs_p.rstrip("/\\"))
                 if base_name in ("contracts", "metrics"):
                     k = "contract" if base_name == "contracts" else "metric"
-                    for name in sorted(os.listdir(abs_p)):
+                    for name in _listed(abs_p, root):
                         if name.lower().endswith((".yaml", ".yml")):
                             target_files.append(
                                 (os.path.join(abs_p, name), k))
@@ -856,7 +861,7 @@ def validate_contracts_and_metrics(
                         sd = os.path.join(abs_p, sub_dir)
                         if os.path.isdir(sd):
                             found_sub = True
-                            for name in sorted(os.listdir(sd)):
+                            for name in _listed(sd, root):
                                 if name.lower().endswith((".yaml", ".yml")):
                                     target_files.append(
                                         (os.path.join(sd, name), k))
@@ -864,7 +869,7 @@ def validate_contracts_and_metrics(
                         os.path.exists(os.path.join(abs_p, m))
                         for m in ("DATA.md", "dbt_project.yml", ".git"))
                     if not found_sub and not is_proj_root:
-                        for name in sorted(os.listdir(abs_p)):
+                        for name in _listed(abs_p, root):
                             full = os.path.join(abs_p, name)
                             if os.path.isfile(full) and name.endswith(
                                     (".yaml", ".yml")):
@@ -912,7 +917,7 @@ def validate_contracts_and_metrics(
     first_in_cdir: dict[str, str] = {}
     cdir_eff = os.path.abspath(os.path.join(eff_root, "contracts"))
     if os.path.isdir(cdir_eff):
-        for cname in sorted(os.listdir(cdir_eff)):
+        for cname in _listed(cdir_eff, root):
             if not cname.lower().endswith((".yaml", ".yml")):
                 continue
             cfull = os.path.abspath(os.path.join(cdir_eff, cname))
@@ -931,7 +936,7 @@ def validate_contracts_and_metrics(
     first_in_mdir: dict[str, str] = {}
     mdir_eff = os.path.abspath(os.path.join(eff_root, "metrics"))
     if os.path.isdir(mdir_eff):
-        for mname in sorted(os.listdir(mdir_eff)):
+        for mname in _listed(mdir_eff, root):
             if not mname.lower().endswith((".yaml", ".yml")):
                 continue
             mfull = os.path.abspath(os.path.join(mdir_eff, mname))

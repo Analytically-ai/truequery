@@ -561,9 +561,10 @@ def _validate_columns_v2(columns, is_draft: bool, path: str) -> dict:
         if "values" in spec and spec["values"] is not None:
             _validate_values_v2(spec["values"], col_name, is_draft, path)
         pii = spec.get("pii")
-        if pii is not None and not isinstance(pii, bool):
+        if "pii" in spec and not isinstance(pii, bool):
             raise ValueError(
-                f"{path}: columns.{col_name}.pii must be a boolean")
+                f"{path}: columns.{col_name}.pii must be a boolean"
+                + (" (it is empty: write true or false)" if pii is None else ""))
         col_status = spec.get("status")
         if col_status is not None:
             if col_status not in CONTRACT_V2_STATUSES:
@@ -1438,7 +1439,9 @@ _PII_NOT = re.compile(r"(?:^|_)(?:no|non|not|without|safe|free)(?:$|_)")
 _PII_NO = frozenset({"", "false", "no", "n", "off", "0", "none", "null"})
 _PII_SAYS_NO = _PII_NO | {"~"}
 # In a contract with a mistake: keys whose text is a name, data or a note.
-_PII_NO_MARK = _PII_ELSEWHERE | {"relation", "connection", "path", "base"}
+_PII_NO_MARK = _PII_ELSEWHERE | {
+    "relation", "connection", "path", "base", "database", "meaning", "reason",
+    "inferred_from"}
 
 
 def pii_marks(contract) -> tuple[frozenset[str], bool]:
@@ -1533,10 +1536,6 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                     isinstance(v, str) and v.strip().lower() == "pii" for v in value):
                 # `shade: pii`, or `tags: [pii]` under shade
                 marked([*path, word] if text == "pii" else path)
-            elif isinstance(text, str) and (path[:1] or [word]) == ["columns"] and (
-                    says_pii(text)):
-                # version 1 takes any `columns`: `shade: string, pii`, or text
-                marked([*path, word] if len(path) == 1 else path)
             elif isinstance(value, dict) and len(path) < 12:
                 walk(value, [*path, word])
             elif isinstance(value, list) and len(path) < 12:
@@ -1569,43 +1568,87 @@ def mentions_pii(node: yaml.Node | None) -> bool:
     columns. No guess at what: a mistake can be anywhere, also in the line
     that says which table or column is meant. Read from the YAML nodes, where
     a key written twice is still there twice. Names, data and notes that
-    happen to hold the word don't count, nor does `pii: false`."""
+    happen to hold the word don't count, nor does a written no (`pii: false`);
+    `pii:` with nothing after it does: in `{type: string, pii:true}` the
+    missing space makes it a key."""
     seen: set[int] = set()
 
     def word(text: str) -> bool:
         return "pii" in text.lower()
 
-    def plain(n) -> bool:      # text, or a list of it
-        return isinstance(n, yaml.ScalarNode) or (
-            isinstance(n, yaml.SequenceNode)
-            and all(isinstance(v, yaml.ScalarNode) for v in n.value))
+    def is_note(n) -> bool:      # text, or a list of it, and not just `pii`
+        parts = n.value if isinstance(n, yaml.SequenceNode) else [n]
+        return all(isinstance(v, yaml.ScalarNode)
+                   and v.value.strip().lower() != "pii" for v in parts)
 
-    def walk(n) -> bool:
+    def says_no(n) -> bool:
+        if isinstance(n, yaml.ScalarNode):
+            return bool(n.value) and n.value.strip().lower() in _PII_SAYS_NO
+        return not n.value
+
+    def walk(n, names_columns: bool = False) -> bool:
         if n is None or id(n) in seen:
             return False
         seen.add(id(n))
         if isinstance(n, yaml.ScalarNode):
             return word(n.value)
         if isinstance(n, yaml.SequenceNode):
-            return any(walk(v) for v in n.value)
+            return any([walk(v) for v in n.value])
         for key, value in n.value:
             name = key.value if isinstance(key, yaml.ScalarNode) else None
             if name is None:
-                if walk(key):
+                if walk(key) or walk(value):
                     return True
             elif word(name):
-                if not (isinstance(value, yaml.ScalarNode)
-                        and value.value.strip().lower() in _PII_SAYS_NO
-                        or not isinstance(value, yaml.ScalarNode)
-                        and not value.value):
+                if not says_no(value):
                     return True
+            elif (not names_columns and name.strip().lower() in _PII_NO_MARK
+                  and is_note(value)):
                 continue
-            elif name.strip().lower() in _PII_NO_MARK and plain(value):
-                continue
-            if walk(value):
+            elif walk(value, name.strip().lower().startswith("col")):
                 return True
         return False
     return walk(node)
+
+
+def unclear_mark(raw: dict) -> str | None:
+    """Why a version 1 contract's marks can't be relied on, or None. Its
+    `columns` can be anything, so `shade: string, pii` is valid; whether
+    that is a mark isn't for this code to guess."""
+    if pii_marks({"pii": raw.get("pii")})[1]:
+        return "pii must be a list of column names"
+    cols = raw.get("columns")
+    if cols is None or "pii" not in str(cols).lower():
+        return None
+    listed = pii_marks({"pii": raw.get("pii")})[0]
+
+    def no_none(v):      # `{string, pii}`: a key with nothing after it
+        if isinstance(v, dict):
+            return {str(k): no_none(x) for k, x in v.items()}
+        return [no_none(x) for x in v] if isinstance(v, list) else (
+            "" if v is None else str(v))
+    if isinstance(cols, dict):
+        entries = [(str(c), v, {"columns": {c: v}}) for c, v in cols.items()]
+    elif isinstance(cols, list):
+        entries = [(str(v.get("name", v.get("column"))),
+                    {k: x for k, x in v.items() if k not in ("name", "column")},
+                    {"columns": [v]}) if isinstance(v, dict)
+                   else (str(v), v, {"columns": [v]}) for v in cols]
+    else:
+        entries = [("columns", cols, {"columns": cols})]
+    for name, value, alone in entries:
+        says = {str(k).strip().lower(): v for k, v in value.items()} \
+            if isinstance(value, dict) else {}
+        if says.get("pii") is False or name.lower() in listed:
+            continue
+        marks, unclear = pii_marks(alone)
+        if unclear or name.lower() not in marks and mentions_pii(
+                yaml.compose(yaml.safe_dump({"type": no_none(value)}),
+                             yaml.SafeLoader)):
+            return (f"columns: {name[:60]!r} mentions pii, but not as a mark: write "
+                    "`pii: true` or `pii: false` under the column, or list it "
+                    "in `pii:` at the top")
+    return None
 
 
 def repeated_key(node: yaml.Node | None) -> tuple[str, int] | None:
@@ -1620,7 +1663,7 @@ def repeated_key(node: yaml.Node | None) -> tuple[str, int] | None:
         if isinstance(n, yaml.MappingNode):
             keys: set[tuple[str, str]] = set()
             for key, value in n.value:
-                if isinstance(key, yaml.ScalarNode):
+                if isinstance(key, yaml.ScalarNode) and key.value != "<<":
                     one = (key.tag, key.value)
                     if one in keys:
                         return key.value, key.start_mark.line + 1

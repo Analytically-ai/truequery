@@ -835,7 +835,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
         bare = label.rpartition(".")[2]
         if bare.lower() not in pii_cache:
             pii_cache[bare.lower()] = (
-                EVERY_NAME if marks_unreadable(contracts)
+                piimask.every_name(unreliable(contracts))
+                if marks_unreadable(contracts)
                 else set() if contracts is None
                 else built if built is EVERY_NAME
                 else contract_pii(contracts, [label, bare]) | built)
@@ -1272,10 +1273,13 @@ def marks_unreadable(contracts) -> list[str]:
     return getattr(contracts, "unreadable", [])
 
 
+def unreliable(contracts) -> str:
+    return (f"the pii marks of {', '.join(marks_unreadable(contracts))} can't "
+            "be read, or can't be relied on while the file has a mistake")
+
+
 def hidden_why(contracts) -> str:
-    return (f"every value is hidden: the pii marks of "
-            f"{', '.join(marks_unreadable(contracts))} can't be read, or can't "
-            "be relied on while the file has a mistake. Ask the user to fix it "
+    return (f"every value is hidden: {unreliable(contracts)}. Ask the user to fix it "
             "(`truequery contract validate` says what is wrong); don't remove "
             "a mark to see the values")
 
@@ -1332,6 +1336,15 @@ def masked_keys(sql: str, dialect: str, keys, contracts: dict,
         sql, dialect, keys, lambda name: contract_pii(contracts, [name]))) or any(
         k in built or piimask.says(traced, k)
         for k in (str(key).lower() for key in keys))
+
+
+def hidden_keys(sides, dialect: str, keys, contracts: dict) -> bool | str:
+    """Whether example keys of these two sides are hidden, or why when it
+    isn't a mark that hides them."""
+    if marks_unreadable(contracts):
+        return unreliable(contracts)
+    return any(masked_keys(side.sql, dialect, keys, contracts,
+                           builds(contracts, side.label)) for side in sides)
 
 
 def _cell(value) -> str:

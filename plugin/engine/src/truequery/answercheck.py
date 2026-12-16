@@ -298,6 +298,10 @@ def _lit_text(lit: exp.Literal) -> str:
 
 
 # -- the checks ---------------------------------------------------------------------
+def _pii_why(names) -> str:
+    return getattr(names, "why", "") or "a contract marks it pii"
+
+
 def check_values(plan: Plan, runner, pii, target, connection, catalog,
                  quiet_alternatives: bool = True) -> list:
     """`result/value-not-in-column`. `pii(label)` gives the lowercase pii
@@ -357,7 +361,7 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog,
                 "another value in its IN list is"
                 if col.lower() not in pii(ref.label) else
                 f"{ref.label}.{col}: one IN-list value isn't in any row; "
-                "another value in its list is (a contract marks it pii)")
+                f"another value in its list is ({_pii_why(pii(ref.label))})")
             continue
         col = ref.ident.name
         is_pii = col.lower() in pii(ref.label)
@@ -387,8 +391,8 @@ def check_values(plan: Plan, runner, pii, target, connection, catalog,
                                f"{ref.label}.{col}; the comparison is "
                                "case-sensitive")
         if is_pii:
-            display.append(f"values in {ref.label}.{col}: not shown (a "
-                           "contract marks it pii)")
+            display.append(f"values in {ref.label}.{col}: not shown "
+                           f"({_pii_why(pii(ref.label))})")
         elif ref.key not in shown_cols:
             shown_cols.add(ref.key)
             c = _col(ref)

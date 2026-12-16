@@ -20,6 +20,8 @@ from sqlglot import exp
 
 
 class _EveryName(frozenset):
+    why = ""        # why every name counts, when it isn't a mark
+
     def __contains__(self, name) -> bool:
         return True
 
@@ -28,6 +30,15 @@ class _EveryName(frozenset):
 
 
 EVERY_NAME = _EveryName()
+
+
+def every_name(why: str) -> frozenset:
+    """EVERY_NAME with the reason to show beside a value that is hidden."""
+    out = _EveryName()
+    out.why = why
+    return out
+
+
 _NUMBERED = re.compile(r"(?:[:_]\d+)+$")     # `email:1`, the engine's second `email`
 
 

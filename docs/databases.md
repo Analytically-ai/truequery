@@ -212,13 +212,13 @@ and the owner waives it with `exceptions:` in the contract or metric (see
 [Who can waive a finding](checker.md#who-can-waive-a-finding)). It prints
 up to 20 result rows, `pii: true` columns as `<pii>`.
 
-While a contract that mentions `pii` has a mistake in it, every value is
-hidden, for every table: the mistake can be in the line that says which
-table or column is meant. The result's title names the file, and
+While a contract that mentions `pii` has a mistake in the file, every value
+is hidden, for every table: the mistake can be in the line that says which
+table or column is meant. The output names the file, and
 `truequery contract validate` says what is wrong. The same goes for a
 `contracts/` folder that can't be read. What isn't a mistake can't be
-seen: a `relation` that is spelled like a name but isn't your table marks
-nothing (`truequery verify` then says that the table isn't there), and only
+seen: a table or column name that could be one but isn't yours
+(`relation: main.poeple`, a column `emial:`) marks nothing, and only
 `.yaml` and `.yml` files directly in `contracts/` are read. A view that
 renames a marked column needs a contract of its own. A `UNION` of `SELECT *` from two
 tables that list the same columns in a different order can show a marked
