@@ -148,8 +148,10 @@ class Sql:
         collations, its type rules), all from one look at the data. For each
         side, as (side, what): distinct values, rows with one, the most rows
         a value has, values with more than one, spellings, and how many
-        distinct values meet one of the other side. And `pairs` of spellings
-        that meet."""
+        distinct values meet one of the other side. Of those that do, the
+        rows, the most one has and how many have more than one, right where
+        each meets one spelling of the other side (`joined_rows` else). And
+        `pairs` of spellings that meet."""
         sides, joined = self._sides(a, a_cols, b, b_cols)
         count = ("SELECT COUNT(*) AS d{0}, SUM(n) AS r{0}, MAX(n) AS m{0}, "
                  "SUM(CASE WHEN n > 1 THEN 1 ELSE 0 END) AS u{0}, SUM(k) AS s{0} FROM ")
@@ -169,11 +171,15 @@ class Sql:
         cells = {(side, what): f"{letter}{s}" for side, s in (("a", "x"), ("b", "y"))
                  for what, letter in (("distinct", "d"), ("rows", "r"), ("most", "m"),
                                       ("repeated", "u"), ("spellings", "s"),
-                                      ("met", "e"))}
+                                      ("met", "e"), ("met_rows", "jr"), ("met_most", "jm"),
+                                      ("met_repeated", "ju"))}
+        rows = ", ".join(
+            f"SUM({s}.n) AS jr{s}, MAX({s}.n) AS jm{s}, "
+            f"SUM(CASE WHEN {s}.n > 1 THEN 1 ELSE 0 END) AS ju{s}" for s in "xy")
         return _one_row({**cells, "pairs": "pairs"}, (
             f"FROM {own('x', a_cols)}, {own('y', b_cols)}, "
-            f"(SELECT COUNT(*) AS pairs, {met('x')} AS ex, {met('y')} AS ey "
-            f"{joined}) j"), first=sides)
+            f"(SELECT COUNT(*) AS pairs, {met('x')} AS ex, {met('y')} AS ey, "
+            f"{rows} {joined}) j"), first=sides)
 
     def joined_rows(self, a: str, a_cols: list, b: str, b_cols: list,
                     of_a: bool) -> Query:

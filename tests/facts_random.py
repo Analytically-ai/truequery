@@ -277,10 +277,21 @@ class Check:
                 counts = [c // own[k] for k, c in met.items()]
                 what = "rows per value on the join"
             else:
-                counts = [c for (c,) in self.query(
-                    f"SELECT COUNT(*) FROM {self.name(table)} WHERE {self.filled(cols)} "
-                    f"GROUP BY {', '.join(map(self.q, cols))}")]
+                # Only the values in both: no join repeats a row for the rest.
+                same = " AND ".join(f"a.{self.q(c)} = b.{self.q(d)}"
+                                    for c, d in zip(ends[0][1], ends[1][1]))
+                every = (f"SELECT COUNT(*) FROM {self.name(table)} {'ab'[n]} WHERE "
+                         f"{self.filled(cols)}{{}} GROUP BY {', '.join(map(self.q, cols))}")
+                counts = [c for (c,) in self.query(every.format(
+                    f" AND EXISTS (SELECT 1 FROM {self.name(away)} {'ba'[n]} WHERE {same})"))]
                 what = "rows per value"
+                of_all = [c for (c,) in self.query(every.format(""))]
+                for unlike, how in (
+                        (max(of_all) > max(counts), "most rows are a value's in one table only"),
+                        (max(of_all) > max(counts) == 1, "only values in one table repeat"),
+                        (sum(of_all) * len(counts) < sum(counts) * len(of_all),
+                         "fewer rows per value over all")):
+                    self.seen[how] = self.seen.get(how, 0) + unlike
             self.spread(what, link["rows_per_value"][e], counts)
 
     def by_spelling(self, source: str, columns: list[str]) -> dict:

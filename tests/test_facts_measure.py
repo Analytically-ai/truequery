@@ -271,11 +271,43 @@ def test_a_count_that_cant_be_right_is_not_measured(shop_db):
             got = super().execute_readonly(sql, **kw)
             if sql.startswith("WITH x"):
                 object.__setattr__(got, "rows", (
-                    (*got.rows[0][:11], 10**6, 10**6),))
+                    tuple(10**6 if name in ("ey", "pairs") else cell for name, cell
+                          in zip(got.columns, got.rows[0], strict=True)),))
             return got
     result = build(shop_db, Wrong)
     assert result.doc["links"] == []
     assert "counts don't add up" in {m["reason"] for m in result.doc["not_checked"]}
+
+
+KEYS = [f"K{i * 7919 % 1000003:07d}" for i in range(400)]
+
+
+@pytest.mark.parametrize("visits, want", [
+    # Only visits without a customer repeat: no customer does.
+    ([*KEYS[:100], *KEYS[300:360] * 30], {"mean": 1, "max": 1, "repeated": 0}),
+    # Every customer with a visit has 20; those without one have one each.
+    ([*KEYS[:100] * 20, *KEYS[300:390]], {"mean": 20, "max": 20, "repeated": 1}),
+])
+def test_rows_per_value_are_those_of_the_values_in_both(tmp_path, visits, want):
+    db = database(tmp_path / "x.sqlite",
+                  customers=("customer_no TEXT, label TEXT", [
+                      (k, f"L{i}x") for i, k in enumerate(KEYS[:300])]),
+                  visits=("visit_id INTEGER, customer_no TEXT, pages INTEGER", [
+                      (i * 3, k, i % 7) for i, k in enumerate(visits)]))
+    build(db)
+    [link] = [x for x in build(db).doc["links"] if x["from"]["table"] == "main.visits"]
+    assert link["rows_per_value"] == {
+        "from": want, "to": {"mean": 1, "max": 1, "repeated": 0}}
+    assert "counted_on_join" not in link
+
+
+def test_a_declared_link_that_meets_nothing_has_no_rows_per_value(tmp_path):
+    db = database(tmp_path / "x.sqlite",
+                  customers=("customer_no TEXT PRIMARY KEY", [(k,) for k in KEYS[:50]]),
+                  visits=("visit_id INTEGER, customer_no TEXT REFERENCES customers", [
+                      (i, KEYS[100 + i % 30]) for i in range(90)]))
+    [link] = build(db).doc["links"]
+    assert link["measured"]["share"] == 0 and "rows_per_value" not in link
 
 
 def test_a_link_never_mixes_two_builds(tmp_path):
@@ -2681,7 +2713,8 @@ def test_every_number_against_plain_sql(tmp_path):
         "rows", "nulls", "distinct", "min", "max", "whole", "digits", "max_length",
         "values", "keys", "unique where filled", "columns in common", "kept",
         "changed", "link share", "rows per value",
-        "rows per value on the join", "near-copy key", "group"}, dict(seen)
+        "rows per value on the join", "near-copy key", "group",
+        "most rows are a value's in one table only", "fewer rows per value over all"}, dict(seen)
 
 
 def test_a_wrong_connection_name_is_answered_with_the_right_ones():
