@@ -1,6 +1,7 @@
 """Small random SQLite databases, and a check of every number that `facts`
 prints about candidates (tables that may hold the same thing, pairs that are
-no link, columns of one name) against SQL of its own."""
+no link, columns of one name), and of what a join repeats, against SQL of
+its own."""
 
 from __future__ import annotations
 
@@ -226,12 +227,46 @@ class Checker:
             self.say("rows per value", abs(got[0] - mean) <= (0.006 if mean < 10 else 0.51)
                      and got[1] == most, line, where, mean, most)
 
+    def repeats(self, a: str, b: str, on: str, said: str) -> None:
+        """What one join does to the rows of both sides, from the join."""
+        def rows(of: str, per: str) -> tuple[float, int]:
+            """How many rows of `of` a value of `per` in the join meets."""
+            [column] = [end.split(".")[1] for end in on.split(" = ") if end.startswith(f"{per}.")]
+            return self.one(
+                f"SELECT avg(n), max(n) FROM (SELECT count(DISTINCT {of}.rowid) AS n FROM "
+                f"{on.split('.')[0]} JOIN {on.split(' = ')[1].split('.')[0]} ON {on} "
+                f"GROUP BY {per}.{column} COLLATE BINARY)")
+        truth = {of: rows(of, per) for of, per in ((a, b), (b, a))}
+        if truth[a][1] is None:         # nothing meets: no number may say it does
+            self.say("no rows", "returns no rows" in said or "the two weren't compared" in said,
+                     on, said)
+            return
+        once = [t for t in (a, b) if re.search(rf"\b{t} rows aren't", said) or
+                "One to one" in said]
+        for t in once:
+            other, = {a, b} - {t}
+            self.say("not repeated", truth[other][1] == 1, on, said, truth)
+        sure = "are REPEATED" in said or "sides are repeated" in said
+        for mean, of, most in re.findall(
+                r"([\d.,]+) (\w+) rows per value on average, ([\d,]+) at most", said):
+            got, top = truth[of]
+            self.say("repeated", sure and top == int(most.replace(",", "")) and
+                     abs(float(mean.replace(",", "")) - got) <= max(
+                         got * 0.006, 0.5 * (got >= 10)), on, said, truth)
+        for most, of in re.findall(r"at most ([\d,]+) (\w+) rows per value", said):
+            self.say("at most", not sure and ("more where the join" in said or
+                     truth[of][1] <= int(most.replace(",", ""))), on, said, truth)
+
     def path(self, a: str, b: str) -> None:
         out = self.ask("path", a, b)
         lines = out.splitlines()
         for line in lines:
             if re.match(r"- .*% of the values in \w+ match", line):
                 self.below(line)
+        for on, x, y, said in re.findall(
+                r"^\d+\. (\w+\.\w+ = \w+\.\w+( AND )?)(.*)\n((?:   .+\n)+)", out, re.M):
+            if not x and not y:
+                self.repeats(a, b, on, said)
         for line in (x for x in lines if x.startswith("Same name in both")):
             rest = "\n".join(x for x in lines if x != line)
             known = re.search(rf"share of the values in {a} that {b} has: ([^;]*?)(?:;|\.$)", line)
@@ -254,6 +289,7 @@ class Checker:
             self.seen["not known"] = self.seen.get("not known", 0) + len(rest_of)
             for name in [*(i.split()[0] for i in shares), *rest_of]:
                 c, d = self.has(a, name), self.has(b, name)
-                listed = f"{a}.{c} = {b}.{d}" in rest or f"{b}.{d} = {a}.{c}" in rest or \
-                    re.search(rf"^  {c}: [\d.]+% of the values here", rest, re.M)
+                listed = re.search(
+                    rf"\b{a}\.{c} = {b}\.{d}\b|\b{b}\.{d} = {a}\.{c}\b|"
+                    rf"^  {c}: [\d.]+% of the values here", rest, re.M)
                 self.say("not listed above", not listed, line)

@@ -1042,7 +1042,8 @@ def test_two_columns_that_share_a_key_never_claim_once_each(tmp_path):
                 "odd": (f"odd_code {kind}, w REAL", [(cell(i), i / 7) for i in range(30, 60)])}
     p = made(tmp_path / "t", tables("TEXT", lambda i: f"k{i:03d}x"))
     out = p.ask("path", "odd", "evr")
-    assert "Both point at hub.code" in out and "odd rows are REPEATED" in out
+    assert "Both point at hub.code" in out and "odd rows may be REPEATED: at most 5 evr rows " \
+        "per value (more where the join calls two texts equal that one table tells apart)" in out
     assert "so check how many rows match.\n" in out
     assert "Whether evr rows repeat too wasn't measured" in out
     assert "evr rows aren't" not in out and "once each" not in out
@@ -2012,6 +2013,48 @@ def test_many_look_alikes_get_a_shorter_line_each():
         in "\n".join("\n".join(b) for b in T.table(facts, "sales_0"))
 
 
+def test_rows_counted_over_other_values_are_an_upper_bound(tmp_path):
+    """Where a join is worked out from two others, the rows per value known
+    are those of more values than it meets."""
+    codes = [f"Q{i * 7919 % 100003:05d}" for i in range(60)]
+    p = made(tmp_path, {
+        "site": ("site_code TEXT, label TEXT", [(c, f"s{c}") for c in codes]),
+        "mast": ("site_code TEXT, height REAL", [(c, i / 7) for i, c in enumerate(codes)]),
+        # All 60; only the last 20 more than once.
+        "visit": ("seen_at REAL, site_code TEXT", [
+            (i / 3, c) for i, c in enumerate([*codes, *codes[40:] * 11])]),
+        "lease": ("rent REAL, site_code TEXT", [(i / 9, c) for i, c in enumerate(codes[:40] * 2)])})
+    out = p.ask("path", "lease", "visit")
+    assert "Measured on lease.site_code = mast.site_code" in out
+    assert "BOTH sides may be repeated: at most 12 visit rows per value; 2 lease rows per " \
+        "value on average, 2 at most." in out and "counts can come out too high" in out
+    assert "BOTH sides may be repeated: 2 lease rows per value on average, 2 at most; at most " \
+        "12 visit rows per value." in p.ask("path", "visit", "lease")
+    assert "site_code = visit.site_code: may REPEAT the rows here: at most 12 visit rows per " \
+        "value;" in p.ask("table", "lease")
+    # Counted on the join itself, or over the same values: exact.
+    assert "site rows are REPEATED: 2 lease rows per value on average, 2 at most. lease rows " \
+        "aren't." in p.ask("path", "lease", "site")
+    assert "mast rows are REPEATED: 4.67 visit rows per value on average, 12 at most" in \
+        p.ask("path", "mast", "visit")
+
+
+def test_values_the_shared_key_doesnt_have_are_not_counted(tmp_path):
+    """Two columns point at one key, and share more values than it has."""
+    ids = [1000 + i * 37 for i in range(120)]
+    p = made(tmp_path, {
+        "depot": ("depot_id INTEGER, label TEXT", [(d, f"d{d}") for d in ids[:100]]),
+        "trips": ("cost REAL, depot_id INTEGER", [
+            (i / 7, d) for i, d in enumerate([*ids[:95], *ids[100:104] * 9])]),
+        "crews": ("pay REAL, depot_id INTEGER", [
+            (i / 9, d) for i, d in enumerate([*ids[40:100], *ids[100:104] * 5])])})
+    out = p.ask("path", "trips", "crews")
+    assert "Both point at depot.depot_id" in out
+    assert "Rows per value weren't measured, so check whether rows repeat" in out
+    assert "One to one" not in out and "at most" not in out
+    assert "One to one" in p.ask("path", "trips", "depot")
+
+
 def test_every_number_about_candidates_is_what_sql_says(tmp_path):
     seen: Counter = Counter()
     for seed in range(12):
@@ -2023,6 +2066,7 @@ def test_every_number_about_candidates_is_what_sql_says(tmp_path):
         assert not checked.wrong, (seed, checked.wrong[:3])
         seen.update(checked.seen)
     for what in ("rows", "key", "columns here", "only", "match", "dates", "values", "below",
-                 "bar", "rows per value", "same name", "not listed above"):
+                 "bar", "rows per value", "same name", "not listed above", "repeated",
+                 "not repeated", "at most"):
         assert seen[what] > 0, (what, seen)
     assert seen["same name"] > 100 and seen["rows per value"] > 100

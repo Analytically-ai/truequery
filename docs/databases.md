@@ -786,23 +786,25 @@ truequery facts name custmer_id                  # the closest real names
   large schema expect wrong ones too, above all tables of one shape, such as
   many lists of codes or many event logs.
 - `path` writes the join out and says whose rows it repeats, how many times,
-  and what to do about it. It says what each link is based on: declared,
-  measured, or columns that hold the same values. A join that returns no rows,
-  such as a declared link nobody filled, says so and comes last. When it finds
-  none it says what wasn't measured anywhere in the database, and names the
-  columns TrueQuery never compares: bytes, JSON, true/false, times, numbers
-  with fractions and texts over 100 characters. "No path" never means there is
-  none. A column that fits another by name only, where the other just counts
-  rows (a `sort_order`), is named as a guess to check, not as a link; `table`
-  lists it under "Can't tell". A link candidate is shown under "Not counted as
-  links", with the share of values found each way, the rows per value in both
-  and the share a link would need. It never becomes a path. Another line names
-  up to 8 columns that have the same name in both tables and aren't in the
-  joins above, with the share of the first table's values that the second has,
-  where the database counted it, else under "share not known", "never
-  compared" or "empty in one of them". Names that more than half of the tables
-  have, such as a load date, are only counted there. Both come before a list
-  of paths.
+  and what to do about it. Those are counts of the values both tables have.
+  "May be REPEATED" means the two columns weren't compared with each other, so
+  only the most it can be is known. It says what each link is based on:
+  declared, measured, or columns that hold the same values. A join that
+  returns no rows, such as a declared link nobody filled, says so and comes
+  last. When it finds none it says what wasn't measured anywhere in the
+  database, and names the columns TrueQuery never compares: bytes, JSON,
+  true/false, times, numbers with fractions and texts over 100 characters. "No
+  path" never means there is none. A column that fits another by name only,
+  where the other just counts rows (a `sort_order`), is named as a guess to
+  check, not as a link; `table` lists it under "Can't tell". A link candidate
+  is shown under "Not counted as links", with the share of values found each
+  way, the rows per value in both and the share a link would need. It never
+  becomes a path. Another line names up to 8 columns that have the same name
+  in both tables and aren't in the joins above, with the share of the first
+  table's values that the second has, where the database counted it, else
+  under "share not known", "never compared" or "empty in one of them". Names
+  that more than half of the tables have, such as a load date, are only
+  counted there. Both come before a list of paths.
 - `name` finds the real name behind a wrong one.
 
 `path` lists links in one step first. When each of them repeats rows of
