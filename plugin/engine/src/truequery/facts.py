@@ -92,12 +92,11 @@ VALUE_FIELDS = {
 }
 
 
-def keeps_range(col: dict) -> bool:
-    """Whether the smallest and largest of a number or date column go into
-    the file, whatever `col` (what is known of it) has for a list of values.
-    The one place that decides it. Changing it needs a new `measure.FORMAT`:
-    only then are the tables measured before done again."""
-    return True
+def keeps_range(type_: str | None) -> bool:
+    """Whether the smallest and largest value of a column of this type go
+    into the file: only a date's or a timestamp's. The one place that decides
+    it: the store leaves out, and removes, what this refuses."""
+    return type_ in ("date", "timestamp")
 
 
 def _is_number(v) -> bool:
@@ -273,13 +272,31 @@ def _check(node, spec, names, where: str) -> None:
         raise ValueError(f"{where} holds something the facts store doesn't allow")
 
 
+def _entries(doc: dict) -> list[dict]:
+    """The tables in a facts file or a piece of a build."""
+    return [*(doc.get("tables") or {}).values(),
+            *([doc["table"]] if isinstance(doc.get("table"), dict) else [])]
+
+
 def _columns(doc: dict) -> list[dict]:
     """Every measured column in a facts file or a piece of a build."""
-    tables = list((doc.get("tables") or {}).values())
-    if isinstance(doc.get("table"), dict):
-        tables.append(doc["table"])
-    return [c for t in tables
+    return [c for t in _entries(doc)
             for c in ((t.get("measured") or {}).get("columns") or {}).values()]
+
+
+def strip_ranges(doc: dict) -> int:
+    """Remove the smallest and largest that `keeps_range` refuses, in
+    place: an earlier version kept them for numbers too. How many columns."""
+    found = 0
+    for table in _entries(doc):
+        types = table["declared"]["columns"]
+        for name, col in ((table.get("measured") or {}).get("columns") or {}).items():
+            if {"min", "max"} & col.keys() and not keeps_range(
+                    (types.get(name) or {}).get("type")):
+                col.pop("min", None)
+                col.pop("max", None)
+                found += 1
+    return found
 
 
 def strip_values(doc: dict) -> bool:
@@ -295,14 +312,14 @@ def strip_values(doc: dict) -> bool:
 
 def values_kept(tables: Iterable[dict]) -> dict:
     """Counts of columns, for what a command says about the values it
-    stored: with their list of values, with their smallest and largest, and
+    stored: with their list of values, with their first and last date, and
     left out by reason."""
-    out = {"lists": 0, "ranges": 0, "personal": 0, "marked": 0, "long_text": 0}
+    out = {"lists": 0, "dates": 0, "personal": 0, "marked": 0, "long_text": 0}
     for col in _columns({"tables": dict(enumerate(tables))}):
         why = col.get("personal")
         if why is None:
             out["lists"] += "values" in col
-            out["ranges"] += "min" in col or "max" in col
+            out["dates"] += "min" in col or "max" in col
         else:
             out["marked" if why == MARKED else "long_text" if why == LONG_TEXT
                 else "personal"] += 1
@@ -314,8 +331,8 @@ def stored_text(kept: dict) -> str:
     return ", and ".join([
         *([f"the list of values of {_plural(kept['lists'], 'column')} (at most "
            f"{MAX_VALUES} different)"] if kept["lists"] else []),
-        *([f"the smallest and largest of {_plural(kept['ranges'], 'number or date column')}"]
-          if kept["ranges"] else [])])
+        *([f"the first and last date of {_plural(kept['dates'], 'column')}"]
+          if kept["dates"] else [])])
 
 
 def kept_out_text(kept: dict) -> str:
@@ -670,9 +687,9 @@ class Store:
     # facts.json
     def facts(self) -> dict:
         """The finished facts; {} when there are none, or another version
-        of TrueQuery wrote them. Without the values in the file while the
-        person's config turns values off."""
-        return _without_values([self.facts_as_stored()])[0]
+        of TrueQuery wrote them. Without a value in the file that may not
+        be there: every one while the person's config turns values off."""
+        return _obey([self.facts_as_stored()])[0]
 
     def facts_as_stored(self) -> dict:
         """Only to count or remove values: never to show one."""
@@ -684,8 +701,9 @@ class Store:
         return doc
 
     def write_facts(self, doc: dict, names: set[str] | None) -> None:
-        """Values turned off since the build began aren't written."""
-        _without_values([doc])
+        """Never with a value that may not be there: they can have been
+        turned off since the build began."""
+        _obey([doc])
         check(doc, names)
         doc["missing"] = missing(doc)
         # ASCII only: a value with control characters or half a character
@@ -698,7 +716,7 @@ class Store:
     def pieces(self) -> list[dict]:
         """The finished pieces of a build that was stopped, as `facts`. A
         last line cut short by the stop is dropped."""
-        return _without_values(self.pieces_as_stored())
+        return _obey(self.pieces_as_stored())
 
     def pieces_as_stored(self) -> list[dict]:
         out = []
@@ -712,11 +730,11 @@ class Store:
         return out
 
     def write_pieces(self, pieces: list[dict]) -> None:
-        _without_values(pieces)
+        _obey(pieces)
         self._write(PROGRESS, (_line(p) for p in pieces))
 
     def add_piece(self, piece: dict, names: set[str]) -> None:
-        _without_values([piece])
+        _obey([piece])
         check_piece(piece, names)
         with _plain_errors():
             self._make_folder()
@@ -775,6 +793,20 @@ class Store:
         if self._read_text(PROGRESS) is not None:
             self.write_pieces(pieces)
         return found
+
+    def drop_ranges(self) -> bool:
+        """Remove now what `keeps_range` refuses. True when there was any.
+        Call with the lock held."""
+        self.remove_leftovers()
+        doc, pieces = self.facts_as_stored(), self.pieces_as_stored()
+        if not doc:
+            self.remove(FACTS)   # unreadable: it could hold anything
+        in_facts, in_pieces = strip_ranges(doc), sum(map(strip_ranges, pieces))
+        if in_facts:
+            self.write_facts(doc, None)
+        if in_pieces:
+            self.write_pieces(pieces)
+        return bool(in_facts or in_pieces)
 
     def mark(self, private: dict) -> dict[str, list[str]]:
         """Add {table: columns} a contract marks `pii: true` to the marks
@@ -852,12 +884,12 @@ def _try_lock(handle, path: str) -> bool:
         return False
 
 
-def _without_values(docs: list[dict]) -> list[dict]:
-    """The facts files or pieces, in place, without their values while the
-    person's config turns values off."""
-    if any(docs) and settings.facts_values_off():
-        for doc in filter(None, docs):
-            strip_values(doc)
+def _obey(docs: list[dict]) -> list[dict]:
+    """The facts files or pieces, in place, without the values that may not
+    be there."""
+    off = any(docs) and settings.facts_values_off()
+    for doc in filter(None, docs):
+        (strip_values if off else strip_ranges)(doc)
     return docs
 
 
@@ -907,15 +939,23 @@ def forget(store: Store) -> dict:
     return {"files": removed, "bytes": size, "left": len(other)}
 
 
-def remove_values(target: Target) -> bool:
-    """What the person's config turned off goes first, as in
-    `turn_values_off`, but isn't remembered for the database: taking the line out of the config
-    is enough to have values again. True when there was one."""
+def remove_values(target: Target) -> str:
+    """What the rules don't allow any more goes first. What the
+    person's config turned off isn't remembered for the database:
+    taking the line out of the config is enough to have values again. In
+    words, what was removed, or ""."""
     store = Store(target.id, target.root)
     if not store.files()[0]:
-        return False
+        return ""
     with store.lock():
-        return store.drop_values()
+        if settings.facts_values_off():
+            return REMOVED if store.drop_values() else ""
+        return REMOVED_RANGES if store.drop_ranges() else ""
+
+
+REMOVED = "removed the values stored before"
+REMOVED_RANGES = ("removed the smallest and largest of number columns, stored by an "
+                  "earlier version")
 
 
 def turn_values_off(target: Target) -> bool:
@@ -959,6 +999,11 @@ def shown(name: str) -> str:
     return "".join(c if c.isprintable() else "?" for c in str(name))
 
 
+def _old_ranges(columns: int) -> str:
+    return (f"the smallest and largest of {_plural(columns, 'number column')}, "
+            "stored by an earlier version")
+
+
 def status_lines(name: str, store: Store) -> list[str]:
     """What is stored for one database. No values, and no table names."""
     meta, doc, why_off = store.meta(), store.facts_as_stored(), settings.facts_values_off()
@@ -999,20 +1044,24 @@ def status_lines(name: str, store: Store) -> list[str]:
         lines.append("  build     finished" + (
             f", with {_plural(asked, 'thing')} not measured" if asked else "")
             + (f" ({GO_ON})" if limited(doc) else ""))
-    kept = values_kept({**(doc.get("tables") or {}), **{
-        p["name"]: p["table"] for p in pieces if "table" in p}}.values())
+    tables = {**(doc.get("tables") or {}), **{
+        p["name"]: p["table"] for p in pieces if "table" in p}}
+    older, kept = strip_ranges({"tables": tables}), values_kept(tables.values())
     has, out = stored_text(kept), kept_out_text(kept)
     if unread:
         lines.append("  values    unknown: the facts can't be read"
                      + (f". They aren't shown ({off})" if why_off else ""))
-    elif has and why_off:
-        lines.append(f"  values    not shown ({off}). Still in the file: {has}. The next "
-                     "run removes them first")
-    elif has:
-        lines.append(f"  values    stored: {has}" + (f"; {out}" if out else ""))
-        lines.append(f"            {to_keep_none()}")
+    elif why_off and (has or older):
+        lines.append(f"  values    not shown ({off}). Still in the file: "
+                     f"{has or _old_ranges(older)}. The next run removes them first")
     else:
-        lines.append("  values    none stored" + (f" ({off})" if off else ""))
+        lines.append(f"  values    stored: {has}" + (f"; {out}" if out else "")
+                     if has else "  values    none stored" + (f" ({off})" if off else ""))
+        if has:
+            lines.append(f"            {to_keep_none()}")
+        if older:
+            lines.append(f"            not shown: {_old_ranges(older)}. The next run "
+                         "removes them first")
     lines.append(f"  size      {_size(store.size())}")
     lines.append(f"  where     {store.path(FACTS if FACTS in ours else PROGRESS)}")
     return lines

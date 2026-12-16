@@ -16,13 +16,15 @@ import pytest
 from truequery import cli, facts as F, project as P, settings
 
 SECRET = "zebra-quartz-7731"
-NAMES = {"main", "main.orders", "main.old", "id", "status", "TEXT", "INTEGER",
-         "string", "integer"}
+NAMES = {"main", "main.orders", "main.old", "id", "status", "day", "TEXT", "INTEGER",
+         "DATE", "string", "integer", "date"}
 AT = "2026-01-02T03:04:05+00:00"
 
 
 def doc(values=True):
-    columns = {"id": {"nulls": 0, "distinct": 30, "whole": True, "min": 1, "max": 30},
+    columns = {"id": {"nulls": 0, "distinct": 30, "whole": True},
+               "day": {"nulls": 0, "distinct": 30, "min": "2024-01-01",
+                       "max": "2024-01-30"},
                "status": {"nulls": 0, "distinct": 2, "max_length": 17,
                           "digits": False, "values": [SECRET, "paid"]}}
     out = {
@@ -32,6 +34,7 @@ def doc(values=True):
             "type": "table",
             "declared": {"columns": {
                 "id": {"type": "integer", "native": "INTEGER", "nullable": False},
+                "day": {"type": "date", "native": "DATE", "nullable": False},
                 "status": {"type": "string", "native": "TEXT", "nullable": True}},
                 "keys": []},
             "measured": {"at": AT, "rows": 30, "all_rows": True,
@@ -330,7 +333,7 @@ def test_a_marked_column_loses_its_values_at_once(tmp_path):
         assert SECRET not in Path(store.path(name)).read_text(encoding="utf-8")
     for table in (store.facts()["tables"]["main.orders"], store.pieces()[0]["table"]):
         assert table["measured"]["columns"]["status"]["personal"] == F.MARKED
-        assert table["measured"]["columns"]["id"]["min"] == 1
+        assert table["measured"]["columns"]["day"]["min"] == "2024-01-01"
     # The mark outlives store.json: the facts say it too.
     Path(store.path("store.json")).write_text("", encoding="utf-8")
     with store.lock():
@@ -486,7 +489,7 @@ def test_a_mark_covers_columns_computed_from_others(tmp_path):
     store.mark({"orders": {"status"}})
     columns = store.facts()["tables"]["main.orders"]["measured"]["columns"]
     assert columns["norm"]["personal"] == F.COMPUTED
-    assert columns["id"]["max"] == 30          # not computed, not marked
+    assert columns["day"]["max"] == "2024-01-30"          # not computed, not marked
     assert SECRET not in Path(store.path(F.FACTS)).read_text(encoding="utf-8")
 
 
@@ -550,7 +553,7 @@ def test_the_file_is_written_piece_by_piece_and_whole_or_not_at_all(
         {**doc(), "missing": F.missing(doc())}, indent=1) + "\n"
     before = path.read_bytes()
     bad = doc()
-    bad["tables"]["main.orders"]["measured"]["columns"]["id"]["max"] = float("nan")
+    bad["tables"]["main.orders"]["measured"]["columns"]["day"]["max"] = float("nan")
     monkeypatch.setattr(F, "check", lambda *a: None)
     with pytest.raises(ValueError):
         store.write_facts(bad, NAMES)
@@ -757,11 +760,11 @@ def test_values_turned_off_for_all_go_but_arent_a_choice_for_the_database(tmp_pa
     store = filled(root)
     target = F.resolve(str(root), "shop", conns(root))
     config("facts_values: false\n")
-    assert F.remove_values(target) is True and F.remove_values(target) is False
+    assert F.remove_values(target) == F.REMOVED and F.remove_values(target) == ""
     assert SECRET not in Path(store.path(F.FACTS)).read_text(encoding="utf-8")
     assert store.meta()["values"] is True
     F.forget(store)
-    assert F.remove_values(target) is False and not os.path.exists(store.folder)
+    assert F.remove_values(target) == "" and not os.path.exists(store.folder)
 
 
 def test_status_says_what_is_stored_and_how_to_keep_none(tmp_path):
@@ -779,7 +782,7 @@ def test_status_says_what_is_stored_and_how_to_keep_none(tmp_path):
         return text
     where = settings.user_config_label()
     assert ("  values    stored: the list of values of 1 column (at most 50 different), "
-            "and the smallest and largest of 1 number or date column; no value of 4 "
+            "and the first and last date of 1 column; no value of 4 "
             "other columns: 2 may be personal, 1 marked pii in a contract, 1 long text\n"
             f"            to keep none: facts_values: false in {where}\n") in said()
     config("facts_values: false\n")
@@ -793,5 +796,76 @@ def test_status_says_what_is_stored_and_how_to_keep_none(tmp_path):
     assert f"No values will be stored (facts_values: false in {where})" in said()
 
 
-def test_one_rule_decides_about_smallest_and_largest():
-    assert F.keeps_range({"distinct": 10**9}) is True
+def ranged(numbers=True) -> dict:
+    """The facts as a version before this one kept them."""
+    old = doc()
+    if numbers:
+        old["tables"]["main.orders"]["measured"]["columns"]["id"].update(
+            min=70012345, max=79954321)
+    return old
+
+
+def test_only_dates_keep_a_smallest_and_largest():
+    kept = {t for t in ("date", "timestamp", "integer", "number", "boolean", "string",
+                        "DATE", "", None) if F.keeps_range(t)}
+    assert kept == {"date", "timestamp"}
+    old = ranged()
+    del old["tables"]["main.orders"]["declared"]["columns"]["day"]
+    assert F.strip_ranges(old) == 2          # nor one whose type isn't known
+    assert F.strip_ranges(old) == 0
+
+
+@pytest.mark.parametrize("text", ["", "facts_values: false\n"])
+def test_the_ranges_of_numbers_in_an_older_file(tmp_path, text):
+    """Not shown, then gone at the next `--measure`, before it connects."""
+    root = project(tmp_path)
+    store, plain = filled(root), json.JSONEncoder(indent=1)
+    files = [Path(store.path(n)) for n in (F.FACTS, F.PROGRESS, "facts.json.12.tmp")]
+    table = ranged()["tables"]["main.orders"]
+    files[0].write_text(plain.encode(ranged()), encoding="utf-8")
+    files[1].write_text(json.dumps({"piece": "table", "values": True, "table": table,
+                                    "name": "main.orders"}) + "\n", encoding="utf-8")
+    files[2].write_text(plain.encode(table), encoding="utf-8")
+
+    def extremes(text) -> bool:
+        return "70012345" in text or "79954321" in text
+    assert all(extremes(f.read_text(encoding="utf-8")) for f in files)
+    config(text)
+    assert not extremes(repr([store.facts(), store.pieces()]))
+    assert store.facts()["tables"]["main.orders"]["measured"]["columns"]["id"] == {
+        "nulls": 0, "distinct": 30, "whole": True}
+    status = "\n".join(F.status_lines("shop", store))
+    assert "The next run removes them first" in status and not extremes(status)
+    if not text:
+        assert ("            not shown: the smallest and largest of 1 number column, "
+                "stored by an earlier version. The next") in status
+        assert "and the first and last date of 1 column\n" in status
+    target = F.resolve(str(root), "shop", conns(root))
+    assert F.remove_values(target) == (F.REMOVED if text else F.REMOVED_RANGES)
+    assert F.remove_values(target) == ""
+    assert not files[2].exists()
+    assert not any(extremes(f.read_text(encoding="utf-8")) for f in files[:2])
+    assert ("2024-01-30" in files[0].read_text(encoding="utf-8")) is (not text)
+    assert store.meta()["values"] is True
+    assert "earlier version" not in "\n".join(F.status_lines("shop", store))
+
+
+def test_an_older_file_with_only_ranges_and_the_switch_off(tmp_path):
+    store = filled(project(tmp_path))
+    old = ranged()
+    columns = old["tables"]["main.orders"]["measured"]["columns"]
+    del columns["day"], columns["status"]
+    Path(store.path(F.FACTS)).write_text(json.dumps(old), encoding="utf-8")
+    said = "\n".join(F.status_lines("shop", store))
+    assert "values    none stored\n            not shown: the smallest" in said
+    config("facts_values: false\n")
+    said = "\n".join(F.status_lines("shop", store))
+    assert "Still in the file: the smallest and largest of 1 number column, " in said
+
+
+def test_a_damaged_file_goes_at_the_next_measure(tmp_path):
+    root = project(tmp_path)
+    store = filled(root)
+    Path(store.path(F.FACTS)).write_text('{"max": 79954321', encoding="utf-8")
+    F.remove_values(F.resolve(str(root), "shop", conns(root)))
+    assert not os.path.exists(store.path(F.FACTS))
