@@ -47,7 +47,7 @@ there.
    to its tables. While a contract that mentions `pii` has a mistake in the
    file itself, every value is hidden, for every table, and the output names
    the file. These are now mistakes too: a key written twice in one place,
-   an empty `pii:` under a column, and version 1 `columns` that mention `pii`
+   an empty or null `pii:` under a column, and version 1 `columns` that mention `pii`
    without marking (`email: "string, pii"`).
 3. **`verify_query.timeout_ms` in `DATA.md` is at most five minutes.** A
    larger value is an error.
@@ -61,7 +61,8 @@ there.
     or `dataset: customer_data` with `relation: "main.customer data"`, as
     `init --from-db` writes it;
   - a version 1 mark that isn't a plain list: `pii: email`, a map,
-    `[{name: email}]`, `[person.email]`;
+    `[{name: email}]`, `[person.email]`, or a quoted or dotted name under
+    `columns` (`person.email: {pii: true}`);
   - the query renames the column in a CTE's or subquery's column list,
     takes it from a later branch of a `UNION`, reads it in a CTE named like
     its table (`with person as (select * from raw.person)`), or returns the
@@ -87,7 +88,7 @@ there.
   it, its checks don't run, and values stay hidden until it's fixed. So is
   a contract with the same key twice in one place: YAML keeps the last one,
   which could drop a column or a mark without a word. And so is `pii:` with
-  nothing after it under a column, or version 1 `columns` whose text mentions
+  nothing or `null` after it under a column, or version 1 `columns` whose text mentions
   `pii` (`email: "string, pii"`, `[string, pii]`): write `pii: true` or
   `pii: false` under the column. Files ending in
   `.YAML` or `.YML` in `contracts/` and `metrics/` are read too.

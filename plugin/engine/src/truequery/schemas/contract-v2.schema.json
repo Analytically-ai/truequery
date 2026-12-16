@@ -466,7 +466,7 @@
           ]
         },
         "pii": {
-          "type": ["boolean", "null"]
+          "type": "boolean"
         },
         "status": {
           "type": ["string", "null"],

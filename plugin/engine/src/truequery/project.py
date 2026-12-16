@@ -583,6 +583,9 @@ def _load_contract(path: str) -> dict:
     return raw
 
 
+LINK_OUT = " (a link out of the project)"
+
+
 class Contracts(dict):
     """{lower(table): contract}, plus what the files that were left out say
     about personal columns: their keys and checks aren't used, their `pii`
@@ -612,7 +615,7 @@ class Contracts(dict):
         real_root, real = os.path.realpath(root), os.path.realpath(path)
         try:
             if not real.startswith(real_root.rstrip(os.sep) + os.sep):
-                self.unreadable.append(f"{rel} (a link out of the project)")
+                self.unreadable.append(rel + LINK_OUT)
                 return
             with open(path, "rb") as handle:
                 text = handle.read()

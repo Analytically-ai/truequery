@@ -1279,9 +1279,12 @@ def unreliable(contracts) -> str:
 
 
 def hidden_why(contracts) -> str:
-    return (f"every value is hidden: {unreliable(contracts)}. Ask the user to fix it "
-            "(`truequery contract validate` says what is wrong); don't remove "
-            "a mark to see the values")
+    from truequery import project
+    how = ("put the file itself there" if all(
+        rel.endswith(project.LINK_OUT) for rel in marks_unreadable(contracts))
+        else "fix it (`truequery contract validate` says what is wrong)")
+    return (f"every value is hidden: {unreliable(contracts)}. Ask the user to "
+            f"{how}; don't remove a mark to see the values")
 
 
 def builds(contracts: dict, rel: str | None, dataset: str | None = None) -> list[str]:

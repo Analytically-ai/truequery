@@ -436,20 +436,28 @@ def test_marks_in_odd_places(shop, capsys, contract):
 @pytest.mark.parametrize("columns", [
     "{shade: 'string, pii, not null'}", "{shade: {tags: 'pii, gdpr'}}", "|\n  shade: pii",
     "{shade: [string, pii]}", "[id, 'shade: pii']", "{shade: {pii: {level: high}}}",
-    "{shade: {type: string, pii:true}}", "{shade: {string, pii}}"])
+    "{shade: {type: string, pii:true}}", "{shade: {string, pii}}", "[id, pii]",
+    "[{shade: 'string, pii'}]"])
 def test_version_1_columns_that_mention_pii_are_a_mistake(shop, capsys, columns):
     """They can be anything there, so what they mean isn't guessed; `contract
     validate` says what to write."""
     out = shop(HEAD + f"columns: {columns}\n", capsys)
     assert "Zsecret" not in out and HIDDEN in out
     assert cli.main(["contract", "validate"]) == 1
-    assert "write `pii: true` or `pii: false`" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "write `pii: true` or `pii: false`" in said and "'None'" not in said
 
 
 @pytest.mark.parametrize("contract, hidden", [
     (HEAD + "columns: {shade: {type: string, pii: true, comment: pii of the guest}}\n", True),
     (HEAD + "columns: {shade: pii}\n", True), (HEAD + "columns: {shade: {tags: [pii]}}\n", True),
     (HEAD + "columns: [{name: shade, pii: true}]\n", True),
+    (HEAD + "columns:\n- id: {type: integer}\n- shade: {type: string, pii: true}\n- town: string\n", True),
+    (HEAD + "columns:\n- id: integer\n- shade: pii\n", True),
+    (HEAD + "columns:\n- id: integer\n- pii_flag: boolean\n", False),
+    (HEAD + "columns: [id, pii_flag, shade]\n", False),
+    (HEAD + "columns: {people.shade: {type: string, pii: true}}\n", True),
+    (HEAD + "columns: {'`shade`': {pii: true}}\n", True), (HEAD + "columns: {'\"shade\"': {pii: true}}\n", True),
     (HEAD + "pii: [shade]\ncolumns: {shade: 'string, pii'}\n", True),
     (HEAD + "columns: {shade: {type: string, pii: false, comment: not pii}}\n", False),
     (HEAD + "columns: {shade: {type: string, description: the pii is gone}}\n", False),

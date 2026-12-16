@@ -564,7 +564,7 @@ def _validate_columns_v2(columns, is_draft: bool, path: str) -> dict:
         if "pii" in spec and not isinstance(pii, bool):
             raise ValueError(
                 f"{path}: columns.{col_name}.pii must be a boolean"
-                + (" (it is empty: write true or false)" if pii is None else ""))
+                + (" (it is empty or null: write true or false)" if pii is None else ""))
         col_status = spec.get("status")
         if col_status is not None:
             if col_status not in CONTRACT_V2_STATUSES:
@@ -1497,7 +1497,9 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
         nonlocal unclear
         if len(path) < 2:     # nothing between the top of the file and the mark
             unclear = True
-        names.update(path[1:])
+        for part in path[1:]:     # `people.shade`, or a name in quotes
+            bare = part.replace('"', "").replace("`", "").strip()
+            names.update((part, bare, bare.rpartition(".")[2] or bare))
 
     def says_pii(word: str) -> bool:
         return bool(_PII_WORD.search(word.replace("_", " "))) and not (
@@ -1630,10 +1632,17 @@ def unclear_mark(raw: dict) -> str | None:
     if isinstance(cols, dict):
         entries = [(str(c), v, {"columns": {c: v}}) for c, v in cols.items()]
     elif isinstance(cols, list):
-        entries = [(str(v.get("name", v.get("column"))),
-                    {k: x for k, x in v.items() if k not in ("name", "column")},
-                    {"columns": [v]}) if isinstance(v, dict)
-                   else (str(v), v, {"columns": [v]}) for v in cols]
+        entries = []
+        for v in cols:
+            if not isinstance(v, dict):
+                if not re.fullmatch(r"\w+", str(v)) or str(v).lower() == "pii":
+                    entries.append((str(v), v, {"columns": [v]}))
+            elif "name" in v or "column" in v:
+                entries.append((str(v.get("name", v.get("column"))),
+                                {k: x for k, x in v.items() if k not in ("name", "column")},
+                                {"columns": [v]}))
+            else:      # `- shade: {pii: true}`
+                entries += [(str(c), x, {"columns": {c: x}}) for c, x in v.items()]
     else:
         entries = [("columns", cols, {"columns": cols})]
     for name, value, alone in entries:
@@ -1645,9 +1654,12 @@ def unclear_mark(raw: dict) -> str | None:
         if unclear or name.lower() not in marks and mentions_pii(
                 yaml.compose(yaml.safe_dump({"type": no_none(value)}),
                              yaml.SafeLoader)):
-            return (f"columns: {name[:60]!r} mentions pii, but not as a mark: write "
-                    "`pii: true` or `pii: false` under the column, or list it "
-                    "in `pii:` at the top")
+            how = ("write `pii: true` or `pii: false` under the column, or "
+                   "list it in `pii:` at the top")
+            if value is cols or not isinstance(cols, dict) and not says:
+                how = ("write `pii: true` or `pii: false` under each column: "
+                       "`columns: {name: {type: string, pii: true}}`")
+            return f"columns: {name[:60]!r} mentions pii, but not as a mark: {how}"
     return None
 
 
