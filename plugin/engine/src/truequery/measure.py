@@ -1,8 +1,8 @@
 """`truequery init --from-db NAME --measure`: facts about a database from
 its rows, into the facts store (`facts.py`).
 
-Per table: rows, NULLs, distinct values, short value lists, smallest and
-largest, and which columns (or pairs) are unique. Between tables: links,
+Per table: rows, NULLs, distinct values, short value lists, first and last
+dates, and which columns (or pairs) are unique. Between tables: links,
 how many rows each side has per value, and near-copies
 (`measurelinks.py`). The SQL is in `measuresql.py`.
 
@@ -33,6 +33,7 @@ from truequery import contract_v2
 from truequery import facts as F
 from truequery import initfrom as IF
 from truequery import project as P
+from truequery import settings
 from truequery.adapters import errors
 from truequery.measuresql import DATE, DIALECTS, NUMBER, OTHER, TEXT
 from truequery.resultcheck import MAX_TIMEOUT_MS
@@ -54,6 +55,8 @@ MAX_KEY_LENGTH = 100              # a longer text is prose, not a key
 MAX_PAIR_TRIES = 15               # pairs tried as a two-column key, per table
 MAX_PAIR_KEYS = 3                 # found, then no more are tried
 MIN_REPEATS = 3                   # repeats expected if a pair were unrelated
+
+NAMES_SHOWN = 5                   # columns with a list, in the summary
 
 FORMAT = 3                        # change it to measure everything again
 
@@ -338,7 +341,7 @@ def _personal_by_values(column, values: list) -> str | None:
         return "its values look like card numbers"
     why = IF.personal_data_reason(column.name, "string", texts)
     if not why and any(len(v) > PROSE and " " in v.strip() for v in texts):
-        why = "long text, which can hold anything"
+        why = F.LONG_TEXT
     return why
 
 
@@ -677,16 +680,20 @@ def _names(tables: list[Table], database: str) -> set[str]:
 def prepare(store: F.Store, target: F.Target, values: bool | None,
             private: dict, say) -> tuple[bool, dict]:
     """(store values?, every marked column), after removing what may not
-    stay. With the lock held."""
+    stay. With the lock held. What the person's config turned off isn't
+    remembered as a choice about this database."""
+    if values:
+        F.refuse_values()
     store.remove_leftovers()
+    off = settings.facts_values_off()
     keep, note = F.choose_values(store.meta(), values, store.meta_lost())
-    if note:
+    if note and not off:
         say(note)
-    if not keep and store.drop_values():
-        say("removed the values stored before")
+    if store.drop_values() if off or not keep else store.drop_ranges():
+        say(F.REMOVED if off or not keep else F.REMOVED_RANGES)
     store.set_meta(kind=target.kind, database=target.database, values=keep,
                    connection_id=target.connection_id)
-    return keep, store.mark(private)
+    return keep and not off, store.mark(private)
 
 
 def build(target: F.Target, connect, *, wanted: list[str] | None = None,
@@ -895,7 +902,7 @@ def _reuse(tables, pieces, old, values, redo) -> list[Table]:
 
 
 def summary(result: Result) -> dict:
-    """Counts and places, no values and no names from the data."""
+    """Counts, places and names of columns. No value."""
     doc = result.doc
     entries = list(doc["tables"].values())
     measured = [e for e in entries if "measured" in e]
@@ -916,12 +923,37 @@ def summary(result: Result) -> dict:
         "limit_reached": F.limited(doc), "added_nothing": result.stuck,
         "tables_not_measured": missing["tables"],
         "not_checked": missing["other"] - F.left_out(doc), "left_out": F.left_out(doc),
-        "values_stored": doc["values"],
+        "values_stored": doc["values"], "values": _values(doc),
         "seconds": round(result.seconds, 1), "queries": result.ran["queries"],
         "rows_read": result.ran["rows"], "tables_reused": result.reused,
         "tables_changed": result.changed,
         "file": result.path,
     }
+
+
+def _values(doc: dict) -> dict:
+    """What the file has of the data: columns, never a value."""
+    off = "" if doc["values"] else settings.facts_values_off() or "--no-values"
+    return {**F.values_kept(doc["tables"].values()), "off": off,
+            "list_columns": [f"{t}.{c}" for t, entry in doc["tables"].items()
+                             for c, col in ((entry.get("measured") or {}).get(
+                                 "columns") or {}).items() if "values" in col]}
+
+
+def _values_lines(kept: dict) -> list[str]:
+    if kept["off"]:
+        return [f"none in the file ({kept['off']})"]
+    lines, names = [], kept["list_columns"]
+    has = F.stored_text(kept)
+    lines.append(f"in the file: {has}" if has else "none in the file: no column has "
+                 f"at most {F.MAX_VALUES} different values, or dates")
+    if names:
+        more = len(names) - NAMES_SHOWN
+        lines.append(f"lists: {', '.join(names[:NAMES_SHOWN])}"
+                     + (f" and {more:,} more" if more > 0 else ""))
+    if F.kept_out_text(kept):
+        lines.append(F.kept_out_text(kept))
+    return [*(F.shown(line) for line in lines), F.to_keep_none()]
 
 
 def summary_lines(name: str, result: Result) -> list[str]:
@@ -962,10 +994,8 @@ def summary_lines(name: str, result: Result) -> list[str]:
                                  "an earlier run" if s["tables_reused"] else "")
         + (f"; {n(s['tables_changed'], 'table')} measured again (rows changed)"
            if s["tables_changed"] else ""))
-    lines.append("  values       " + (
-        "short lists of values, smallest and largest are in the file "
-        "(--no-values leaves them out)" if s["values_stored"] else
-        "none in the file (--no-values)"))
+    for i, line in enumerate(_values_lines(s["values"])):
+        lines.append(("  values       " if not i else " " * 15) + line)
     lines.append(f"  file         {s['file']}")
     lines.append(f"  remove it    truequery facts forget --connection {name}")
     return lines

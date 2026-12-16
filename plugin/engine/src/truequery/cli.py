@@ -947,17 +947,24 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         turned_off = False
         keep = flag = True if args.values else False if args.no_values else None
         try:
+            if flag:
+                facts.refuse_values()
             connections = (P.load_config(root) or {}).get("connections") or {}
             # Refuses a kind it can't measure before anything is opened.
             target = facts.resolve(root, args.from_db, connections,
                                    args.db_schema, must_exist=False)
             facts.require_outside(root)
+            # First: nothing after this can leave a value behind.
+            off = S.facts_values_off()
+            if off:
+                print(f"truequery: no values stored: {off}", file=sys.stderr)
             if args.no_values:
-                # First: nothing after this can leave a value behind.
-                if facts.turn_values_off(target):
-                    print("truequery: removed the values stored before",
-                          file=sys.stderr)
+                gone = facts.REMOVED if facts.turn_values_off(target) else ""
                 turned_off = True
+            else:
+                gone = facts.remove_values(target)
+            if gone:
+                print(f"truequery: {gone}", file=sys.stderr)
             private = measure.private_columns(root, connections, target)
             store = facts.Store(target.id, root)
             if store.files()[0]:     # before the database is even opened
@@ -965,6 +972,8 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
                     keep, _marks = measure.prepare(
                         store, target, flag, private,
                         lambda line: print(f"truequery: {line}", file=sys.stderr))
+                # Not --no-values: that would be remembered for the database.
+                keep = flag if off else keep
             facts.resolve(root, args.from_db, connections, args.db_schema)
         except (P.ContextError, ValueError, facts.FactsError) as exc:
             print("truequery: init --from-db --measure: "
@@ -1074,7 +1083,8 @@ def _measure(root: str, args, target, tables: list[str] | None, private: dict,
     from truequery import adapters, facts, measure
     connections = P.load_config(root)["connections"]
     go_on = ("The tables finished so far are kept: run the same command "
-             + ("without --fresh " if args.fresh else "") + "to go on")
+             + ("without --fresh " if args.fresh else "") + "to go on. "
+             "truequery facts status says what is stored")
 
     def say(line: str) -> None:
         print(f"truequery: {facts.shown(line)}", file=sys.stderr, flush=True)
@@ -2179,8 +2189,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "and remove the ones kept before; remembered "
                              "for this database")
     p_vals.add_argument("--values", action="store_true",
-                        help="with --measure: keep short value lists, "
-                             "smallest and largest again (the default until "
+                        help="with --measure: keep short value lists and "
+                             "first and last dates again (the default until "
                              "--no-values; never for columns that look "
                              "personal)")
     p_init.add_argument("--fresh", action="store_true",

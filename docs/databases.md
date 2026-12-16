@@ -587,9 +587,9 @@ project is refused. The file holds:
 
 - per table: how many rows, declared keys, and the columns (or pairs of
   columns) that are unique, from 20 rows up;
-- per column: how many NULLs, how many different values, the smallest and
-  largest of numbers and dates, and the list of values when there are at
-  most 50 (a longer cell is cut at 200 characters). A column where no value
+- per column: how many NULLs, how many different values, the list of values
+  when there are at most 50 (a longer cell is cut at 200 characters), and
+  the first and last date of date and timestamp columns. A column where no value
   comes twice but some cells are empty is marked "unique where filled". It
   isn't a key of the table, and no draft contract suggests it as one;
 - links: declared foreign keys, and columns whose values are found in
@@ -666,10 +666,25 @@ On MySQL only the connection's own database is measured, or the one in
 every database the user can read. The output says how many tables that
 leaves without counts.
 
-**Values from your data.** The smallest and largest, and the short
-lists, are values from your tables. They are only in that file: no
-command prints them, and none goes into a contract, the evidence or a
-receipt. These columns get none:
+**Values from your data.** The short lists, and the first and last date of
+columns whose type is a date or a timestamp, are values from your tables,
+stored unless you turn them off. A number column with more than 50 different
+values keeps none, not even its smallest and largest. Nor does a column
+that holds dates as text or as numbers (`20240131`, or seconds since 1970)
+under another type: TrueQuery goes by the type and doesn't guess. Values are
+only in that file: no command prints them, and none goes into a
+contract, the evidence or a receipt. The summary says how many columns have
+values in the file, which have lists (the first five; `--json` names them
+all), how many were left out, where the file is and how to keep none:
+
+```
+  values       in the file: the list of values of 19 columns (at most 50 different), and the first and last date of 5 columns
+               lists: main.calls.agent_no, main.calls.territory_code, main.calls.minutes, main.invoices.memo, main.legacy_codes.product_id and 14 more
+               no value of 6 other columns: 5 may be personal, 1 marked pii in a contract
+               to keep none: --no-values for this database, or facts_values: false in ~/.config/truequery/config.yaml for all
+```
+
+These columns get none:
 
 - one that looks personal, or like a password, a key, a card, account or
   identity number, by its name or by any of its values;
@@ -686,12 +701,28 @@ receipt. These columns get none:
   Marking a column removes its stored values on the next run, before
   anything is read, and the mark stays until `facts forget`.
 
-The check can miss a column, so for a database where no value may be
-copied use `--no-values`. It removes the values stored before first, even
-when the run then fails, and is remembered for that connection string's
-host, user and database (and `--schema`) until `--values`, which measures
-the tables again. If the record of that choice is damaged, no values are
-kept.
+The check can miss a column. Where no value may be copied, turn them off:
+
+- for one database, with `--no-values`. It is remembered for that
+  connection string's host, user and database (and `--schema`) until
+  `--values`, which measures the tables again. If the record of that choice
+  is damaged, no values are kept.
+- for every database, in your own config:
+
+  ```yaml
+  # ~/.config/truequery/config.yaml (or $XDG_CONFIG_HOME/truequery/config.yaml)
+  facts_values: false
+  ```
+
+  `--values` is then an error. A config that can't be read counts as
+  `false`. Only your own config can say it: a `DATA.md` with `facts_values`
+  is refused. Take the line out and the next `--measure` stores values
+  again, except for a database with `--no-values`.
+
+Either way the next `--measure` first removes the values stored before, also
+when the run then fails. Until then your config already hides them:
+nothing that reads the facts sees a value. `truequery facts forget` removes
+everything at once.
 
 ```
 truequery facts status                       # what is stored, and where

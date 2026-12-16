@@ -395,7 +395,8 @@ def facts_values_refusal(where: str) -> str:
     from truequery import settings
     return (f"{where} can't be set in DATA.md, which the whole project shares: "
             "whether values from a database are kept on your machine is your "
-            f"own choice. Set it in your own config, {settings.user_config_label()}")
+            f"own choice. Set it in your own config, {settings.user_config_label()}, "
+            "or use --no-values for one database")
 
 
 def validate_connections(block, default=None) -> tuple[dict, str | None]:
