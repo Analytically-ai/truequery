@@ -841,6 +841,7 @@ def _build(store, target, reader, wanted, values, private, say, started):
         "cant_tell": links.cant_tell, "cant_tell_more": links.cant_tell_more,
         "link_candidates": links.link_candidates,
         "link_candidates_more": links.link_candidates_more,
+        "same_names": links.same_names,
         "near_copies": links.near_copies,
         "not_checked": [m for t in tables for m in t.missed] + links.missed,
         "read": {k: n + counting[k] for k, n in reader.spent.items()},

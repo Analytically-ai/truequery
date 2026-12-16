@@ -1024,8 +1024,8 @@ def test_a_pair_that_was_not_compared_is_not_called_no_link(tmp_path):
     F.check(doc, None)
     facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
     said = "\n".join(x for b in T.path(facts, "m", "b") for x in b)
-    assert "In both tables by name, not checked as a link: b_id." in said
-    assert "In both tables by name, but not found to be a link: z_id." in said
+    assert "Same name in both, not listed above: " in said
+    assert "b_id (not compared)" in said and "z_id (" in said
     for name in ("m", "b"):
         alone = "\n".join(x for b in T.table(facts, name) for x in b)
         assert "No links found to or from this table. That doesn't mean there are none" \
@@ -1075,7 +1075,7 @@ def test_a_name_that_fits_a_count_of_rows_is_a_guess(tmp_path):
     assert "so it may only number the rows of budget" in out
     out = p.ask("path", "chart", "budget")
     assert "but one that only counts rows, so a link is a guess: ledger.gl." in out
-    assert "not found to be a link: gl" not in out
+    assert "Same name in both" not in out
 
 
 def test_a_guess_is_said_of_one_column_and_only_of_the_table_it_fits(tmp_path):
@@ -1085,8 +1085,8 @@ def test_a_guess_is_said_of_one_column_and_only_of_the_table_it_fits(tmp_path):
     assert "Joining on it is a guess" in p.ask("table", "ledger.gl")
     assert "guess" not in p.ask("table", "ledger.entry")
     out = p.ask("path", "ledger", "plan")
-    assert "In both tables by name, but not found to be a link: gl." in out
-    assert "not found to be a link: gl" not in p.ask("path", "ledger", "chart")
+    assert "Same name in both, not listed above: gl (12% of ledger's values are in plan)." in out
+    assert "Same name in both" not in p.ask("path", "ledger", "chart")
 
 
 def test_a_number_that_only_its_values_tie_to_a_key_says_so(tmp_path):
@@ -1373,7 +1373,8 @@ def catalog(tables: dict[str, dict], **more) -> T.Facts:
 
 
 def alike(facts: T.Facts, name: str) -> list[str]:
-    return [t.bare for t in facts.alike.of(next(t for t in facts.tables if t.bare == name))]
+    return [t.bare for t, _ in facts.alike.of(
+        next(t for t in facts.tables if t.bare == name))]
 
 
 def columns_(*names, kind="string") -> dict:
@@ -1417,8 +1418,134 @@ def test_next_to_a_strong_candidate_weak_ones_are_left_out():
     tables = {**OTHERS, **{f"p{n}": columns_(f"p{n}") for n in range(10)}, "orders": ORDERS,
               "bills": columns_("doc_ref", "buyer", "placed_on", "bill_a", "bill_b")}
     assert alike(catalog(tables), "orders") == ["bills"]
-    strong = {"orders_new": {**ORDERS, **columns_("x")}}     # 0.87, and 0.435 for bills
-    assert alike(catalog({**tables, **strong}), "orders") == ["orders_new"]
+    weak = {**tables, "bills": columns_("doc_ref", "buyer", "bill_a")}
+    assert alike(catalog(weak), "orders") == ["bills"]
+    strong = {"orders_new": {**ORDERS, **columns_("x")}}
+    assert alike(catalog({**weak, **strong}), "orders") == ["orders_new"]
+
+
+def test_loader_columns_alone_make_no_candidate():
+    """Staging tables of one source: the same five columns around each one's
+    own, which most tables of the schema have."""
+    loaded = ("load_key", "batch_no", "source_file", "loaded_at", "line_no")
+    facts = catalog({f"stg_{w}": columns_(*loaded, *(f"{w}_{c}" for c in "abcd"))
+                     for w in ("parcel", "driver", "truck", "depot", "route", "invoice")}
+                    | {f"mart_{w}": columns_(*loaded[:2], f"{w}_x", f"{w}_y")
+                       for w in ("claim", "vendor", "tariff", "holiday", "crew", "toll")})
+    assert not any(alike(facts, t.bare) for t in facts.tables)
+
+
+def test_a_look_alike_of_a_look_alike_comes_last_and_says_so():
+    tables = {**OTHERS, **{f"p{n}": columns_(f"p{n}") for n in range(10)},
+              "orders": ORDERS,
+              "web_sales": columns_("doc_ref", "buyer", "placed_on", "page", "till", "clerk"),
+              # Two columns of `orders`, and most of `web_sales`; one, and most.
+              "till_log": columns_("buyer", "placed_on", "page", "till", "clerk"),
+              "till_note": columns_("buyer", "page", "till", "clerk", "y_a", "y_b", "y_c")}
+    facts = catalog(tables)
+    assert alike(facts, "orders") == ["web_sales", "till_log"]
+    out = "\n".join("\n".join(b) for b in T.table(facts, "orders"))
+    assert "- till_log (not measured (not asked for)): both resemble web_sales; 2 of its 5 columns are " \
+        "here too" in out
+    assert out.count("both resemble") == 1
+    # One column of its own in common isn't enough.
+    del tables["till_log"], tables["till_note"]
+    one = catalog({**tables, "orders_web_till": columns_("page", "till", "clerk", "buyer")})
+    assert "orders_web_till" in alike(one, "web_sales")
+    assert alike(one, "orders") == ["web_sales"]
+
+
+def agreeing(tmp_path, columns: int) -> Project:
+    """Two lists of the same people without a word in common; they agree on
+    `columns` of: a number, a label, an old number."""
+    def label(i):
+        return f"L{i * 7919 % 1000003:07d}"
+
+    def old(i):
+        return i * 7907 ** 2 % 99999989 + 10 ** 6
+    here, there = ("ref", "label", "former_id"), ("nr", "caption", "was_id")
+    cells = (lambda i: i * 104729, label, old)
+
+    def made_of(names, n, at):
+        extra = [f"{names[0]}_x{k}" for k in range(6)]
+        return (", ".join([f"{c} {k}" for c, k in zip(names, ("INTEGER", "TEXT", "INTEGER"))]
+                          + [f"{c} REAL" for c in extra]),
+                rows(n, *[f if k < columns else (lambda i, k=k: f"{at}{k}-{i}")
+                          for k, f in enumerate(cells)],
+                     *[lambda i: i / 7] * 6))
+    return made(tmp_path, {"members": made_of(here, 300, "m"), "club": made_of(there, 280, "c"),
+                           "gate": ("gate_id INTEGER PRIMARY KEY, width INTEGER",
+                                    rows(30, lambda i: i * 23, lambda i: i % 4))})
+
+
+def test_tables_that_agree_on_several_columns_are_candidates(tmp_path):
+    p = agreeing(tmp_path / "3", 3)
+    out = p.ask("table", "members")
+    said = out[out.index(T.MAY_BE_SAME):]
+    assert "- club (280 rows" in said
+    assert "values match on 3 columns: ref, label, former_id" in said
+    # Two: as in an order and its lines.
+    out = agreeing(tmp_path / "2", 2).ask("table", "members")
+    assert "Joins:" in out and T.MAY_BE_SAME not in out
+    # A date or a column of a few values agrees by accident: it isn't the third.
+    for change in ("date", "few"):
+        doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+        former = doc["tables"]["main.members"]
+        if change == "date":
+            former["declared"]["columns"]["former_id"]["type"] = "date"
+        else:
+            former["measured"]["columns"]["former_id"]["distinct"] = T.FEW_KINDS
+        facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
+        assert alike(facts, "members") == [], change
+
+
+SAME = "Same name in both, not listed above: "
+
+
+def test_path_names_the_columns_of_one_name_it_doesnt_list(tmp_path):
+    def name_(i):
+        return f"N{i * 7919 % 1000003:07d}"
+    p = made(tmp_path, {
+        "ledger": ("entry_id INTEGER PRIMARY KEY, shop_id INTEGER, booked DATE, label TEXT, "
+                   "state TEXT, note_text TEXT, member_email TEXT, load_day TEXT",
+                   rows(400, lambda i: i * 104729, lambda i: (i % 40 + 1) * 37,
+                        lambda i: f"2024-01-{i % 28 + 1:02d}", name_, lambda i: "ab"[i % 2],
+                        lambda i: f"t{i % 97}", lambda i: f"u{i}@example.com", lambda i: "x")),
+        "shops": ("shop_id INTEGER PRIMARY KEY, booked DATE, label TEXT, state TEXT, "
+                  "member_email TEXT, load_day TEXT, size INTEGER, "
+                  + ", ".join(f"x{n} REAL" for n in range(6)),
+                  rows(40, lambda i: i * 37, lambda i: f"2021-01-{i % 28 + 1:02d}",
+                       lambda i: name_(i) if i < 4 else f"q{i}", lambda i: "bc"[i % 2],
+                       lambda i: f"u{i + 398}@example.com", lambda i: "x", lambda i: i % 7,
+                       *[lambda i: i / 7] * 6)),
+        **{f"t{n}": (f"t{n}_id INTEGER, load_day TEXT", [(n * 100 + i, "x") for i in range(9)])
+           for n in range(9)}})
+    out = p.ask("path", "ledger", "shops")
+    [line] = [x for x in out.split("\n") if x.startswith(SAME)]
+    assert "shop_id" in out.split(SAME)[0] and "shop_id" not in line
+    assert "label (0.75% of ledger's values are in shops, 7.5% the other way)" in line
+    assert "state (50% of ledger's values are in shops)" in line
+    assert "booked (0% of ledger's values are in shops)" in line
+    # Every table has it; personal columns show a share at most.
+    assert "load_day" not in line and "Left out: 1 name that most tables have." in line
+    assert "member_email (" in line and "@" not in out and "u1" not in out
+    assert SAME not in p.ask("table", "ledger")
+    assert SAME not in p.ask("path", "ledger", "ledger")
+    # Files measured before don't have the share: not known, not 0.
+    doc = json.loads(p.facts_file().read_text(encoding="utf-8"))
+    old = {**doc, "same_names": []}
+    facts = T.Facts("shop", [T._database({**T._EMPTY, **old}, "sqlite", "main", True)])
+    said = "\n".join(x for b in T.path(facts, "ledger", "shops") for x in b)
+    assert "label (not compared)" in said
+
+
+def test_path_lists_eight_names_and_counts_the_rest():
+    names = [f"c{n}" for n in range(11)]
+    facts = catalog({**OTHERS, "one": columns_("row_id", *names), "two": columns_(
+        "row_id", *names)})
+    out = "\n".join("\n".join(b) for b in T.path(facts, "one", "two"))
+    [line] = [x for x in out.split("\n") if x.startswith(SAME)]
+    assert line.count("(not compared)") == T.MAX_SAME == 8 and "and 3 more" in line
 
 
 def test_a_column_that_points_at_a_table_makes_it_no_candidate(tmp_path):
@@ -1573,3 +1700,40 @@ def test_candidates_of_many_tables_dont_take_long():
     before = time.perf_counter()
     assert all(len(facts.alike.of(t)) <= 8 for t in facts.tables)
     assert len(facts.tables) == 320 and time.perf_counter() - before < 30
+
+
+def test_a_stored_share_is_said_from_the_first_table_s_side():
+    tables = {**OTHERS, "one": columns_("memo"), "two": columns_("memo")}
+    facts = catalog(tables, same_names=[{"column": "memo", "tables": ["main.two", "main.one"],
+                                         "share": [0.6, 0.1], "exact": False}])
+    for a, b, said in (("one", "two", "about 10% of one's values are in two, about 60% the "
+                                      "other way"), ("two", "one", "about 60% of two's "
+                                                                   "values are in one")):
+        out = "\n".join("\n".join(x) for x in T.path(facts, a, b))
+        assert SAME + f"memo ({said})." in out
+    exact = catalog(tables, same_names=[{"column": "memo", "tables": ["main.two", "main.one"],
+                                         "share": [1, 0.1], "exact": True}])
+    assert "memo (10% of one's values are in two, 100% the other way)" in "\n".join(
+        "\n".join(x) for x in T.path(exact, "one", "two"))
+
+
+def test_dates_that_dont_meet_share_nothing_and_others_arent_compared(tmp_path):
+    def day(i, year):
+        return f"{year}-{i % 12 + 1:02d}-{i % 28 + 1:02d}"
+    p = made(tmp_path, {name: (f"{name}_id INTEGER PRIMARY KEY, seen_on DATE, met_on DATE, "
+                               + ", ".join(f"{name}_{n} REAL" for n in range(5)),
+                               rows(200, lambda i: i * 7919 + at, lambda i: day(i, year),
+                                    lambda i: day(i, 2020), *[lambda i: i / 7] * 5))
+                        for name, at, year in (("gulls", 0, 2021), ("terns", 10 ** 8, 2023))})
+    out = p.ask("path", "gulls", "terns")
+    assert "seen_on (0% of gulls's values are in terns)" in out
+    assert "met_on (not compared)" in out
+
+
+def test_a_column_of_dozens_of_tables_makes_no_family():
+    """In fewer than half of all tables, but in far more than are listed:
+    the lines of many documents have one shape."""
+    facts = catalog({**{f"{a}{b}_lines": columns_(f"{a}{b}_ref", "line_no", "qty", "net", "tax", "unit")
+                        for a in ("kol", "mar", "nis") for b in "abcdefghi"},
+                     **{f"single{n}": columns_(f"s{n}", f"t{n}") for n in range(320)}})
+    assert alike(facts, "kola_lines") == [] == alike(facts, "nisi_lines")

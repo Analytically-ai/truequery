@@ -635,6 +635,12 @@ project is refused. The file holds:
   leaves them out of the draft contracts. At most 2 per column (4 for a key)
   and 6 per table, and for all of them together at most one query per table
   of the database (30 in a small one). The rest are counted;
+- same names: for two columns of one name that are no link, about how many of
+  each one's values the other has (`same_names`). It is worked out from what
+  the search for links has already read, so it asks nothing more, and holds
+  only columns that search read: at most 10 pairs per table, and for a name in
+  more than 12 tables only pairs with a key. `exact` says that every value was
+  compared. After a build that a limit stopped, some can be missing;
 - what wasn't measured, and why, with one count of it (`missing`). The
   summary and `truequery facts status` show it too, apart from the pairs
   left out by choice (only the likeliest few per column or table are looked
@@ -762,13 +768,16 @@ truequery facts name custmer_id                  # the closest real names
   row per X" is said only of a key with no empty cells. A unique column with
   empty cells reads "no value twice where filled", with how many are empty.
 - `search` and `table` also name tables that **may hold the same thing**: up
-  to 8 that share rare words of their name, or many of their columns, with
-  the table, without being near-copies. A word or a column that half the
-  tables have says nothing. `table` puts the differences beside each: rows,
-  what one row is, the columns only one of them has, dates and short lists
-  of values that differ. These are candidates from names, types and
-  keys: TrueQuery doesn't know what a name means, so you (or the agent)
-  choose.
+  to 8 that share rare words of their name or many of their columns with the
+  table, or whose values match the table's on three columns or more, without
+  being near-copies. A word or a column that half the tables have says nothing, and
+  neither does a column that 40 tables have. Tables that only resemble one of
+  these come last, marked "both resemble X". `table` puts the differences
+  beside each: rows, what one row is, the columns only one of them has, dates
+  and short lists of values that differ. These are candidates from names,
+  types and values: TrueQuery doesn't know what a name means, so you (or the
+  agent) choose. In a large schema expect wrong ones too, above all tables of
+  one shape, such as many lists of codes or many event logs.
 - `path` writes the join out and says whose rows it repeats, how many times,
   and what to do about it. It says what each link is based on: declared,
   measured, or columns that hold the same values. A join that returns no
@@ -779,7 +788,11 @@ truequery facts name custmer_id                  # the closest real names
   check, not as a link; `table` lists it under "Can't tell". A link candidate
   is shown under "Below the usual bar for a link", with the share of values
   found each way, the rows per value and the share a link would need. It
-  never becomes a path.
+  never becomes a path. A last line names up to 8 columns that have the same
+  name in both tables and aren't in the joins above, with the share of values
+  in common where the facts have it ("about" for an estimate), else "not
+  compared". Names that most tables have, such as a load date, are only
+  counted there.
 - `name` finds the real name behind a wrong one.
 
 `path` lists links in one step first. When each of them repeats rows of
