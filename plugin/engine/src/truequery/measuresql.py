@@ -98,6 +98,10 @@ class Sql:
         when a join says they do."""
         raise NotImplementedError
 
+    # The tables with a column that says how its texts compare, where a join
+    # goes by its left side's column; "" where the order makes no difference.
+    ordered = ""
+
     # queries
     def count(self, table: str) -> Query:
         return _one_row({"rows": "COUNT(*)"}, f"FROM {table}")
@@ -265,6 +269,7 @@ class SQLiteSql(Sql):
     _WEIGHTS = (1_000_003, 777_767_777, 479_001_599, 715_827_883, 331_804_471,
                 613_651_349, 915_827_887, 109_951_163, 845_100_401, 270_270_271,
                 573_259_391, 982_451_653)
+    ordered = "SELECT name FROM sqlite_master WHERE sql LIKE '%collate%'"
     _PLACES = (1, 2, 3, 4, -1, -2, -3, -4, -5, -6, -7, -8)
 
     def compares_as(self, col):

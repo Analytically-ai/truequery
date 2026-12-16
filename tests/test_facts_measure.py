@@ -2946,11 +2946,33 @@ def test_a_limit_among_the_candidates_ends_at_the_same_ones(tmp_path, monkeypatc
     assert len(runs) == 2 == len(calls)
     assert calls[0]["_key_link"] and not calls[1]["_key_link"]
     assert calls[1]["_candidate"]
-    # The one the limit stopped is the only one tried twice.
-    assert len({*calls[0]["_candidate"][:-1]} & {*calls[1]["_candidate"]}) == 0
+    # Only those the limit stopped are tried twice: one it left without its
+    # rows per value, and the next.
+    assert len({*calls[0]["_candidate"][:-2]} & {*calls[1]["_candidate"]}) == 0
     first = runs[0].doc
     assert F.limited(first) and first["link_candidates"]
     assert first["links"] == whole.doc["links"]
+
+
+def test_a_table_cut_short_twice_keeps_what_was_counted(tmp_path, monkeypatch):
+    """Eight texts that only a query tells from a key's: each counted once."""
+    def code(i):
+        return f"WHSE{i * 7919 % 1000003:07d}-MAINSITE"
+    monkeypatch.setattr(L, "CANDIDATE_QUERIES", 0)
+    monkeypatch.setattr(L, "CANDIDATE_COST", 0)
+    names = [f"bin_{c}" for c in "abcdefgh"]
+    db = database(
+        tmp_path / "x.sqlite",
+        moves=("move_id INTEGER PRIMARY KEY, " + ", ".join(f"{n} TEXT" for n in names), [
+            (i * 31 + 10 ** 6, *(code(i % 150 + 400 * at) for at in range(8))) for i in range(600)]),
+        **{f"t{at}": (f"{name} TEXT PRIMARY KEY, size INTEGER", [
+            (code(i + 400 * at + 5000), i % 7) for i in range(200)])
+           for at, name in enumerate(names)})
+    whole = build(db)
+    assert [s["column"] for s in whole.doc["same_names"]] == names
+    runs = ends_the_same(db, whole, "MAX_QUERIES", 56, monkeypatch)
+    assert len(runs) > 3
+    assert runs[-1].doc["same_names"] == whole.doc["same_names"]
 
 
 def test_candidates_cost_no_more_than_their_share(tmp_path, monkeypatch):
@@ -3025,8 +3047,9 @@ def test_amounts_under_one_name_are_no_candidates(tmp_path):
     assert doc["link_candidates"] == [] == doc["links"]
 
 
-def test_the_share_of_two_columns_of_one_name_costs_no_query(tmp_path, monkeypatch):
-    """Kept apart from the links: about how many values each has of the other."""
+def test_the_share_of_two_columns_of_one_name_is_one_the_database_counted(
+        tmp_path, monkeypatch):
+    """Kept apart from the links: how many values each has of the other."""
     def name(i):
         return f"N{i * 7919 % 1000003:07d}"
     db = database(
@@ -3035,33 +3058,57 @@ def test_the_share_of_two_columns_of_one_name_costs_no_query(tmp_path, monkeypat
         b=("b_id INTEGER, label TEXT", [(i * 37 + 9 ** 6, name(i + 380)) for i in range(100)]),
         c=("c_id INTEGER, label TEXT", [(i * 41 + 9 ** 7, f"z{i}") for i in range(50)]))
     doc = build(db).doc
-    got = {tuple(s["tables"]): s for s in doc["same_names"] if s["column"] == "label"}
-    assert got["main.a", "main.b"]["share"] == [0.05, 0.2]
-    assert got["main.a", "main.c"]["share"] == [0, 0]
-    assert all(s["exact"] for s in got.values()) and not links(build(db))
-    monkeypatch.setattr(L, "SAME_NAMES", 0)
-    none = build(db, fresh=True).doc
-    assert none["same_names"] == [] and none["read"] == doc["read"]
+    got = {tuple(s["tables"]): s["share"] for s in doc["same_names"] if s["column"] == "label"}
+    assert got == {("main.a", "main.b"): [0.05, 0.2], ("main.a", "main.c"): [0, 0],
+                   ("main.b", "main.c"): [0, 0]}
+    assert not links(build(db))
+    # Within what the candidates may cost: two queries, then none.
+    for allowed in (2, 0):
+        monkeypatch.setattr(L, "CANDIDATE_COST", 0)
+        monkeypatch.setattr(L, "CANDIDATE_QUERIES", allowed)
+        less = build(db, fresh=True).doc
+        assert len(less["same_names"]) == allowed
+        assert all(s in doc["same_names"] for s in less["same_names"])
+        assert less["read"]["queries"] < doc["read"]["queries"]
     monkeypatch.undo()
-    # A name in many tables: only against a key.
+    # A name in many tables: only against a key. Dates and amounts: never.
     db = database(tmp_path / "y.sqlite", **{
-        t: (f"{t}_id INTEGER, label TEXT", [
-            (i * 31 + n * 10 ** 6, name(i // per + n * 320)) for i in range(400)])
+        t: (f"{t}_id INTEGER, label TEXT, seen_on DATE, amount INTEGER", [
+            (i * 31 + n * 10 ** 6, name(i // per + n * 320), f"2024-01-{i % 28 + 1:02d}", i % 90)
+            for i in range(400)])
         for n, (t, per) in enumerate((("a", 1), ("b", 2), ("c", 2)))})
 
     def pairs():
-        return {tuple(s["tables"]) for s in build(db, fresh=True).doc["same_names"]
-                if s["column"] == "label"}
+        found = build(db, fresh=True).doc["same_names"]
+        assert {s["column"] for s in found} == {"label"}
+        return {tuple(s["tables"]) for s in found}
     assert ("main.b", "main.c") in pairs()
     monkeypatch.setattr(L, "SAME_TABLES", 2)
     assert pairs() == {("main.a", "main.b"), ("main.a", "main.c")}
 
 
-def test_a_share_from_a_part_of_the_values_says_so(tmp_path, monkeypatch):
-    monkeypatch.setattr(L, "SKETCH", 500)
-    db = database(tmp_path / "x.sqlite", **{
-        t: (f"{t}_id INTEGER, label TEXT", [
-            (i * 31 + at, f"N{(i + at) * 7919 % 1000003:07d}") for i in range(3_000)] * 2)
-        for t, at in (("a", 0), ("b", 1_800))})
-    [same] = [s for s in build(db).doc["same_names"] if s["column"] == "label"]
-    assert same["exact"] is False and all(0.3 < x < 0.5 for x in same["share"])
+def test_no_two_columns_are_compared_twice_for_a_share_of_none(tmp_path, monkeypatch):
+    """What the search for links has asked, the candidates don't ask again,
+    and it is kept: these texts differ only in the middle."""
+    def code(i):
+        return f"WHSE{i * 7919 % 1000003:07d}-MAINSITE"
+    db = database(
+        tmp_path / "x.sqlite",
+        bins=("bin_code TEXT PRIMARY KEY, size INTEGER", [(code(i), i % 7) for i in range(200)]),
+        moves=("move_id INTEGER PRIMARY KEY, bin_code TEXT", [
+            (i * 31 + 10 ** 6, code(i % 150 + 400)) for i in range(600)]))
+    asked, real = [], L._Asker.match
+
+    def match(self, a, a_cols, b, b_cols):
+        asked.append(frozenset({(a.name, *a_cols), (b.name, *b_cols)}))
+        return real(self, a, a_cols, b, b_cols)
+    monkeypatch.setattr(L._Asker, "match", match)
+    for most in (30, 0):
+        asked.clear()
+        monkeypatch.setattr(L, "CANDIDATE_QUERIES", most)
+        monkeypatch.setattr(L, "CANDIDATE_COST", 0)
+        doc = build(db, fresh=True).doc
+        assert doc["links"] == [] == doc["link_candidates"]
+        assert asked.count(frozenset({("main.bins", "bin_code"), ("main.moves", "bin_code")})) == 1
+        assert doc["same_names"] == [{
+            "column": "bin_code", "tables": ["main.bins", "main.moves"], "share": [0, 0]}]

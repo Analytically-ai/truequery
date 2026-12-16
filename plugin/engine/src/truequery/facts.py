@@ -190,8 +190,9 @@ _LINK = {
     "measured": {"at": _TIME, "all_rows": _is_flag, "share": _is_number,
                  "share_back": _is_number},
     "rows_per_value": {"from": _ROWS_PER_VALUE, "to": _ROWS_PER_VALUE},
-    # The two sides don't agree on which values are equal (`a`, `A`; 1,
-    # `001`), so the rows are those a join gives, over matching values.
+    # The rows are those a join gives, over matching values. For a link only
+    # where the two sides don't agree on which values are equal (`a`, `A`;
+    # 1, `001`); for a candidate wherever a value has several.
     "counted_on_join": _is_flag,
     # Two texts: which each column calls equal. A collation, or what a SQLite
     # column's own values show of it.
@@ -240,13 +241,12 @@ _FACTS = {
     "started": _TIME, "finished": _TIME, "values": _is_flag,
     "tables": _Map(_TABLE), "links": [_LINK], "groups": [_GROUP],
     "cant_tell": [_CANT_TELL], "cant_tell_more": _is_count,
-    # Pairs of columns below the bar for a link: for a reader to judge,
+    # Pairs of columns that are no link but may be one: for a reader to judge,
     # never used as one. And how many more there are.
     "link_candidates": [_LINK], "link_candidates_more": _is_count,
-    # About the share of each one's values that the other has, for columns
-    # of one name that are no link; `exact` where every value was compared.
-    "same_names": [{"column": _Name, "tables": [_Name], "share": [_is_number],
-                    "exact": _is_flag}],
+    # The share of each one's values that the other has, counted by the
+    # database, for columns of one name that are no link.
+    "same_names": [{"column": _Name, "tables": [_Name], "share": [_is_number]}],
     "near_copies": [_NEAR_COPY],
     "not_checked": [_NOT_CHECKED], "read": _COST, "links_digest": _HEX,
     "digests": _Map(_HEX),
@@ -266,6 +266,9 @@ _PIECE = {
     # A limit cut it short in an earlier build: the pairs of columns
     # compared so far, as [column, other table, other column].
     "go_on": _is_flag, "tried": [[_Name]],
+    # Columns the database compared, as [table, column, table, column], and
+    # how many different values of each the other has.
+    "counted": [{"pair": [_Name], "met": [_is_count]}],
 }
 
 
