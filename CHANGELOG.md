@@ -9,7 +9,11 @@
   and `truequery facts forget --connection NAME` or `--all` removes it.
   Neither connects to a database. Connection strings and passwords are
   never stored, not even hashed. A cache folder inside the project is
-  refused. The hooks and the checker never read it.
+  refused. The hooks and the checker never read it. `facts_values: false`
+  in your own `~/.config/truequery/config.yaml` keeps values from your data
+  out of it for every database, and hides the ones stored before. `DATA.md`
+  can't set it, and the receipt names a change to it during an agent
+  session.
 
 ## 0.4.0 (2026-12-16)
 

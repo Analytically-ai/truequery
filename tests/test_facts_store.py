@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from truequery import cli, facts as F
+from truequery import cli, facts as F, project as P, settings
 
 SECRET = "zebra-quartz-7731"
 NAMES = {"main", "main.orders", "main.old", "id", "status", "TEXT", "INTEGER",
@@ -61,7 +61,6 @@ def project(tmp_path: Path, name="proj", db="shop.sqlite") -> Path:
 
 
 def conns(root: Path) -> dict:
-    from truequery import project as P
     return P.load_config(str(root))["connections"]
 
 
@@ -591,7 +590,7 @@ def test_status_and_forget(tmp_path, monkeypatch, capsys):
     assert cli.main(["facts", "status", "--connection", "shop"]) == 0
     out = capsys.readouterr().out
     for words in ("connection shop, sqlite database main", "1 table measured",
-                  AT, "stored (short lists", " KB", store.path("facts.json")):
+                  AT, "stored: the list of values of 1 column", " KB", store.path("facts.json")):
         assert words in out
     assert SECRET not in out
 
@@ -643,3 +642,156 @@ def test_a_second_schema_belongs_to_its_connection(tmp_path, monkeypatch, capsys
     cli.main(["facts", "forget", "--connection", "my"])
     assert "database crm" in capsys.readouterr().out
     assert not os.path.exists(store.folder)
+
+
+# -- `facts_values: false` in the person's own config ----------------------------------
+
+def config(text) -> Path:
+    path = Path(settings.user_config_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    return path
+
+
+@pytest.mark.parametrize("text, off", [
+    (None, ""), ("", ""), ("# nothing yet\n", ""), ("rules: {}\n", ""),
+    ("facts_values: true\n", ""), ("facts_values: yes\n", ""),
+    ("facts_values: false\n", "facts_values: false in "),
+    ("version: 1\nfacts_values: off\n", "facts_values: false in "),
+    ("facts_values: 'false'\n", "must be true or false, so it counts as false"),
+    ("facts_values:\n", "must be true or false"), ("facts_values: 1\n", "must be true"),
+    ("facts_values: [true]\n", "must be true or false"),
+    ("rules: [\n", "can't be read, so it counts as"), ("- facts_values\n", "can't be read"),
+    ("just text\n", "can't be read"), (b"\xff\xfe\x00", "can't be read"),
+    ("made: 2026-02-31\n", "can't be read"), ("[" * 5000, "can't be read")])
+def test_only_the_persons_config_turns_values_off(text, off):
+    if text is not None:
+        config(text)
+    said = settings.facts_values_off()
+    assert (off in said) if off else said == ""
+    assert not said or settings.user_config_label() in said
+
+
+def test_a_config_that_is_there_but_cant_be_opened_counts_as_off(tmp_path):
+    path = Path(settings.user_config_path())
+    path.mkdir(parents=True)                                    # a folder
+    assert "can't be read" in settings.facts_values_off()
+    path.rmdir()
+    assert settings.facts_values_off() == ""
+    try:
+        path.symlink_to(tmp_path / "away/config.yaml")          # leads nowhere
+    except OSError:
+        pytest.skip("no symbolic links here")
+    assert "can't be read" in settings.facts_values_off()
+    path.unlink()
+    path.parent.rmdir()
+    path.parent.symlink_to(tmp_path / "away")
+    assert "can't be read" in settings.facts_values_off()
+    path.parent.unlink()
+    path.parent.write_text("a file", encoding="utf-8")          # so there's no config
+    assert settings.facts_values_off() == ""
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="needs a file its owner can't read")
+def test_a_config_without_permission_counts_as_off():
+    path = config("rules: {}\n")
+    path.chmod(0)
+    try:
+        assert "can't be read" in settings.facts_values_off()
+        path.chmod(0o600)
+        path.parent.chmod(0)
+        assert "can't be read" in settings.facts_values_off()
+    finally:
+        path.parent.chmod(0o700)
+
+
+@pytest.mark.parametrize("line", ["facts_values: false", "facts_values: true"])
+def test_a_project_cant_turn_values_on_or_off(tmp_path, line):
+    root = project(tmp_path)
+    text = (root / "DATA.md").read_text(encoding="utf-8")
+    for new, where in (
+            (text.replace("connections:", f"{line}\nconnections:"), "facts_values"),
+            (text.replace("path: shop.sqlite", f"path: shop.sqlite, {line}"),
+             "connections.shop.facts_values")):
+        (root / "DATA.md").write_text(new, encoding="utf-8")
+        with pytest.raises(P.ConfigError) as caught:
+            P.load_config(str(root))
+        assert f"{where} can't be set in DATA.md" in str(caught.value)
+        assert settings.user_config_label() in str(caught.value)
+
+
+def holds_values(docs) -> bool:
+    return any(F.VALUE_FIELDS.keys() & c.keys() for d in docs for c in F._columns(d))
+
+
+def test_the_store_answers_as_if_there_were_no_values(tmp_path):
+    store = filled(project(tmp_path))
+    piece = {"piece": "table", "values": True, "name": "main.orders",
+             "table": doc()["tables"]["main.orders"]}
+    store.add_piece(copy.deepcopy(piece), NAMES)
+    assert holds_values([store.facts()]) and holds_values(store.pieces())
+    files = [Path(store.path(n)) for n in (F.FACTS, F.PROGRESS)]
+    before = [p.read_bytes() for p in files]
+    config("facts_values: false\n")
+    assert store.facts()["values"] is False and store.pieces()[0]["values"] is False
+    assert not holds_values([store.facts(), *store.pieces()])
+    assert store.facts()["tables"]["main.orders"]["measured"]["rows"] == 30
+    assert [p.read_bytes() for p in files] == before          # reading changes nothing
+    config("facts_values: true\n")
+    assert holds_values([store.facts()]) and holds_values(store.pieces())
+
+    # Nothing is written with values either, whoever asks.
+    config("rules: [\n")
+    store.write_facts(doc(), NAMES)
+    store.remove(F.PROGRESS)
+    store.add_piece(copy.deepcopy(piece), NAMES)
+    assert SECRET not in files[1].read_text(encoding="utf-8")
+    store.write_pieces([copy.deepcopy(piece)])
+    for path in files:
+        assert SECRET not in path.read_text(encoding="utf-8")
+
+
+def test_values_turned_off_for_all_go_but_arent_a_choice_for_the_database(tmp_path):
+    root = project(tmp_path)
+    store = filled(root)
+    target = F.resolve(str(root), "shop", conns(root))
+    config("facts_values: false\n")
+    assert F.remove_values(target) is True and F.remove_values(target) is False
+    assert SECRET not in Path(store.path(F.FACTS)).read_text(encoding="utf-8")
+    assert store.meta()["values"] is True
+    F.forget(store)
+    assert F.remove_values(target) is False and not os.path.exists(store.folder)
+
+
+def test_status_says_what_is_stored_and_how_to_keep_none(tmp_path):
+    store = filled(project(tmp_path))
+    more = doc()
+    more["tables"]["main.orders"]["measured"]["columns"].update(
+        {name: {"nulls": 0, "distinct": 30, "personal": why} for name, why in (
+            ("a", F.MARKED), ("b", "by its name"), ("c", F.COMPUTED),
+            ("d", F.LONG_TEXT))})
+    store.write_facts(more, None)
+
+    def said() -> str:
+        text = "\n".join(F.status_lines("shop", store))
+        assert SECRET not in text and "paid" not in text
+        return text
+    where = settings.user_config_label()
+    assert ("  values    stored: the list of values of 1 column (at most 50 different), "
+            "and the smallest and largest of 1 number or date column; no value of 4 "
+            "other columns: 2 may be personal, 1 marked pii in a contract, 1 long text\n"
+            f"            to keep none: facts_values: false in {where}\n") in said()
+    config("facts_values: false\n")
+    assert (f"  values    not shown (facts_values: false in {where}). Still in the file: "
+            "the list of values of 1 column") in said()
+    assert "The next run removes them first" in said()
+    with store.lock():
+        store.drop_values()
+    assert f"none stored (facts_values: false in {where})" in said()
+    store.remove(F.FACTS)
+    assert f"No values will be stored (facts_values: false in {where})" in said()
+
+
+def test_one_rule_decides_about_smallest_and_largest():
+    assert F.keeps_range({"distinct": 10**9}) is True

@@ -21,7 +21,9 @@ person does that, in a contract.
 
 Values from the data can be in the fields `VALUE_FIELDS` lists, and nowhere
 else: `check` refuses to write any field it doesn't know, and any text that
-is neither a name from the catalog nor one of our own words.
+is neither a name from the catalog nor one of our own words. While the
+person's own config says `facts_values: false` (`settings.facts_values_off`),
+nothing is stored in them, and `Store` answers as if nothing were.
 
 Never imported by the hooks or the checker (tests/test_offline_guards.py).
 Nothing here connects to a database or loads a driver.
@@ -40,6 +42,7 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from truequery import contract_v2
 from truequery import safewrite
 from truequery import settings
 
@@ -89,6 +92,14 @@ VALUE_FIELDS = {
 }
 
 
+def keeps_range(col: dict) -> bool:
+    """Whether the smallest and largest of a number or date column go into
+    the file, whatever `col` (what is known of it) has for a list of values.
+    The one place that decides it. Changing it needs a new `measure.FORMAT`:
+    only then are the tables measured before done again."""
+    return True
+
+
 def _is_number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
 
@@ -133,6 +144,7 @@ _WHY_NOT = {"reason": _word(*REASONS), "code": _pattern(r"[A-Z0-9_]{1,40}")}
 # Why a personal column has no values.
 MARKED = "pii: true in a contract"
 COMPUTED = "computed by the database, in a table with a personal column"
+LONG_TEXT = "long text, which can hold anything"
 PERSONAL = ("by its name", "its values look like email addresses",
             "its values look like phone numbers",
             "its values look like people's names",
@@ -140,7 +152,7 @@ PERSONAL = ("by its name", "its values look like email addresses",
             "its values look like account or identity numbers",
             "its values look like network addresses",
             "its values look like passwords or keys",
-            "long text, which can hold anything", COMPUTED, MARKED)
+            LONG_TEXT, COMPUTED, MARKED)
 _COST = {"queries": _is_count, "rows": _is_count}
 _ROWS_PER_VALUE = {"mean": _is_number, "max": _is_count, "repeated": _is_number}
 _COLUMN = {
@@ -281,6 +293,45 @@ def strip_values(doc: dict) -> bool:
     return found
 
 
+def values_kept(tables: Iterable[dict]) -> dict:
+    """Counts of columns, for what a command says about the values it
+    stored: with their list of values, with their smallest and largest, and
+    left out by reason."""
+    out = {"lists": 0, "ranges": 0, "personal": 0, "marked": 0, "long_text": 0}
+    for col in _columns({"tables": dict(enumerate(tables))}):
+        why = col.get("personal")
+        if why is None:
+            out["lists"] += "values" in col
+            out["ranges"] += "min" in col or "max" in col
+        else:
+            out["marked" if why == MARKED else "long_text" if why == LONG_TEXT
+                else "personal"] += 1
+    return out
+
+
+def stored_text(kept: dict) -> str:
+    """`values_kept` in words: what the file has; "" when it has none."""
+    return ", and ".join([
+        *([f"the list of values of {_plural(kept['lists'], 'column')} (at most "
+           f"{MAX_VALUES} different)"] if kept["lists"] else []),
+        *([f"the smallest and largest of {_plural(kept['ranges'], 'number or date column')}"]
+          if kept["ranges"] else [])])
+
+
+def kept_out_text(kept: dict) -> str:
+    """`values_kept` in words: the columns left out; "" when none was."""
+    parts = [f"{n:,} {words}" for n, words in (
+        (kept["personal"], "may be personal"), (kept["marked"], "marked pii in a contract"),
+        (kept["long_text"], "long text")) if n]
+    total = kept["personal"] + kept["marked"] + kept["long_text"]
+    return f"no value of {_plural(total, 'other column')}: {', '.join(parts)}" \
+        if parts else ""
+
+
+def to_keep_none() -> str:
+    return f"to keep none: facts_values: false in {settings.user_config_label()}"
+
+
 def missing(doc: dict) -> dict:
     """What a build didn't measure: tables by reason, and how many smaller
     things (a column, a list of values, a link, a count). The one place it
@@ -374,13 +425,21 @@ def missing_text(doc: dict) -> tuple[str, int]:
 
 # -- which columns a contract marks --------------------------------------------------
 
+EVERY_TABLE = "*"     # a mark in a contract that doesn't say which table
+
+
 def marked_columns(marks: dict, relation: str) -> set[str]:
     """The columns (lower case) `marks` has for a table, however it is
     spelled there: `main.people`, `people`. A name that could also be
     another table's counts: more private, never less."""
-    parts = relation.lower().split(".")
-    return {str(c) for i in range(len(parts))
-            for c in marks.get(".".join(parts[i:])) or ()}
+    names = {EVERY_TABLE, relation.lower()} | contract_v2.dataset_names(
+        {"table": relation})
+    return {str(c) for n in names for c in marks.get(n) or ()}
+
+
+def is_marked(column: str, marked: set[str]) -> bool:
+    """Marks are written without the spaces around a name."""
+    return column.lower() in marked or column.strip().lower() in marked
 
 
 def _hide_marked(tables: dict, marks: dict) -> bool:
@@ -391,9 +450,9 @@ def _hide_marked(tables: dict, marks: dict) -> bool:
     for relation, entry in tables.items():
         marked = marked_columns(marks, relation)
         declared = entry["declared"]["columns"]
-        near = any(n.lower() in marked for n in declared)
+        near = any(is_marked(n, marked) for n in declared)
         for name, col in ((entry.get("measured") or {}).get("columns") or {}).items():
-            mine = name.lower() in marked
+            mine = is_marked(name, marked)
             if mine or near and declared.get(name, {}).get("generated"):
                 col.setdefault("personal", MARKED if mine else COMPUTED)
                 for field in VALUE_FIELDS:
@@ -611,7 +670,12 @@ class Store:
     # facts.json
     def facts(self) -> dict:
         """The finished facts; {} when there are none, or another version
-        of TrueQuery wrote them."""
+        of TrueQuery wrote them. Without the values in the file while the
+        person's config turns values off."""
+        return _without_values([self.facts_as_stored()])[0]
+
+    def facts_as_stored(self) -> dict:
+        """Only to count or remove values: never to show one."""
         doc = self._read_json(FACTS)
         try:
             check(doc, None)
@@ -620,6 +684,8 @@ class Store:
         return doc
 
     def write_facts(self, doc: dict, names: set[str] | None) -> None:
+        """Values turned off since the build began aren't written."""
+        _without_values([doc])
         check(doc, names)
         doc["missing"] = missing(doc)
         # ASCII only: a value with control characters or half a character
@@ -630,8 +696,11 @@ class Store:
 
     # progress.jsonl
     def pieces(self) -> list[dict]:
-        """The finished pieces of a build that was stopped. A last line cut
-        short by the stop is dropped."""
+        """The finished pieces of a build that was stopped, as `facts`. A
+        last line cut short by the stop is dropped."""
+        return _without_values(self.pieces_as_stored())
+
+    def pieces_as_stored(self) -> list[dict]:
         out = []
         for line in (self._read_text(PROGRESS) or "").split("\n"):
             try:
@@ -643,9 +712,11 @@ class Store:
         return out
 
     def write_pieces(self, pieces: list[dict]) -> None:
+        _without_values(pieces)
         self._write(PROGRESS, (_line(p) for p in pieces))
 
     def add_piece(self, piece: dict, names: set[str]) -> None:
+        _without_values([piece])
         check_piece(piece, names)
         with _plain_errors():
             self._make_folder()
@@ -692,13 +763,13 @@ class Store:
         """Remove every stored value now. True when there was one. Call with
         the lock held."""
         self.remove_leftovers()
-        doc, found = self.facts(), False
+        doc, found = self.facts_as_stored(), False
         if doc:
             found = strip_values(doc)
             self.write_facts(doc, None)
         else:
             self.remove(FACTS)   # unreadable: it could hold anything
-        pieces = self.pieces()
+        pieces = self.pieces_as_stored()
         for piece in pieces:
             found = strip_values(piece) or found
         if self._read_text(PROGRESS) is not None:
@@ -717,7 +788,7 @@ class Store:
             if isinstance(cols, list)}
         for table, cols in private.items():
             marks.setdefault(table.lower(), set()).update(c.lower() for c in cols)
-        doc, pieces = self.facts(), self.pieces()
+        doc, pieces = self.facts_as_stored(), self.pieces_as_stored()
         for tables in [doc.get("tables") or {}, *(
                 {p["name"]: p["table"]} for p in pieces if "table" in p)]:
             for relation, entry in tables.items():   # store.json was lost
@@ -781,6 +852,15 @@ def _try_lock(handle, path: str) -> bool:
         return False
 
 
+def _without_values(docs: list[dict]) -> list[dict]:
+    """The facts files or pieces, in place, without their values while the
+    person's config turns values off."""
+    if any(docs) and settings.facts_values_off():
+        for doc in filter(None, docs):
+            strip_values(doc)
+    return docs
+
+
 def _line(piece: dict) -> str:
     return json.dumps(piece, allow_nan=False) + "\n"
 
@@ -827,6 +907,17 @@ def forget(store: Store) -> dict:
     return {"files": removed, "bytes": size, "left": len(other)}
 
 
+def remove_values(target: Target) -> bool:
+    """What the person's config turned off goes first, as in
+    `turn_values_off`, but isn't remembered for the database: taking the line out of the config
+    is enough to have values again. True when there was one."""
+    store = Store(target.id, target.root)
+    if not store.files()[0]:
+        return False
+    with store.lock():
+        return store.drop_values()
+
+
 def turn_values_off(target: Target) -> bool:
     """`--no-values`: remove what is stored and remember the choice, before
     anything else can fail. True when there was a value."""
@@ -870,14 +961,14 @@ def shown(name: str) -> str:
 
 def status_lines(name: str, store: Store) -> list[str]:
     """What is stored for one database. No values, and no table names."""
-    meta, doc = store.meta(), store.facts()
+    meta, doc, why_off = store.meta(), store.facts_as_stored(), settings.facts_values_off()
     head = f"connection {name}, {meta.get('kind', '?')} database " \
            f"{shown(meta.get('database', '?'))}"
     ours, _other = store.files()
-    off = ", as you chose" if meta.get("values") is False else ""
+    off = why_off or ("as you chose" if meta.get("values") is False else "")
     if not {FACTS, PROGRESS} & set(ours):
         return [f"connection {name}: nothing measured yet"
-                + (". No values will be stored, as you chose" if off else "")]
+                + (f". No values will be stored ({off})" if off else "")]
     lines, unread = [head], FACTS in ours and not doc
     if doc:
         done = [t for t in doc["tables"].values() if "measured" in t]
@@ -895,7 +986,7 @@ def status_lines(name: str, store: Store) -> list[str]:
     if unread:
         lines.append("  facts     not readable by this version of TrueQuery; "
                      "measure again")
-    pieces = store.pieces()
+    pieces = store.pieces_as_stored()
     # What is kept for the run after a limit isn't a build that was stopped.
     if PROGRESS in ours and not (pieces and limited(doc) and all(
             p["digest"] == doc.get("links_digest") for p in pieces)):
@@ -908,11 +999,20 @@ def status_lines(name: str, store: Store) -> list[str]:
         lines.append("  build     finished" + (
             f", with {_plural(asked, 'thing')} not measured" if asked else "")
             + (f" ({GO_ON})" if limited(doc) else ""))
-    has = any(VALUE_FIELDS.keys() & c.keys()
-              for d in [doc, *pieces] for c in _columns(d))
-    lines.append("  values    " + (
-        "stored (short lists of values, smallest and largest)" if has else
-        "unknown: the facts can't be read" if unread else "none stored" + off))
+    kept = values_kept({**(doc.get("tables") or {}), **{
+        p["name"]: p["table"] for p in pieces if "table" in p}}.values())
+    has, out = stored_text(kept), kept_out_text(kept)
+    if unread:
+        lines.append("  values    unknown: the facts can't be read"
+                     + (f". They aren't shown ({off})" if why_off else ""))
+    elif has and why_off:
+        lines.append(f"  values    not shown ({off}). Still in the file: {has}. The next "
+                     "run removes them first")
+    elif has:
+        lines.append(f"  values    stored: {has}" + (f"; {out}" if out else ""))
+        lines.append(f"            {to_keep_none()}")
+    else:
+        lines.append("  values    none stored" + (f" ({off})" if off else ""))
     lines.append(f"  size      {_size(store.size())}")
     lines.append(f"  where     {store.path(FACTS if FACTS in ours else PROGRESS)}")
     return lines
