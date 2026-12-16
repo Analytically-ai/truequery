@@ -1425,3 +1425,133 @@ def check_metric_against_contracts(
         except ValueError as exc:
             problems.append(str(exc))
     return problems
+
+
+_PII_WORD = re.compile(r"(?:^|[^a-z0-9])pii(?:$|[^a-z0-9])")
+_PII_YES = frozenset({"true", "yes", "y", "on", "1", "all", "any", "*"})
+# Keys whose values are data, names or notes, not marks on a column.
+_PII_ELSEWHERE = frozenset({
+    "allowed_values", "values", "keys", "key", "table", "dataset", "grain",
+    "partition_key", "quirks", "exceptions", "description", "notes",
+    "built_by", "reconciles_with"})
+_PII_NOT = re.compile(r"(?:^|_)(?:no|non|not|without|safe|free)(?:$|_)")
+_PII_NO = frozenset({"", "false", "no", "n", "off", "0", "none", "null"})
+
+
+def pii_marks(contract) -> tuple[frozenset[str], bool]:
+    """(lowercased names of the columns a contract marks `pii`, whether it
+    also has a mark that names no column).
+
+    Read from the file's own data, so it works for a contract that isn't
+    valid too: one mistake in a file must not show the columns it marks. At
+    the top, `pii` holds names: a list, one or more words, a map. Below a
+    column, `pii: true` (or `tags: [pii]`, `is_pii: true`) marks it. In
+    doubt a name counts: a mark too many hides a value, one too few shows
+    it."""
+    names: set[str] = set()
+    unclear = False
+
+    def add(text: str) -> None:
+        for part in {text, *re.split(r"[,;\s]+", text)}:
+            part = part.strip().strip("`\"'[]").lower()
+            if part:
+                names.update((part, part.rpartition(".")[2] or part))
+
+    def named(value) -> None:
+        """What stands under a `pii` key that holds names."""
+        nonlocal unclear
+        if isinstance(value, str):
+            word = value.strip().lower()
+            if word in _PII_YES:
+                unclear = True
+            elif word not in _PII_NO:
+                add(value)
+        elif isinstance(value, dict):
+            under = [v for k, v in value.items() if str(k).strip().lower() in (
+                "column", "columns", "field", "fields")]
+            if under:      # {column: email, masking: hash}
+                for v in under:
+                    named(v)
+                return
+            for k, v in value.items():
+                if v is not False:
+                    add(str(k))
+                if isinstance(v, str) and str(k).strip().lower() != "name" and (
+                        len(v.split()) > 1 or v.strip().lower() in _PII_YES):
+                    continue                # {email: hash by id}
+                if isinstance(v, (str, list, dict)):
+                    named(v)
+        elif isinstance(value, (list, tuple)):
+            for v in value:
+                named(v)
+        elif value is not None and value is not False:
+            unclear = True
+
+    def marked(path: list[str]) -> None:
+        nonlocal unclear
+        if len(path) < 2:     # nothing between the top of the file and the mark
+            unclear = True
+        names.update(path[1:])
+
+    def says_pii(word: str) -> bool:
+        return bool(_PII_WORD.search(word.replace("_", " "))) and not (
+            _PII_NOT.search(word.replace("-", "_").replace(" ", "_")))
+
+    def walk(node: dict, path: list[str]) -> None:
+        for key, value in node.items():
+            word = str(key).strip().lower()
+            text = value.strip().lower() if isinstance(value, str) else value
+            if not path and word in ("contract", "contracts"):
+                for one in value if isinstance(value, list) else [value]:
+                    if isinstance(one, dict) and one is not node:
+                        walk(one, [])
+            elif word == "pii" and not path:
+                named(value)
+            elif word in _PII_ELSEWHERE and path[-1:] != ["columns"]:
+                # ... unless it is a column of that name, in a file that isn't
+                # valid: `colums: {notes: {pii: true}}`.
+                if isinstance(value, dict) and any(
+                        str(k).strip().lower() == "pii" and (
+                            v is True or str(v).strip().lower() == "true")
+                        for k, v in value.items()):
+                    names.update([*path[1:], word])
+            elif word == "pii" and isinstance(value, dict):   # a column's name
+                walk(value, [*path, word])
+            elif word == "pii" and isinstance(value, list):
+                named(value)
+            elif word == "pii":
+                if text is not None and text is not False and text not in _PII_NO:
+                    marked(path)
+            elif says_pii(word) and isinstance(value, list):    # pii_columns: [email]
+                named(value)
+            elif says_pii(word) and (value is True or text in ("true", "yes")):
+                marked(path)                                    # is_pii: true
+            elif text == "pii" or isinstance(value, list) and any(
+                    isinstance(v, str) and v.strip().lower() == "pii" for v in value):
+                # `shade: pii`, or `tags: [pii]` under shade
+                marked([*path, word] if text == "pii" else path)
+            elif isinstance(value, dict) and len(path) < 12:
+                walk(value, [*path, word])
+            elif isinstance(value, list) and len(path) < 12:
+                for one in value:    # `columns` written as a list
+                    if isinstance(one, dict):
+                        name = one.get("name", one.get("column"))
+                        walk(one, [*path, word] if name is None else
+                             [*path, word, str(name).strip().lower()])
+    if isinstance(contract, dict):
+        walk(contract, [])
+    return frozenset(names), unclear
+
+
+def dataset_names(contract: dict) -> set[str]:
+    """Every name a contract's table may go by in a query, lowercased:
+    `table`, `dataset` and `location.relation`, with and without what
+    stands before each dot (`main.person` and `person`)."""
+    loc = contract.get("location")
+    out: set[str] = set()
+    for value in (contract.get("table"), contract.get("dataset"),
+                  loc.get("relation") if isinstance(loc, dict) else None):
+        if isinstance(value, str) and value.strip():
+            parts = value.strip().lower().replace('"', "").replace("`", "").split(".")
+            out.update(".".join(parts[n:]) for n in range(len(parts)))
+    return out - {""}

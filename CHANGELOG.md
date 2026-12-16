@@ -33,6 +33,34 @@
    quiet no. Runs and receipts still say when a user that can write was
    used.
 
+- **`pii` marks that hid nothing now hide the column.** Each of these
+  passed `contract validate` while `verify --query` printed the values:
+  - the contract's name isn't the bare table name: `table: main.person`,
+    or `dataset: customer_data` with `relation: "main.customer data"`, as
+    `init --from-db` writes it;
+  - a version 1 mark that isn't a plain list: `pii: email`, a map,
+    `[{name: email}]`, `[person.email]`;
+  - the query renames the column in a CTE's or subquery's column list,
+    takes it from a later branch of a `UNION`, reads it in a CTE named like
+    its table (`with person as (select * from raw.person)`), or returns the
+    whole row as one value;
+  - the query's file builds a dataset whose own contract marks the column.
+
+  Besides the check by name, each output column is now traced back to the
+  tables it comes from, also for the values printed beside a finding and for
+  `--reconcile`'s example keys. A query whose columns can't be traced has
+  them all hidden.
+
+  Marks in a contract that isn't used (a mistake elsewhere in the file, a
+  second file for the same table) count too. That includes `truequery
+  verify`, which could print such a key's values and keep them in
+  `.truequery/evidence.jsonl`. When a file's marks can't be read, every
+  value is hidden and the file is named. A view that renames a marked
+  column still needs its own contract.
+
+  **Behaviour change:** a version 1 contract whose `pii` key names no
+  column (`pii: true`, `pii: all`, `pii: 3`) is now an error: `contract validate` fails on
+  it, its checks don't run, and values stay hidden until it's fixed.
 - **The receipt names a change to your own config during an agent
   session:** `review`, `verify --query`, the end of the turn and the MCP
   tools' first line name the settings (never values) changed in

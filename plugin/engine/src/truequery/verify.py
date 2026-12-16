@@ -1528,9 +1528,12 @@ def verify_contract(
     max_bytes: int = DEFAULT_MAX_BYTES,
     write_evidence: bool = False,
     adapter=None,
+    pii: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Run all compiled SQL and filesystem assertions for `contract`.
 
+    `pii`: the column names every contract about this table marks, when the
+    caller knows more than `contract` says (another file's marks).
     `adapter` is the open database adapter for a contract with
     `location.connection` (`verify_project` opens one per connection).
 
@@ -1650,6 +1653,7 @@ def verify_contract(
             relation=relation,
             sample_limit=max_rows if sampled else None,
             all_columns=discovered_cols,
+            pii=pii,
         )
         assertion_results: list[dict[str, Any]] = []
         findings: list[dict[str, Any]] = []
@@ -1873,6 +1877,7 @@ def verify_project(
     that still says `allow_write_role: true` (`ConfigRefused`) stops the
     run too on such a connection; on SQLite or DuckDB it changes nothing,
     and the adapter's notice says so (in `connection_warnings`)."""
+    from truequery import resultcheck as RC
     config = P.load_config(project_root) or {}
     bases = config.get("bases") or {}
     connections = config.get("connections") or {}
@@ -1947,6 +1952,9 @@ def verify_project(
                     max_bytes=max_bytes,
                     write_evidence=write_evidence,
                     adapter=adapter,
+                    pii=RC.EVERY_NAME if RC.marks_unreadable(contracts)
+                    else frozenset(RC.contract_pii(
+                        contracts, sorted(contract_v2.dataset_names(contract)))),
                 )
             )
         except _runner_errors() as exc:

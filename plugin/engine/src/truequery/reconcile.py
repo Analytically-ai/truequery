@@ -576,7 +576,8 @@ def check_declared(runner, sql: str, plan: dict, *, target: str,
     gate = sql_gate.check_readonly(right.sql, dialect)
     if not gate.ok:
         return undecided(f"{against} isn't a read-only query ({gate.reason})")
-    pii_keys = any(RC.masked_columns(side.sql, dialect, keys, contracts)
+    pii_keys = any(RC.masked_keys(side.sql, dialect, keys, contracts,
+                                  RC.builds(contracts, side.label))
                    for side in (left, right)) or any(
         (plan.get("columns") or {}).get(c, {}).get("pii") for c in keys)
     only = {"equal": ("left", "right"), "subset_of": ("left",),
