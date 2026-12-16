@@ -6,8 +6,7 @@ the role, runs every query in a read-only transaction, and lets only one
 SELECT through.
 
 MySQL works the same way, with the same commands: see
-[MySQL](#mysql-read-only) below. **MySQL is not released yet:** it is on
-the `next` branch and ships in a later release.
+[MySQL](#mysql-read-only) below.
 
 ## 1. Install the driver
 
@@ -346,8 +345,6 @@ may suggest a pair and ask the owner for the relation.
 MCP server's environment (`dsn_env`): see [MCP](mcp.md).
 
 ## MySQL, read-only
-
-**Not released yet:** this section describes the `next` branch.
 
 Every command above works on a `kind: mysql` connection: `init --from-db`,
 `verify`, `verify --schema`, `verify --query` with every result check,

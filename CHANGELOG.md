@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-15)
+
+Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed
+`contract validate` but hid nothing. `verify --query` printed the values
+(0.3.0 to 0.3.2). When the mark was in another contract for the same data,
+`truequery verify` could print up to five of a key's values and keep them
+in `.truequery/evidence.jsonl` (0.2.0 to 0.3.2). If your contracts mark
+personal data, update, then look in that file for values that shouldn't be
+there.
 
 **What changed for you:**
 1. **`allow_write_role` lives in your own config, not `DATA.md`.**
@@ -32,6 +40,16 @@
    else, the setting still applies. A malformed entry is an error, not a
    quiet no. Runs and receipts still say when a user that can write was
    used.
+2. **`pii` on a version 1 contract must name columns.** `pii: true`,
+   `pii: all` or a number is now an error, and that contract's checks don't
+   run until it's fixed. Where contracts mark personal data, more columns
+   show as `<pii>`, including every column of a query that can't be traced
+   to its tables.
+3. **`verify_query.timeout_ms` in `DATA.md` is at most five minutes.** A
+   larger value is an error.
+4. **The plugin also runs its hook when a Claude Code session starts**, in a
+   folder with a `DATA.md`, and keeps a small marker in
+   `~/.cache/truequery/sessions/`.
 
 - **`pii` marks that hid nothing now hide the column.** Each of these
   passed `contract validate` while `verify --query` printed the values:
@@ -70,7 +88,7 @@
   emptied (a marker in `~/.cache/truequery/sessions/` remembers it was
   taken);
   without a hook session nothing is said; exit codes don't change.
-- **Read-only MySQL (not released yet; ships in a later release).** A
+- **Read-only MySQL.** A
   `kind: mysql` connection in `DATA.md` (connection string from
   `dsn_env` only) works everywhere Postgres does: `init --from-db`,
   `verify`, `verify --schema`, `verify --query` with every result check,
