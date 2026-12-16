@@ -537,6 +537,27 @@ def test_no_values_says_so(tmp_path):
     assert "no values are kept" in p.ask("table", "orders")
 
 
+def test_values_turned_off_for_every_database_are_shown_by_nothing(person, monkeypatch,
+                                                                  isolated_home):
+    """Also before the next build removes them from the file."""
+    config = isolated_home / ".config" / "truequery" / "config.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    stored = person.facts_file().read_text(encoding="utf-8")
+    assert "mauve" in stored
+    for text, why in (("facts_values: false\n", "(facts_values: false in "),
+                      ("facts_values: [", "can't be read, so it counts as facts_values: false)")):
+        config.write_text(text, encoding="utf-8")
+        for out in (person.ask("table", "person"), over_mcp(
+                person, monkeypatch, question="table", text="person")[0]):
+            assert "mauve" not in out and "every whole number" not in out
+            assert "Values: no values are kept or shown (" in out and why in out
+        assert "Only names were searched: no values are kept or shown (" in person.ask(
+            "search", "mauve")
+    assert person.facts_file().read_text(encoding="utf-8") == stored
+    config.unlink()
+    assert "'mauve'" in person.ask("table", "person")
+
+
 # -- no facts, and facts that aren't whole --------------------------------------------------------
 
 def test_no_facts_is_one_line_with_the_command(tmp_path, monkeypatch, capsys):
@@ -700,9 +721,8 @@ BAD_CONTRACTS = {
     "connection": "version: 2\ndataset: person\nlocation: {connection: [shop]}\n"
                   "grain: one row per id\nkeys: [id]\n"
                   "columns:\n  shade: {type: string, pii: true}\n",
-    "no mark": "version: 2\ndataset: person\ncolums: {}\n",
     "yaml": "pii: [",
-    "v1 not a list": "table: person\ngrain: one row per id\nkeys: [id]\npii: shade, id\n",
+    "v1 not a list": "table: person\ngrain: one row per id\nkeys: [id]\npii: 7\n",
 }
 
 
@@ -723,9 +743,10 @@ def test_a_contract_that_is_not_valid_hides_every_value(person, monkeypatch, how
     file.write_text(BAD_CONTRACTS[how], encoding="utf-8")
     try:
         out = person.ask("table", "person")
-        assert "mauve" not in out and "1 to 40" not in out
+        assert "mauve" not in out and "from 1 to 40" not in out
         [line] = [x for x in out.splitlines() if "no values shown" in x]
-        assert "contracts/person.yaml" in line and "pii: true" in line
+        assert "the pii marks of contracts/person.yaml can't be read" in line and \
+            "(contracts/person.yaml: " in line
         assert "kind = " not in person.ask("search", "mauve")
         text, is_error = over_mcp(person, monkeypatch, question="table", text="person")
         assert not is_error and "mauve" not in text
@@ -745,7 +766,10 @@ def test_a_version_1_contract_marks_by_a_word_or_a_list(person):
             file.write_text("table: person\ngrain: one row per id\nkeys: [id]\n"
                             f"pii: {pii}\n", encoding="utf-8")
             out = person.ask("table", "person")
-            assert "mauve" not in out and "1 to 40" in out and "no values shown" not in out
+            assert "mauve" not in out and "from 1 to 40" in out and "no values shown" not in out
+        # A contract with a mistake that says nothing about pii hides nothing.
+        file.write_text("version: 2\ndataset: person\ncolums: {}\n", encoding="utf-8")
+        assert "'mauve'" in person.ask("table", "person")
         file.write_text(BAD_CONTRACTS["v1 not a list"], encoding="utf-8")
         assert "contracts/person.yaml: pii must be a list of column names" in person.ask(
             "table", "person")
@@ -1040,14 +1064,13 @@ def _ledgers(**more) -> dict:
 def test_a_name_that_fits_a_count_of_rows_is_a_guess(tmp_path):
     p = made(tmp_path, _ledgers())
     out = p.ask("table", "ledger")
-    assert "- ledger.gl (1000 to 1240) fits budget.gl (1000 to 1290), chart.gl " \
-        "(1000 to 1390) by name. But the numbers in those only count rows (like 1, 2, 3 " \
-        "or 10, 20, 30)" in out
+    assert "- ledger.gl fits budget.gl, chart.gl by name. But the numbers in those only " \
+        "count rows (like 1, 2, 3 or 10, 20, 30)" in out
     assert "Joining on it is a guess: check first that both columns mean the same" in out
     assert "nothing says which" not in out and "only number the rows of" not in out
     # unique in its own table too
     out = p.ask("table", "budget")
-    assert "fits chart.gl (1000 to 1390) by name. But the numbers there only" in out
+    assert "fits chart.gl by name. But the numbers there only" in out
     assert "so it may only number the rows of budget" in out
     out = p.ask("path", "chart", "budget")
     assert "but one that only counts rows, so a link is a guess: ledger.gl." in out
@@ -1083,7 +1106,7 @@ def test_the_columns_a_name_fits_are_listed_only_when_they_are_surely_those(tmp_
         c["keys_that_fit"] = 1
     p.facts_file().write_text(json.dumps(doc), encoding="utf-8")
     out = p.ask("table", "ledger")
-    assert "- ledger.gl (1000 to 1240) fits 1 column elsewhere by name." in out
+    assert "- ledger.gl fits 1 column elsewhere by name." in out
 
 
 def test_a_lookup_tables_own_sort_order_and_those_only_counted(tmp_path):
