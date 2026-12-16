@@ -274,3 +274,312 @@ def test_nested_jinja_in_config_string_is_one_tag():
     sql = ("{{\n  config(\n    post_hook=\"{{ insert(this, kind='nodes') }}\"\n  )\n}}\n"
            "select 1 as x\n")
     assert check_text(sql)["verified"]
+
+
+# -- a join linked inside a subquery in its condition ---------------------------
+CROSS = "sql/accidental-cross-join"
+
+
+@pytest.mark.parametrize("on", [
+    # The subquery reads f, and its result is compared with a column of a.
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr)",
+    "a.code NOT IN (SELECT s.code FROM s WHERE s.code IS NOT NULL AND s.yr = f.yr)",
+    "f.yr IN (SELECT s.yr FROM s WHERE s.code = a.code)",
+    "a.v = (SELECT MAX(s.v) FROM s WHERE s.k = f.k)",
+    "a.v > (SELECT COUNT(*) FROM s WHERE s.k = f.k)",
+    "(SELECT MAX(s.v) FROM s WHERE s.k = a.k) = (SELECT MAX(t.v) FROM t WHERE t.k = f.k)",
+    "a.v = ANY (SELECT s.v FROM s WHERE s.k = f.k)",
+    "(a.code, a.kind) IN (SELECT s.code, s.kind FROM s WHERE s.yr = f.yr)",
+    "a.code IN (SELECT f.code)",
+    # One row of s has to match both.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y)",
+    "NOT EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y)",
+    "NOT (NOT EXISTS (SELECT * FROM s WHERE s.x = a.x AND s.y = f.y))",
+    "EXISTS (SELECT 1 FROM s WHERE a.x = f.x)",
+    "EXISTS (SELECT 1 FROM s WHERE x2 = a.x AND y2 = f.y)",
+    "EXISTS (SELECT 1 FROM s JOIN t ON t.id = s.id WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s JOIN t USING (id) WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s, t WHERE t.id = s.id AND s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.y = f.y OR s.y IS NULL))",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x GROUP BY s.y HAVING s.y = f.y)",
+    "EXISTS (SELECT 1 FROM (SELECT q.y, q.x FROM q) d WHERE d.x = a.x AND d.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.since <= f.d OR s.since IS NULL))",
+    # Nested one level deeper, and through both branches of a UNION.
+    "a.code IN (SELECT s.code FROM s WHERE s.r IN (SELECT r.id FROM r WHERE r.yr = f.yr))",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr "
+    "UNION SELECT t.code FROM t WHERE t.yr = f.yr)",
+    # Constants on columns that aren't the link, and a range on one that is.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.kind = 'k')",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.y > 1)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.y IN (1, 2))",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.y = ANY(ARRAY[1, 2]))",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr AND code2 = 'k')",
+    # Beside a condition on one side only.
+    "a.flag = 1 AND a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr)",
+])
+@pytest.mark.parametrize("join", ["JOIN", "LEFT JOIN"])
+def test_join_linked_inside_a_subquery(join, on):
+    sql = f"SELECT a.id, f.id FROM a {join} f ON {on};"
+    assert CROSS not in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("sql,dialect", [
+    ('SELECT 1 FROM "A" JOIN "F" ON "A".code IN '
+     '(SELECT s.code FROM s WHERE s.yr = "F".yr);', "postgres"),
+    ("SELECT 1 FROM `a` JOIN `f` ON `a`.`code` IN "
+     "(SELECT `s`.`code` FROM `s` WHERE `s`.`yr` = `f`.`yr`);", "mysql"),
+    ("WITH big AS (SELECT * FROM facts) SELECT 1 FROM accounts AS acc "
+     "JOIN big ON acc.code IN (SELECT s.code FROM s WHERE s.yr = big.yr);",
+     "duckdb"),
+    ("SELECT 1 FROM a JOIN b ON b.id = a.b_id JOIN f ON b.code IN "
+     "(SELECT s.code FROM s WHERE s.yr = f.yr);", None),
+    ("SELECT 1 FROM a JOIN f ON a.tag IN (SELECT j.value FROM "
+     "json_each(f.tags) AS j);", "sqlite"),
+    ("SELECT 1 FROM a, f WHERE a.code IN "
+     "(SELECT s.code FROM s WHERE s.yr = f.yr);", "sqlite"),
+    ("UPDATE t SET x = 1 FROM a JOIN f ON a.code IN "
+     "(SELECT s.code FROM s WHERE s.yr = f.yr) WHERE a.id = t.id;", "postgres"),
+])
+def test_join_linked_inside_a_subquery_other_forms(sql, dialect):
+    assert CROSS not in _rules(sql, dialect)
+
+
+@pytest.mark.parametrize("on", [
+    # The subquery mentions one side, or neither.
+    "a.code = '18'",
+    "a.code IN (SELECT s.code FROM s)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = a.yr)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x)",
+    "EXISTS (SELECT 1 FROM s WHERE s.y = f.y)",
+    "EXISTS (SELECT 1 FROM s)",
+    # The name inside is the subquery's own table, not the outer f.
+    "a.code IN (SELECT f.code FROM s AS f WHERE f.yr = 2024)",
+    "a.code IN (SELECT f.code FROM f WHERE f.yr = 2024)",
+    "a.code IN (SELECT s.code FROM s WHERE s.r IN "
+    "(SELECT f.id FROM r AS f WHERE f.yr = s.yr))",
+    "EXISTS (SELECT 1 FROM s AS f WHERE f.x = a.x)",
+    # Both sides are mentioned, and nothing ties them to each other.
+    "a.code IN (SELECT s.code FROM s WHERE f.yr = 2024)",
+    "a.code IN (SELECT 18 FROM s WHERE s.yr = f.yr)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND f.yr = 2024)",
+    "EXISTS (SELECT 1 FROM s WHERE a.x = 1 AND f.y = 2)",
+    "EXISTS (SELECT 1 FROM s, t WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s CROSS JOIN t WHERE s.x = a.x AND t.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x OR s.y = f.y)",
+    "EXISTS (SELECT 1 FROM s WHERE NOT (s.x = a.x AND s.y = f.y))",
+    "EXISTS (SELECT 1 FROM s LEFT JOIN t ON t.y = f.y AND t.id = s.id "
+    "WHERE s.x = a.x)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x) AND "
+    "EXISTS (SELECT 1 FROM s WHERE s.y = f.y)",
+    "a.flag = 1 OR EXISTS (SELECT 1 FROM s WHERE s.y = f.y)",
+    # A column set to a constant links nothing: a.x = 1 with every f.y = 2.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND s.x = 1 AND s.y = 2)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND (2 = s.y))",
+    "EXISTS (SELECT 1 FROM s WHERE x2 = a.x AND y2 = f.y AND x2 = 1)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y AND y = -2)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr AND s.yr = 2024)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr AND s.code = 'x')",
+    "EXISTS (SELECT 1 FROM s JOIN t ON t.id = s.id WHERE s.x = a.x "
+    "AND t.y = f.y AND t.y = CAST('2024-01-01' AS DATE))",
+    # A NULL test is a wildcard only beside a comparison of the same column.
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y OR s.deleted_at IS NULL)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND s.y = f.y OR s.y IS NULL)",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.y = f.y OR s.deleted_at IS NULL))",
+    "EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND (s.y = f.y OR s.y IS NOT NULL))",
+    "EXISTS (SELECT 1 FROM s WHERE NOT (s.x = a.x AND s.y = f.y AND s.y IS NULL))",
+    # An aggregate without GROUP BY always returns a row: always true.
+    "EXISTS (SELECT COUNT(*) FROM s WHERE s.x = a.x AND s.y = f.y)",
+    "a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr "
+    "UNION SELECT t.code FROM t)",
+])
+@pytest.mark.parametrize("join", ["JOIN", "LEFT JOIN"])
+def test_subquery_that_links_nothing_still_fires(join, on):
+    sql = f"SELECT a.id, f.id FROM a {join} f ON {on};"
+    assert CROSS in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "sqlite", "mysql"])
+@pytest.mark.parametrize("test", ["IS NULL", "IS NOT NULL"])
+def test_null_test_is_not_a_link_in_any_dialect(dialect, test):
+    sql = ("SELECT a.id, f.id FROM a JOIN f ON EXISTS (SELECT 1 FROM s "
+           f"WHERE s.x = a.x AND s.y = f.y OR s.deleted_at {test});")
+    assert CROSS in _rules(sql, dialect)
+
+
+def test_unlinked_comma_join_with_a_subquery_still_fires():
+    for where in ("a.code IN (SELECT s.code FROM s)",
+                  "a.code IN (SELECT f.code FROM f WHERE f.yr = 2024)",
+                  "EXISTS (SELECT 1 FROM s WHERE s.x = a.x)"):
+        assert CROSS in _rules(f"SELECT 1 FROM a, f WHERE {where};")
+
+
+def test_subquery_link_survives_a_very_long_condition():
+    ors = " OR ".join(f"s.v = {i}" for i in range(3000))
+    sql = ("SELECT 1 FROM a JOIN f ON a.code IN (SELECT s.code FROM s "
+           f"WHERE s.yr = f.yr AND ({ors}));")
+    assert CROSS not in _rules(sql, "postgres")
+
+
+def test_unparseable_subquery_join_is_not_called_clean():
+    res = check_text("SELECT 1 FROM a JOIN f ON a.code IN (SELECT s.code "
+                     "FROM s WHERE s.yr = ;", dialect="postgres")
+    assert res["verified"] is False
+
+
+# -- COUNT(*) where each outer join matches at most one row, by the SQL itself --
+COUNT_STAR = "sql/count-star-after-left-join"
+
+
+@pytest.mark.parametrize("item,on", [
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT o.c_id AS cid FROM o) d", "c.id = d.cid"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND d.yr = c.yr"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND d.yr = 2024"),
+    ("(SELECT DISTINCT c_id FROM o) AS d(cid)", "d.cid = c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "(d.c_id) = c.id AND c.active = 1"),
+    ("(SELECT DISTINCT c_id FROM o) d", "c_id = c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id IS NOT DISTINCT FROM c.id"),
+    ("(SELECT DISTINCT ON (c_id) c_id, v FROM o ORDER BY c_id, ts DESC) d",
+     "d.c_id = c.id"),
+    ("(SELECT c_id, SUM(v) AS total FROM o GROUP BY c_id) d", "d.c_id = c.id"),
+    ("(SELECT c_id, SUM(v) FROM o GROUP BY 1) d", "d.c_id = c.id"),
+    ("(SELECT o.c_id AS cid, COUNT(*) * 1.0 AS n FROM o GROUP BY c_id "
+     "HAVING COUNT(*) > 1) d", "d.cid = c.id"),
+    ("(SELECT LOWER(email) AS mail, MAX(v) AS v FROM o GROUP BY LOWER(email)) d",
+     "d.mail = LOWER(c.email)"),
+    ("(SELECT c_id, yr, MAX(v) AS v FROM o GROUP BY yr, c_id) d",
+     "d.c_id = c.id AND d.yr = c.yr AND d.v > 0"),
+    ("(SELECT c_id FROM o UNION SELECT c_id FROM p) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d",
+     "d.c_id = CAST(c.id AS INT) AND d.yr = COALESCE(c.yr, 2024)"),
+    ("LATERAL (SELECT o.c_id FROM o WHERE o.c_id = c.id ORDER BY o.ts DESC "
+     "LIMIT 1) d", "TRUE"),
+])
+def test_count_star_quiet_when_the_joined_side_is_unique(item, on):
+    # d.* columns differ per case; COUNT(d.<any>) reads the joined side.
+    col = {"d(cid)": "cid", "AS cid": "cid", "AS mail": "mail"}
+    read = next((v for k, v in col.items() if k in item), "c_id")
+    sql = (f"SELECT c.region, COUNT(*) AS n, COUNT(d.{read}) AS matched FROM c "
+           f"LEFT JOIN {item} ON {on} GROUP BY c.region;")
+    assert COUNT_STAR not in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("sql,dialect", [
+    ("WITH d AS (SELECT c_id, SUM(v) AS v FROM o GROUP BY c_id) "
+     "SELECT c.region, COUNT(*), AVG(v) FROM c LEFT JOIN d ON d.c_id = c.id "
+     "GROUP BY c.region;", "mysql"),
+    ("WITH d (cid) AS (SELECT DISTINCT c_id FROM o) "
+     "SELECT COUNT(1) FROM c LEFT JOIN d AS x ON x.cid = c.id "
+     "WHERE x.cid IS NULL;", "sqlite"),
+    ("WITH d AS (SELECT DISTINCT c_id FROM o) "
+     "SELECT COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN d USING (c_id);", "duckdb"),
+    ("SELECT COUNT(*), COUNT(`d`.`c_id`) FROM c LEFT JOIN "
+     "(SELECT DISTINCT `c_id` FROM `o`) `d` ON `d`.`c_id` <=> `c`.`id`;", "mysql"),
+    ("SELECT COUNT(*), COUNT(d.c_id), SUM(f.v) FROM c "
+     "LEFT JOIN (SELECT DISTINCT c_id FROM o) d "
+     "ON d.c_id = c.id LEFT JOIN (SELECT k, MAX(v) v FROM e GROUP BY k) f "
+     "ON f.k = c.k;", None),
+    ("SELECT * FROM (WITH d AS (SELECT DISTINCT c_id FROM o) SELECT COUNT(*) "
+     "AS n FROM c LEFT JOIN d ON d.c_id = c.id GROUP BY d.c_id) x;", "duckdb"),
+])
+def test_count_star_quiet_when_the_joined_side_is_unique_other_forms(sql, dialect):
+    assert COUNT_STAR not in _rules(sql, dialect)
+
+
+@pytest.mark.parametrize("item,on", [
+    ("o", "o.c_id = c.id"),
+    # Not joined on every column that makes a row unique.
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id"),
+    ("(SELECT c_id, yr, SUM(v) AS v FROM o GROUP BY c_id, yr) d", "d.c_id = c.id"),
+    ("(SELECT c_id, SUM(v) AS v FROM o GROUP BY c_id, yr) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id > c.id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = c.id OR d.c_id = c.alt_id"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id IN (c.id, c.alt_id)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "LOWER(d.c_id) = c.id"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND d.yr = d.c_id"),
+    ("(SELECT DISTINCT c_id, yr FROM o) d", "d.c_id = c.id AND yr = c_id"),
+    # Not unique, or the columns aren't known.
+    ("(SELECT c_id FROM o) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT * FROM o) d", "d.c_id = c.id"),
+    ("(SELECT DISTINCT o.*, 1 AS one FROM o) d", "d.c_id = c.id AND d.one = 1"),
+    ("(SELECT c_id FROM o UNION ALL SELECT c_id FROM p) d", "d.c_id = c.id"),
+    ("(SELECT c_id, COUNT(DISTINCT v) AS n FROM o GROUP BY ROLLUP (c_id, yr)) d",
+     "d.c_id = c.id"),
+    ("(SELECT c_id, unnest(array_agg(v)) AS v FROM o GROUP BY c_id) d",
+     "d.c_id = c.id"),
+    # GROUP BY k is the input column k (if there is one), so the output k
+    # can repeat.
+    ("(SELECT c_id AS k, COUNT(*) AS n FROM o GROUP BY c_id, k) d", "d.k = c.k"),
+    ("(SELECT c_id AS k, COUNT(*) AS n FROM o GROUP BY k) d", "d.k = c.k"),
+    ("(SELECT LOWER(k) AS k, COUNT(*) AS n FROM o GROUP BY k) d", "d.k = c.k"),
+    ("(SELECT o.v FROM o ORDER BY o.ts LIMIT 5) d", "TRUE"),
+    ("(SELECT v, SUM(v) OVER () AS t FROM o) d", "d.v = c.id"),
+    ("(SELECT MAX(c_id) AS c_id FROM o) d", "TRUE"),
+    # Equalities that can match several rows.
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = ANY(c.ids)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = ANY(ARRAY[c.id, c.alt_id])"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = ANY(SELECT e.k FROM e)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = SOME(c.ids)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = unnest(c.ids)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = COALESCE(unnest(c.ids), 0)"),
+    ("(SELECT DISTINCT c_id FROM o) d", "d.c_id = my_function(c.ids)"),
+])
+def test_count_star_still_fires_when_not_proved_unique(item, on):
+    right = "o" if item == "o" else "d"
+    sql = (f"SELECT c.id, COUNT(*) AS n, MAX({right}.c_id) AS m FROM c "
+           f"LEFT JOIN {item} ON {on} GROUP BY c.id;")
+    assert COUNT_STAR in _rules(sql, "postgres"), sql
+
+
+@pytest.mark.parametrize("sql", [
+    # A unique side nothing reads: the count is meant to count its matches.
+    "SELECT c.region, COUNT(*) AS buyers FROM c LEFT JOIN (SELECT DISTINCT c_id "
+    "FROM o) d ON d.c_id = c.id GROUP BY c.region;",
+    "SELECT c.id, COUNT(*) FROM c LEFT JOIN (SELECT c_id, SUM(v) AS v FROM o "
+    "GROUP BY c_id) d ON d.c_id = c.id AND d.v > 0 GROUP BY c.id;",
+    # These names are the output alias, the USING column, another d.
+    "SELECT COUNT(*) AS v FROM c LEFT JOIN (SELECT c_id, SUM(v) AS v FROM o "
+    "GROUP BY c_id) d ON d.c_id = c.id ORDER BY v;",
+    "SELECT c_id, COUNT(*) FROM c LEFT JOIN (SELECT DISTINCT c_id FROM o) d "
+    "USING (c_id) GROUP BY c_id;",
+    "SELECT COUNT(*) FROM c LEFT JOIN (SELECT DISTINCT c_id FROM o) d "
+    "ON d.c_id = c.id WHERE c.x IN (SELECT d.x FROM d2 AS d);",
+])
+def test_count_star_still_fires_when_nothing_reads_the_joined_side(sql):
+    assert COUNT_STAR in _rules(sql, "postgres"), sql
+
+
+def test_count_star_on_a_very_long_sum():
+    terms = " + ".join(f"SUM(s.c{i})" for i in range(700))
+    sql = (f"SELECT a.id, COUNT(*), MAX(d.v) FROM a LEFT JOIN (SELECT k, {terms} "
+           "AS v FROM s GROUP BY k) d ON d.k = a.k GROUP BY a.id;")
+    assert COUNT_STAR not in _rules(sql, "postgres")
+
+
+@pytest.mark.parametrize("sql", [
+    # The unique side is the preserved one, or both sides are nullable.
+    "SELECT d.c_id, COUNT(*) FROM o RIGHT JOIN (SELECT DISTINCT c_id FROM c) d "
+    "ON d.c_id = o.c_id GROUP BY d.c_id;",
+    "SELECT COUNT(*), COUNT(d.c_id) FROM c FULL JOIN (SELECT DISTINCT c_id FROM o) d "
+    "ON d.c_id = c.id;",
+    # One unique join doesn't vouch for the other.
+    "SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN (SELECT DISTINCT c_id "
+    "FROM e) d ON d.c_id = c.id LEFT JOIN o ON o.c_id = c.id GROUP BY c.id;",
+    # `d` here is a real table: the CTE d belongs to another query.
+    "SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN d ON d.c_id = c.id WHERE c.x IN "
+    "(WITH d AS (SELECT DISTINCT c_id FROM o) SELECT c_id FROM d) GROUP BY c.id;",
+    "WITH d AS (SELECT DISTINCT c_id FROM o) SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c "
+    "LEFT JOIN raw.d ON d.c_id = c.id GROUP BY c.id;",
+    # The plain-table lookup: nothing in the SQL says i.uuid is unique.
+    "SELECT m.status, COUNT(*), AVG(i.mem) FROM m LEFT JOIN i "
+    "ON i.uuid = m.i_uuid GROUP BY m.status;",
+])
+def test_count_star_still_fires_in_look_alikes(sql):
+    assert COUNT_STAR in _rules(sql, "postgres"), sql
+
+
+def test_count_star_names_the_join_that_is_not_unique():
+    sql = ("SELECT c.id, COUNT(*), COUNT(d.c_id) FROM c LEFT JOIN (SELECT DISTINCT c_id FROM e) "
+           "d ON d.c_id = c.id LEFT JOIN o ON o.c_id = c.id GROUP BY c.id;")
+    [f] = [f for f in check_text(sql)["findings"] if f["rule"] == COUNT_STAR]
+    assert "COUNT(o.<key>)" in f["fix"]

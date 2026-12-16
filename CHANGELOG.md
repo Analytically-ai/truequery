@@ -102,6 +102,47 @@
   minutes)**, on every database: `DATA.md` is committed, so a cloned
   repository can't hold a query open on your server for hours. A larger
   value is an error.
+- **`sql/accidental-cross-join` sees a link written inside a subquery.**
+  `a JOIN f ON a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr)`
+  is no longer flagged: the subquery reads `f`, and its result is compared
+  with a column of `a`. The same goes for `EXISTS`, a scalar subquery
+  (`a.v = (SELECT MAX(...) ...)`) and a comma join linked that way in
+  `WHERE`. Mentioning both tables isn't enough: the comparisons have to
+  tie them together. `EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND f.yr =
+  2024)`, a name that is the subquery's own table, a link in only one
+  branch of an `OR`, and a link on a column the subquery's `WHERE` sets equal
+  to a constant (`s.yr = f.yr AND s.yr = 2024`) are still flagged. The one
+  exception is a wildcard on the linking column itself: `s.yr = f.yr OR s.yr
+  IS NULL` is a link.
+- **`sql/count-star-after-left-join` is quiet when the SQL itself makes
+  each row match once** and the query reads the joined side. `COUNT(*)` with
+  `AVG(o.spent)` over a `LEFT JOIN` to a derived table or CTE built with
+  `SELECT DISTINCT`, `GROUP BY` or `LIMIT 1`, joined on every column that
+  makes its rows unique, counts the left table's rows once each. Before,
+  only a key declared in a contract or a dbt test said so, and for a plain
+  table it still does. When the query reads nothing from the joined side,
+  `COUNT(*)` was probably meant to count its matches, so that is still
+  flagged. The trade-off: a query that reads the joined side and also meant
+  its `COUNT(*)` as a count of matches is no longer flagged. With several
+  outer joins, the fix now names one that isn't known to match once.
+- **`result/join-fanout` knows when `COUNT` means "count the joined rows".**
+  `SELECT COUNT(u.id) FROM users u JOIN posts p ON p.owner = u.id WHERE u.name
+  = 'Ann'` asks how many posts Ann has, and the fix the check suggested,
+  `COUNT(DISTINCT u.id)`, could only answer 1. It is no longer a finding when
+  the `WHERE` picks one row of the table, or the query groups by the table's
+  key, and each joined row is one row of the table joined on that key. The
+  check looks at the data before it says so: at most 3 more counting queries,
+  after every other check. Its line then says that the rows repeat and what
+  the `COUNT` counted; `--json` has it as `counts_joined_rows`. Still
+  findings: `SUM` and `AVG` over repeated rows, a `COUNT` beside them or with
+  no such sign, a second join that repeats the rows again, a CTE or subquery
+  joined on the key, a declared key that repeats in the data, a category that
+  happens to hold one row, and a `LEFT JOIN` that counts an unmatched row as
+  1. A percentage or other ratio over `COUNT(u.id)` is still a finding too:
+  when it divides a conditional count and each joined row is one row of the
+  table joined on the key, its fix now names both readings, a share of users
+  and a share of the joined rows.
+  [What this can hide](docs/checker.md#checks-on-a-querys-result).
 - `truequery review --data` stops with exit 2 and the reason when a
   connection is refused, instead of a Python traceback.
 - A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is
