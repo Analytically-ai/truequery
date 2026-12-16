@@ -146,6 +146,8 @@
   valid contracts with the same connection, so it could write
   `contracts/people.yaml` beside a `contracts/crm_people.yaml` for `people`,
   which `contract validate` then reports as a duplicate.
+- **`init --from-db` says when `contracts/` can't be read** (exit 2) instead
+  of ending in a traceback.
 - **SQLite's generated columns** are listed by `context` and
   `init --from-db`. They were left out. `verify --schema` sees them too, so
   a contract that matched its table before can now fail: "column total is in

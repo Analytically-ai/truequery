@@ -590,15 +590,21 @@ class Result:
     stuck: bool = False          # a limit, and nothing that wasn't known
 
 
-def private_columns(root: str, connections: dict, target: F.Target
+def private_columns(root: str, connections: dict, target: F.Target, name: str
                     ) -> dict[str, set[str]]:
     """{table name: columns, lower case} the project's contracts mark `pii`.
     Marks that can't be relied on could mean any column of any table, so they
-    stop the build before it stores a value."""
+    stop the build before it stores a value. What an earlier build stored
+    stays: the message says so, and how to delete it (`name`: the
+    connection)."""
     marks, problem = contract_marks(root, connections, target)
     if problem:
+        stored = F.Store(target.id, target.root).files()[0]
+        earlier = "" if not {F.FACTS, F.PROGRESS} & set(stored) else (
+            ". An earlier build's file is still there: no value from it is shown until "
+            f"this is fixed, and `truequery facts forget --connection {name}` deletes it")
         raise F.FactsError(f"TrueQuery can't tell which columns to leave out: {problem}. "
-                           "Nothing was measured")
+                           f"Nothing was measured{earlier}")
     return marks
 
 

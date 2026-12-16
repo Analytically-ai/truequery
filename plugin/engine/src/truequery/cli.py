@@ -965,7 +965,8 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
                 gone = facts.remove_values(target)
             if gone:
                 print(f"truequery: {gone}", file=sys.stderr)
-            private = measure.private_columns(root, connections, target)
+            private = measure.private_columns(root, connections, target,
+                                              args.from_db)
             store = facts.Store(target.id, root)
             if store.files()[0]:     # before the database is even opened
                 with store.lock():
@@ -1043,9 +1044,10 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         written = fromdb.write(root, result)
     except (safewrite.UnsafePathError, P.ContextError, ValueError, OSError) as exc:
         unsafe = isinstance(exc, safewrite.UnsafePathError)
-        if isinstance(exc, OSError) and not unsafe and not built:
-            raise
         head = "init: nothing written" if unsafe else "init --from-db"
+        if isinstance(exc, OSError) and exc.filename and not unsafe:
+            exc = facts.shown(f"{os.path.relpath(exc.filename, root)} can't be read or "
+                              f"written: {exc.strerror}")
         print(f"truequery: {head}: {exc}", file=sys.stderr)
         if built:      # hours of work: say that the facts are stored
             print(json.dumps({"facts": measure.summary(built)}, indent=2,
