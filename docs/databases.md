@@ -608,11 +608,14 @@ project is refused. The file holds:
   see "can't tell" below;
 - groups: columns that hold exactly the same values, unique in two tables
   or more. Any two of them join, so they are stored once, not as a link
-  for every two, and a link to one of them holds for the others. Only
-  columns of one type and one collation, with the same first and last value
-  letter for letter, share a group:
-  `'01001'` and `'1001'` both equal the number 1001, but not each other, so
-  each is linked to the number instead;
+  for every two. Only columns of one type and one collation, with the same
+  first and last value letter for letter, share a group: `'01001'` and
+  `'1001'` both equal the number 1001, but not each other, so each is linked
+  to the number instead. The file says whether all the values in between are
+  spelled alike too. A link to one column of the group holds for the others
+  when they are, or when both ends of the link have one collation, which the
+  link names (on SQLite it's read from the values: binary, or ignoring case
+  or spaces at the end);
 - number columns where it can't tell. Values 1 to 300 fit every key that
   counts 1, 2, 3, so when the names say nothing the column is listed with
   how many such keys it fits, at most 5 columns per table. A column whose

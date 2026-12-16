@@ -5,6 +5,7 @@ numbers, several schemas)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -210,6 +211,67 @@ def test_a_group_has_one_type_and_one_collation(server):
         assert any(one in pair and pair & others for pair in direct), (one, others)
     for link in result.doc["links"]:
         assert link["measured"]["share"] == 1
+
+
+CODES = [f"{'Ab' if i else 'AB'}-{n:05d}" for i, n in enumerate(
+    sorted(i * 7919 % 9973 for i in range(60)))]
+UPPER = [c.upper() if i in (20, 41) else c for i, c in enumerate(CODES)]
+SPACE = [c + " " if i in (20, 41) else c for i, c in enumerate(CODES)]
+
+
+def coded(server, name: str, tables: dict) -> str:
+    """One text column `code` a table: {table: (its collation, its codes)}."""
+    return server.database(name, [sql for t, (rule, codes) in tables.items() for sql in (
+        f"CREATE TABLE {t} (code VARCHAR(20){rule and ' COLLATE ' + rule}, v_{t} DOUBLE)",
+        f"INSERT INTO {t} VALUES " + ", ".join(
+            f"('{c}', {i / 7 + len(t)})" for i, c in enumerate(codes)))])
+
+
+@pytest.mark.parametrize("name, rule, sides, alike", [
+    ("alike", "", (CODES, CODES[::-1], CODES), True),
+    ("upper", "", (CODES, UPPER), False),
+    ("upper3", "", (CODES, CODES, UPPER), False),
+    ("upper1", "", (UPPER, CODES, CODES), False),
+    ("binary", "utf8mb4_bin", (CODES, CODES), True),
+    ("pad", "utf8mb4_general_ci", (CODES, SPACE), False),       # PAD SPACE
+    ("padbin", "utf8mb4_bin", (CODES, SPACE), False),           # so is this one
+    ("nopad", "utf8mb4_0900_ai_ci", (CODES, CODES), True),
+])
+def test_a_group_says_whether_its_values_are_spelled_alike(server, name, rule, sides, alike):
+    """The first and the last are, so one or two in the middle decide it."""
+    db = coded(server, f"sp{name}", {f"t{n}": (rule, s) for n, s in enumerate(sides)})
+    [group] = build(server, db).doc["groups"]
+    assert len(group["columns"]) == len(sides) and group["distinct"] == 60
+    assert group["same_spelling"] is alike
+
+
+@pytest.mark.parametrize("name, rule, codes", [
+    # NO PAD: a space after a text makes it another one
+    ("npspace", "utf8mb4_0900_ai_ci", SPACE), ("bincase", "utf8mb4_bin", UPPER)])
+def test_texts_the_collation_tells_apart_are_no_group(server, name, rule, codes):
+    db = coded(server, name, {"one": (rule, CODES), "two": (rule, codes)})
+    result = build(server, db)
+    assert result.doc["groups"] == []
+    for link in result.doc["links"]:
+        assert link["measured"]["share"] < 1
+
+
+def test_a_link_of_two_texts_names_the_collations(server):
+    """Two columns of one collation compare with a third in one way."""
+    many = [c for c in CODES[:50] for _ in range(3)]
+    db = coded(server, "rules", {
+        "kit": ("", CODES), "uses": ("", many), "exact": ("utf8mb4_bin", many),
+        "pads": ("utf8mb4_general_ci", many)})
+    with contextlib.closing(server._admin(db)) as con, con.cursor() as cur:
+        cur.execute("SELECT COLLATION(code) FROM kit LIMIT 1")
+        default = cur.fetchone()[0]
+    result = build(server, db)
+    got = {x["from"]["table"].split(".")[1]: x["text_rules"] for x in result.doc["links"]
+           if x["to"]["table"] == f"{db}.kit" and "text_rules" in x}
+    assert got["uses"] == {"from": default, "to": default}
+    assert got["exact"] == {"from": "utf8mb4_bin", "to": default}
+    # Two collations that ignore case: the server refuses to compare them.
+    assert "pads" not in got
 
 
 def test_declared_links_and_another_schema(server):

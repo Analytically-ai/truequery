@@ -975,6 +975,91 @@ def test_columns_with_the_same_values_are_one_group(tmp_path):
     assert result.doc["not_checked"] == []
 
 
+CODES = [f"{'Ab' if i else 'AB'}-{i * 7919 % 9973:05d}" for i in range(60)]
+
+
+def test_a_group_says_whether_its_values_are_spelled_alike(tmp_path):
+    """The first and the last are, so one or two in the middle decide it. One
+    column of three is enough, and the group stays one."""
+    codes = sorted(CODES)
+    odd = [c.upper() if i in (20, 41) else c for i, c in enumerate(codes)]
+
+    def made(name, *sides):
+        result = build(database(tmp_path / f"{name}.sqlite", **{
+            f"t{n}": (f"code TEXT COLLATE NOCASE, v{n} REAL", [
+                (c, i / 7 + n) for i, c in enumerate(side)]) for n, side in enumerate(sides)}))
+        [group] = result.doc["groups"]
+        assert len(group["columns"]) == len(sides) and group["distinct"] == 60
+        return group["same_spelling"]
+    assert made("two", codes, codes[::-1]) is True
+    assert made("apart", codes, odd) is False and made("back", odd, codes) is False
+    for n in range(3):
+        sides = [codes] * 3
+        sides[n] = odd
+        assert made(f"three{n}", *sides) is False
+    # Both spellings in each is alike; in one of them, no.
+    assert made("more", codes, codes + [odd[20]], codes) is False
+
+
+def test_facts_from_before_the_spelling_was_stored_get_it(tmp_path, monkeypatch):
+    """The links are worked out again; no table is read again."""
+    db = database(tmp_path / "x.sqlite", **{
+        f"t{n}": (f"code TEXT COLLATE NOCASE, v{n} REAL", [
+            (c.upper() if n and i == 20 else c, i / 7 + n)
+            for i, c in enumerate(sorted(CODES))]) for n in range(2)})
+    with monkeypatch.context() as patch:
+        patch.setattr(L, "FORMAT", 10)
+        old = build(db)
+    new = build(db)
+    assert new.reused == 2 and not new.changed
+    assert new.doc["links_digest"] != old.doc["links_digest"]
+    assert [g["same_spelling"] for g in new.doc["groups"]] == [False]
+
+
+def test_texts_with_spaces_after_them_are_no_group_on_sqlite(tmp_path):
+    """Their hashes differ there. They are linked, and the link says how each
+    side compares; on MySQL they are a group that isn't spelled alike."""
+    codes = sorted(CODES)
+    result = build(database(
+        tmp_path / "x.sqlite", a=("code TEXT COLLATE RTRIM, x REAL", [
+            (c, i / 3) for i, c in enumerate(codes)]),
+        b=("code TEXT COLLATE RTRIM, y REAL", [
+            (c + " " * (i == 20), i / 7) for i, c in enumerate(codes)])))
+    [link] = result.doc["links"]
+    assert result.doc["groups"] == []
+    assert link["text_rules"] == {"from": "rtrim text", "to": "rtrim text"}
+
+
+def test_numbers_are_always_spelled_alike(tmp_path):
+    n = [1000 + i * 7919 for i in range(60)]
+    result = build(database(
+        tmp_path / "x.sqlite", a=("kit_id INTEGER, x REAL", [(i, i / 3) for i in n]),
+        b=("kit_id INTEGER, y REAL", [(i, i / 7) for i in n]),
+        c=("kit_id NUMERIC, z REAL", [(i, i / 9) for i in n])))
+    [group] = result.doc["groups"]
+    assert len(group["columns"]) == 3 and group["same_spelling"] is True
+
+
+def test_a_link_of_two_texts_says_which_values_each_calls_equal(tmp_path):
+    codes = sorted(CODES)
+    kinds = {"plain": "TEXT", "again": "VARCHAR(20)", "free": "TEXT COLLATE NOCASE",
+             "trim": "TEXT COLLATE RTRIM", "bare": ""}
+    db = database(tmp_path / "x.sqlite", kit=("kit_code TEXT, v REAL", [
+        (c, i / 7) for i, c in enumerate(codes)]), num=("kit_id INTEGER, w REAL", [
+            (1000 + i * 7919, i / 9) for i in range(60)]), **{
+        name: (f"kit_code {kind}, n INTEGER, kit_id INTEGER", [
+            (codes[i % 50], 1, 1000 + i % 50 * 7919) for i in range(200)])
+        for name, kind in kinds.items()})
+    got = {(x["from"]["table"][5:], x["from"]["columns"][0]): x
+           for x in build(db).doc["links"]}
+    said = {name: got[name, "kit_code"]["text_rules"] for name in kinds}
+    assert {x["to"] for x in said.values()} == {"binary text"}
+    assert {name: x["from"] for name, x in said.items()} == {
+        "plain": "binary text", "again": "binary text", "free": "nocase text",
+        "trim": "rtrim text", "bare": "binary any"}
+    assert "text_rules" not in got["plain", "kit_id"]
+
+
 def test_counted_numbers_need_a_name_to_be_a_group(tmp_path):
     n = [(i, i) for i in range(1, 301)]
     holes = [(i, i) for i in range(1, 320) if i % 17]

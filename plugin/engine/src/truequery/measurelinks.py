@@ -90,7 +90,7 @@ WHEN_WORDS = frozenset({"date", "time", "day", "month", "year", "timestamp",
 PROBES = 8                 # hashes of a column looked up among the keys
 
 PART_WHY = "part of the name"
-FORMAT = 10                # change it to work out the links again
+FORMAT = 12                # change it to work out the links again
 LINK_WHATS = ("groups", "links", "link", "rows per value", "near-copies")
 
 
@@ -159,6 +159,7 @@ class Side:
     met_rows: int
     met_most: int
     met_repeated: int
+    rule: str = ""             # which texts it calls equal; "" for other types
 
     @property
     def share(self) -> float:
@@ -183,6 +184,7 @@ class Match:
     a: Side
     b: Side
     pairs: int
+    alike: int = 0             # the pairs that are one spelling
 
     @property
     def one_to_one(self) -> bool:
@@ -194,6 +196,11 @@ class Match:
     @property
     def same_values(self) -> bool:
         return self.a.distinct == self.a.met == self.b.met == self.b.distinct
+
+    @property
+    def same_spellings(self) -> bool:
+        """Every one of either side is in the other, byte for byte."""
+        return self.alike == self.a.spellings == self.b.spellings
 
 
 # -- names ------------------------------------------------------------------------
@@ -424,6 +431,10 @@ def _estimate(x: Column, mine: set, k: Column) -> float | None:
     return sum(1 for h in mine.intersection(k.sketch) if h <= end) / size
 
 
+def _meta(table: Table, name: str):
+    return next(m for m in table.meta.columns if m.name.lower() == name.lower())
+
+
 # -- asking the database --------------------------------------------------------------
 
 class _Asker:
@@ -502,11 +513,15 @@ class _Asker:
     def match(self, a: Table, a_cols, b: Table, b_cols) -> Match:
         """`a` joined to `b`, in that order: SQLite takes the left side's
         collation."""
-        cells = {n: int(c or 0) for n, c in self.reader.one(
-            self.sql.match(*self._ends(a, a_cols, b, b_cols)),
-            a.rows + b.rows).items()}
-        got = Match(*(Side(**{f.name: cells[side, f.name] for f in fields(Side)})
-                      for side in ("a", "b")), pairs=cells["pairs"])
+        cells = self.reader.one(self.sql.match(*self._ends(a, a_cols, b, b_cols)),
+                                a.rows + b.rows)
+        rules = {side: self.sql.rule_word(_meta(t, cols[0]), cells.pop((side, "rule")))
+                 for side, t, cols in (("a", a, a_cols), ("b", b, b_cols))
+                 if (side, "rule") in cells}
+        cells = {n: int(c or 0) for n, c in cells.items()}
+        got = Match(*(Side(**{f.name: cells[side, f.name] for f in fields(Side)
+                              if f.name != "rule"}, rule=rules.get(side, ""))
+                      for side in ("a", "b")), cells["pairs"], cells["alike"])
         for table, cols, side in ((a, a_cols, got.a), (b, b_cols, got.b)):
             facts = table.entry["measured"]["columns"].get(cols[0], {})
             if len(cols) == 1 and "distinct" in facts and (side.distinct, side.rows) \
@@ -517,12 +532,12 @@ class _Asker:
 
     def kinds(self, cols: list[Column]) -> list[list[Column]]:
         """Split into columns that compare in one way and spell their values
-        alike, going by the first and the last. Two texts can each equal a third column's number (`01001`,
-        `1001`), or its text under another rule, and not each other."""
+        alike, going by the first and the last (`same_spellings` goes by all).
+        Two texts can each equal a third column's number (`01001`, `1001`), or
+        its text under another rule, and not each other."""
         by: dict[tuple, list[Column]] = {}
         for c in cols:
-            [meta] = [m for m in c.table.meta.columns if m.name == c.name]
-            kind = (self.sql.compares_as(meta),)
+            kind = (self.sql.compares_as(_meta(c.table, c.name)),)
             if c.family == TEXT:
                 kind += tuple(self.reader.one(self.sql.text_rule(
                     c.table.sql_name, c.name), c.table.rows).values())
@@ -549,6 +564,8 @@ class _Asker:
             return out
         out["measured"] = {"at": _now(), "all_rows": True, "share": got.a.share,
                            "share_back": got.b.share}
+        if got.a.rule and got.b.rule:
+            out["text_rules"] = {"from": got.a.rule, "to": got.b.rule}
         if got.one_to_one and got.pairs:
             out["rows_per_value"] = {"from": got.a.rows_per_met,
                                      "to": got.b.rows_per_met}
@@ -1077,19 +1094,22 @@ def _groups(cols: list[Column], twins: set, ask: _Asker, was: list[dict]
                 if first.numeric and not named and not _thin(
                         first, ask.chance(first, first, first.distinct)):
                     continue
-                held, sides = [first], []
+                held, sides, spelled = [first], [], True
                 for c in rest:
                     got = ask.match(c.table, [c.name], first.table, [first.name])
                     if got.same_values:
                         held.append(c)
                         sides = (sides or [got.b]) + [got.a]
+                        # Both like the first: then like each other.
+                        spelled = spelled and got.same_spellings
                 if not _groupable(held):
                     continue
                 members = [{"table": c.table.name, "column": c.name,
                             "rows_per_value": side.rows_per_value}
                            for c, side in zip(held, sides)]
                 out.append({"columns": members, "distinct": sides[0].distinct,
-                            "source": "measured", "at": _now(), "all_rows": True})
+                            "source": "measured", "at": _now(), "all_rows": True,
+                            "same_spelling": spelled})
                 taken |= {id(c) for c in held}
                 ask.worked()
             except _Failed as exc:

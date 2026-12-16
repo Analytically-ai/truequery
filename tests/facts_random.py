@@ -310,6 +310,13 @@ class Check:
         for n, other in enumerate(rest):      # any two, not only with the first
             for one in (first, *rest[:n]):
                 self.shares("group", [1, 1], one, other)
+        texts = {self.doc["tables"][m["table"]]["declared"]["columns"][m["column"]][
+            "type"] == "string" for m in group["columns"]}
+        spelled = [set(self.by_spelling(
+            f"{self.name(m['table'])} WHERE {self.q(m['column'])} IS NOT NULL",
+            [self.q(m["column"])])) for m in group["columns"]] if True in texts else []
+        self.same("spelled alike", group["same_spelling"],
+                  all(s == spelled[0] for s in spelled))
 
 
 def values_off_and_on(root, seed: int, run, monkeypatch, steps: int = 14) -> dict:
