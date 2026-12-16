@@ -596,9 +596,9 @@ project is refused. The file holds:
   another table's key, with the share found each way, why it counts as a
   link (the names, part of a name when the values also cover the key, or
   the values alone when accident is ruled out), and how many rows each
-  side has per value (mean, most, share with more than one; values with no
-  match on the other side count too). The two
-  columns are compared by the database, as a join would. Where they don't
+  side has per value (mean, most, share with more than one), counted over
+  the values both sides have: what a join repeats the other side's rows by.
+  The two columns are compared by the database, as a join would. Where they don't
   agree on which values are equal (`a` and `A`, or 1 and `001`), the rows
   per value are counted on the join itself, and the link says so. A link to
   a table with fewer than 20 rows says the table is small. A link can also

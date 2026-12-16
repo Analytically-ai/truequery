@@ -90,7 +90,7 @@ WHEN_WORDS = frozenset({"date", "time", "day", "month", "year", "timestamp",
 PROBES = 8                 # hashes of a column looked up among the keys
 
 PART_WHY = "part of the name"
-FORMAT = 6                 # change it to work out the links again
+FORMAT = 10                # change it to work out the links again
 LINK_WHATS = ("groups", "links", "link", "rows per value", "near-copies")
 
 
@@ -148,14 +148,17 @@ class Found:
 
 @dataclass
 class Side:
-    """One side of a join: its distinct values, and how many of them the
-    other side has."""
+    """One side of a join: its distinct values and their rows, and how many
+    of them the other side has (`met`) with how many rows."""
     distinct: int
     rows: int
     most: int
     repeated: int
     spellings: int
     met: int
+    met_rows: int
+    met_most: int
+    met_repeated: int
 
     @property
     def share(self) -> float:
@@ -163,7 +166,15 @@ class Side:
 
     @property
     def rows_per_value(self) -> dict:
+        """Over all its values."""
         return _per_value(self.distinct, self.rows, self.most, self.repeated)
+
+    @property
+    def rows_per_met(self) -> dict:
+        """Over those in both: what a join repeats the other side's rows by.
+        An order without a customer repeats no customer, however many such
+        orders there are."""
+        return _per_value(self.met, self.met_rows, self.met_most, self.met_repeated)
 
 
 @dataclass
@@ -176,7 +187,7 @@ class Match:
     @property
     def one_to_one(self) -> bool:
         """Each value meets at most one of the other side, in one spelling:
-        then a side's own rows per value are what a join repeats."""
+        then a side's own rows for it are what a join repeats."""
         return self.pairs == self.a.met == self.b.met and all(
             s.spellings == s.distinct for s in (self.a, self.b))
 
@@ -530,16 +541,17 @@ class _Asker:
 
     def link(self, a: Table, a_cols, b: Table, b_cols, got: Match | None = None,
              **more) -> dict:
-        """The link as stored; `got` is `a` matched to `b`."""
+        """The link as stored; `got` is `a` matched to `b`. Rows per value
+        are those of the values in both; without any, there are none."""
         out = {"from": {"table": a.name, "columns": list(a_cols)},
                "to": {"table": b.name, "columns": list(b_cols)}, **more}
         if got is None:
             return out
         out["measured"] = {"at": _now(), "all_rows": True, "share": got.a.share,
                            "share_back": got.b.share}
-        if got.one_to_one:
-            out["rows_per_value"] = {"from": got.a.rows_per_value,
-                                     "to": got.b.rows_per_value}
+        if got.one_to_one and got.pairs:
+            out["rows_per_value"] = {"from": got.a.rows_per_met,
+                                     "to": got.b.rows_per_met}
         elif got.pairs:
             try:
                 out["rows_per_value"] = {
