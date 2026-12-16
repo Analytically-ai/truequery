@@ -697,7 +697,9 @@ These columns get none:
   database. A contract that mentions `pii` and has a mistake in the file
   could mean any column of any table, and so could a `contracts/` folder that
   can't be read: the build then stops before anything is measured, and names
-  the file and the mistake.
+  the file and the mistake. Facts stored by an earlier build stay, with none
+  of their values shown, until the mistake is fixed or `facts forget`
+  deletes them.
   Marking a column removes its stored values on the next run, before
   anything is read, and the mark stays until `facts forget`.
 

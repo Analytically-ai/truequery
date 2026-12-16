@@ -2296,10 +2296,20 @@ def test_marks_are_read_as_everywhere_else(tmp_path, capsys, monkeypatch, isolat
     assert (files_holding(isolated_home, ["teal"]) == set()) is (hidden is not False)
 
 
-def test_the_error_names_the_file_and_its_mistake(proj, capsys, isolated_home):
-    """And the values stored before stay where they are, unread."""
-    run(capsys, "init", "--from-db", "shop", "--measure")
+@pytest.mark.parametrize("earlier", [None, "a whole build", "a stopped build"])
+def test_the_error_names_the_file_and_its_mistake(proj, capsys, isolated_home, earlier):
+    """The values stored before stay where they are, unread. The message says
+    so, and how to delete them, only when there are any."""
+    if earlier:
+        run(capsys, "init", "--from-db", "shop", "--measure")
+    else:       # only the choice about values is there, and the lock
+        from truequery import project
+        F.turn_values_off(F.resolve(
+            str(proj), "shop", project.load_config(str(proj))["connections"]))
+    if earlier == "a stopped build":
+        Path(F.stores()[0].path(F.FACTS)).rename(F.stores()[0].path(F.PROGRESS))
     before = files_holding(isolated_home, S.LISTED)
+    assert bool(before) is bool(earlier)
     (proj / "contracts").mkdir(exist_ok=True)
     (proj / "contracts/depots.YAML").write_text(
         "table: depots\npii: [x]\n", encoding="utf-8")
@@ -2308,8 +2318,15 @@ def test_the_error_names_the_file_and_its_mistake(proj, capsys, isolated_home):
     assert err.strip().endswith(
         "TrueQuery can't tell which columns to leave out: the pii marks of "
         "contracts/depots.YAML can't be read, or can't be relied on while the file has a "
-        "mistake (contracts/depots.YAML: missing keys ['grain', 'keys']). Nothing was measured")
+        "mistake (contracts/depots.YAML: missing keys ['grain', 'keys']). Nothing was "
+        "measured" + (
+            ". An earlier build's file is still there: no value from it is shown until this "
+            "is fixed, and `truequery facts forget --connection shop` deletes it"
+            if earlier else ""))
     assert files_holding(isolated_home, S.LISTED) == before
+    if earlier:
+        assert run(capsys, "facts", "forget", "--connection", "shop")[0] == 0
+        assert not files_holding(isolated_home, S.LISTED)
 
 
 def test_a_contracts_folder_that_cant_be_read_stops_the_build(
@@ -2327,6 +2344,22 @@ def test_a_contracts_folder_that_cant_be_read_stops_the_build(
     assert files_holding(isolated_home, S.SECRETS) == set()
 
 
+def test_init_from_db_says_which_folder_cant_be_read(proj, capsys, monkeypatch):
+    """Without --measure too: it ended in a traceback."""
+    (proj / "contracts").mkdir(exist_ok=True)
+    real = os.listdir
+
+    def listdir(path="."):
+        if str(path).rstrip(os.sep).endswith("contracts"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "listdir", listdir)
+    code, out, err = run(capsys, "init", "--from-db", "shop")
+    assert (code, out) == (2, "")
+    assert err == ("truequery: init --from-db: contracts can't be read or written: "
+                   "Permission denied\n")
+
+
 @pytest.mark.parametrize("column, table", [
     ('"shade "', "people"), ('"Sha de"', "people"), ("shade", '"peo""ple"'),
     ("shade", '"a.b"'), ("shade", '"people "')])
@@ -2342,7 +2375,7 @@ def test_a_mark_finds_names_with_quotes_and_spaces(tmp_path, column, table):
         "pii": [plain(column)]}), encoding="utf-8")
     connections = {"shop": {"kind": "sqlite", "path": "s.db"}}
     private = M.private_columns(str(tmp_path), connections,
-                                F.resolve(str(tmp_path), "shop", connections))
+                                F.resolve(str(tmp_path), "shop", connections), "shop")
     result = build(path, private=private)
     got = result.doc["tables"][f"main.{plain(table)}"]["measured"]["columns"][plain(column)]
     assert got["personal"] == F.MARKED and "values" not in got
@@ -2431,7 +2464,7 @@ def test_mysql_marks_count_by_name_whatever_the_host(tmp_path, monkeypatch):
     (root / "contracts/p.yaml").write_text(CONTRACT.format(
         dataset="p", connection="b", relation="shop.people"), encoding="utf-8")
     marks = M.private_columns(str(root), connections,
-                              F.resolve(str(root), "a", connections))
+                              F.resolve(str(root), "a", connections), "a")
     assert F.marked_columns(marks, "shop.people") == {"shade"}
 
 
