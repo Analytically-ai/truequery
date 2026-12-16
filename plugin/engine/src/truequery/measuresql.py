@@ -79,6 +79,19 @@ class Sql:
     def as_number(self, x: str) -> str:
         raise NotImplementedError
 
+    def rule(self, x: str) -> str:
+        """An aggregate over a column's texts: which of them it calls equal."""
+        raise NotImplementedError
+
+    def rule_word(self, col, cell) -> str:
+        """`rule`'s cell in a word: columns with the same one compare with a
+        third in one way."""
+        return str(cell).lower()
+
+    def same_spelling(self, x: str, y: str) -> str:
+        """Byte for byte."""
+        raise NotImplementedError
+
     def text_rule(self, table: str, name: str) -> Query:
         """What decides which texts a column calls equal, and its first and
         last spelling: columns that agree on all three hold the same texts
@@ -151,17 +164,28 @@ class Sql:
         distinct values meet one of the other side. Of those that do, the
         rows, the most one has and how many have more than one, right where
         each meets one spelling of the other side (`joined_rows` else). And
-        `pairs` of spellings that meet."""
+        `pairs` of spellings that meet, and how many of them are one spelling
+        (`alike`). A text column's side also has its `rule`."""
         sides, joined = self._sides(a, a_cols, b, b_cols)
         count = ("SELECT COUNT(*) AS d{0}, SUM(n) AS r{0}, MAX(n) AS m{0}, "
                  "SUM(CASE WHEN n > 1 THEN 1 ELSE 0 END) AS u{0}, SUM(k) AS s{0} FROM ")
         every = [f"v{i}" for i in range(len(a_cols))]
+        texts = {s: len(cols) == 1 and cols[0][1] == TEXT
+                 for s, cols in (("x", a_cols), ("y", b_cols))}
+        # Numbers are written in one way; a number and a text aren't compared.
+        alike = "COUNT(*)" if not any(texts.values()) else "0" if not all(
+            texts.values()) else "SUM(CASE WHEN " + self.same_spelling(
+            "x.v0", "y.v0") + " THEN 1 ELSE 0 END)"
 
         def own(side: str, cols) -> str:
-            values = (f"SELECT SUM(n) AS n, COUNT(*) AS k FROM {side} GROUP BY "
+            rule = f", {self.rule('v0')} AS t" if texts[side] else ""
+            values = (f"SELECT SUM(n) AS n, COUNT(*) AS k{rule} FROM {side} GROUP BY "
                       f"{', '.join(every)}") if any(f == TEXT for _c, f in cols) \
                 else f"SELECT n, 1 AS k FROM {side}"
-            return f"({count.format(side)}({values}) g{side}) o{side}"
+            counts = count.format(side)
+            if rule:
+                counts = counts.replace(" FROM ", f", MAX(t) AS t{side} FROM ")
+            return f"({counts}({values}) g{side}) o{side}"
 
         def met(side: str) -> str:
             if len(every) == 1:
@@ -173,12 +197,14 @@ class Sql:
                                       ("repeated", "u"), ("spellings", "s"),
                                       ("met", "e"), ("met_rows", "jr"), ("met_most", "jm"),
                                       ("met_repeated", "ju"))}
+        cells |= {(side, "rule"): f"t{s}" for side, s in (("a", "x"), ("b", "y"))
+                  if texts[s]}
         rows = ", ".join(
             f"SUM({s}.n) AS jr{s}, MAX({s}.n) AS jm{s}, "
             f"SUM(CASE WHEN {s}.n > 1 THEN 1 ELSE 0 END) AS ju{s}" for s in "xy")
-        return _one_row({**cells, "pairs": "pairs"}, (
+        return _one_row({**cells, "pairs": "pairs", "alike": "alike"}, (
             f"FROM {own('x', a_cols)}, {own('y', b_cols)}, "
-            f"(SELECT COUNT(*) AS pairs, {met('x')} AS ex, {met('y')} AS ey, "
+            f"(SELECT COUNT(*) AS pairs, {alike} AS alike, {met('x')} AS ex, {met('y')} AS ey, "
             f"{rows} {joined}) j"), first=sides)
 
     def joined_rows(self, a: str, a_cols: list, b: str, b_cols: list,
@@ -248,14 +274,23 @@ class SQLiteSql(Sql):
             "text" if any(w in native for w in ("CHAR", "CLOB", "TEXT")) else \
             "number" if native else "any"
 
-    def text_rule(self, table, name):
+    def rule(self, x):
         # No catalog says a column's collation, its own values do: whether
         # one equals itself in capitals, or with a space after it.
+        return (f"MAX(({x} = UPPER({x}) AND {x} COLLATE BINARY <> UPPER({x})) OR "
+                f"({x} = LOWER({x}) AND {x} COLLATE BINARY <> LOWER({x}))) + "
+                f"2 * MAX({x} = {x} || ' ')")
+
+    def rule_word(self, col, cell):
+        return f"{('binary', 'nocase', 'rtrim', 'loose')[int(cell or 0)]} " \
+            f"{self.compares_as(col)}"
+
+    def same_spelling(self, x, y):
+        return f"{x} COLLATE BINARY = {y}"
+
+    def text_rule(self, table, name):
         x = self.ident(name)
-        return _one_row({"rule": " + ".join((
-            f"MAX(({x} = UPPER({x}) AND {x} COLLATE BINARY <> UPPER({x})) OR "
-            f"({x} = LOWER({x}) AND {x} COLLATE BINARY <> LOWER({x})))",
-            f"2 * MAX({x} = {x} || ' ')")),
+        return _one_row({"rule": self.rule(x),
             "first": f"MIN({x} COLLATE BINARY)", "last": f"MAX({x} COLLATE BINARY)"},
             f"FROM {table} WHERE {x} IS NOT NULL")
 
@@ -294,9 +329,15 @@ class MySQLSql(Sql):
         return "float" if col.native_type.lower().startswith(
             ("float", "double", "real")) else ""
 
+    def rule(self, x):
+        return f"MIN(COLLATION({x}))"
+
+    def same_spelling(self, x, y):
+        return f"CAST({x} AS BINARY) = CAST({y} AS BINARY)"
+
     def text_rule(self, table, name):
         x = self.ident(name)
-        return _one_row({"rule": f"MIN(COLLATION({x}))", **{
+        return _one_row({"rule": self.rule(x), **{
             what: f"HEX({f}(CAST({x} AS BINARY)))" for what, f in (
                 ("first", "MIN"), ("last", "MAX"))}},
             f"FROM {table} WHERE {x} IS NOT NULL")

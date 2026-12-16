@@ -177,6 +177,7 @@ _TABLE = {
     },
     "not_measured": _WHY_NOT, "read": _COST,
 }
+_RULE = _pattern(r"[a-z0-9_]{1,64}( (text|number|any))?")
 _END = {"table": _Name, "columns": [_Name]}
 _LINK = {
     "from": _END, "to": _END,
@@ -192,6 +193,9 @@ _LINK = {
     # The two sides don't agree on which values are equal (`a`, `A`; 1,
     # `001`), so the rows are those a join gives, over matching values.
     "counted_on_join": _is_flag,
+    # Two texts: which each column calls equal. A collation, or what a SQLite
+    # column's own values show of it.
+    "text_rules": {"from": _RULE, "to": _RULE},
     "not_measured": _WHY_NOT,
 }
 _NEAR_COPY = {
@@ -205,13 +209,15 @@ _NEAR_COPY = {
     "source": _word("measured"), "at": _TIME, "not_measured": _WHY_NOT,
 }
 # Columns holding exactly the same values, unique in at least two tables, of
-# one type, one text rule and one spelling: any two of them join. A link from
-# or to one of them holds for the others.
+# one type and one text rule: any two of them join. A link from or to one of
+# them holds for the others when all are spelled alike, byte for byte
+# (`same_spelling`), or when both ends of the link compare text by one rule.
+# Else the third column can tell `a` from `A` where these don't.
 _GROUP = {
     "columns": [{"table": _Name, "column": _Name,
                  "rows_per_value": _ROWS_PER_VALUE}],
     "distinct": _is_count, "source": _word("measured"), "at": _TIME,
-    "all_rows": _is_flag,
+    "all_rows": _is_flag, "same_spelling": _is_flag,
 }
 # A number column that may point at a key. Its values would fit this many
 # keys whose numbers only count, and any such column fits those, so whether it
