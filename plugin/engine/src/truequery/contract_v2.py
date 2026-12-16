@@ -1571,7 +1571,7 @@ def mentions_pii(node: yaml.Node | None) -> bool:
     that says which table or column is meant. Read from the YAML nodes, where
     a key written twice is still there twice. Names, data and notes that
     happen to hold the word don't count, nor does a written no (`pii: false`);
-    `pii:` with nothing after it does: in `{type: string, pii:true}` the
+    `pii: null` below the top, or `pii:` with nothing after it, does: in `{type: string, pii:true}` the
     missing space makes it a key."""
     seen: set[int] = set()
 
@@ -1583,9 +1583,11 @@ def mentions_pii(node: yaml.Node | None) -> bool:
         return all(isinstance(v, yaml.ScalarNode)
                    and v.value.strip().lower() != "pii" for v in parts)
 
-    def says_no(n) -> bool:
+    def says_no(n, top: bool) -> bool:
         if isinstance(n, yaml.ScalarNode):
-            return bool(n.value) and n.value.strip().lower() in _PII_SAYS_NO
+            text = n.value.strip().lower()
+            return bool(text) and text in _PII_SAYS_NO and (
+                top or text not in ("null", "~"))
         return not n.value
 
     def walk(n, names_columns: bool = False) -> bool:
@@ -1602,7 +1604,7 @@ def mentions_pii(node: yaml.Node | None) -> bool:
                 if walk(key) or walk(value):
                     return True
             elif word(name):
-                if not says_no(value):
+                if not says_no(value, n is node):
                     return True
             elif (not names_columns and name.strip().lower() in _PII_NO_MARK
                   and is_note(value)):
@@ -1641,8 +1643,11 @@ def unclear_mark(raw: dict) -> str | None:
                 entries.append((str(v.get("name", v.get("column"))),
                                 {k: x for k, x in v.items() if k not in ("name", "column")},
                                 {"columns": [v]}))
-            else:      # `- shade: {pii: true}`
+            elif len(v) == 1 or all(isinstance(x, dict) for x in v.values()):
+                # `- shade: {pii: true}`
                 entries += [(str(c), x, {"columns": {c: x}}) for c, x in v.items()]
+            else:      # `- {field: shade, class: pii}`: which key is the name?
+                entries.append((str(next(iter(v.values()), "")), v, {"columns": [v]}))
     else:
         entries = [("columns", cols, {"columns": cols})]
     for name, value, alone in entries:
@@ -1656,9 +1661,11 @@ def unclear_mark(raw: dict) -> str | None:
                              yaml.SafeLoader)):
             how = ("write `pii: true` or `pii: false` under the column, or "
                    "list it in `pii:` at the top")
-            if value is cols or not isinstance(cols, dict) and not says:
+            if value is cols or not isinstance(cols, dict) and (
+                    not says or value in cols):
                 how = ("write `pii: true` or `pii: false` under each column: "
                        "`columns: {name: {type: string, pii: true}}`")
+                name = name if value is cols else str(value)
             return f"columns: {name[:60]!r} mentions pii, but not as a mark: {how}"
     return None
 

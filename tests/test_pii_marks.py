@@ -437,7 +437,10 @@ def test_marks_in_odd_places(shop, capsys, contract):
     "{shade: 'string, pii, not null'}", "{shade: {tags: 'pii, gdpr'}}", "|\n  shade: pii",
     "{shade: [string, pii]}", "[id, 'shade: pii']", "{shade: {pii: {level: high}}}",
     "{shade: {type: string, pii:true}}", "{shade: {string, pii}}", "[id, pii]",
-    "[{shade: 'string, pii'}]"])
+    "[{shade: 'string, pii'}]", "{shade: {type: string, pii: null}}", "{shade: {pii: ~}}",
+    "[{field: id, type: integer}, {field: shade, type: string, classification: pii}]",
+    "[{field: shade, meta: {pii: true}}]", "[{column_name: shade, type: pii}]",
+    "[{Name: shade, classification: pii}]", "[{id: integer, shade: pii}]"])
 def test_version_1_columns_that_mention_pii_are_a_mistake(shop, capsys, columns):
     """They can be anything there, so what they mean isn't guessed; `contract
     validate` says what to write."""
@@ -454,6 +457,8 @@ def test_version_1_columns_that_mention_pii_are_a_mistake(shop, capsys, columns)
     (HEAD + "columns: [{name: shade, pii: true}]\n", True),
     (HEAD + "columns:\n- id: {type: integer}\n- shade: {type: string, pii: true}\n- town: string\n", True),
     (HEAD + "columns:\n- id: integer\n- shade: pii\n", True),
+    (HEAD + "columns:\n- {id: {type: integer}, shade: {type: string, pii: true}}\n", True),
+    (HEAD + "pii: null\ncolumns: {shade: string}\n", False),
     (HEAD + "columns:\n- id: integer\n- pii_flag: boolean\n", False),
     (HEAD + "columns: [id, pii_flag, shade]\n", False),
     (HEAD + "columns: {people.shade: {type: string, pii: true}}\n", True),

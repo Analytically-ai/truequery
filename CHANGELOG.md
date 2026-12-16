@@ -89,7 +89,9 @@ there.
   a contract with the same key twice in one place: YAML keeps the last one,
   which could drop a column or a mark without a word. And so is `pii:` with
   nothing or `null` after it under a column, or version 1 `columns` whose text mentions
-  `pii` (`email: "string, pii"`, `[string, pii]`): write `pii: true` or
+  `pii` (`email: "string, pii"`, `[string, pii]`), or a list entry there that
+  mentions `pii` and doesn't name its column under `name` or `column`
+  (`{field: email, class: pii}`): write `pii: true` or
   `pii: false` under the column. Files ending in
   `.YAML` or `.YML` in `contracts/` and `metrics/` are read too.
 - **The receipt names a change to your own config during an agent
