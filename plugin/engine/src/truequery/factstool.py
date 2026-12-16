@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 
 from truequery import facts as F
 from truequery import settings
-from truequery.measure import ID_WORDS, contract_marks, idish, words
+from truequery.measure import ID_WORDS, MAX_KEY_LENGTH, contract_marks, idish, words
 from truequery.measurelinks import (
     NAMED_SHARE, OVERLAP, PART_COVERS, VALUES_SHARE, core)
 
@@ -1121,6 +1121,23 @@ def _own_keys(t: Table) -> set:
     return out
 
 
+def _keys_in_common(a: Table, b: Table) -> str:
+    """Of two tables whose keys are nearly the same: how nearly."""
+    def ends(t: Table) -> list[tuple]:
+        return [(key[0], t.db.end(t.name, key[0])) for key, _ in t.keys if len(key) == 1]
+    if any(x == y for _, x in ends(a) for _, y in ends(b)):
+        return f"the same key values as {b.shown}"
+    best = None
+    for w in _ways(a).get(b.name, ()):
+        if None not in (w.share, w.back) and len(w.a_cols) == 1 and \
+                w.a_cols[0] in [k for k, _ in ends(a)] and w.b_cols[0] in [k for k, _ in ends(b)]:
+            best = max(best or (0, 0), (min(w.share, w.back), w.share))
+    if best is None:            # each is like a third table's
+        return f"many of the key values of {b.shown}"
+    return f"the same key values as {b.shown}" if best[0] == 1 else \
+        f"{_pct(best[1])} of its key values are in {b.shown} too"
+
+
 def _likeness(a: Table, b: Table, common: set[str]) -> str:
     """Why two tables should be compared before one is chosen, or ""."""
     if a.db is b.db and any(b.name in c["tables"] for c in a.db.copies.get(a.name, ())):
@@ -1384,7 +1401,7 @@ def _like_lines(facts: Facts, t: Table) -> list[list[str]]:
         there = [x.col(c) for c in facts.alike.telling(x, t)[1]]
         agree, least = facts.alike.agree(t, x)
         its = f"{_n(len(shared))} of its {F._plural(len(x.columns), 'column')} here"
-        match = f"{len(agree)} match ({_pct(least)}{'' if least == 1 else ' up'})"
+        match = f"{len(agree)} match ({_pct(least)}{'' if least == 1 else ' or more'})"
         if agree:
             title = MAY_BE_SAME + MATCHING
         if few:
@@ -1464,7 +1481,7 @@ def search(facts: Facts, text: str) -> list[list[str]]:
                 block.append("  only here: " + (_some(only, 8) if only else
                                                 "no column the others don't have"))
             elif h is not first:
-                block.append(f"  the same key values as {first.table.shown}"
+                block.append(f"  {_keys_in_common(t, first.table)}"
                              + (": about the same things, with other columns"
                                 if _akin(first.table, t, common) else ""))
             rest = _copies_line(t, listed, {x.name: x for x in t.db.tables})
@@ -1544,6 +1561,8 @@ def _column_line(t: Table, name: str, chars: int = LIST_CHARS) -> str:
         return f"{t.col(name)}  {', '.join(out)}, EMPTY in every row"
     if nulls:
         out.append(f"{_n(nulls)} of {_n(rows)} empty ({_pct(nulls / rows)})")
+    if _opaque(t, name):
+        out.append("never compared with another column")
     distinct = got.get("distinct")
     if distinct is not None and rows:
         out.append("no value twice, apart from the empty cells"
@@ -1686,6 +1705,38 @@ def _uncompared(db: Database) -> set[tuple[str, str | None]]:
                   if "not_measured" in t.facts(c)}
 
 
+def _never(t: Table, column: str) -> str:
+    """Its type, when the column has values and the build compares none of
+    that kind with another column's, else ""."""
+    spec, got = t.columns[column], t.facts(column)
+    if not got or "not_measured" in got or got.get("nulls") == t.rows:
+        return ""
+    text = "max_length" in got
+    if "distinct" in got and spec["type"] not in ("boolean", "timestamp") \
+            and got.get("whole", True) and not (text and got["max_length"] > MAX_KEY_LENGTH):
+        return ""
+    return _native(spec) + (" with long texts" if text else "")
+
+
+def _opaque(t: Table, column: str) -> bool:
+    """Whether the facts don't even say how many values it has: bytes, JSON."""
+    return bool(_never(t, column)) and "distinct" not in t.facts(column)
+
+
+def _never_compared(db: Database, tables: Iterable[Table]) -> list[str]:
+    """One line on the columns no pair was looked for with, those a join may
+    well be on first. A path may lead through other tables, so theirs are
+    counted."""
+    some = list(dict.fromkeys(tables))
+    cols = [(not _opaque(t, c), not idish(c), n, f"{t.dot(c)} ({why})") for n, t in enumerate(some)
+            for c in t.columns if (why := _never(t, c))]
+    more = sum(_opaque(t, c) for t in db.tables if t not in some for c in t.columns)
+    said = [_some([c[-1] for c in sorted(cols, key=lambda c: c[:3])], MAX_SAME)] if cols else []
+    if more:
+        said.append(f"{F._plural(more, 'column')} of other tables")
+    return [f"Never compared, because of the type or length: {'; '.join(said)}."] if said else []
+
+
 def _gaps(db: Database, told: Iterable[Table] = ()) -> list[str]:
     """What wasn't measured anywhere in the database that could hide a
     link, `told` (tables already spoken of) left out."""
@@ -1741,6 +1792,11 @@ def _ends(got: dict) -> tuple | None:
     listed = got.get("values") or [None]
     return (got["min"], got["max"]) if "min" in got else (listed[0], listed[-1]) \
         if all(type(v) in (int, float) for v in listed) else None
+
+
+def _empty(t: Table, column: str) -> bool:
+    """No value in any row."""
+    return t.rows == 0 or bool(t.rows) and t.facts(column).get("nulls") == t.rows
 
 
 def _range(t: Table, column: str) -> str:
@@ -1909,10 +1965,10 @@ def table(facts: Facts, name: str) -> list[list[str]]:
     if maybe:
         blocks += _listed("Can't tell", maybe)
     if not (joins or same) and t.measured:
-        gaps = _gaps(t.db, [t])
+        gaps = _gaps(t.db, [t]) + _never_compared(t.db, [t])
         blocks.append(["No links found to or from this table."
                        + (" That doesn't mean there are none, because not everything was "
-                          "measured:" if gaps else " That doesn't mean there are none: see "
+                          "compared:" if gaps else " That doesn't mean there are none: see "
                           "what wasn't measured above." if missing else ""), *gaps,
                        *filter(None, [_uncounted(t.db), _unlooked(t.db)])])
     blocks += under
@@ -1998,7 +2054,7 @@ def _bar(link: dict) -> str:
         return f"{said}; a link needs {_pct(need)}"
     if why == "part of the name" and back < PART_COVERS:
         return f"{said}; a link needs {_pct(PART_COVERS)} of the key's values too"
-    return f"{said}; enough for a link, but not among the likeliest few"
+    return f"{said}; enough for a link, but not counted as one"
 
 
 BELOW = "Not counted as links, so check that the columns mean the same"
@@ -2224,11 +2280,11 @@ def _no_path(a: Table, b: Table, missing: list[str], nothing: list[Way]) -> list
         out = [f"No path from {a.shown} to {b.shown}"
                + (" that returns rows" if nothing else "")
                + f" was found in up to {MAX_STEPS} steps."]
-    missing = missing + _gaps(a.db, (a, b))
+    missing = missing + _gaps(a.db, (a, b)) + _never_compared(a.db, (a, b))
     if missing:
-        out += ["There may be another, because not everything was measured:"
+        out += ["There may be another, because not everything was compared:"
                 if any(w.b is b for w in _candidates(a)) else
-                "There may be one all the same, because not everything was measured:",
+                "There may be one all the same, because not everything was compared:",
                 *missing]
     else:
         out.append("Every table and column was measured, and the likeliest pairs "
@@ -2279,15 +2335,21 @@ def _same_name(a: Table, b: Table, shown: list[Way]) -> list[list[str]]:
             said += f" {_pct(share)}"
             if back >= 2 * share and back - share >= 0.05:
                 said += f" ({_pct(back)} the other way)"
-        found.append((share is None, not idish(c), -max(share or 0, back or 0), tables,
+        why = "" if share is not None else \
+            "empty in one of them" if _empty(a, c) or _empty(b, its) else \
+            "never compared" if _never(a, c) or _never(b, its) else "share not known"
+        found.append((why, share is None, not idish(c), -max(share or 0, back or 0), tables,
                       len(found), said))
     if not found:
         return []
-    found.sort()
+    found.sort(key=lambda f: f[1:])
     listed, left = found[:MAX_SAME], len(found) - MAX_SAME
-    known, unknown = ([f[-1] for f in listed if f[0] is which] for which in (False, True))
+    known = [f[-1] for f in listed if not f[0]]
     parts = [f"share of the values in {a.shown} that {b.shown} has: {', '.join(known)}"
-             if known else "", f"share not known: {', '.join(unknown)}" if unknown else "",
+             if known else "",
+             *(f"{why}: {', '.join(some)}"
+               for why in ("share not known", "never compared", "empty in one of them")
+               if (some := [f[-1] for f in listed if f[0] == why])),
              f"{left:,} more" if left > 0 else "",
              f"left out: {F._plural(usual, 'name')} that most tables have" if usual else ""]
     return [["Same name in both, not listed above; " + "; ".join(filter(None, parts)) + "."]]

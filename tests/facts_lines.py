@@ -164,7 +164,7 @@ class Checker:
             self.say("only", {n.lower() for n in names} <= only and (
                 said[1].endswith("...") and len(only) > len(names)
                 or len(only) == len(names) + int(more[1] if more else 0)), line)
-        match = re.search(r"(\d+) match \(([\d.]+)%(?: up)?\)(?:: ([^;]*))?", rest)
+        match = re.search(r"(\d+) match \(([\d.]+)%(?: or more)?\)(?:: ([^;]*))?", rest)
         if match:
             best = {c: max((max(self.share(t, c, x, d) or 0, self.share(x, d, t, c) or 0, self.share(
                 t, c, x, d, f"{x}.{d} = {t}.{c}") or 0, self.share(
@@ -235,7 +235,8 @@ class Checker:
         for line in (x for x in lines if x.startswith("Same name in both")):
             rest = "\n".join(x for x in lines if x != line)
             known = re.search(rf"share of the values in {a} that {b} has: ([^;]*?)(?:;|\.$)", line)
-            unknown = re.search(r"share not known: ([^;]*?)(?:;|\.$)", line)
+            unknown, never, empty = (re.search(rf"{why}: ([^;]*?)(?:;|\.$)", line) for why in (
+                "share not known", "never compared", "empty in one of them"))
             for item in known[1].split(", ") if known else ():
                 name, one, two = re.fullmatch(
                     r"(\w+) ([\d.]+)%(?: \(([\d.]+)% the other way\))?", item).groups()
@@ -243,7 +244,13 @@ class Checker:
                 for on in (f"{a}.{c} = {b}.{d}", f"{b}.{d} = {a}.{c}"):
                     self.say("same name", self.same(one, self.share(a, c, b, d, on)) and (
                         two is None or self.same(two, self.share(b, d, a, c, on))), line, on)
-            shares, rest_of = (m[1].split(", ") if m else [] for m in (known, unknown))
+            shares, rest_of, never, empty = (m[1].split(", ") if m else [] for m in (
+                known, unknown, never, empty))
+            for name in [*shares, *rest_of, *never, *empty]:
+                none = 0 in [self.one(f"SELECT count({self.has(t, name.split()[0])}) FROM {t}")[0]
+                             for t in (a, b)]
+                self.say("empty", none == (name in empty), line)
+            rest_of += never
             self.seen["not known"] = self.seen.get("not known", 0) + len(rest_of)
             for name in [*(i.split()[0] for i in shares), *rest_of]:
                 c, d = self.has(a, name), self.has(b, name)

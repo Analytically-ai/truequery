@@ -619,7 +619,7 @@ def test_a_path_next_to_a_table_not_measured_says_so(shop, tmp_path):
     facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
     text = "\n".join(x for block in T.path(facts, "plans", "customers") for x in block)
     assert "No path from plans to customers was found" in text
-    assert ("There may be one all the same, because not everything was measured:\n"
+    assert ("There may be one all the same, because not everything was compared:\n"
             "customers wasn't measured: the limit on queries was reached.") in text
 
 
@@ -669,7 +669,7 @@ def test_no_path_names_what_was_not_measured_anywhere(tmp_path):
              measure=("--measure", "--tables", "left_side,right_side"))
     out = p.ask("path", "left_side", "right_side")
     assert "No path from left_side to right_side was found" in out
-    assert "There may be one all the same, because not everything was measured:" in out
+    assert "There may be one all the same, because not everything was compared:" in out
     assert "middle (not asked for)" in out and "both_sides (a view)" in out
     assert "Every pair" not in out and "Everything was measured" not in out
     alone = p.ask("table", "left_side")
@@ -707,7 +707,7 @@ def test_a_link_search_cut_short_elsewhere_is_said(tmp_path, cut):
     F.check(doc, None)
     facts = T.Facts("shop", [T._database({**T._EMPTY, **doc}, "sqlite", "main", True)])
     said = "\n".join(x for b in T.path(facts, "left_side", "right_side") for x in b)
-    assert "because not everything was measured" in said and "Everything was measured" not in said
+    assert "because not everything was compared" in said and "Everything was measured" not in said
     assert "pairs of columns still to compare" in said or \
         "middle.left_id" in said and "timed out" in said
 
@@ -1614,10 +1614,10 @@ def test_a_pair_below_the_bar_is_shown_with_its_numbers(tmp_path):
 @pytest.mark.parametrize("why, kind, share, back, said", [
     ("name", "many to one", 0.49, 0.9, "the names fit; a link needs 50%"),
     ("name", "many to one", 0.885, 0.1,
-     "the names fit; enough for a link, but not among the likeliest few"),
+     "the names fit; enough for a link, but not counted as one"),
     ("name", "no key", 0.3, 0.59, "the names fit; a link needs 60%"),
     ("name", "no key", 0.3, 0.6,
-     "the names fit; enough for a link, but not among the likeliest few"),
+     "the names fit; enough for a link, but not counted as one"),
     ("values", "many to one", 0.9, 0.9, "the names say nothing; a link needs 95%")])
 def test_what_a_link_would_take_is_said_only_when_the_pair_has_less(
         why, kind, share, back, said):
@@ -1816,7 +1816,8 @@ def test_lists_and_ranges_dont_say_what_a_join_finds(tmp_path):
             "work_day": ["2024-01-01 00:00:00", "2024-01-30 00:00:00"], "price": ["3.00", "14.9"],
             "rebate": [0, 1]})}}, "mysql", "shop", True)])
     out = "\n".join("\n".join(b) for b in T.path(facts, "line_a", "line_b"))
-    assert said_of(out, "Same name") == SAME + "share not known: work_day, price, rebate."
+    assert said_of(out, "Same name") == SAME + "share not known: price, rebate; "\
+        "never compared: work_day."
     # Nor is one spelling of a day a difference between two tables.
     out = "\n".join("\n".join(b) for b in T.table(facts, "line_a"))
     assert said_of(out, "- line_b") == "- line_b (300 rows): 3 of its 3 columns here"
@@ -1878,7 +1879,7 @@ def test_a_column_matches_only_when_half_of_a_side_does(tmp_path):
     def logs(found: int):
         return [(i, *(club(i)[:3] if i <= found else (i, f"bad{i}", f"bd{i}")), i % 4)
                 for i in range(1, 101)]
-    for found, said in ((1, ""), (49, ""), (50, "3 match (83.3% up): nr, label, former")):
+    for found, said in ((1, ""), (49, ""), (50, "3 match (83.3% or more): nr, label, former")):
         p = made(tmp_path / str(found), {
             "club": ("nr INTEGER PRIMARY KEY, label TEXT UNIQUE, former TEXT UNIQUE, zeta INTEGER",
                      rows(60, *[lambda i, at=at: club(i)[at] for at in range(4)])),
@@ -1890,6 +1891,49 @@ def test_a_column_matches_only_when_half_of_a_side_does(tmp_path):
         assert "gate_log.visitor = nr" in out
         assert (said in said_of(out, "- gate_log (100 rows")) if said else \
             T.MAY_BE_SAME not in out, found
+
+
+def test_columns_that_are_never_compared_are_named(tmp_path):
+    """Ids kept as bytes: every booking has its client, and nothing looks."""
+    ids = [bytes([i, 255 - i] * 8) for i in range(80)]
+    tables = {
+        "clients": ("client_id BLOB PRIMARY KEY, label TEXT, spare TEXT",
+                    [(k, f"L{i}", None) for i, k in enumerate(ids)]),
+        "bookings": ("booking_id BLOB PRIMARY KEY, client_id BLOB, price REAL, spare TEXT, "
+                     "paid BOOLEAN", [(bytes([i % 256, i // 256]), ids[i % 80], i / 7, "x", i % 2)
+                                      for i in range(300)])}
+    p = made(tmp_path, tables)
+    out = p.ask("path", "bookings", "clients")
+    assert "Every table" not in out and "Everything" not in out
+    assert "\nThere may be one all the same, because not everything was compared:\nNever " \
+        "compared, because of the type or length: bookings.booking_id (BLOB), " \
+        "bookings.client_id (BLOB), clients.client_id (BLOB), bookings.price (REAL), " \
+        "bookings.paid (BOOLEAN).\n" in out
+    assert said_of(out, "Same name") == SAME + "never compared: client_id; " \
+        "empty in one of them: spare."
+    out = p.ask("table", "bookings")
+    assert "  client_id  BLOB, never compared with another column\n" in out
+    assert "Never compared, because of the type or length: bookings.booking_id" in out
+    assert "never compared" not in p.ask("table", "clients").split("  label ")[1]
+    # Two tables without one: a path may still lead through another table's.
+    p = made(tmp_path / "2", {**tables, **{name: (f"{name}_no INTEGER PRIMARY KEY", rows(
+        90, lambda i: i * 7919 + at)) for name, at in (("gulls", 1), ("terns", 2))}})
+    assert "\nNever compared, because of the type or length: 3 columns of other tables.\n" \
+        in p.ask("path", "gulls", "terns")
+
+
+@pytest.mark.parametrize("found, said", [
+    (200, "the same key values as lamp_bills"),
+    (184, "92% of its key values are in lamp_bills too")])
+def test_search_says_how_many_key_values_two_tables_share(tmp_path, found, said):
+    ids = [f"K{i * 7919 % 1000003:07d}" for i in range(216)]
+    p = made(tmp_path, {
+        "lamp_checks": ("unit_no TEXT, lumen INTEGER, zone TEXT", [
+            (k, i % 7, "a") for i, k in enumerate(ids[:200])]),
+        "lamp_bills": ("unit_no TEXT, price REAL, payer TEXT", [
+            (k, i / 7, "b") for i, k in enumerate(ids[200 - found:][:200])]),
+        "filler": ("q TEXT", [("x",)] * 30)})
+    assert f"\n  {said}" in p.ask("search", "lumen price")
 
 
 def test_a_whole_database_measured_doesnt_mean_every_pair_compared(tmp_path):
