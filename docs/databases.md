@@ -217,7 +217,8 @@ contract marks columns in `pii:` at the top (`pii: [email]`) or under
 While a contract that mentions `pii` has a mistake in the file, every value
 is hidden, for every table: the mistake can be in the line that says which
 table or column is meant. The output names the file, and
-`truequery contract validate` says what is wrong. The same goes for a
+`truequery contract validate` says what is wrong (`pii: false`, or the
+word in a note, doesn't count). The same goes for a
 `contracts/` folder that can't be read. What isn't a mistake can't be
 seen: a table or column name that could be one but isn't yours
 (`relation: main.poeple`, a column `emial:`) marks nothing, nor does the

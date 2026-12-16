@@ -376,6 +376,14 @@ def test_a_column_name_as_it_is_written(tmp_path, name):
         assert name in RC.contract_pii(contracts, ["people"]), mark
 
 
+def test_a_query_that_cant_be_traced_says_so(shop, capsys):
+    """Columns no contract marks are hidden here too: don't call them marked."""
+    (shop.root / "q.sql").write_text(
+        "select * from people union all select id, shade, town from people\n")
+    out = shop(HEAD + "pii: [shade]\n", capsys)
+    assert "Zsecret" not in out and "or one that can't be told apart from it" in out
+
+
 def test_a_list_that_says_all_columns_is_a_mistake(shop, capsys):
     for word in ("all", "any", "'*'"):
         out = shop(HEAD + f"pii: [{word}]\n", capsys)

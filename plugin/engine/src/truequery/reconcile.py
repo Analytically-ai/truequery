@@ -246,7 +246,8 @@ def run(runner, left: Side, right: Side, *, keys, measures, expect,
             elif n and pii_keys:
                 rec.examples_hidden = "examples not shown: " + (
                     pii_keys if isinstance(pii_keys, str) else
-                    "a key column is personal data (pii) in a contract")
+                    "a key column is personal data (pii) in a contract, or "
+                    "can't be told apart from one that is")
     else:
         rec.not_checked.append("key overlap: no --keys given, so only the row "
                                "counts" + (" and totals" if measures else "")

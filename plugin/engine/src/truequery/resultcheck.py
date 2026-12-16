@@ -1378,7 +1378,8 @@ def render_result_table(result, masked: set[int], contracts=None) -> str:
     if masked and marks_unreadable(contracts):
         title += f"; {hidden_why(contracts)}"
     elif masked:
-        title += f"; {PII_MASK} = a column a contract marks pii"
+        title += (f"; {PII_MASK} = a column a contract marks pii, or one "
+                  "that can't be told apart from it")
     header = [str(c) for c in result.columns]
     body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]
             for row in result.rows[:RESULT_ROWS]]
