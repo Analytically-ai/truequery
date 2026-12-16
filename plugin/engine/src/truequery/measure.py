@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
+from truequery import contract_v2
 from truequery import facts as F
 from truequery import initfrom as IF
 from truequery import project as P
@@ -412,7 +413,7 @@ def measure_table(t: Table, rows: int, reader: Reader, sql, values: bool,
         # Computed columns last: one can repeat any other of the table.
         for name in sorted(columns, key=lambda n: n in t.generated):
             col = columns[name]
-            why = (F.MARKED if name.lower() in private else None) or \
+            why = (F.MARKED if F.is_marked(name, private) else None) or \
                 personal_by_name(by_name[name]) or (
                     "its values look like card numbers" if any(
                         _card_inside(col[e]) for e in ("min", "max") if e in col)
@@ -587,54 +588,52 @@ class Result:
 
 def private_columns(root: str, connections: dict, target: F.Target
                     ) -> dict[str, set[str]]:
-    """{table name, lower case: columns} a contract marks `pii: true`,
-    whatever it calls the connection, unless that surely is another
-    database. A contract that can't be read could have marked any column,
-    so it stops the build."""
-    sources: dict[str, str] = {}
-    contracts, problems = P.load_contracts_reporting(root, sources)
-    for table, contract in contracts.items():
-        if _listed(contract) is None:
-            problems.append(f"{sources[table]}: pii must be a list of column "
-                            "names, such as [email, phone] (or [] for none)")
-    if problems:
+    """{table name: columns, lower case} the project's contracts mark `pii`.
+    Marks that can't be read could mean any column, so they stop the build."""
+    marks, problem = contract_marks(root, connections, target)
+    if problem:
         raise F.FactsError(
-            "a contract can't be read, so TrueQuery can't tell which columns "
-            f"it marks pii: true; nothing was measured: {problems[0]}")
+            "a contract's pii marks can't be read, so TrueQuery can't tell "
+            f"which columns to leave out; nothing was measured: {problem}")
+    return marks
+
+
+def contract_marks(root: str, connections: dict, target: F.Target
+                   ) -> tuple[dict[str, set[str]], str]:
+    """(`private_columns`, or why they can't be told). A mark means what it
+    means everywhere (`contract_v2.pii_marks`), also in a contract that
+    isn't used, and whatever the contract calls the connection, unless that
+    surely is another database."""
+    contracts, problems = P.load_contracts_reporting(root)
+    if contracts.unreadable:
+        file = contracts.unreadable[0]
+        return {}, next((p for p in problems if p.startswith(file) and any(
+            why in p for why in ("pii must", "not valid YAML", "cannot read"))),
+            f"{file}: a pii mark there names no column, or the file is a link out "
+            "of the project")
     out: dict[str, set[str]] = {}
-    for contract in contracts.values():
-        loc = contract.get("location") if isinstance(contract.get("location"), dict) else {}
-        if _elsewhere(root, connections, loc.get("connection"), target):
+    for contract in (*contracts.values(), *contracts.left_out):
+        loc = contract.get("location")
+        loc = loc if isinstance(loc, dict) else {}
+        marked = contract_v2.pii_marks(contract)[0]
+        if not marked or _elsewhere(root, connections, loc.get("connection"), target):
             continue
-        marked = {str(n).lower() for n, spec in (contract.get("columns") or {}).items()
-                  if isinstance(spec, dict) and spec.get("pii")}
-        marked |= _listed(contract)
-        for name in (loc.get("relation"), contract.get("dataset"), contract.get("table")):
-            if name and marked:
-                for spelled in (str(name), str(name).split(".")[-1]):
-                    out.setdefault(spelled.lower(), set()).update(marked)
-    return out
-
-
-def _listed(contract: dict) -> set[str] | None:
-    """The columns a version 1 contract lists under `pii`, lower case: names
-    or `{column: name}`; one word alone is a list of one. None when it can't
-    be told which columns are meant (`email, phone` isn't a list in YAML)."""
-    pii = contract.get("pii", [])
-    if isinstance(pii, str) and len(pii.replace(",", " , ").split()) == 1:
-        pii = [pii]
-    names = [n.get("column") if isinstance(n, dict) else n for n in pii] \
-        if isinstance(pii, list) else [None]
-    if not all(isinstance(n, str) and n.strip() for n in names):
-        return None
-    return {n.strip().lower() for n in names}
+        names = contract_v2.dataset_names(contract)
+        # The mistake in a contract that isn't valid can be in the line that
+        # names the table: then its marks count for every table.
+        if any(contract is c for c in contracts.left_out) and not (
+                contract.get("table") or loc.get("relation") or loc.get("path")):
+            names = set()
+        for name in names or {F.EVERY_TABLE}:
+            out.setdefault(name, set()).update(marked)
+    return out, ""
 
 
 def _elsewhere(root: str, connections: dict, name, target: F.Target) -> bool:
     """Whether connection `name` surely is another database than `target`.
     Two MySQL connections can reach one database under another host name or
     user, so there the table and column names decide."""
-    spec = connections.get(name)
+    spec = connections.get(name) if isinstance(name, str) else None
     if not isinstance(spec, dict):
         return False
     if spec.get("kind") != target.kind:

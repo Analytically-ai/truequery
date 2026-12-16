@@ -1854,10 +1854,10 @@ def test_a_contract_can_mark_a_column(proj, capsys, isolated_home):
     status = doc["tables"]["main.orders"]["measured"]["columns"]["status"]
     assert status["personal"] == "pii: true in a contract" and "values" not in status
 
-    # One that can't be read could have marked anything.
-    draft.write_text("version: 2\ncolumns: [", encoding="utf-8")
+    # One whose marks can't be read could have marked anything.
+    draft.write_text("version: 2\ncolumns: [pii", encoding="utf-8")
     code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure", "--fresh")
-    assert code == 2 and "a contract can't be read" in err
+    assert code == 2 and "nothing was measured: contracts/orders.yaml: " in err
 
 
 def test_another_project_cant_bring_a_marked_column_back(proj, tmp_path, capsys, shop_db):
@@ -1919,14 +1919,14 @@ def test_a_mark_counts_whatever_the_connection_is_called(
 
 @pytest.mark.parametrize("listed, hidden", [
     ("[shade]", True), ("shade", True), ("' Shade '", True), ("[SHADE]", True),
-    ("[{column: shade}]", True), ("[]", False),
-    ("", None), ("true", None), ("7", None), ("{shade: true}", None),
-    ("shade, name", None), ("shade name", None), ("[shade, 7]", None),
-    ("[[shade]]", None), ("[{name: shade}]", None), ("['']", None)])
+    ("[{column: shade}]", True), ("[]", False), ("", False), ("['']", False),
+    ("{shade: true}", True), ("shade, name", True), ("shade name", True),
+    ("[[shade]]", True), ("[{name: shade}]", True), ("[people.shade]", True),
+    ("true", None), ("7", None), ("[shade, 7]", None), ("all", None)])
 def test_a_version_1_contract_lists_its_pii_columns(tmp_path, capsys, monkeypatch,
                                                     isolated_home, listed, hidden):
-    """One word alone counts as a list of one. What can't be read stops the
-    build: it could have meant any column."""
+    """As every other command reads them. A mark that names no column stops
+    the build: it could have meant any."""
     root = tmp_path / "p"
     (root / "contracts").mkdir(parents=True)
     database(root / "s.db", people=("id INTEGER, shade TEXT", [
@@ -1948,6 +1948,93 @@ def test_a_version_1_contract_lists_its_pii_columns(tmp_path, capsys, monkeypatc
     shade = doc["tables"]["main.people"]["measured"]["columns"]["shade"]
     assert (shade.get("personal") == F.MARKED and "values" not in shade) is hidden
     assert (files_holding(isolated_home, ["teal"]) == set()) is hidden
+
+
+V2 = CONTRACT.replace("  shade: {{type: string, pii: true}}\n", "{more}")
+
+
+@pytest.mark.parametrize("text, hidden", [
+    # Not valid, or the second file for the table: not used, its marks are.
+    (CONTRACT + "colour: 3\n", True),
+    ("table: people\npii: [shade]\n", True),
+    (V2.replace("\ncolumns:", "\ncolums:") + "", False),
+    (V2, False),
+    ("version: 2\ncolums: {{shade: {{pii: true}}}}\n", True),      # names no table
+    ("version: 2\ndataset: crm\nlocation: {{relaton: people}}\n"
+     "columns: {{shade: {{tags: [pii]}}}}\n", True),                # nor does this
+    ("version: 2\ndataset: crm\nlocation: {{path: crm.csv}}\n"
+     "colums: {{shade: {{pii: true}}}}\n", False),                  # a file's
+    ("table: pets\npii: [shade]\n", False),
+    ("version: 2\ndataset: crm\nlocation: {{relation: people, connection: [x]}}\n"
+     "colums: {{shade: {{pii: true}}}}\n", True),
+    ("table: people\ncolumns: [pii", None),                        # not YAML
+    ("table: people\ncolumns: [", False),                          # no mark in it
+])
+def test_marks_are_read_as_everywhere_else(tmp_path, capsys, monkeypatch, isolated_home,
+                                           text, hidden):
+    root = tmp_path / "p"
+    (root / "contracts").mkdir(parents=True)
+    database(root / "s.db", people=("id INTEGER, shade TEXT", [
+        (i, ("teal", "rust")[i % 2]) for i in range(40)]))
+    (root / "DATA.md").write_text(
+        "```tq-config\nconnections:\n  shop: {kind: sqlite, path: s.db}\n```\n",
+        encoding="utf-8")
+    (root / "contracts/a.yaml").write_text(
+        "table: people\ngrain: one row per id\nkeys: [id]\n", encoding="utf-8")
+    (root / "contracts/b.yaml").write_text(text.format(
+        dataset="people", connection="shop", relation="main.people", more=""),
+        encoding="utf-8")
+    monkeypatch.chdir(root)
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == (2 if hidden is None else 0), err
+    if hidden is None:
+        assert "contracts/b.yaml" in err
+    assert (files_holding(isolated_home, ["teal"]) == set()) is (hidden is not False)
+
+
+def test_the_error_is_about_the_mark_not_the_contracts_other_mistakes(proj, capsys):
+    (proj / "contracts").mkdir(exist_ok=True)
+    (proj / "contracts/stores.yaml").write_text(
+        "table: stores\npii: yes\n", encoding="utf-8")
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2 and "missing keys" not in err
+    assert "contracts/stores.yaml: a pii mark there names no column" in err
+
+
+def test_a_contracts_folder_that_cant_be_read_stops_the_build(
+        proj, capsys, monkeypatch, isolated_home):
+    (proj / "contracts").mkdir(exist_ok=True)
+    real = os.listdir
+
+    def listdir(path="."):
+        if str(path).rstrip(os.sep).endswith("contracts"):
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+    monkeypatch.setattr(os, "listdir", listdir)
+    code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
+    assert code == 2 and "nothing was measured: contracts/: cannot read" in err
+    assert files_holding(isolated_home, S.SECRETS) == set()
+
+
+@pytest.mark.parametrize("column, table", [
+    ('"shade "', "people"), ('"Sha de"', "people"), ("shade", '"peo""ple"'),
+    ("shade", '"a.b"'), ("shade", '"people "')])
+def test_a_mark_finds_names_with_quotes_and_spaces(tmp_path, column, table):
+    path = database(tmp_path / "s.db", **{table: (f"id INTEGER, {column} TEXT", [
+        (i, ("teal", "rust")[i % 2]) for i in range(40)])})
+    (tmp_path / "contracts").mkdir()
+
+    def plain(name: str) -> str:
+        return name[1:-1].replace('""', '"') if name.startswith('"') else name
+    (tmp_path / "contracts/c.yaml").write_text(yaml.safe_dump({
+        "table": f"main.{plain(table)}", "grain": "one row per id", "keys": ["id"],
+        "pii": [plain(column)]}), encoding="utf-8")
+    connections = {"shop": {"kind": "sqlite", "path": "s.db"}}
+    private = M.private_columns(str(tmp_path), connections,
+                                F.resolve(str(tmp_path), "shop", connections))
+    result = build(path, private=private)
+    got = result.doc["tables"][f"main.{plain(table)}"]["measured"]["columns"][plain(column)]
+    assert got["personal"] == F.MARKED and "values" not in got
 
 
 @pytest.mark.parametrize("text", (
@@ -2056,7 +2143,7 @@ def test_no_values_works_without_the_contracts_or_the_database(
     base = ["init", "--from-db", "shop", "--measure"]
     run(capsys, *base)
     bad = proj / "contracts/bad.yaml"
-    bad.write_text("x: [", encoding="utf-8")
+    bad.write_text("pii: [", encoding="utf-8")
     code, _out, err = run(capsys, *base, "--no-values")
     assert code == 2 and "removed the values stored before" in err
     assert files_holding(isolated_home, S.LISTED) == set()
@@ -2331,7 +2418,7 @@ def test_a_wrong_connection_name_is_answered_with_the_right_ones():
 def test_a_day_that_doesnt_exist_is_reported_with_its_file(proj, capsys):
     bad = proj / "contracts/sales.yaml"
     bad.parent.mkdir(exist_ok=True)
-    bad.write_text("table: sales\nupdated: 2026-02-31\n", encoding="utf-8")
+    bad.write_text("table: sales\npii: [x]\nupdated: 2026-02-31\n", encoding="utf-8")
     code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
     assert code == 2
     assert "nothing was measured: contracts/sales.yaml: not valid YAML: day is" in err
