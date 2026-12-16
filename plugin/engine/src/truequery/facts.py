@@ -240,6 +240,9 @@ _FACTS = {
     "started": _TIME, "finished": _TIME, "values": _is_flag,
     "tables": _Map(_TABLE), "links": [_LINK], "groups": [_GROUP],
     "cant_tell": [_CANT_TELL], "cant_tell_more": _is_count,
+    # Pairs of columns below the bar for a link: for a reader to judge,
+    # never used as one. And how many more there are.
+    "link_candidates": [_LINK], "link_candidates_more": _is_count,
     "near_copies": [_NEAR_COPY],
     "not_checked": [_NOT_CHECKED], "read": _COST, "links_digest": _HEX,
     "digests": _Map(_HEX),
@@ -250,7 +253,8 @@ _FACTS = {
 _PIECE = {
     "piece": _word("table", "links"),
     "kind": _word("declared", "best names", "to a key", "no key", "near-copies",
-                  "groups"),
+                  "groups", "candidates"),
+    "link_candidates": [_LINK], "link_candidates_more": _is_count,
     "digest": _HEX, "name": _Name,
     "values": _is_flag, "table": _TABLE, "links": [_LINK],
     "near_copies": [_NEAR_COPY], "groups": [_GROUP],

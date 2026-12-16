@@ -2857,3 +2857,164 @@ def test_a_day_that_doesnt_exist_is_reported_with_its_file(proj, capsys):
     metric.write_text("name: m\nupdated: 2026-02-31\n", encoding="utf-8")
     with pytest.raises(ValueError, match="m.yaml: not valid YAML: day "):
         contract_v2.load_metric(str(metric))
+
+
+# -- candidates ------------------------------------------------------------------------------
+
+def partly(path: Path, seed: int = 1, hubs: int = 6) -> Path:
+    """Tables that each find a part of their values in another one's key:
+    under its name, and under a name that says nothing."""
+    rng = random.Random(seed)
+    ids = rng.sample(range(10 ** 7), 600)
+    tables = {}
+    for t in range(hubs):
+        of = (t + 1) % hubs
+        part = rng.choice((0.15, 0.3, 0.4))
+        tables[f"h{t}"] = (f"h{t}_id INTEGER PRIMARY KEY, label TEXT",
+                           [(i + t, f"n{i} {t}") for i in ids[:300]])
+        tables[f"u{t}"] = (f"u{t}_id INTEGER PRIMARY KEY, h{of}_id INTEGER, odd INTEGER", [
+            (10 ** 8 + j * 7 + t,
+             rng.choice(ids[:300]) + of if rng.random() < part else
+             2 * 10 ** 7 + rng.randrange(10 ** 7),
+             rng.choice(ids[:300]) + (of + 1) % hubs if rng.random() < 0.85 else
+             9 * 10 ** 7 + j) for j in range(400)])
+    con = sqlite3.connect(path)
+    for name, (cols, rows) in tables.items():
+        con.execute(f"CREATE TABLE {name} ({cols})")
+        con.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(rows[0]))})", rows)
+    con.commit()
+    con.close()
+    return path
+
+
+def candidates(result) -> dict:
+    return {(c["from"]["table"][5:], c["from"]["columns"][0], c["to"]["table"][5:]): c
+            for c in result.doc["link_candidates"]}
+
+
+def test_pairs_below_the_bar_are_kept_apart_from_links(tmp_path):
+    db = partly(tmp_path / "x.sqlite")
+    got = build(db)
+    assert not got.doc["links"] and not got.doc["near_copies"] and not got.doc["groups"]
+    found = candidates(got)
+    by_name = {k: c for k, c in found.items() if c["why"] == ["named after the table"]}
+    assert by_name.keys() == {(f"u{t}", f"h{(t + 1) % 6}_id", f"h{(t + 1) % 6}")
+                              for t in range(6)}
+    assert any(c["why"] == ["values"] for c in found.values())
+    con = sqlite3.connect(db)
+    for (a, x, b), c in found.items():
+        y = c["to"]["columns"][0]
+        met, mine, most = con.execute(
+            f"SELECT count(DISTINCT b.{y}), count(DISTINCT a.{x}), (SELECT max(n) FROM (SELECT "
+            f"count(*) n FROM {a} JOIN {b} ON {b}.{y} = {a}.{x} GROUP BY {a}.{x})) "
+            f"FROM {a} a LEFT JOIN {b} b ON b.{y} = a.{x}").fetchone()
+        assert c["measured"]["share"] == round(met / mine, 4), (a, x, b)
+        assert c["rows_per_value"]["from"]["max"] == most
+        assert c["measured"]["share"] < (L.VALUES_SHARE if c["why"] == ["values"] else
+                                         L.NAMED_SHARE)
+    con.close()
+
+
+@pytest.mark.parametrize("what, unit", [("MAX_QUERIES", "queries"), ("MAX_ROWS", "rows")])
+def test_a_limit_among_the_candidates_ends_at_the_same_ones(tmp_path, monkeypatch, what, unit):
+    """The links are done then: the next run compares only what is left."""
+    db = partly(tmp_path / "x.sqlite", seed=2)
+    whole = build(db)
+    assert len(whole.doc["link_candidates"]) > 5
+    limit = int(whole.doc["read"][unit] * 0.8)
+    calls, count = [], {"_candidate": [], "_key_link": []}
+    for name, real in [(n, getattr(L, n)) for n in count]:
+        def counted(*a, name=name, real=real):
+            count[name].append((a[0].name, a[1].name, a[1].table.name))
+            return real(*a)
+        monkeypatch.setattr(L, name, counted)
+    again = M.build
+
+    def noted(*a, **kw):
+        for some in count.values():
+            some.clear()
+        out = again(*a, **kw)
+        calls.append({n: list(some) for n, some in count.items()})
+        return out
+    monkeypatch.setattr(M, "build", noted)
+    runs = ends_the_same(db, whole, what, limit, monkeypatch)
+    assert len(runs) == 2 == len(calls)
+    assert calls[0]["_key_link"] and not calls[1]["_key_link"]
+    assert calls[1]["_candidate"]
+    # The one the limit stopped is the only one tried twice.
+    assert len({*calls[0]["_candidate"][:-1]} & {*calls[1]["_candidate"]}) == 0
+    first = runs[0].doc
+    assert F.limited(first) and first["link_candidates"]
+    assert first["links"] == whole.doc["links"]
+
+
+def test_candidates_cost_no_more_than_their_share(tmp_path, monkeypatch):
+    db = partly(tmp_path / "x.sqlite", seed=3)
+    more = build(db)
+    monkeypatch.setattr(L, "CANDIDATE_COST", 0)
+    monkeypatch.setattr(L, "CANDIDATE_QUERIES", 0)
+    none = build(db, fresh=True)
+    assert none.doc["link_candidates"] == [] and none.doc["link_candidates_more"] > 5
+    extra = more.doc["read"]["queries"] - none.doc["read"]["queries"]
+    assert 0 < extra <= 30
+    for name in ("links", "groups", "near_copies", "cant_tell", "not_checked"):
+        assert more.doc[name] == none.doc[name]
+
+
+def test_few_candidates_per_column_and_table(tmp_path, monkeypatch):
+    """Twelve columns that each find a fifth of their values in a key."""
+    monkeypatch.setattr(L, "CANDIDATE_QUERIES", 1000)
+    rng = random.Random(5)
+    ids = rng.sample(range(10 ** 7), 1200)
+    db = tmp_path / "x.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE f (f_id INTEGER PRIMARY KEY, " + ", ".join(
+        f"h{t}_id INTEGER" for t in range(12)) + ")")
+    for t in range(12):
+        con.execute(f"CREATE TABLE h{t} (h{t}_id INTEGER PRIMARY KEY, label TEXT)")
+        con.executemany(f"INSERT INTO h{t} VALUES (?, ?)", [
+            (i * 12 + t, f"{i} {t}") for i in ids[:400]])
+    con.executemany(f"INSERT INTO f VALUES ({', '.join('?' * 13)})", [
+        (10 ** 9 + j, *(ids[200 + (j * 7 + t) % 1000] * 12 + t for t in range(12)))
+        for j in range(2400)])
+    con.commit()
+    con.close()
+    doc = build(db).doc
+    of_f = [c for c in doc["link_candidates"] if "main.f" in (
+        c["from"]["table"], c["to"]["table"])]
+    assert len(of_f) == L.PER_TABLE and doc["link_candidates_more"] >= 6
+
+
+def test_two_that_may_point_at_one_key_are_no_pair_of_their_own(tmp_path):
+    rng = random.Random(7)
+    ids = rng.sample(range(10 ** 7), 1400)
+    db = tmp_path / "x.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE store (store_id INTEGER PRIMARY KEY, label TEXT)")
+    con.executemany("INSERT INTO store VALUES (?, ?)", [(i, f"n{i}") for i in ids[:300]])
+    for n, name in enumerate(("leases", "thefts", "audits")):
+        con.execute(f"CREATE TABLE {name} (no INTEGER PRIMARY KEY, store_id INTEGER)")
+        con.executemany(f"INSERT INTO {name} VALUES (?, ?)", [
+            (10 ** 8 * (n + 1) + j * 7, ids[j // 3 % 200] if j % 3 == 0 else
+             ids[300 + (j * 3 + n * 400) % 1000]) for j in range(700)])
+    con.commit()
+    con.close()
+    found = candidates(build(db))
+    assert found.keys() == {(t, "store_id", "store") for t in ("leases", "thefts", "audits")}
+
+
+def test_amounts_under_one_name_are_no_candidates(tmp_path):
+    """`amount` and `amount` find each other's numbers by accident, also
+    where a short table happens to have none twice."""
+    rng = random.Random(6)
+    db = tmp_path / "x.sqlite"
+    con = sqlite3.connect(db)
+    for n in range(3):
+        con.execute(f"CREATE TABLE t{n} (t{n}_id INTEGER PRIMARY KEY, amount INTEGER)")
+        con.executemany(f"INSERT INTO t{n} VALUES (?, ?)", [
+            (10 ** 8 + i * 13 + n * 10 ** 7, amount) for i, amount in enumerate(
+                rng.sample(range(500), 60) if n else rng.choices(range(500), k=400))])
+    con.commit()
+    con.close()
+    doc = build(db).doc
+    assert doc["link_candidates"] == [] == doc["links"]

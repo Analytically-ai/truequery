@@ -45,6 +45,18 @@
   column, the message adds the closest real names, if there are facts.
   `truequery context` says when there are facts. The skill looks tables up
   first then, and never makes facts by itself.
+- **The facts also name what is only likely, as candidates to judge:**
+  - `facts table` and `facts search` list up to 8 tables that may hold the
+    same thing as one: they share rare words of its name, or many of its
+    columns, without being near-copies. Beside each is what differs: rows,
+    what one row is, columns only one of them has, dates, short lists.
+  - pairs of columns below the bar for a link (the names fit and some values
+    are found, or most are and the names say nothing) are measured and kept
+    in a list of their own. `facts path` and `facts table` show them with
+    the share found each way and the rows per value. They are never used as
+    a link. The build asks at most one more query per table for them (30 in
+    a small database). Facts measured before work out their links once
+    again, and keep their tables.
 - **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
   too) with "stopped" and exit 130. On SQLite it was reported as a failed
   query.
