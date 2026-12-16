@@ -677,12 +677,14 @@ receipt. These columns get none:
   anything;
 - one the database computes from others (a generated column), in a table
   with any column of this list;
-- one a contract marks `pii: true` (a version 1 contract lists it under
-  `pii`), whatever the contract calls the connection, unless that is surely
-  another database. A contract that can't be read, or a `pii` list that
-  can't, stops the build before anything is measured. Marking a column
-  removes its stored values on the next run, before anything is read, and
-  the mark stays until `facts forget`.
+- one a contract marks `pii`, read as every other command reads it, also
+  in a contract with a mistake in it, and whatever the contract calls the
+  connection, unless that is surely another database. A contract that isn't
+  valid and doesn't say which table it is about marks its columns in every
+  table. A mark that names no column (`pii: true` at the top), or a file
+  with marks that isn't YAML, stops the build before anything is measured.
+  Marking a column removes its stored values on the next run, before
+  anything is read, and the mark stays until `facts forget`.
 
 The check can miss a column, so for a database where no value may be
 copied use `--no-values`. It removes the values stored before first, even
