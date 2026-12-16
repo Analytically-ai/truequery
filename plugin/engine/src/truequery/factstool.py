@@ -470,6 +470,33 @@ def _most(rows: dict | None, share: float | None = None) -> dict | None:
         {"mean": None, "max": rows["max"]}
 
 
+def _agree(link: dict) -> bool:
+    """Both columns call the same values equal, as far as they met: counted,
+    and not `counted_on_join`. Else one value can meet several there that
+    are different values in their own table."""
+    return bool(link.get("rows_per_value")) and not link.get("counted_on_join")
+
+
+def _stand_in(db: Database, link: dict, side: str, table: str, column: str,
+              share: float | None) -> dict | None:
+    """Rows per value of a column where it joins for the link's own column
+    on that side, whose values it holds. None: that wasn't counted."""
+    own = link[side]["table"], link[side]["columns"][0]
+    counted = (link.get("rows_per_value") or {}).get(side)
+    if (table, column) == own:
+        return counted
+    rows, its = (next(m["rows_per_value"] for m in db.members(db.end(*c))
+                      if (m["table"], m["column"]) == c) for c in ((table, column), own))
+    if _agree(link):
+        return _most(rows, share)
+    # Counted on the join, so for the values: they say the rows too when both
+    # columns have one row per value and compare in one way. The text rule is
+    # one in all of a group.
+    types = {t.columns[c]["type"] for t in db.tables
+             for name, c in ((table, column), own) if t.name == name}
+    return counted if len(types) == 1 and rows["max"] <= 1 and its["max"] <= 1 else None
+
+
 def _link_rank(link: dict) -> int:
     return DECLARED if link["source"] == "declared" else \
         WEAK if link["kind"] == "no key" else MEASURED
@@ -506,7 +533,7 @@ def _ways(t: Table) -> dict[str, list[Way]]:
             here = link[side]
             there = link["to" if side == "from" else "from"]
             direct = (here["table"], here["columns"][0]) == (t.name, column)
-            a_rows, b_rows, share, back = _numbers(link, side)
+            share, back = _numbers(link, side)[2:]
             for m in db.members(db.end(there["table"], there["columns"][0])):
                 whole = direct and (m["table"], m["column"]) == (
                     there["table"], there["columns"][0])
@@ -516,10 +543,9 @@ def _ways(t: Table) -> dict[str, list[Way]]:
                 if whole or _link_rank(link) != WEAK:
                     add(Way(t, by_name[m["table"]], [column], [m["column"]],
                             _link_rank(link) if whole else LIFTED, link,
-                            a_rows if direct else _most(mine, share),
-                            b_rows if (there["table"], there["columns"][0]) == (
-                                m["table"], m["column"]) else
-                            _most(m["rows_per_value"], back),
+                            _stand_in(db, link, side, t.name, column, share),
+                            _stand_in(db, link, "to" if side == "from" else "from",
+                                      m["table"], m["column"], back),
                             share, back, via="" if whole else
                             f"{by_name[here['table']].dot(here['columns'][0])} = "
                             f"{by_name[there['table']].dot(there['columns'][0])}",
@@ -547,8 +573,9 @@ def _ways(t: Table) -> dict[str, list[Way]]:
 
 def _points_at(t: Table) -> dict:
     """{a key: [(this table's column, its rows per value of the key, the
-    share of its values the key has, of the key's it has)]} for the keys its
-    columns point at, the groups they are in included."""
+    share of its values the key has, of the key's it has, whether the two
+    agree on equal values)]} for the keys its columns point at, the groups
+    they are in included."""
     out: dict = {}
     for column in t.columns:
         end = t.db.end(t.name, column)
@@ -561,7 +588,7 @@ def _points_at(t: Table) -> dict:
                 rows = (link.get("rows_per_value") or {}).get("from") if own else \
                     next((m["rows_per_value"] for m in t.db.members(end)
                           if (m["table"], m["column"]) == (t.name, column)), None)
-                found = (column, rows, *_numbers(link, side)[2:])
+                found = (column, rows, *_numbers(link, side)[2:], _agree(link))
                 if found not in out.setdefault(key, []):
                     out[key].append(found)
     return out
@@ -589,8 +616,9 @@ def _shared(a: Table, b: Table, known: Iterable[Way]) -> list[Way]:
                 seen.add((x, y))
                 mixed = len({t.columns[c]["type"] for t, c in (
                     (a, x), (b, y), (at, spelled[0]["column"]))}) > 1
-                if mixed or 1 not in (xs[0], ys[0]):
-                    # They may share values the key doesn't have: not counted.
+                if mixed or 1 not in (xs[0], ys[0]) or not (xs[2] and ys[2]):
+                    # They may share values the key doesn't have, or call others
+                    # equal than it does: not counted.
                     xr, yr = (ONE if _alone(t, c) else None for t, c in ((a, x), (b, y)))
                 # Who has every value of the key meets all of the other's.
                 out.append(Way(a, b, [x], [y], SHARED, None, _most(xr, ys[1]), _most(yr, xs[1]),
@@ -619,7 +647,7 @@ def _together(a: Table, b: Table, ways: list[Way]) -> Way | None:
                 way = Way(x, y, list(found.values()), list(found), SHARED,
                           a_rows=many, b_rows=ONE, unique=True,
                           turned=first.turned is (x is a),
-                          loose=any(w.loose for w in ways if {
+                          loose=any(w.loose or w.link and not _agree(w.link) for w in ways if {
                               (w.a_cols[0], w.b_cols[0]), (w.b_cols[0], w.a_cols[0])}
                               & {(p, q) for q, p in found.items()}))
                 if x is a:
@@ -693,7 +721,7 @@ def _may(rows: dict) -> str:
 def _repeats(w: Way) -> str:
     """What one step does to the rows of both sides."""
     a, b, (one, two) = w.a_rows, w.b_rows, _names([w])
-    unless = " (more where the join calls two texts equal that one table tells apart)" \
+    unless = " (if both columns compare text by one rule, which wasn't checked)" \
         if w.loose else ""
     if w.unique:
         key, of, other = (w.b_cols, w.b, one) if b else (w.a_cols, w.a, two)
@@ -763,8 +791,10 @@ def _notes(w: Way) -> list[str]:
         out.append(f"{w.b.shown if link['to']['table'] == w.b.name else w.a.shown} has "
                    "under 20 rows, too few to prove a key")
     if link.get("counted_on_join"):
-        out.append("The two sides don't agree on which values are equal (such as 'a' "
-                   "and 'A'), so the rows are those the join gives")
+        # Two spellings in one column, or two sides that compare differently.
+        out.append("The join calls values equal that are written in different ways (such "
+                   "as 'a' and 'A', or '1' and '01')" + (
+                       ", so the rows are those the join gives" if w.a_rows and w.b_rows else ""))
     if any(not c.isprintable() for t, cols in ((w.a, w.a_cols), (w.b, w.b_cols))
            for c in (t.bare, *cols)):
         out.append(UNPRINTABLE[0].upper() + UNPRINTABLE[1:])
@@ -806,18 +836,26 @@ def _bad_sums(path: list[Way]) -> str:
     if not more or any(not w.unique and not (w.a_rows and w.b_rows) for w in path):
         return ""
     exists = "or use EXISTS if you only check that a match exists"
+    apart = [i for i, w in enumerate(path, 1) if (w.link or {}).get("counted_on_join")]
+    # One row per join column can still meet several on the other side then.
+    one_rule = "" if not apart else "First bring " + (
+        "both columns" if len(path) == 1 else
+        f"the columns of step{'s' * (len(apart) > 1)} {' and '.join(map(str, apart))}"
+    ) + (" to one type and one text rule (with CAST or LOWER, for example): without "
+         "that, rows can repeat even after aggregating. Then ")
     once = [n for i, n in enumerate(names) if i not in more]
     if not once:
         may = "can " if any(r["mean"] is None for w in path for r in (w.a_rows, w.b_rows)
                             if r) else ""
-        return (f"So sums and counts {may}come out too high on both sides: aggregate "
-                f"{names[0]} and {names[-1]} to one row per join column first, {exists}")
-    if any(w.loose for w in path):
-        return (f"So don't sum or count {' and '.join(names[i] for i in more)} rows after "
-                f"this join: aggregate first, {exists}")
-    return (f"So only {' and '.join(once)} rows still come out once each. Don't sum or "
-            f"count {' and '.join(names[i] for i in more)} rows after this join: "
-            f"aggregate first, {exists}")
+        said = f"So sums and counts {may}come out too high on both sides"
+        each = f"aggregate {names[0]} and {names[-1]} to one row per join column"
+    else:
+        said = ("So don't" if any(w.loose for w in path) else
+                f"So only {' and '.join(once)} rows still come out once each. Don't"
+                ) + f" sum or count {' and '.join(names[i] for i in more)} rows after this join"
+        each = "aggregate"
+    return f"{said}. {one_rule}{each}, {exists}" if one_rule else \
+        f"{said}: {each} first, {exists}"
 
 
 def _reason_lines(w: Way, indent: str) -> list[str]:
@@ -1535,6 +1573,8 @@ def search(facts: Facts, text: str) -> list[list[str]]:
               and not any(w in h.exact for h in hits)]
     if partly:
         blocks.append([f"Found only as a part of a name: {', '.join(partly)}."])
+    if facts.no_values and not missed:
+        blocks.append([_only_names(facts)])
     if question.ignored:
         blocks.append([f"Ignored: {', '.join(question.ignored)} (small words that are no "
                        "whole table, column" + (" name here; values aren't shown"
@@ -1543,11 +1583,15 @@ def search(facts: Facts, text: str) -> list[list[str]]:
     return blocks
 
 
+def _only_names(facts: Facts) -> str:
+    return f"Only names were searched: {facts.no_values}."
+
+
 def _not_found(facts: Facts, missed: list[str], some: bool) -> list[str]:
     said = ", ".join(_escape(m) for m in missed)
     out = [f"Nothing matches {said}." if some else f"Nothing matched: {said}."]
     if facts.no_values:
-        out.append(f"Only names were searched: {facts.no_values}.")
+        out.append(_only_names(facts))
     else:
         out.append("A value can only be found when its column has at most "
                    f"{F.MAX_VALUES} different values and isn't personal or long text.")
@@ -1932,7 +1976,8 @@ def table(facts: Facts, name: str) -> list[list[str]]:
         head, _, column = _unquoted(name).rpartition(".")
         owners = [t for t in facts.find(head) if t.column(column)] if head else []
         if owners:
-            return [_one_column(t, t.column(column)) for t in owners]
+            return [[*_one_column(t, t.column(column)), *_no_values(facts, t)]
+                    for t in owners]
         raise Unanswered(_no_such_table(facts, name))
     if len(found) > 1:
         return [_several(found)]
@@ -2000,11 +2045,15 @@ def table(facts: Facts, name: str) -> list[list[str]]:
                           "what wasn't measured above." if missing else ""), *gaps,
                        *filter(None, [_uncounted(t.db), _unlooked(t.db)])])
     blocks += under
-    if facts.no_values and t.measured:
-        blocks.append([f"Values: {facts.no_values}."])
+    if said := _no_values(facts, t):
+        blocks.append(said)
     columns = [x for c in t.columns
                for x in _wrapped("  " + _column_line(t, c))]
     return [*blocks, *_listed("Columns", columns)]
+
+
+def _no_values(facts: Facts, t: Table) -> list[str]:
+    return [f"Values: {facts.no_values}."] if facts.no_values and t.measured else []
 
 
 def _same_values(t: Table, by_name: dict) -> list[str]:
@@ -2048,7 +2097,7 @@ def _candidates(t: Table) -> list[Way]:
     for link in db.doc["link_candidates"]:
         for side, other in (("from", "to"), ("to", "from")):
             here, there = (link[e] for e in (side, other))
-            mine, its, share, back = _numbers(link, side)
+            share, back = _numbers(link, side)[2:]
             for m in db.members(db.end(here["table"], here["columns"][0])):
                 if m["table"] != t.name:
                     continue
@@ -2060,10 +2109,9 @@ def _candidates(t: Table) -> list[Way]:
                     out.append(Way(
                         t, by_name[o["table"]], [m["column"]], [o["column"]],
                         MEASURED if all(at) else LIFTED, link,
-                        *(rows if its_own or rows and rows["max"] <= 1 else None
-                          for rows, its_own in (
-                              (mine if at[0] else m["rows_per_value"], at[0]),
-                              (its if at[1] else o["rows_per_value"], at[1]))),
+                        *(rows if rows and rows["mean"] is not None else None for rows in (
+                            _stand_in(db, link, side, m["table"], m["column"], None),
+                            _stand_in(db, link, other, o["table"], o["column"], None))),
                         share, back,
                         via="" if all(at) else " = ".join(
                             by_name[e["table"]].dot(e["columns"][0]) for e in (here, there)),
@@ -2170,7 +2218,7 @@ def path(facts: Facts, one: str, two: str) -> list[list[str]]:
         if both:
             strong = [both, *strong]
         else:
-            paths, count = _paths(a, b, only=_keeps if strong or shared else None)
+            paths, count = _paths(a, b, only=_counted if strong or shared else None)
             if not (strong or shared or paths or weak):
                 paths, count = _paths(a, b, weak=True)
             if not (strong or shared or paths or weak or nothing):
@@ -2234,6 +2282,11 @@ def _keeps(path: list[Way]) -> bool:
     """Whether the rows of one table at least come out once each."""
     return len(_repeated(path)) <= len(path) or any(
         not w.unique and not (w.a_rows and w.b_rows) for w in path)
+
+
+def _counted(path: list[Way]) -> bool:
+    """The same, and not only because nobody counted."""
+    return _keeps(path) and all(w.a_rows and w.b_rows for w in path)
 
 
 def _ways_blocks(a: Table, b: Table, ways: list[Way], paths: list[list[Way]]

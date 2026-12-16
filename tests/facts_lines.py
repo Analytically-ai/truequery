@@ -82,6 +82,44 @@ def tables(seed: int) -> dict:
                      + f", {name}_x REAL, {name}_y REAL",
                      [(*(p if i >= at else (-p[0], p[1].lower(), -p[2] - 1)), i / 7, i / 9)
                       for i, p in enumerate(people)])
+    return out | codes(rng)
+
+
+def codes(rng: random.Random) -> dict:
+    """Codes that are two texts, and one value in a column of another type or
+    text rule; and one or two tables that hold the same codes."""
+    form = rng.choice(("zeros", "case", "spaces"))
+    some = rng.sample(range(1000, 9999), rng.choice((12, 60, 90)))
+    base = [str(i) if form == "zeros" else f"ab{i}x" for i in some]
+
+    def twin(code: str) -> str:
+        return {"zeros": f"0{code}", "case": code.upper(), "spaces": f"{code} "}[form]
+    loose = {"zeros": "INTEGER", "case": "TEXT COLLATE NOCASE", "spaces": "TEXT COLLATE RTRIM"}[
+        form]
+    two = base + [twin(c) for c in base if rng.random() < rng.choice((0.1, 1))]
+    # Which side tells the two apart: the tables that list the codes, or the one
+    # that uses them. One more rule, and neither does.
+    lists, uses = rng.choice((("TEXT", loose), ("TEXT", loose), (loose, "TEXT"),
+                              ("TEXT", "TEXT"), (loose, loose)))
+    listed = two if lists == "TEXT" else base
+    cast = int if form == "zeros" else str
+    out = {}
+    for name, per in (("bins", 1), ("bin_costs", rng.choice((1, 1, 1, 3))), ("bin_notes", 1)):
+        if name != "bin_notes" or rng.random() < 0.5:
+            rows = [(cast(c) if lists == "INTEGER" else c, i / 7)
+                    for i, c in enumerate(listed * per)]
+            rng.shuffle(rows)
+            out[name] = (f"bin_no {lists}, {name}_x REAL", rows)
+    of = rng.sample(two, rng.choice((len(two), len(two) // 2)))
+    often = rng.choice((0, 150, 300))          # 0: each of them once
+    if not often and uses != "TEXT":
+        of = list({c.strip().lower().lstrip("0"): c for c in of}.values())
+    out["picks"] = (f"pick INTEGER PRIMARY KEY, bin_no {uses}, qty INTEGER", [
+        (i, cast(c) if uses == "INTEGER" else c, i % 37) for i, c in enumerate(
+            rng.choices(of, k=often) if often else of)])
+    if not often:                              # the same ones again, once each too
+        out["hauls"] = (f"bin_no {uses}, km REAL", [
+            (c, i / 3) for i, (_, c, _) in enumerate(reversed(out["picks"][1]))])
     return out
 
 
@@ -93,6 +131,8 @@ class Checker:
         self.con, self.ask = con, ask
         self.columns = {t: [c.split()[0] for c in cols.split(", ")]
                         for t, (cols, _) in schema.items()}
+        self.rule = {f"{t}.{c.split()[0]}": c.partition(" COLLATE ")[2]
+                     for t, (cols, _) in schema.items() for c in cols.split(", ")}
         self.wrong: list[str] = []
         self.seen: dict[str, int] = {}
 
@@ -139,6 +179,38 @@ class Checker:
         for line in out.splitlines():
             if "% of the values here match" in line:
                 self.below(line, t)
+            self.join_line(t, line)
+
+    def join_line(self, t: str, line: str) -> None:
+        """A join in the list of `table`: what it does to the rows here."""
+        m = re.match(r"- ((\w+\.)?(\w+) = (\w+\.)?(\w+)): (one to one|one \w+ row for up to "
+                     r"([\d,]+) rows here(?: \(([\d.,]+) on average)?|REPEATS the rows here: "
+                     r"([\d.,]+) \w+ rows per value on average, ([\d,]+) at most|may REPEAT the "
+                     r"rows here: at most ([\d,]+)|rows per value not measured)", line)
+        if not m or bool(m[2]) == bool(m[4]):
+            return
+        other = (m[2] or m[4])[:-1]
+        on = f"{m[2] or t + '.'}{m[3]} = {m[4] or t + '.'}{m[5]}"
+        here, there = self.join(t, other, on)      # rows here for a value there, and back
+        if here[1] is None:
+            return
+        numbers = [float(n.replace(",", "")) if n else None for n in m.groups()[6:]]
+        up_to, mean, mean_there, most_there, at_most = numbers
+        if m[6] == "one to one":
+            right = here[1] == there[1] == 1
+        elif up_to:
+            right = there[1] == 1 and (here[1] == up_to and self.near(mean, here[0]) if mean
+                                       else here[1] <= up_to)
+        elif most_there:
+            right = there[1] == most_there and self.near(mean_there, there[0])
+        else:
+            right = not at_most or there[1] <= at_most
+        self.say("not measured in the list" if m[6].endswith("measured") else "in the list",
+                 right, t, line, here, there)
+
+    @staticmethod
+    def near(said: float, mean: float) -> bool:
+        return abs(said - mean) <= max(mean * 0.006, 0.5 * (mean >= 10))
 
     def like(self, t: str, line: str) -> None:
         x, size, rest = re.fullmatch(r"- (\w+) \((.*?)\): (.*)", line).groups()
@@ -227,8 +299,9 @@ class Checker:
             self.say("rows per value", abs(got[0] - mean) <= (0.006 if mean < 10 else 0.51)
                      and got[1] == most, line, where, mean, most)
 
-    def repeats(self, a: str, b: str, on: str, said: str) -> None:
-        """What one join does to the rows of both sides, from the join."""
+    def join(self, a: str, b: str, on: str) -> tuple:
+        """(how many rows of `a` a value of `b` meets on average, the most),
+        and the same of `b`, from the join."""
         def rows(of: str, per: str) -> tuple[float, int]:
             """How many rows of `of` a value of `per` in the join meets."""
             [column] = [end.split(".")[1] for end in on.split(" = ") if end.startswith(f"{per}.")]
@@ -236,7 +309,11 @@ class Checker:
                 f"SELECT avg(n), max(n) FROM (SELECT count(DISTINCT {of}.rowid) AS n FROM "
                 f"{on.split('.')[0]} JOIN {on.split(' = ')[1].split('.')[0]} ON {on} "
                 f"GROUP BY {per}.{column} COLLATE BINARY)")
-        truth = {of: rows(of, per) for of, per in ((a, b), (b, a))}
+        return rows(a, b), rows(b, a)
+
+    def repeats(self, a: str, b: str, on: str, said: str) -> None:
+        """What one join does to the rows of both sides."""
+        truth = dict(zip((a, b), self.join(a, b, on)))
         if truth[a][1] is None:         # nothing meets: no number may say it does
             self.say("no rows", "returns no rows" in said or "the two weren't compared" in said,
                      on, said)
@@ -247,15 +324,35 @@ class Checker:
             other, = {a, b} - {t}
             self.say("not repeated", truth[other][1] == 1, on, said, truth)
         sure = "are REPEATED" in said or "sides are repeated" in said
+        if "if both columns compare text by one rule" in said and len(
+                {self.rule[end] for end in on.split(" = ")}) > 1:
+            self.seen["another text rule"] = self.seen.get("another text rule", 0) + 1
+            return
         for mean, of, most in re.findall(
                 r"([\d.,]+) (\w+) rows per value on average, ([\d,]+) at most", said):
             got, top = truth[of]
-            self.say("repeated", sure and top == int(most.replace(",", "")) and
-                     abs(float(mean.replace(",", "")) - got) <= max(
-                         got * 0.006, 0.5 * (got >= 10)), on, said, truth)
+            # Of both sides, one can be counted and the other a bound.
+            self.say("repeated", (sure or "BOTH sides may be" in said) and
+                     top == int(most.replace(",", "")) and
+                     self.near(float(mean.replace(",", "")), got), on, said, truth)
         for most, of in re.findall(r"at most ([\d,]+) (\w+) rows per value", said):
-            self.say("at most", not sure and ("more where the join" in said or
-                     truth[of][1] <= int(most.replace(",", ""))), on, said, truth)
+            self.say("at most", not sure and truth[of][1] <= int(most.replace(",", "")),
+                     on, said, truth)
+
+    def sums(self, names: list, ons: list, said: str, better: bool = False) -> None:
+        """Which rows come out once each over all of a path. `better`: the
+        answer's first line says that this one doesn't repeat both sides."""
+        once = re.search(r"So only (.*?) rows still come out once each", said)
+        if not once and not better:
+            return
+        joined = f"{names[0]} " + " ".join(f"JOIN {t} ON {on}" for t, on in zip(names[1:], ons))
+        most = {t: self.one(f"SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM "
+                            f"{joined} GROUP BY {t}.rowid)")[0] for t in names}
+        for t in once[1].split(" and ") if once else ():
+            self.say("come out once" + " over a path" * (len(names) > 2), most[t] <= 1,
+                     names, ons, said, most)
+        if better:
+            self.say("a better path", min(most.values()) <= 1, names, ons, said, most)
 
     def path(self, a: str, b: str) -> None:
         out = self.ask("path", a, b)
@@ -267,6 +364,16 @@ class Checker:
                 r"^\d+\. (\w+\.\w+ = \w+\.\w+( AND )?)(.*)\n((?:   .+\n)+)", out, re.M):
             if not x and not y:
                 self.repeats(a, b, on, said)
+                self.sums([a, b], [on], said)
+        first = re.search(r"A path through (.*) doesn't: see below", out)
+        for n, (said, block) in enumerate(re.findall(
+                r"^\d+\. (\w+(?: -> \w+)+)\n((?:   .+\n)+)", out, re.M)):
+            names, ons = said.split(" -> "), re.findall(r"JOIN \w+ ON (.*)", block)
+            for (x, y), on, step in zip(zip(names, names[1:]), ons, re.split(
+                    r"\n? +Step \d+: ", block)[1:]):
+                if " AND " not in on:
+                    self.repeats(x, y, on, step.split("\n   So ")[0])
+            self.sums(names, ons, block, first and n == 0)
         for line in (x for x in lines if x.startswith("Same name in both")):
             rest = "\n".join(x for x in lines if x != line)
             known = re.search(rf"share of the values in {a} that {b} has: ([^;]*?)(?:;|\.$)", line)

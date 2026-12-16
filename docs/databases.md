@@ -630,8 +630,7 @@ project is refused. The file holds:
 - link candidates: pairs of columns that are no link but may have something to
   them. Either the names fit and at least 10% of the values are found, or the
   names say nothing and at least half are, more than by accident. They are in
-  a list of their own (`link_candidates`), with the same numbers as a link,
-  except that the rows per value are only those of the values in both.
+  a list of their own (`link_candidates`), with the same numbers as a link.
   TrueQuery never joins on them, works nothing out from them and leaves them
   out of the draft contracts. At most 2 per column (4 for a key) and 6 per
   table, and for all of them together at most one query per table of the
@@ -788,23 +787,28 @@ truequery facts name custmer_id                  # the closest real names
 - `path` writes the join out and says whose rows it repeats, how many times,
   and what to do about it. Those are counts of the values both tables have.
   "May be REPEATED" means the two columns weren't compared with each other, so
-  only the most it can be is known. It says what each link is based on:
-  declared, measured, or columns that hold the same values. A join that
-  returns no rows, such as a declared link nobody filled, says so and comes
-  last. When it finds none it says what wasn't measured anywhere in the
-  database, and names the columns TrueQuery never compares: bytes, JSON,
-  true/false, times, numbers with fractions and texts over 100 characters. "No
-  path" never means there is none. A column that fits another by name only,
-  where the other just counts rows (a `sort_order`), is named as a guess to
-  check, not as a link; `table` lists it under "Can't tell". A link candidate
-  is shown under "Not counted as links", with the share of values found each
-  way, the rows per value in both and the share a link would need. It never
-  becomes a path. Another line names up to 8 columns that have the same name
-  in both tables and aren't in the joins above, with the share of the first
-  table's values that the second has, where the database counted it, else
-  under "share not known", "never compared" or "empty in one of them". Names
-  that more than half of the tables have, such as a load date, are only
-  counted there. Both come before a list of paths.
+  only the most it can be is known. Where the join calls values equal that are
+  written in different ways (`a` and `A`, or `1` and `01`), it says so, and to
+  bring both columns to one type and one text rule before you aggregate. For a
+  column that only holds the same values as the one compared, the rows per
+  value of such a join "weren't measured", unless both have each value once.
+  It says what each link is based on: declared, measured, or columns that hold
+  the same values. A join that returns no rows, such as a declared link nobody
+  filled, says so and comes last. When it finds none it says what wasn't
+  measured anywhere in the database, and names the columns TrueQuery never
+  compares: bytes, JSON, true/false, times, numbers with fractions and texts
+  over 100 characters. "No path" never means there is none. A column that
+  fits another by name only, where the other just counts rows (a
+  `sort_order`), is named as a guess to check, not as a link; `table` lists
+  it under "Can't tell". A link candidate is shown under "Not counted as
+  links", with the share of values found each way, the rows per value in both
+  and the share a link would need. It never becomes a path. Another line
+  names up to 8 columns that have the same name in both tables and aren't in
+  the joins above, with the share of the first table's values that the second
+  has, where the database counted it, else under "share not known", "never
+  compared" or "empty in one of them". Names that more than half of the
+  tables have, such as a load date, are only counted there. Both come before
+  a list of paths.
 - `name` finds the real name behind a wrong one.
 
 `path` lists links in one step first. When each of them repeats rows of
@@ -817,8 +821,8 @@ page. Exit codes: 0 answered (also when nothing matched), 2 nothing is
 measured yet, or no such table or page. The facts are as old as the date on
 the first line, and nobody has confirmed them. A column marked `pii: true`
 after the facts were made shows no values. While a contract that
-mentions `pii` has a mistake in the file, no value is shown at all, and the
-answer names the file and the mistake.
+mentions `pii` has a mistake in the file, no value is shown at all, and
+`search` and `table` name the file and the mistake.
 
 When there are facts, `truequery context` says so in one line, with how many
 tables and from when.
