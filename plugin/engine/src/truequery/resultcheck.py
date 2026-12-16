@@ -1250,10 +1250,10 @@ def shown_attempt(attempts) -> int:
 # -- the result table (stdout only) and the catalog list -------------------------
 def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
     """Lowercase column names marked pii in the contracts for `tables`
-    (every contract when the tables aren't known). A contract that isn't
-    used counts too, and for every table when it doesn't say which is its."""
+    (every contract when the tables aren't known), a second contract for the
+    same table included. A contract with a mistake is in `unreadable`."""
     from truequery.assertions import _pii_columns
-    from truequery.contract_v2 import dataset_names, names_its_table
+    from truequery.contract_v2 import dataset_names
     wanted = None if tables is None else {t.lower() for t in tables}
     out: set[str] = set()
     for table, contract in contracts.items():
@@ -1261,22 +1261,23 @@ def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
         if wanted is None or names & wanted:
             out |= _pii_columns(contract)
     for raw in getattr(contracts, "left_out", ()):
-        if (wanted is None or not names_its_table(raw)
-                or dataset_names(raw) & wanted):
+        if wanted is None or dataset_names(raw) & wanted:
             out |= _pii_columns(raw)
     return out
 
 
 def marks_unreadable(contracts) -> list[str]:
-    """The contracts that mark personal columns in a way that can't be
-    read. When there is one, every value is treated as marked."""
+    """The contracts that can't be read, or that mark personal columns and
+    have a mistake. When there is one, every value is treated as marked."""
     return getattr(contracts, "unreadable", [])
 
 
 def hidden_why(contracts) -> str:
     return (f"every value is hidden: the pii marks of "
-            f"{', '.join(marks_unreadable(contracts))} can't be read. Ask the "
-            "user to fix that; don't remove a mark to see the values")
+            f"{', '.join(marks_unreadable(contracts))} can't be read, or can't "
+            "be relied on while the file has a mistake. Ask the user to fix it "
+            "(`truequery contract validate` says what is wrong); don't remove "
+            "a mark to see the values")
 
 
 def builds(contracts: dict, rel: str | None, dataset: str | None = None) -> list[str]:

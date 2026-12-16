@@ -44,7 +44,9 @@ there.
    `pii: all` or a number is now an error, and that contract's checks don't
    run until it's fixed. Where contracts mark personal data, more columns
    show as `<pii>`, including every column of a query that can't be traced
-   to its tables.
+   to its tables. While a contract that marks personal data has a mistake,
+   `verify --query` hides every value, for every table, and names the file.
+   A key written twice in a contract is now a mistake.
 3. **`verify_query.timeout_ms` in `DATA.md` is at most five minutes.** A
    larger value is an error.
 4. **The plugin also runs its hook when a Claude Code session starts**, in a
@@ -69,18 +71,21 @@ there.
   `--reconcile`'s example keys. A query whose columns can't be traced has
   them all hidden.
 
-  Marks in a contract that isn't used (a mistake elsewhere in the file, a
-  second file for the same table) count too. That includes `truequery
-  verify`, which could print such a key's values and keep them in
-  `.truequery/evidence.jsonl`. If the mistake is in the line that names the
-  table (`relaton: main.person`), the marks count for every table. When a
-  file's marks, or the `contracts/` folder, can't be read, every value is
-  hidden and the receipt says which. A view that renames a marked
+  Marks in a second contract for the same table count too. That includes
+  `truequery verify`, which could print such a key's values and keep them
+  in `.truequery/evidence.jsonl`. **A contract that mentions `pii` and has a
+  mistake anywhere hides every value until it's fixed**, as the mistake can
+  be in the line that names the table (`relaton: main.person`). So does a
+  `contracts/` folder that can't be read. The output names the file, and
+  `truequery contract validate` says what is wrong. A view that renames a marked
   column still needs its own contract.
 
   **Behaviour change:** a version 1 contract whose `pii` key names no
   column (`pii: true`, `pii: all`, `pii: 3`) is now an error: `contract validate` fails on
-  it, its checks don't run, and values stay hidden until it's fixed.
+  it, its checks don't run, and values stay hidden until it's fixed. So is
+  a contract with the same key twice in one place: YAML keeps the last one,
+  which could drop a column or a mark without a word. Files ending in
+  `.YAML` or `.YML` in `contracts/` and `metrics/` are read too.
 - **The receipt names a change to your own config during an agent
   session:** `review`, `verify --query`, the end of the turn and the MCP
   tools' first line name the settings (never values) changed in

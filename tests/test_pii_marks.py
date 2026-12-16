@@ -11,6 +11,7 @@ from truequery import project as P
 from truequery import resultcheck as RC
 from truequery.contract_v2 import pii_marks
 
+HIDDEN = "every value is hidden: the pii marks of contracts/people.yaml can't"
 HEAD = "table: people\ngrain: one row per id\nkeys: [id]\n"
 
 
@@ -82,8 +83,8 @@ def test_nothing_marked_stays_nothing(shop, capsys, pii):
 ])
 def test_a_mistake_elsewhere_doesnt_show_the_column(shop, capsys, extra):
     out = shop(HEAD + extra, capsys)
-    assert "Zsecret" not in out and "<pii>" in out and "Oslo" in out
-    assert "contracts/people.yaml is not valid" in out
+    assert "Zsecret" not in out and "Oslo" not in out     # no guess at what is marked
+    assert HIDDEN in out and "contracts/people.yaml is not valid" in out
 
 
 @pytest.mark.parametrize("text", [
@@ -99,18 +100,24 @@ def test_a_mistake_elsewhere_doesnt_show_the_column(shop, capsys, extra):
 def test_marks_no_one_can_read_hide_everything(shop, capsys, text):
     out = shop(text, capsys)
     assert "Zsecret" not in out and "Oslo" not in out
-    assert "the pii marks of contracts/people.yaml can't be read. Ask the user" in out
+    assert HIDDEN in out and "Ask the user to fix it" in out
     out = shop(text, capsys, "--json", "--rows")
-    assert "Zsecret" not in out and "can't be read" in json.loads(out)["warnings"][-1]
+    assert "Zsecret" not in out and HIDDEN in json.loads(out)["warnings"][-1]
 
 
-def test_a_broken_contract_without_marks_hides_nothing(shop, capsys):
-    assert "Zsecret" in shop(HEAD + "typo: 1\n", capsys)
+@pytest.mark.parametrize("extra", [
+    "", "pii: []\n", "pii: false\n", "pii:\n", "quirks: [pii is gone]\n", "keys: [pii_id]\n",
+    "version: 2\ncolumns:\n  shade: {type: string, pii: false, description: no pii here}\n"])
+def test_a_broken_contract_without_marks_hides_nothing(shop, capsys, extra):
+    out = shop(HEAD.replace("keys: [id]\n", "") + "typo: 1\n" + extra, capsys)
+    assert "Zsecret" in out and "contracts/people.yaml is not valid" in out
 
 
-def test_the_marks_of_an_invalid_contract_are_for_its_table(shop, capsys):
+def test_a_mistake_in_a_contract_with_marks_hides_every_table(shop, capsys):
+    """Which table it is about can be the mistake."""
     (shop.root / "q.sql").write_text("select town, shade from towns\n")
-    assert "Zpublic" in shop(HEAD + "pii: shade\ntypo: 1\n", capsys)
+    assert "Zpublic" not in shop(HEAD + "pii: shade\ntypo: 1\n", capsys)
+    assert "Zpublic" in shop(HEAD + "pii: shade\n", capsys)
 
 
 def test_the_second_contract_for_a_table_still_marks(shop, capsys):
@@ -149,7 +156,6 @@ V2 = "version: 2\nkind: table\ngrain: one row per id\nkeys: [id]\ncolumns:\n  id
 
 @pytest.mark.parametrize("contract", [
     "table: main.people\ngrain: one row per id\nkeys: [id]\npii: [shade]\n",
-    "table: main.people\ngrain: one row per id\nkeys: [id]\npii: [shade]\ntypo: 1\n",
     V2 + "dataset: main.people\n",
     V2 + "dataset: folk\nlocation: {connection: shop, relation: main.people}\n",
 ])
@@ -359,6 +365,8 @@ FOLK = ("version: 2\ndataset: folk\nkind: table\ngrain: one row per id\nkeys: [i
 
 @pytest.mark.parametrize("where", [
     "location: {connection: shop, relaton: main.people}\n",
+    "location: {connection: shop, relation: '[main].[people]'}\n",
+    "location: {connection: shop, relation: 'main.people;'}\n",
     "loction: {connection: shop, relation: main.people}\n",
     "location: main.people\n",
     "location: {connection: shop, relation: [main.people]}\n", "relation: main.people\n"])
@@ -366,17 +374,65 @@ def test_a_mistake_in_the_line_that_names_the_table(shop, capsys, where):
     """`folk` is no table, and the contract can't say that it is `people`."""
     for name in ("people", "main.people"):
         (shop.root / "q.sql").write_text(f"select id, shade, town from {name}\n")
-        out = shop(FOLK + where, capsys)
-        assert "Zsecret" not in out and "<pii>" in out and "Oslo" in out
-        assert "contracts/people.yaml is not valid" in out
+        for contract in (FOLK, FOLK.replace("dataset:", "table:")):
+            out = shop(contract + where, capsys)
+            assert "Zsecret" not in out and HIDDEN in out
+            assert "contracts/people.yaml is not valid" in out
     (shop.root / "q.sql").write_text("select count(*) n from people where shade = 'zsecret'\n")
     assert "Zsecret" not in shop(FOLK + where, capsys)
 
 
-def test_a_mistake_elsewhere_still_marks_only_its_table(shop, capsys):
-    (shop.root / "q.sql").write_text("select town, shade from towns\n")
-    assert "Zpublic" in shop(
-        FOLK + "typo: 1\nlocation: {connection: shop, relation: main.people}\n", capsys)
+V2P = "version: 2\ndataset: people\nkind: table\ngrain: one row per id\nkeys: [id]\n"
+
+
+@pytest.mark.parametrize("contract, key", [
+    (V2P + "columns:\n  shade: {type: string, pii: true}\n  shade: {type: string}\n", "shade"),
+    (V2P + "columns:\n  shade: {type: string, pii: true}\ncolumns:\n  id: {type: integer}\n", "columns"),
+    (V2P + "columns:\n  shade: {type: string, pii: true, pii: false}\n", "pii"),
+    (HEAD + "pii: [shade]\npii: []\n", "pii"),
+])
+def test_a_key_written_twice_is_a_mistake(shop, capsys, contract, key):
+    """YAML keeps the last one, so a mark can disappear without a word."""
+    out = shop(contract, capsys)
+    assert "Zsecret" not in out and HIDDEN in out
+    assert f"'{key}' is written twice in the same place (line " in out
+    assert cli.main(["contract", "validate"]) == 1
+    assert f"'{key}' is written twice" in capsys.readouterr().out
+
+
+def test_a_shared_block_is_no_key_written_twice(shop, capsys):
+    out = shop(V2P + "columns:\n  id: &c {type: integer}\n  shade: {<<: *c, type: string, pii: true}\n",
+               capsys)
+    assert "Zsecret" not in out and "Oslo" in out and "not valid" not in out
+
+
+@pytest.mark.parametrize("contract", [
+    "table: {name: people, pii: [shade]}\ngrain: one row per id\nkeys: [id]\n",
+    "dataset: {people: {shade: {pii: true}}}\n", "keys: {shade: {pii: true}}\n",
+    "contract:\n  table: people\n  pii: [shade]\n",
+    HEAD + "---\npii: [shade]\n", HEAD + "1: x\nfoo: y\npii: [shade]\n",
+    HEAD + "pii: [shade]\nx: !!bool 'q'\n",
+    HEAD + "version: 2\ncolumns:\n  shade: 'string, pii'\n",
+    HEAD + "version: 2\ncolumns:\n  shade: {type: string, tags: 'pii, gdpr'}\n",
+    HEAD + "x: " + "[" * 3000 + "]" * 3000 + "\npii: [shade]\n",
+])
+def test_marks_in_odd_places(shop, capsys, contract):
+    out = shop(contract, capsys)
+    assert "Zsecret" not in out and HIDDEN in out
+    assert cli.main(["contract", "validate"]) == 1
+
+
+@pytest.mark.parametrize("columns, rest", [
+    ("{shade: 'string, pii'}", True), ("{shade: {tags: 'pii, gdpr'}}", True),
+    ("|\n  shade: pii", False), ("{shade: 'not pii'}", None)])
+def test_version_1_takes_any_columns(shop, capsys, columns, rest):
+    out = shop(HEAD + f"columns: {columns}\n", capsys)
+    assert ("Zsecret" in out, "Oslo" in out) == (rest is None, rest is not False)
+
+
+def test_the_extension_can_be_in_capitals(shop, capsys):
+    out = shop(HEAD + "pii: [shade]\n", capsys, name="people.YAML")
+    assert "Zsecret" not in out and "Oslo" in out
 
 
 def test_the_data_check_goes_by_a_contract_that_lost_its_table(shop, capsys):
@@ -404,6 +460,7 @@ def test_a_contracts_folder_that_cant_be_read_hides_everything(shop, capsys):
     try:
         cli.main(["verify", "--query", "q.sql", "--connection", "shop"])
         got = capsys.readouterr()
+        assert cli.main(["contract", "validate"]) == 2
     finally:
         folder.chmod(0o755)
     assert "Zsecret" not in got.out + got.err and "Oslo" not in got.out
@@ -417,3 +474,4 @@ def test_a_contracts_link_that_leads_nowhere_hides_everything(shop, capsys):
     cli.main(["verify", "--query", "q.sql", "--connection", "shop"])
     out = capsys.readouterr().out
     assert "Zsecret" not in out and "the pii marks of contracts/ can't be read" in out
+    assert cli.main(["contract", "validate"]) == 2

@@ -1370,7 +1370,7 @@ def load_metrics_reporting(
     if not os.path.isdir(mdir):
         return out, problems
     for name in sorted(os.listdir(mdir)):
-        if not name.endswith((".yaml", ".yml")):
+        if not name.lower().endswith((".yaml", ".yml")):
             continue
         full_path = os.path.join(mdir, name)
         rel_path = f"metrics/{name}"
@@ -1436,6 +1436,9 @@ _PII_ELSEWHERE = frozenset({
     "built_by", "reconciles_with"})
 _PII_NOT = re.compile(r"(?:^|_)(?:no|non|not|without|safe|free)(?:$|_)")
 _PII_NO = frozenset({"", "false", "no", "n", "off", "0", "none", "null"})
+_PII_SAYS_NO = _PII_NO | {"~"}
+# In a contract with a mistake: keys whose text is a name, data or a note.
+_PII_NO_MARK = _PII_ELSEWHERE | {"relation", "connection", "path", "base"}
 
 
 def pii_marks(contract) -> tuple[frozenset[str], bool]:
@@ -1530,6 +1533,10 @@ def pii_marks(contract) -> tuple[frozenset[str], bool]:
                     isinstance(v, str) and v.strip().lower() == "pii" for v in value):
                 # `shade: pii`, or `tags: [pii]` under shade
                 marked([*path, word] if text == "pii" else path)
+            elif isinstance(text, str) and (path[:1] or [word]) == ["columns"] and (
+                    says_pii(text)):
+                # version 1 takes any `columns`: `shade: string, pii`, or text
+                marked([*path, word] if len(path) == 1 else path)
             elif isinstance(value, dict) and len(path) < 12:
                 walk(value, [*path, word])
             elif isinstance(value, list) and len(path) < 12:
@@ -1557,12 +1564,68 @@ def dataset_names(contract: dict) -> set[str]:
     return out - {""}
 
 
-def names_its_table(contract: dict) -> bool:
-    """Whether the contract says which table it is about, in `table` or
-    `location.relation`. `dataset` alone doesn't: it can be any name, and the
-    mistake that leaves a file out may be in the line that says the rest."""
-    loc = contract.get("location")
-    return bool(dataset_names({
-        "table": contract.get("table"),
-        "location": {"relation": loc.get("relation")} if isinstance(loc, dict)
-        else None}))
+def mentions_pii(node: yaml.Node | None) -> bool:
+    """Whether a contract that isn't valid says anything about personal
+    columns. No guess at what: a mistake can be anywhere, also in the line
+    that says which table or column is meant. Read from the YAML nodes, where
+    a key written twice is still there twice. Names, data and notes that
+    happen to hold the word don't count, nor does `pii: false`."""
+    seen: set[int] = set()
+
+    def word(text: str) -> bool:
+        return "pii" in text.lower()
+
+    def plain(n) -> bool:      # text, or a list of it
+        return isinstance(n, yaml.ScalarNode) or (
+            isinstance(n, yaml.SequenceNode)
+            and all(isinstance(v, yaml.ScalarNode) for v in n.value))
+
+    def walk(n) -> bool:
+        if n is None or id(n) in seen:
+            return False
+        seen.add(id(n))
+        if isinstance(n, yaml.ScalarNode):
+            return word(n.value)
+        if isinstance(n, yaml.SequenceNode):
+            return any(walk(v) for v in n.value)
+        for key, value in n.value:
+            name = key.value if isinstance(key, yaml.ScalarNode) else None
+            if name is None:
+                if walk(key):
+                    return True
+            elif word(name):
+                if not (isinstance(value, yaml.ScalarNode)
+                        and value.value.strip().lower() in _PII_SAYS_NO
+                        or not isinstance(value, yaml.ScalarNode)
+                        and not value.value):
+                    return True
+                continue
+            elif name.strip().lower() in _PII_NO_MARK and plain(value):
+                continue
+            if walk(value):
+                return True
+        return False
+    return walk(node)
+
+
+def repeated_key(node: yaml.Node | None) -> tuple[str, int] | None:
+    """(key, line) of the first key a mapping holds twice. YAML keeps only
+    the last, without a word."""
+    todo, seen = [node], set()
+    while todo:
+        n = todo.pop()
+        if n is None or id(n) in seen or isinstance(n, yaml.ScalarNode):
+            continue
+        seen.add(id(n))
+        if isinstance(n, yaml.MappingNode):
+            keys: set[tuple[str, str]] = set()
+            for key, value in n.value:
+                if isinstance(key, yaml.ScalarNode):
+                    one = (key.tag, key.value)
+                    if one in keys:
+                        return key.value, key.start_mark.line + 1
+                    keys.add(one)
+            todo += [x for pair in reversed(n.value) for x in reversed(pair)]
+        else:
+            todo += reversed(n.value)
+    return None
