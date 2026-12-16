@@ -1555,3 +1555,14 @@ def dataset_names(contract: dict) -> set[str]:
             parts = value.strip().lower().replace('"', "").replace("`", "").split(".")
             out.update(".".join(parts[n:]) for n in range(len(parts)))
     return out - {""}
+
+
+def names_its_table(contract: dict) -> bool:
+    """Whether the contract says which table it is about, in `table` or
+    `location.relation`. `dataset` alone doesn't: it can be any name, and the
+    mistake that leaves a file out may be in the line that says the rest."""
+    loc = contract.get("location")
+    return bool(dataset_names({
+        "table": contract.get("table"),
+        "location": {"relation": loc.get("relation")} if isinstance(loc, dict)
+        else None}))

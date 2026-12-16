@@ -1251,9 +1251,9 @@ def shown_attempt(attempts) -> int:
 def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
     """Lowercase column names marked pii in the contracts for `tables`
     (every contract when the tables aren't known). A contract that isn't
-    valid counts too, and for every table when it names none."""
+    used counts too, and for every table when it doesn't say which is its."""
     from truequery.assertions import _pii_columns
-    from truequery.contract_v2 import dataset_names
+    from truequery.contract_v2 import dataset_names, names_its_table
     wanted = None if tables is None else {t.lower() for t in tables}
     out: set[str] = set()
     for table, contract in contracts.items():
@@ -1261,8 +1261,8 @@ def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
         if wanted is None or names & wanted:
             out |= _pii_columns(contract)
     for raw in getattr(contracts, "left_out", ()):
-        names = dataset_names(raw)
-        if wanted is None or not names or names & wanted:
+        if (wanted is None or not names_its_table(raw)
+                or dataset_names(raw) & wanted):
             out |= _pii_columns(raw)
     return out
 
@@ -1276,7 +1276,7 @@ def marks_unreadable(contracts) -> list[str]:
 def hidden_why(contracts) -> str:
     return (f"every value is hidden: the pii marks of "
             f"{', '.join(marks_unreadable(contracts))} can't be read. Ask the "
-            "user about that file; don't remove a mark to see the values")
+            "user to fix that; don't remove a mark to see the values")
 
 
 def builds(contracts: dict, rel: str | None, dataset: str | None = None) -> list[str]:

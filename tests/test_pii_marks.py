@@ -351,3 +351,69 @@ def test_nothing_the_names_hide_is_shown():
                        ("select t.* from people p, other t", ["id", "shade"]),
                        ("with a(i) as (select town as shade from people) select i as shade from a", ["shade"])):
         assert names.index("shade") in RC.masked_columns(sql, "sqlite", names, contracts)
+
+
+FOLK = ("version: 2\ndataset: folk\nkind: table\ngrain: one row per id\nkeys: [id]\n"
+        "columns:\n  id: {type: integer}\n  shade: {type: string, pii: true}\n")
+
+
+@pytest.mark.parametrize("where", [
+    "location: {connection: shop, relaton: main.people}\n",
+    "loction: {connection: shop, relation: main.people}\n",
+    "location: main.people\n",
+    "location: {connection: shop, relation: [main.people]}\n", "relation: main.people\n"])
+def test_a_mistake_in_the_line_that_names_the_table(shop, capsys, where):
+    """`folk` is no table, and the contract can't say that it is `people`."""
+    for name in ("people", "main.people"):
+        (shop.root / "q.sql").write_text(f"select id, shade, town from {name}\n")
+        out = shop(FOLK + where, capsys)
+        assert "Zsecret" not in out and "<pii>" in out and "Oslo" in out
+        assert "contracts/people.yaml is not valid" in out
+    (shop.root / "q.sql").write_text("select count(*) n from people where shade = 'zsecret'\n")
+    assert "Zsecret" not in shop(FOLK + where, capsys)
+
+
+def test_a_mistake_elsewhere_still_marks_only_its_table(shop, capsys):
+    (shop.root / "q.sql").write_text("select town, shade from towns\n")
+    assert "Zpublic" in shop(
+        FOLK + "typo: 1\nlocation: {connection: shop, relation: main.people}\n", capsys)
+
+
+def test_the_data_check_goes_by_a_contract_that_lost_its_table(shop, capsys):
+    """A key's values, printed and kept as evidence by `truequery verify`."""
+    db = sqlite3.connect(shop.root / "s.db")
+    db.executescript("create table logins(shade text); insert into logins values "
+                     "('Zsecret'),('Zsecret');")
+    db.close()
+    (shop.root / "contracts" / "logins.yaml").write_text(
+        "version: 2\ndataset: logins\nkind: table\ngrain: one row per shade\nkeys: [shade]\n"
+        "location: {connection: shop, relation: main.logins}\ncolumns:\n  shade: {type: string}\n")
+    (shop.root / "contracts" / "folk.yaml").write_text(FOLK + "location: {relaton: main.logins}\n")
+    cli.main(["verify"])
+    got = capsys.readouterr()
+    evidence = (shop.root / ".truequery" / "evidence.jsonl").read_text()
+    assert "logins" in got.out and "Zsecret" not in got.out + got.err + evidence
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="needs a folder that can't be read")
+def test_a_contracts_folder_that_cant_be_read_hides_everything(shop, capsys):
+    folder = shop.root / "contracts"
+    shop(HEAD + "pii: shade\n", capsys)
+    folder.chmod(0o000)
+    try:
+        cli.main(["verify", "--query", "q.sql", "--connection", "shop"])
+        got = capsys.readouterr()
+    finally:
+        folder.chmod(0o755)
+    assert "Zsecret" not in got.out + got.err and "Oslo" not in got.out
+    assert "the pii marks of contracts/ can't be read" in got.out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need a privilege on Windows")
+def test_a_contracts_link_that_leads_nowhere_hides_everything(shop, capsys):
+    (shop.root / "contracts").rmdir()
+    (shop.root / "contracts").symlink_to(shop.root / "gone")
+    cli.main(["verify", "--query", "q.sql", "--connection", "shop"])
+    out = capsys.readouterr().out
+    assert "Zsecret" not in out and "the pii marks of contracts/ can't be read" in out

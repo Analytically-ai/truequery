@@ -562,8 +562,8 @@ class Contracts(dict):
     (invalid, or a second one for a table) say about personal columns: their
     keys and checks aren't used, their `pii` marks are.
 
-    `left_out`: the data of each such file. `unreadable`: the files that
-    can't be read, or mark something without saying which column, so no one
+    `left_out`: the data of each such file. `unreadable`: the files (or
+    `contracts/` itself) that can't be read, or mark something without saying which column, so no one
     can tell what they want hidden. Pass the object itself on: a plain
     copy of the dict drops both."""
 
@@ -654,6 +654,9 @@ def load_contracts_reporting(root: str, sources: dict | None = None
     problems: list[str] = []
     cdir = os.path.join(root, "contracts")
     if not os.path.isdir(cdir):
+        if os.path.islink(cdir):
+            problems.append("contracts/: a link that leads nowhere")
+            out.unreadable.append("contracts/")
         return out, problems
     try:
         config = load_config(root)
@@ -664,6 +667,7 @@ def load_contracts_reporting(root: str, sources: dict | None = None
         names = sorted(os.listdir(cdir))
     except OSError as exc:
         problems.append(f"contracts/: cannot read directory: {exc}")
+        out.unreadable.append("contracts/")   # any file there could mark any column
         return out, problems
     for name in names:
         if not name.endswith((".yaml", ".yml")):

@@ -72,8 +72,10 @@ there.
   Marks in a contract that isn't used (a mistake elsewhere in the file, a
   second file for the same table) count too. That includes `truequery
   verify`, which could print such a key's values and keep them in
-  `.truequery/evidence.jsonl`. When a file's marks can't be read, every
-  value is hidden and the file is named. A view that renames a marked
+  `.truequery/evidence.jsonl`. If the mistake is in the line that names the
+  table (`relaton: main.person`), the marks count for every table. When a
+  file's marks, or the `contracts/` folder, can't be read, every value is
+  hidden and the receipt says which. A view that renames a marked
   column still needs its own contract.
 
   **Behaviour change:** a version 1 contract whose `pii` key names no
