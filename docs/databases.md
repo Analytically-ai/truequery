@@ -787,9 +787,9 @@ truequery facts name custmer_id                  # the closest real names
 - `path` writes the join out and says whose rows it repeats, how many times,
   and what to do about it. Those are counts of the values both tables have.
   "May be REPEATED" means the two columns weren't compared with each other, so
-  only the most it can be is known. Where the join calls values equal that are
-  written in different ways (`a` and `A`, or `1` and `01`), it says so, and to
-  bring both columns to one type and one text rule before you aggregate. For a
+  only the most it can be is known. Where the join or one of its columns calls
+  values equal that are written in different ways (`a` and `A`, or `1` and
+  `01`), it says so, and to bring both columns to one type and one text rule before you aggregate. For a
   column that only holds the same values as the one compared, the rows per
   value of such a join "weren't measured", unless both have each value once or
   compare text by one rule. They weren't either when the two may not spell all

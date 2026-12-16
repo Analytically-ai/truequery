@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import facts_lines as X
@@ -2150,7 +2151,7 @@ def test_two_spellings_of_one_value_repeat_rows_through_the_same_values_too(tmp_
         for out in (there, back):
             assert "one way to join in one step." in out          # and no better path
             assert "doesn't: see below" not in out and "come out once" not in out
-            assert "The join calls values equal that are written in different ways" in out
+            assert "calls values equal that are written in different ways" in out
         assert f"REPEATS the rows here: 2 {other} rows per value on average, 2 at most" in \
             p.ask("table", "picks")
         assert "REPEATS the rows here: 8.33 picks rows per value on average, 9 at most" in \
@@ -2421,6 +2422,76 @@ def test_two_columns_together_may_meet_several_spellings(tmp_path):
     out = p.ask("path", "picks", "slots")
     assert "bin_no and shelf together have no value twice in slots, but whether one picks row " \
         "meets more than one wasn't measured" in out
+
+
+def test_two_columns_together_when_one_may_be_spelled_differently(tmp_path, monkeypatch):
+    p = made(tmp_path, {
+        "shelves": ("shelf INTEGER PRIMARY KEY, height REAL", [
+            (100 + i * 37, i / 9) for i in range(24)]),
+        "racks": ("rack INTEGER PRIMARY KEY, width REAL", [
+            (5000 + i * 11, i / 7) for i in range(30)]),
+        "slots": ("rack INTEGER, shelf INTEGER, room REAL, PRIMARY KEY (rack, shelf)", [
+            (5000 + r * 11, 100 + s * 37, r / 3) for r in range(30) for s in range(24)]),
+        "picks": ("pick INTEGER PRIMARY KEY, rack INTEGER, shelf INTEGER", [
+            (i, 5000 + i % 30 * 11, 100 + i % 24 * 37) for i in range(400)])})
+    real, asked = T._together, []
+    monkeypatch.setattr(T, "_together", lambda *a: asked.append(a) or real(*a))
+    assert "wasn't measured" not in p.ask("path", "picks", "slots")
+    [(a, b, ways)] = asked
+    assert len(ways) > 1 and real(a, b, ways).loose is False
+    for w in ways:
+        assert real(a, b, [replace(x, unsure=x is w) for x in ways]).loose is True
+
+
+def _depots(tmp_path, **more):
+    """Every depot of the plan is in both logs, each with one of its two shifts."""
+    plan = [(d, s) for d in range(1, 41) for s in (1, 2)]
+    log = [(i, i % 40 + 1, 1) for i in range(400)]
+    key = "depot_id INTEGER, shift_no INTEGER"
+    ref = "FOREIGN KEY (depot_id, shift_no) REFERENCES shift_plan (depot_id, shift_no)"
+    return made(tmp_path, {
+        "shift_plan": (f"{key}, PRIMARY KEY (depot_id, shift_no)", plan),
+        "shift_log": (f"log_id INTEGER PRIMARY KEY, {key}, {ref}",
+                      more.get("log") or log), **more.get("tables", {})})
+
+
+def test_a_share_of_pairs_is_not_said_of_one_column(tmp_path):
+    p = _depots(tmp_path)
+    assert picked(p, "SELECT COUNT(DISTINCT depot_id) FROM shift_log") == 40
+    out = p.ask("path", "shift_plan", "shift_log")
+    assert ("Values found on the other side: 50% of shift_plan.depot_id and "
+            "shift_plan.shift_no together, 100% of shift_log.depot_id and "
+            "shift_log.shift_no together.") in out
+
+
+def test_equal_paths_give_a_share_of_pairs_as_one(tmp_path):
+    key = "depot_id INTEGER, shift_no INTEGER, crew_id INTEGER REFERENCES crew(crew_id)"
+    ref = "FOREIGN KEY (depot_id, shift_no) REFERENCES shift_plan (depot_id, shift_no)"
+    p = _depots(tmp_path, tables={
+        "crew": ("crew_id INTEGER PRIMARY KEY, label TEXT", [
+            (i * 7 + 9000, f"c{i}") for i in range(50)]),
+        **{name: (f"{name}_id INTEGER PRIMARY KEY, {key}, {ref}", [
+            (i + at, i % 40 + 1, 1, (i % 50) * 7 + 9000) for i in range(400)])
+           for name, at in (("early", 20_000), ("late", 50_000))}})
+    out = p.ask("path", "shift_plan", "crew")
+    for name in ("early", "late"):
+        assert (f"- through {name}: 400 rows; the column names fit; finds 50% of "
+                "shift_plan.depot_id and shift_plan.shift_no together and 100% of "
+                "crew.crew_id") in out
+
+
+def test_empty_cells_of_two_columns_are_at_least_so_many_rows(tmp_path):
+    """Each column is counted by itself, and the rows may not be the same ones."""
+    log = [(i, None if i < 5 else i % 40 + 1, None if 5 <= i < 12 else 1) for i in range(400)]
+    p = _depots(tmp_path / "both", log=log)
+    assert picked(p, "SELECT COUNT(*) FROM shift_log WHERE depot_id IS NULL "
+                     "OR shift_no IS NULL") == 12
+    assert ("At least 7 of 400 shift_log rows have no depot_id or shift_no and never join."
+            in p.ask("path", "shift_log", "shift_plan"))
+    p = _depots(tmp_path / "one", log=[(i, i % 40 + 1, None if i < 7 else 1)
+                                       for i in range(400)])
+    assert " 7 of 400 shift_log rows have no shift_no and never join." in " ".join(
+        p.ask("path", "shift_log", "shift_plan").split())
 
 
 def test_hidden_values_are_explained_wherever_they_would_be(tmp_path):
