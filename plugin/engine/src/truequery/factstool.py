@@ -24,8 +24,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 
 from truequery import facts as F
-from truequery import project as P
-from truequery.measure import ID_WORDS, contract_marks, idish, words
+from truequery import settings
+from truequery.measure import ID_WORDS, contract_marks, words
 from truequery.measurelinks import core
 
 PAGE_CHARS = 4_000       # an answer, its first and last line included
@@ -276,7 +276,7 @@ def load(root: str, name: str, connections: dict, values: bool = True) -> Facts:
         stores = F.stores_for(target)
     except F.FactsError as exc:
         raise Unanswered(str(exc)) from None
-    out, unread = Facts(name, []), False
+    out, unread, kept = Facts(name, []), False, True
     try:
         for store in stores:
             meta, doc, left = store.meta(), store.facts(), ""
@@ -296,6 +296,8 @@ def load(root: str, name: str, connections: dict, values: bool = True) -> Facts:
                            str(doc.get("database") or meta.get("database") or ""),
                            os.path.basename(store.folder) == target.id)
             db.unfinished = left
+            kept = kept and doc.get("values") is not False and \
+                meta.get("values") is not False
             out.databases.append(db)
     except F.FactsError as exc:
         raise Unanswered(str(exc)) from None
@@ -312,45 +314,30 @@ def load(root: str, name: str, connections: dict, values: bool = True) -> Facts:
     elif any(F.VALUE_FIELDS.keys() & c.keys() for t in out.tables
            for c in ((t.measured or {}).get("columns") or {}).values()):
         _hide_marked(root, connections, target, out)
-    else:
+    elif off := settings.facts_values_off():
+        out.no_values = f"no values are kept or shown ({off})"
+    elif not kept:
         out.no_values = "no values are kept for this database"
     return out
 
 
 def _hide_marked(root: str, connections: dict, target: F.Target, out: Facts) -> None:
-    """Leave out the values of columns the project's contracts mark `pii:
-    true` since the facts were measured: the file loses them only on the
-    next run. The build refuses to run when a contract isn't valid, because
-    it could mark any column. Here every value stays out then."""
+    """Leave out the values of columns the project's contracts mark `pii`
+    since the facts were measured: the file loses them only on the next
+    run. Marks that can't be relied on stop a build; here every value stays
+    out then."""
     try:
         marks, bad = contract_marks(root, connections, target)
-        bad = bad or _left_out(root)
     except Exception as exc:  # noqa: BLE001 - whatever it is, the safe side
         bad, marks = f"contracts/ can't be read ({type(exc).__name__})", {}
     if bad:
         bad = " ".join(_escape(" ".join(bad.split())).split())
-        out.no_values = ("no values shown, because a contract that isn't valid may mark "
-                         f"columns pii: true: {bad[:300]}")
+        out.no_values = f"no values shown: {bad[:400]}"
     for db in out.databases:
         if bad:
             F.strip_values(db.doc)
         else:
             F._hide_marked(db.doc["tables"], marks)
-
-
-def _left_out(root: str) -> str:
-    """A contract that is a link out of the project, when it isn't read:
-    the MCP server leaves those out without a problem."""
-    folder, inside = os.path.join(root, "contracts"), os.path.realpath(root) + os.sep
-    for file in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
-        path = os.path.join(folder, file)
-        if file.endswith((".yaml", ".yml")) and not \
-                os.path.realpath(path).startswith(inside):
-            try:
-                P.load_contract(path)
-            except ValueError:
-                return f"contracts/{file}: a link out of the project"
-    return ""
 
 
 # -- joins ------------------------------------------------------------------------------
@@ -1274,12 +1261,12 @@ def _column_line(t: Table, name: str, chars: int = LIST_CHARS) -> str:
         out.append("no values kept: " + (f"looks personal {why}" if why == F.PERSONAL[0]
                                          else why))
     elif _run(got.get("values")):
-        out[-1] += f": every whole number from {got['min']} to {got['max']}"
+        out[-1] += f": every whole number from {got['values'][0]} to {got['values'][-1]}"
     elif "values" in got:
         listed, used = [], 0
-        if "min" in got and chars == LIST_CHARS and distinct > 12:
-            chars //= 4                     # numbers: the range says the rest
-            out[-1] += f", {value(got['min'])} to {value(got['max'])}"
+        if _ends(got) and chars == LIST_CHARS and distinct > 12:
+            chars //= 4                     # the first and the last say the rest
+            out[-1] += ", {} to {}".format(*map(value, _ends(got)))
         for v in got["values"]:
             text = value(v)
             if used + len(text) > chars:
@@ -1454,27 +1441,12 @@ def _more_text(db: Database, told: Iterable[Table]) -> str:
         if parts else ""
 
 
-def _fits(t: Table, column: str) -> list[tuple[Table, str]]:
-    """The keys whose numbers cover this column's, those with about as many
-    first. Any column of small numbers fits a key that counts 1, 2, 3."""
-    mine, out = t.facts(column), []
-    if not isinstance(mine.get("min"), (int, float)):
-        return []
-    for k in t.db.tables:
-        for key, _ in k.keys:
-            its = k.facts(key[0])
-            if k is t or len(key) > 1 or not isinstance(its.get("min"), (int, float)) \
-                    or its["min"] > mine["min"] or its["max"] < mine["max"] \
-                    or its["distinct"] < 0.95 * (its["max"] - its["min"] + 1) \
-                    or not (idish(column) or 2 * mine["distinct"] >= its["distinct"]):
-                continue
-            out.append((abs(its["distinct"] - mine["distinct"]), k.shown, key[0], k))
-    return [(k, c) for _, _, c, k in sorted(out, key=lambda f: f[:3])]
-
-
-def _range(t: Table, column: str) -> str:
-    got = t.facts(column)
-    return f"{value(got['min'])} to {value(got['max'])}"
+def _ends(got: dict) -> tuple | None:
+    """The first and the last value, where the facts keep them: of dates,
+    and of numbers with a list (`measure` sorts it)."""
+    listed = got.get("values") or [None]
+    return (got["min"], got["max"]) if "min" in got else (listed[0], listed[-1]) \
+        if all(type(v) in (int, float) for v in listed) else None
 
 
 def _alone(t: Table, column: str) -> bool:
@@ -1494,17 +1466,9 @@ def _row_numbers(t: Table, said: dict) -> list[tuple[Table, str]]:
             if not its_name or name_[-len(its_name):] != its_name or \
                     not _alone(k, column) or its["distinct"] < mine.get("distinct", 0):
                 continue
-            ends = [x.get(end) for x in (its, mine) for end in ("min", "max")]
-            if all(type(v) in (int, float) for v in ends) and not (
-                    ends[0] <= ends[2] and ends[3] <= ends[1]):
-                continue
             out.append((its["distinct"], k.shown, column, k))
     return [(k, c) for _, _, c, k in sorted(out, key=lambda f: f[:3])] \
         if len(out) == said["keys_that_fit"] else []
-
-
-def _with_range(t: Table, column: str) -> str:
-    return t.dot(column) + (f" ({_range(t, column)})" if "min" in t.facts(column) else "")
 
 
 def _cant_tell(t: Table, only: str | None = None) -> list[str]:
@@ -1515,9 +1479,9 @@ def _cant_tell(t: Table, only: str | None = None) -> list[str]:
         if only not in (None, column):
             continue
         if c["why"] == F.ROW_NUMBERS:
-            fits = [_with_range(k, key) for k, key in _row_numbers(t, c)]
+            fits = [k.dot(key) for k, key in _row_numbers(t, c)]
             out.append(
-                f"- {_with_range(t, column)} fits "
+                f"- {t.dot(column)} fits "
                 + (_some(fits, 3) if fits else f"{F._plural(n, 'column')} elsewhere")
                 + f" by name. But the numbers {'there' if n == 1 else 'in those'} only count "
                 "rows (like 1, 2, 3 or 10, 20, 30), so the values would fit with or without a "
@@ -1525,13 +1489,8 @@ def _cant_tell(t: Table, only: str | None = None) -> list[str]:
                 + (f". It has no value twice here either, so it may only number the rows of "
                    f"{t.shown}" if _alone(t, column) else ""))
             continue
-        line = (f"- {t.dot(column)} may point at another table's key. Its values fit "
-                f"{F._plural(n, 'key')}, and nothing says which")
-        fits = _fits(t, column)
-        if fits:
-            line += (f". It holds {_range(t, column)}; closest in number: " + _some(
-                [f"{k.dot(key)} ({_range(k, key)})" for k, key in fits[:3]], 3))
-        out.append(line)
+        out.append(f"- {t.dot(column)} may point at another table's key. Its values fit "
+                   f"{F._plural(n, 'key')}, and nothing says which")
     return out
 
 

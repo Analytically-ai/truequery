@@ -772,9 +772,9 @@ answer has at most 4,000 characters; its last line says how to get the next
 page. Exit codes: 0 answered (also when nothing matched), 2 nothing is
 measured yet, or no such table or page. The facts are as old as the date on
 the first line, and nobody has confirmed them. A column marked `pii: true`
-after the facts were made shows no values. While any file in `contracts/`
-isn't a valid contract, no value is shown at all, and the answer names the
-file: it may be the one that marks a column.
+after the facts were made shows no values. While a contract that
+mentions `pii` has a mistake in the file, no value is shown at all, and the
+answer names the file and the mistake.
 
 When there are facts, `truequery context` says so in one line, with how many
 tables and from when.
