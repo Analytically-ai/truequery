@@ -59,7 +59,7 @@ class TableMeta:
 
 
 class DatabaseAdapter(Protocol):
-    dialect: str                        # sqlite | duckdb | postgres | bigquery | snowflake
+    dialect: str                        # sqlite | duckdb | postgres | mysql | bigquery | snowflake
     connection_name: str
     def check_role_readonly(self) -> RoleCheckResult: ...
     def dry_run(self, sql: str) -> DryRunEstimate: ...

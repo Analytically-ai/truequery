@@ -29,6 +29,9 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
+from truequery import piimask
+from truequery.piimask import EVERY_NAME
+
 FANOUT = "result/join-fanout"
 GRAIN = "result/duplicate-output-grain"
 EMPTY = "result/empty-result"
@@ -43,6 +46,9 @@ RETRY_CAP = 3
 IDLE_RESET_MINUTES = 30   # a target's retry count starts again after this idle
 DEFAULT_MAX_ROWS = 10_000
 DEFAULT_TIMEOUT_MS = 15_000
+# DATA.md is committed: a cloned repo must not hold a database's session
+# open for hours. Five minutes per query at most.
+MAX_TIMEOUT_MS = 300_000
 CAP_MESSAGE = ("retry cap reached ({cap}/{cap}): stop fixing and report the "
                "open findings in the receipt")
 RESULT_ROWS = 20          # rows of the result shown to the agent
@@ -117,6 +123,9 @@ def caps_from_config(cfg: dict | None) -> tuple[int, int]:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"verify_query.{key} in DATA.md must be a "
                              "positive whole number")
+        if key == "timeout_ms" and value > MAX_TIMEOUT_MS:
+            raise ValueError(f"verify_query.timeout_ms in DATA.md is at most "
+                             f"{MAX_TIMEOUT_MS} (5 minutes)")
         out.append(value)
     return out[0], out[1]
 
@@ -464,7 +473,11 @@ def _key_for(name: str, node, contract_keys: dict, adapter,
     return None
 
 
-def check_fanout(shape, runner, contract_keys, target, connection) -> list:
+def check_fanout(shape, runner, contract_keys, target, connection,
+                 cases: list | None = None) -> list:
+    """One finding per measured table. A repeated table that is only counted
+    is also added to `cases`: run_checks has joinedrows.py settle, last,
+    whether the COUNT means the joined rows."""
     def na(why, table=None):
         metrics = {"table": table} if table else {}
         return ResultFinding(FANOUT, "warning", "not_applicable", target,
@@ -519,6 +532,12 @@ def check_fanout(shape, runner, contract_keys, target, connection) -> list:
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
                    f"so they are counted {ratio:.2f} times each on average; "
                    + _agg_effect(measures, alias, name))
+            aggs = [a for al, a in measures if al == alias]
+            if cases is not None and all(isinstance(a, exp.Count)
+                                         for a in aggs):
+                from truequery import joinedrows
+                cases.append(joinedrows.Case(len(out), shape, alias, name, node,
+                                             key, aggs, joined, distinct))
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
@@ -580,7 +599,11 @@ def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding
         return finding("not_verified", f"the result has no column "
                        f"{', '.join(missing)}, so the {label} can't be checked")
     idx = [lower.index(g.lower()) for g in grain]
-    if not result.truncated:
+    # MySQL compares text by the column's collation ('Paid' and 'paid' are
+    # one value by default), so text keys are counted by the server there.
+    by_server = runner.dialect == "mysql" and any(
+        isinstance(row[i], (str, bytes)) for row in result.rows for i in idx)
+    if not result.truncated and not by_server:
         counts: dict = {}
         nulls = 0
         for row in result.rows:
@@ -802,11 +825,21 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     runner = Runner(adapter, dialect, max_rows, timeout_ms, started)
     pii_cache: dict = {}
 
+    # A file that builds a dataset: what that dataset's contract marks, and
+    # the columns it is made of, aren't shown either.
+    built = frozenset() if contracts is None else piimask.feeds(
+        sql, dialect, frozenset(contract_pii(contracts, names)) if (
+            names := builds(contracts, target, dataset)) else frozenset())
+
     def pii(label: str) -> set[str]:
         bare = label.rpartition(".")[2]
         if bare.lower() not in pii_cache:
-            pii_cache[bare.lower()] = (contract_pii(contracts, [label, bare])
-                                       if contracts else set())
+            pii_cache[bare.lower()] = (
+                piimask.every_name(unreliable(contracts))
+                if marks_unreadable(contracts)
+                else set() if contracts is None
+                else built if built is EVERY_NAME
+                else contract_pii(contracts, [label, bare]) | built)
         return pii_cache[bare.lower()]
     catalog = AC.catalog_for(adapter, shape.tables)
     plan = AC.plan_query(sql, dialect, catalog)
@@ -822,7 +855,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
             auto=len(metric) > 3 and bool(metric[3]))
         metric_findings.append(replace(found, metrics={
             **found.metrics, "declaration": D.metric_id(name)}))
-    findings = check_fanout(shape, runner, contract_keys, target, connection)
+    counted: list = []
+    findings = check_fanout(shape, runner, contract_keys, target, connection,
+                            counted)
     if not grains:
         findings.append(check_grain(result, runner, sql, None, target,
                                     connection))
@@ -857,6 +892,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
             for f in [RN.check_declared(
                 runner, sql, plan, target=target, connection=connection,
                 contracts=contracts or {}, columns=result.columns)]])
+    if counted:
+        from truequery import joinedrows
+        joinedrows.settle(findings, counted, runner, contract_keys, catalog)
     return findings, runner.log()
 
 
@@ -1213,56 +1251,103 @@ def shown_attempt(attempts) -> int:
 # -- the result table (stdout only) and the catalog list -------------------------
 def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
     """Lowercase column names marked pii in the contracts for `tables`
-    (every contract when the tables aren't known)."""
+    (every contract when the tables aren't known), a second contract for the
+    same table included. A contract with a mistake is in `unreadable`."""
     from truequery.assertions import _pii_columns
+    from truequery.contract_v2 import dataset_names
     wanted = None if tables is None else {t.lower() for t in tables}
     out: set[str] = set()
     for table, contract in contracts.items():
-        names = {str(table).lower(), str(contract.get("dataset") or "").lower(),
-                 str(contract.get("table") or "").lower()}
+        names = {str(table).lower()} | dataset_names(contract)
         if wanted is None or names & wanted:
             out |= _pii_columns(contract)
+    for raw in getattr(contracts, "left_out", ()):
+        if wanted is None or dataset_names(raw) & wanted:
+            out |= _pii_columns(raw)
     return out
 
 
-def masked_columns(sql: str, dialect: str, columns, contracts: dict) -> set[int]:
-    """Indexes of result columns to show as <pii>: a column whose name
-    equals a pii column of the tables read (or an alias anywhere in the
-    query over one), or (when the SELECT list lines up with the result)
-    whose expression mentions one. Conservative: an
-    unreadable query is checked against every contract's pii columns."""
-    try:
-        tree = sqlglot.parse_one(sql, read=dialect)
-        while isinstance(tree, exp.Subquery):
-            tree = tree.this
-        ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
-        tables = sorted({t.name for t in tree.find_all(exp.Table)
-                         if t.name and t.name.lower() not in ctes})
-    except Exception:  # noqa: BLE001 - unreadable: mask against every contract
-        tree, tables = None, None
-    pii = contract_pii(contracts, tables)
-    if not pii:
+def marks_unreadable(contracts) -> list[str]:
+    """The contracts that can't be read, or that mark personal columns and
+    have a mistake. When there is one, every value is treated as marked."""
+    return getattr(contracts, "unreadable", [])
+
+
+def unreliable(contracts) -> str:
+    return (f"the pii marks of {', '.join(marks_unreadable(contracts))} can't "
+            "be read, or can't be relied on while the file has a mistake")
+
+
+def hidden_why(contracts) -> str:
+    from truequery import project
+    how = ("put the file itself there" if all(
+        rel.endswith(project.LINK_OUT) for rel in marks_unreadable(contracts))
+        else "fix it (`truequery contract validate` says what is wrong)")
+    return (f"every value is hidden: {unreliable(contracts)}. Ask the user to "
+            f"{how}; don't remove a mark to see the values")
+
+
+def builds(contracts: dict, rel: str | None, dataset: str | None = None) -> list[str]:
+    """Names of the datasets the file `rel` builds (named after one, or in
+    its `built_by`), whose marks then count for the file's own output."""
+    out = [dataset] if dataset else []
+    if rel and rel.lower().endswith(".sql"):
+        out.append(rel.replace("\\", "/").rpartition("/")[2][:-4])
+        contract = built_by_contract(contracts, rel)
+        if contract is not None:
+            out.append(str(contract.get("dataset") or contract.get("table")))
+    return out
+
+
+def _traced(sql: str, dialect: str, contracts, building) -> tuple:
+    """(the query's output columns, each marked or not, or None; names that
+    are marked whatever they are read from)."""
+    built = frozenset(contract_pii(contracts, building)) if building else frozenset()
+    return piimask.trace(
+        sql, dialect, lambda name: contract_pii(contracts, [name])), built
+
+
+def masked_columns(sql: str, dialect: str, columns, contracts: dict,
+                   building: list[str] | None = None) -> set[int]:
+    """Indexes of result columns to show as <pii>: those that hold a marked
+    column of a table the query reads, or have its name (see `piimask`), and
+    those a dataset this file builds marks by name. A query that can't be followed has every
+    column masked when any contract marks one; so has every query with a
+    contract whose marks can't be read."""
+    everything = set(range(len(columns)))
+    if marks_unreadable(contracts):
+        return everything
+    if not contract_pii(contracts, None):
         return set()
-    if tree is not None:  # an alias over a pii column is pii too (CTEs, subqueries)
-        aliases = list(tree.find_all(exp.Alias))
-        grown = True
-        while grown:
-            grown = False
-            for a in aliases:
-                name = a.alias.lower()
-                if name not in pii and any(c.name.lower() in pii
-                                           for c in a.this.find_all(exp.Column)):
-                    pii.add(name)
-                    grown = True
-    out = {i for i, c in enumerate(columns) if str(c).lower() in pii}
-    if isinstance(tree, exp.Select):
-        projections = tree.expressions
-        if len(projections) == len(columns) and not any(
-                isinstance(p, exp.Star) or p.find(exp.Star) for p in projections):
-            for i, p in enumerate(projections):
-                if any(col.name.lower() in pii for col in p.find_all(exp.Column)):
-                    out.add(i)
-    return out
+    traced, built = _traced(sql, dialect, contracts, building)
+    if traced is None:
+        return everything
+    return piimask.positions(traced, columns) | piimask.by_name(
+        sql, dialect, columns, lambda name: contract_pii(contracts, [name])) | {
+        i for i, c in enumerate(columns) if str(c).lower() in built}
+
+
+def masked_keys(sql: str, dialect: str, keys, contracts: dict,
+                building: list[str] | None = None) -> bool:
+    """Whether a key column of `sql`'s output is marked pii."""
+    if marks_unreadable(contracts):
+        return True
+    if not contract_pii(contracts, None):
+        return False
+    traced, built = _traced(sql, dialect, contracts, building)
+    return traced is None or bool(piimask.by_name(
+        sql, dialect, keys, lambda name: contract_pii(contracts, [name]))) or any(
+        k in built or piimask.says(traced, k)
+        for k in (str(key).lower() for key in keys))
+
+
+def hidden_keys(sides, dialect: str, keys, contracts: dict) -> bool | str:
+    """Whether example keys of these two sides are hidden, or why when it
+    isn't a mark that hides them."""
+    if marks_unreadable(contracts):
+        return unreliable(contracts)
+    return any(masked_keys(side.sql, dialect, keys, contracts,
+                           builds(contracts, side.label)) for side in sides)
 
 
 def _cell(value) -> str:
@@ -1279,7 +1364,7 @@ def shown_rows(result, masked: set[int]) -> list[list]:
             for row in result.rows[:RESULT_ROWS]]
 
 
-def render_result_table(result, masked: set[int]) -> str:
+def render_result_table(result, masked: set[int], contracts=None) -> str:
     """A plain-text table of what the query returned: the column names,
     then at most RESULT_ROWS rows."""
     n = result.row_count
@@ -1290,8 +1375,11 @@ def render_result_table(result, masked: set[int]) -> str:
         title = f"Result: {n:,} row" + ("" if n == 1 else "s")
     if result.truncated:
         title += " (truncated at max_rows)"
-    if masked:
-        title += f"; {PII_MASK} = a column a contract marks pii"
+    if masked and marks_unreadable(contracts):
+        title += f"; {hidden_why(contracts)}"
+    elif masked:
+        title += (f"; {PII_MASK} = a column a contract marks pii, or one "
+                  "that can't be told apart from it")
     header = [str(c) for c in result.columns]
     body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]
             for row in result.rows[:RESULT_ROWS]]

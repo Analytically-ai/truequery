@@ -54,7 +54,10 @@ def test_write_capable_roles_are_refused_with_the_fix(shop, who, words):
     assert "CREATE ROLE truequery_ro LOGIN PASSWORD '…';" in text
     assert "GRANT SELECT ON ALL TABLES IN SCHEMA \"shop\" TO truequery_ro;" in text
     assert "ALTER DEFAULT PRIVILEGES" in text
-    assert "allow_write_role: true" in text
+    # Opened directly (no project): the fix still points at the person's
+    # own config, never DATA.md.
+    assert "allow_write_role: {<this project's folder>: [shop_pg]}" in text
+    assert "config.yaml), not DATA.md" in text
     # No table names in the description of what the role can do.
     assert "orders" not in text and "customers" not in text
 

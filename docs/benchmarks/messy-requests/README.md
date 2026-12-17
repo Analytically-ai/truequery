@@ -25,8 +25,8 @@ check them.
 - **Projects:**
   - the demo shop in `examples/shop` (a DuckDB warehouse and a dbt project
     with written house definitions);
-  - the `financial` database from the BIRD text-to-SQL benchmark (a Czech
-    bank, CC BY-SA 4.0), with its data dictionary.
+  - the `financial` database from the [BIRD](https://bird-bench.github.io/)
+    text-to-SQL benchmark (a Czech bank, CC BY-SA 4.0), with its data dictionary.
 - **Grading:** each answer was scored correct, correct with the trap flagged,
   asked a sensible question, or silently wrong, with arm labels hidden.
 

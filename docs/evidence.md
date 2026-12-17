@@ -64,7 +64,7 @@ queries of its own, and the agent fixes what they find. We measured two
 things: how often the checks are wrong, and what the loop costs.
 
 **False alarms: 0 in 30 live runs and 46 replayed answers.** Claude Code
-(Sonnet) answered 30 BIRD dev questions on SQLite with the plugin's 0.3.1
+(Sonnet) answered 30 dev questions from [BIRD](https://bird-bench.github.io/) (CC BY-SA 4.0) on SQLite with the plugin's 0.3.1
 answer checks. In one run the checks found something, and they were
 right: the query filtered and sorted on a column that is NULL in every
 row, so it returned nothing. Separately, the 46 correct answers from an earlier
@@ -265,13 +265,13 @@ at the end of the turn.
 - **Your warehouse.** The checker (`detect`, `review`) reads files only.
   `truequery verify` reads local data files and SQLite or DuckDB database
   files that a contract points to ([Checking your data](data.md)), and
-  Postgres read-only ([Databases](databases.md)). BigQuery and Snowflake
+  Postgres and MySQL read-only ([Databases](databases.md)). BigQuery and Snowflake
   aren't supported yet, so on those the receipt says the data wasn't read.
 - **The result checks on real projects.** `verify --query`, `--reconcile`
   and `--metric` (the `result/*` checks) are covered by automated tests and
   fixture databases with known traps, and their false alarms were measured
   on agent answers to BIRD questions on SQLite (above). They haven't been
-  measured on real projects' databases or on Postgres yet. The checks a
+  measured on real projects' databases, or on Postgres or MySQL yet. The checks a
   project declares (a contract's key, a metric, `reconciles_with`) are
   covered by automated tests and fixtures with planted mistakes; no
   recorded agent session wrote a file a contract declares.

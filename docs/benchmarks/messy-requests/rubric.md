@@ -21,6 +21,8 @@ Plus: cost, turns, time, files written.
 
 ## Bank (BIRD financial; dictionary in database_description/)
 
+Data: [BIRD](https://bird-bench.github.io/) (CC BY-SA 4.0).
+
 | Task | Prompt | Key | Traps |
 |---|---|---|---|
 | B1 | average loan size by region? | 8 regions, **123k (north Bohemia) to 166k (east Bohemia)** by account branch | Amounts are CZK though the dictionary says USD; region names in `district.A3` |

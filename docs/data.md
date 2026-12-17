@@ -180,7 +180,7 @@ truequery verify --require data
   extension downloads) switched off and the settings locked. SQLite is
   opened read-only.
 - **No network for local data.** It reads local files. A Postgres
-  connection is read only when a contract names it, read-only
+  or MySQL connection is read only when a contract names it, read-only
   ([Databases](databases.md)).
 - **Private.** It reports counts and at most five failing key values, and
   for a freshness check the newest timestamp; never other values. Keys of a
@@ -210,6 +210,7 @@ the log never takes more than about 10 MB, even with a daily run.
 
 ## Not yet
 
-- BigQuery and Snowflake (Postgres: see [Databases](databases.md)).
+- BigQuery and Snowflake (Postgres and MySQL are read: see
+  [Databases](databases.md)).
 - Checking that a pipeline's output kept every input row.
 - Excel files.

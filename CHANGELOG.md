@@ -1,5 +1,218 @@
 # Changelog
 
+## 0.4.0 (2026-12-16)
+
+Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed
+`contract validate` but hid nothing. `verify --query` printed the values
+(0.3.0 to 0.3.2). When the mark was in another contract for the same data,
+`truequery verify` could print up to five of a key's values and keep them
+in `.truequery/evidence.jsonl` (0.2.0 to 0.3.2). If your contracts mark
+personal data, update, then look in that file for values that shouldn't be
+there.
+
+**What changed for you:**
+1. **`allow_write_role` lives in your own config, not `DATA.md`.**
+   `DATA.md` is shared with the project, so a cloned repository could use
+   it to switch off the read-only check on the Postgres user for whatever
+   connection string your environment holds. Only you can make that
+   choice now. If you used `allow_write_role: true` on a Postgres
+   connection in `DATA.md`, move it to your own config
+   (`~/.config/truequery/config.yaml`, or
+   `$XDG_CONFIG_HOME/truequery/config.yaml`), keyed by the project's
+   folder and the connection's name, then remove the line from `DATA.md`:
+
+   ```yaml
+   allow_write_role:
+     /Users/me/work/shop: [shop_pg]
+   ```
+
+   On a Postgres connection (and on the new MySQL connections below),
+   `allow_write_role: true` in `DATA.md` now stops the connection (exit 2)
+   with the line to add, using your project's real folder; `false` changes
+   nothing. On SQLite and DuckDB, which have no database user and are
+   always opened read-only, the line never changed anything: commands that
+   open the connection now show a one-line warning that it can be removed
+   (on stderr and as the receipt's `Warning` line), and nothing else
+   changes; the hook says nothing. The setting in your own config applies to that folder and
+   connection name only (links resolved; another project, another
+   connection or a linked folder that leads elsewhere doesn't match). It
+   follows the name: if `DATA.md` later points that connection somewhere
+   else, the setting still applies. A malformed entry is an error, not a
+   quiet no. Runs and receipts still say when a user that can write was
+   used.
+2. **`pii` on a version 1 contract must name columns.** `pii: true`,
+   `pii: all` or a number is now an error, and that contract's checks don't
+   run until it's fixed. Where contracts mark personal data, more columns
+   show as `<pii>`, including every column of a query that can't be traced
+   to its tables. While a contract that mentions `pii` has a mistake in the
+   file itself, every value is hidden, for every table, and the output names
+   the file. These are now mistakes too: a key written twice in one place,
+   an empty or null `pii:` under a column, and version 1 `columns` that mention `pii`
+   without marking (`email: "string, pii"`).
+3. **`verify_query.timeout_ms` in `DATA.md` is at most five minutes.** A
+   larger value is an error.
+4. **The plugin also runs its hook when a Claude Code session starts**, in a
+   folder with a `DATA.md`, and keeps a small marker in
+   `~/.cache/truequery/sessions/`.
+
+- **`pii` marks that hid nothing now hide the column.** Each of these
+  passed `contract validate` while `verify --query` printed the values:
+  - the contract's name isn't the bare table name: `table: main.person`,
+    or `dataset: customer_data` with `relation: "main.customer data"`, as
+    `init --from-db` writes it;
+  - a version 1 mark that isn't a plain list: `pii: email`, a map,
+    `[{name: email}]`, `[person.email]`, or a quoted or dotted name under
+    `columns` (`person.email: {pii: true}`), a list entry with both `name` and `column`, or a column YAML reads as a
+    word of its own (`pii: [No]`);
+  - the query renames the column in a CTE's or subquery's column list,
+    takes it from a later branch of a `UNION`, reads it in a CTE named like
+    its table (`with person as (select * from raw.person)`), or returns the
+    whole row as one value;
+  - the query's file builds a dataset whose own contract marks the column.
+
+  Besides the check by name, each output column is now traced back to the
+  tables it comes from, also for the values printed beside a finding and for
+  `--reconcile`'s example keys. A query whose columns can't be traced has
+  them all hidden.
+
+  Marks in a second contract for the same table count too. That includes
+  `truequery verify`, which could print such a key's values and keep them
+  in `.truequery/evidence.jsonl`. **A contract that mentions `pii` and has a
+  mistake in the file itself hides every value until it's fixed**, as the
+  mistake can be in the line that names the table (`relaton: main.person`). So does a
+  `contracts/` folder that can't be read. The output names the file, and
+  `truequery contract validate` says what is wrong. A view that renames a marked
+  column still needs its own contract.
+
+  **Behaviour change:** a version 1 contract whose `pii` key names no
+  column (`pii: true`, `pii: all`, `pii: [all]`, `pii: 3`) is now an error: `contract validate` fails on
+  it, its checks don't run, and values stay hidden until it's fixed. So is
+  a contract with the same key twice in one place: YAML keeps the last one,
+  which could drop a column or a mark without a word. And so is `pii:` with
+  nothing or `null` after it under a column, or version 1 `columns` whose text mentions
+  `pii` (`email: "string, pii"`, `[string, pii]`), a `pii` there that is
+  neither yes nor no (`pii: {level: high}`), or a list entry there that
+  mentions `pii` and doesn't name its column under `name` or `column`
+  (`{field: email, class: pii}`): write `pii: true` or
+  `pii: false` under the column. Files ending in
+  `.YAML` or `.YML` in `contracts/` and `metrics/` are read too.
+- **The receipt names a change to your own config during an agent
+  session:** `review`, `verify --query`, the end of the turn and the MCP
+  tools' first line name the settings (never values) changed in
+  `~/.config/truequery/config.yaml` since the agent session started (the
+  plugin now runs its hook at session start in Claude Code, in a folder
+  with a `DATA.md`), and say when the session's record was deleted or
+  emptied (a marker in `~/.cache/truequery/sessions/` remembers it was
+  taken);
+  without a hook session nothing is said; exit codes don't change.
+- **Read-only MySQL.** A
+  `kind: mysql` connection in `DATA.md` (connection string from
+  `dsn_env` only) works everywhere Postgres does: `init --from-db`,
+  `verify`, `verify --schema`, `verify --query` with every result check,
+  `--reconcile`, `--metric`, `reconciles_with`, `context` and the MCP
+  tools. Install with `pip install "truequery[mysql]"` (PyMySQL). On every
+  connect a user check reads the user's grants with no role and with every
+  role it holds (default, inactive, mandatory, roles granted to roles) and
+  refuses any privilege beyond reading: data or schema changes, FILE,
+  CREATE TEMPORARY TABLES, EXECUTE, LOCK TABLES, PROCESS, TRIGGER, EVENT,
+  SUPER and other admin privileges, GRANT OPTION, and SELECT on `*.*` or
+  on the server's own databases (`mysql`, `performance_schema`, `sys`:
+  password hashes and other sessions' statements); the refusal prints the
+  SQL for a read-only user. Each session is read-only, without
+  autocommit, one statement per call and no local files; `verify --query`
+  runs in one `WITH CONSISTENT SNAPSHOT, READ ONLY` transaction; each query
+  has `max_execution_time`, and one still running past its time is stopped
+  with `KILL QUERY` from a second connection; rows are read as they
+  arrive and the rest is stopped at the row cap. The gate reads MySQL's
+  comments as the server does and refuses executable comments and
+  optimizer hints, `INTO OUTFILE`/`DUMPFILE`/`@var`, locking reads,
+  `@x :=`, `SLEEP`, `BENCHMARK`, `GET_LOCK`, `LOAD_FILE` and similar
+  functions, `HANDLER`, `CALL`, `DO`, `SET` and several statements. Errors
+  keep MySQL's error number and drop quoted text and bare numbers, where
+  MySQL puts values. Static checks read a
+  MySQL connection's SQL as MySQL. See
+  [Databases](docs/databases.md#mysql-read-only).
+- **MySQL: only MySQL's built-in functions run (behaviour change for
+  MySQL).** A MySQL query that calls any other function (a loadable
+  function, a stored function, another database's function name, or a
+  built-in's name in backticks or with a space before the parenthesis,
+  which MySQL resolves to a stored function) is refused before it reaches
+  the server, with the function's name. Built-ins follow the server's
+  release series: a name that is a built-in only in another series (the
+  vector functions on 8.x) is refused. The built-in function list is
+  checked against MySQL 8.0, 8.4, 9.1 and 9.7 servers, and 9.1 is its own
+  series: `INET6_ATON`, the GTID and the vector functions pass on 9.1,
+  and `INET6_ATON`, `IS_IPV6` and the GTID functions pass on 9.7.
+  `MD5`, `SHA` and `SHA1` pass on every version. From 9.6 they are in
+  MySQL's Legacy Hashing Component (`classic_hashing`), and TrueQuery
+  can't tell them from a loadable function an administrator installed
+  under the same name. To allow a function you trust, list it under
+  `mysql_functions:` in your own `~/.config/truequery/config.yaml`;
+  DATA.md can't set it.
+- **MySQL: a warning when the server's certificate isn't checked.** Every
+  connection to a remote host without `ssl_ca` (or with
+  `ssl_verify_cert=false`, `ssl_verify_identity=false` or `ssl_disabled`)
+  prints one line saying so and how to fix it, on the command line, in
+  the MCP tools and in the evidence record. With `ssl_ca`, the driver now
+  checks the certificate and, for a remote host, the host name it was
+  issued for (PyMySQL checks neither with `ssl_ca` alone); a certificate
+  that names no host or another host fails to connect, and the error says
+  how to connect anyway.
+- **MySQL: MariaDB is refused** on connect, before the user check, with
+  "the server is MariaDB <version>, which TrueQuery doesn't support yet.
+  Supported: MySQL 8.0 and later." (exit 2).
+- **`verify_query.timeout_ms` in `DATA.md` is at most 300000 (five
+  minutes)**, on every database: `DATA.md` is committed, so a cloned
+  repository can't hold a query open on your server for hours. A larger
+  value is an error.
+- **`sql/accidental-cross-join` sees a link written inside a subquery.**
+  `a JOIN f ON a.code IN (SELECT s.code FROM s WHERE s.yr = f.yr)`
+  is no longer flagged: the subquery reads `f`, and its result is compared
+  with a column of `a`. The same goes for `EXISTS`, a scalar subquery
+  (`a.v = (SELECT MAX(...) ...)`) and a comma join linked that way in
+  `WHERE`. Mentioning both tables isn't enough: the comparisons have to
+  tie them together. `EXISTS (SELECT 1 FROM s WHERE s.x = a.x AND f.yr =
+  2024)`, a name that is the subquery's own table, a link in only one
+  branch of an `OR`, and a link on a column the subquery's `WHERE` sets equal
+  to a constant (`s.yr = f.yr AND s.yr = 2024`) are still flagged. The one
+  exception is a wildcard on the linking column itself: `s.yr = f.yr OR s.yr
+  IS NULL` is a link.
+- **`sql/count-star-after-left-join` is quiet when the SQL itself makes
+  each row match once** and the query reads the joined side. `COUNT(*)` with
+  `AVG(o.spent)` over a `LEFT JOIN` to a derived table or CTE built with
+  `SELECT DISTINCT`, `GROUP BY` or `LIMIT 1`, joined on every column that
+  makes its rows unique, counts the left table's rows once each. Before,
+  only a key declared in a contract or a dbt test said so, and for a plain
+  table it still does. When the query reads nothing from the joined side,
+  `COUNT(*)` was probably meant to count its matches, so that is still
+  flagged. The trade-off: a query that reads the joined side and also meant
+  its `COUNT(*)` as a count of matches is no longer flagged. With several
+  outer joins, the fix now names one that isn't known to match once.
+- **`result/join-fanout` knows when `COUNT` means "count the joined rows".**
+  `SELECT COUNT(u.id) FROM users u JOIN posts p ON p.owner = u.id WHERE u.name
+  = 'Ann'` asks how many posts Ann has, and the fix the check suggested,
+  `COUNT(DISTINCT u.id)`, could only answer 1. It is no longer a finding when
+  the `WHERE` picks one row of the table, or the query groups by the table's
+  key, and each joined row is one row of the table joined on that key. The
+  check looks at the data before it says so: at most 3 more counting queries,
+  after every other check. Its line then says that the rows repeat and what
+  the `COUNT` counted; `--json` has it as `counts_joined_rows`. Still
+  findings: `SUM` and `AVG` over repeated rows, a `COUNT` beside them or with
+  no such sign, a second join that repeats the rows again, a CTE or subquery
+  joined on the key, a declared key that repeats in the data, a category that
+  happens to hold one row, and a `LEFT JOIN` that counts an unmatched row as
+  1. A percentage or other ratio over `COUNT(u.id)` is still a finding too:
+  when it divides a conditional count and each joined row is one row of the
+  table joined on the key, its fix now names both readings, a share of users
+  and a share of the joined rows.
+  [What this can hide](docs/checker.md#checks-on-a-querys-result).
+- `truequery review --data` stops with exit 2 and the reason when a
+  connection is refused, instead of a Python traceback.
+- A user config (`~/.config/truequery/config.yaml`) that isn't UTF-8 or is
+  nested too deeply is now a clear error on the command line (exit 2),
+  instead of a Python traceback; the hook says so and runs with the
+  shipped defaults, where before it silently checked nothing.
+
 ## 0.3.2 (2026-12-06)
 
 TrueQuery now runs the checks your project declares, with no flags. A
@@ -219,7 +432,8 @@ SQLite.
 `truequery verify --query` now catches a query that answers from
 nothing: an empty result, a filter value no row holds, a column that is
 never filled. Measured on agent-written answers: 0 false alarms in 30
-live runs and 46 replayed answers (Sonnet, BIRD dev questions, SQLite).
+live runs and 46 replayed answers (Sonnet, dev questions from
+[BIRD](https://bird-bench.github.io/) (CC BY-SA 4.0), SQLite).
 
 **Behaviour change:** a query that returns no rows is now a finding, so
 `verify --query` exits 1 on it, unless the file is under a `tests` or

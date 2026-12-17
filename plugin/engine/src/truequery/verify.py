@@ -856,13 +856,18 @@ def _run_sql_assertion(
     # Special case: `tz_marker` on real native TIMESTAMP columns (Parquet and
     # DuckDB tables only; SQLite and text columns always check values).
     if comp.assertion == "tz_marker" and source_format in (
-            "parquet", "duckdb", "postgres"):
+            "parquet", "duckdb", "postgres", "mysql"):
         col_name = str(comp.target)
         tz = str(params["time_zone"])
         phys = physical_types.get(col_name.lower(), "VARCHAR")
+        if source_format == "mysql":
+            # MySQL keeps TIMESTAMP as UTC (the adapter reads it in UTC);
+            # DATETIME has no zone.
+            phys = {"TIMESTAMP": "TIMESTAMP WITH TIME ZONE"}.get(phys, phys)
         src_col_label = {
             "parquet": f"Parquet column {col_name!r}",
             "postgres": f"Postgres column {col_name!r}",
+            "mysql": f"MySQL column {col_name!r}",
         }.get(source_format, f"DuckDB table column {col_name!r}")
         if phys in _NATIVE_TZ_TS_TYPES:
             if tz == "UTC":
@@ -1523,9 +1528,12 @@ def verify_contract(
     max_bytes: int = DEFAULT_MAX_BYTES,
     write_evidence: bool = False,
     adapter=None,
+    pii: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Run all compiled SQL and filesystem assertions for `contract`.
 
+    `pii`: the column names every contract about this table marks, when the
+    caller knows more than `contract` says (another file's marks).
     `adapter` is the open database adapter for a contract with
     `location.connection` (`verify_project` opens one per connection).
 
@@ -1645,6 +1653,7 @@ def verify_contract(
             relation=relation,
             sample_limit=max_rows if sampled else None,
             all_columns=discovered_cols,
+            pii=pii,
         )
         assertion_results: list[dict[str, Any]] = []
         findings: list[dict[str, Any]] = []
@@ -1815,11 +1824,14 @@ def error_text(exc: BaseException) -> str:
 
 
 def _stops_the_run(exc: BaseException) -> bool:
-    """A refused role or a missing database driver: the whole run stops
-    (exit 2), rather than one dataset being "not checked"."""
+    """A refused role, a refused connection setting (ConfigRefused) or a
+    missing database driver: the whole run stops (exit 2), rather than one
+    dataset being "not checked"."""
     import sys
-    pg = sys.modules.get("truequery.adapters.postgres")
-    return pg is not None and isinstance(exc, (pg.RoleRefused, pg.DriverMissing))
+    errs = sys.modules.get("truequery.adapters.errors")
+    return errs is not None and isinstance(
+        exc, (errs.RoleRefused, errs.DriverMissing, errs.ServerUnsupported,
+              errs.ConfigRefused))
 
 
 def _open_adapter(project_root: str, name: str, connections: dict,
@@ -1829,10 +1841,10 @@ def _open_adapter(project_root: str, name: str, connections: dict,
     retrying. A refused role or a missing driver propagates."""
     from truequery import adapters
     from truequery.adapters import errors as adapter_errors
-    from truequery.adapters import postgres as pg
     try:
         return adapters.connect(project_root, name, connections)
-    except (pg.RoleRefused, pg.DriverMissing):
+    except (adapter_errors.RoleRefused, adapter_errors.DriverMissing,
+            adapter_errors.ServerUnsupported, adapter_errors.ConfigRefused):
         raise
     except adapter_errors.AdapterError as exc:
         failed[name] = exc
@@ -1857,17 +1869,22 @@ def verify_project(
     dataset names that have no valid contract.
 
     Tables on a `location.connection` are read through that connection's
-    adapter, opened once per run. A Postgres role that can write is
-    refused (`adapters.postgres.RoleRefused`), and a missing driver
+    adapter, opened once per run. A Postgres role or MySQL user that can
+    write is refused (`adapters.errors.RoleRefused`), and a missing driver
     (`DriverMissing`) stops the run: both propagate to the caller. With
-    `allow_write_role: true`, `write_role` names the connections that went
-    ahead anyway."""
+    `allow_write_role` in the person's own config (never DATA.md),
+    `write_role` names the connections that went ahead anyway. A DATA.md
+    that still says `allow_write_role: true` (`ConfigRefused`) stops the
+    run too on such a connection; on SQLite or DuckDB it changes nothing,
+    and the adapter's notice says so (in `connection_warnings`)."""
+    from truequery import resultcheck as RC
     config = P.load_config(project_root) or {}
     bases = config.get("bases") or {}
     connections = config.get("connections") or {}
     adapters_open: dict[str, Any] = {}
     adapter_failed: dict[str, BaseException] = {}
     write_role: list[str] = []
+    connection_warnings: list[str] = []   # e.g. MySQL's TLS warning
     contracts, invalid_contracts = P.load_contracts_reporting(project_root)
     wanted = {d.lower() for d in datasets} if datasets else None
     reader = duckdb_status()
@@ -1924,6 +1941,7 @@ def verify_project(
                     adapters_open[conn_name] = adapter
                     if getattr(adapter, "allow_write_role", False):
                         write_role.append(conn_name)
+                    connection_warnings.extend(getattr(adapter, "notices", ()))
             reports.append(
                 verify_contract(
                     contract,
@@ -1934,6 +1952,9 @@ def verify_project(
                     max_bytes=max_bytes,
                     write_evidence=write_evidence,
                     adapter=adapter,
+                    pii=RC.EVERY_NAME if RC.marks_unreadable(contracts)
+                    else frozenset(RC.contract_pii(
+                        contracts, sorted(contract_v2.dataset_names(contract)))),
                 )
             )
         except _runner_errors() as exc:
@@ -1955,6 +1976,7 @@ def verify_project(
     unknown = sorted(wanted - matched) if wanted is not None else []
     return {
         "write_role": write_role,
+        "connection_warnings": connection_warnings,
         "valid": all(r["valid"] for r in reports) and not invalid_contracts,
         "datasets": reports,
         "skipped": skipped,

@@ -310,7 +310,8 @@ def render_schema(report: list[dict], write_role: list[str]) -> str:
     for name in write_role:
         lines.append(f"{'Warning':<{label}}connection {name}: connected as a "
                      "role that can write; reads only, in a read-only "
-                     "transaction (`allow_write_role: true` in DATA.md)")
+                     "transaction (allowed by `allow_write_role` in your "
+                     "own config)")
     for r in report:
         head = f"{r['dataset']} (connection {r['connection']}, table {r['table']})"
         if not r["differences"]:

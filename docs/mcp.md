@@ -16,16 +16,16 @@ Every tool runs the same code as its CLI command and returns the same plain-text
 | `truequery_detect` | `truequery detect` | `paths` (list, at least one) | Runs static SQL and pandas checks on the given files or folders. |
 | `truequery_review` | `truequery review` | `paths` (optional list), `data` (bool, default `false`) | Runs a full review and prints the TrueQuery receipt. Set `data: true` to also verify local data files read-only against contracts. |
 | `truequery_rules` | `truequery rules` | `slug` (optional), `all` (bool, default `false`) | Lists checker rules and effective settings, or shows one practice record with its rationale, fix, and executable proof. Never changes rule settings. |
-| `truequery_verify` | `truequery verify` | `datasets` (optional list) | Verifies local CSV, JSONL, JSON, Parquet, SQLite, or DuckDB data, and tables on a Postgres connection, read-only against `contracts/*.yaml`. |
-| `truequery_verify_query` | `truequery verify --query` / `--sql` | `path` (a `.sql` file in the root) or `sql`; `connection`, `grain`, `dataset`, `expect_rows`, `allow_empty`, `target`, `metric` (all optional) | Runs one SELECT read-only on a connection in `DATA.md` (SQLite, DuckDB or Postgres) and checks what it returns: rows repeated by a join, duplicate grain, an empty result, all-NULL columns, a string literal no row holds, an input column NULL in every row; a value named after a metric in `metrics/`, compared with the metric (also without `metric`); and, for a file named after a contract's dataset or listed in its `built_by:`, each `reconciles_with` comparison the contract declares (see [Databases](databases.md)). Shows up to 20 result rows, with `pii: true` columns as `<pii>`. |
+| `truequery_verify` | `truequery verify` | `datasets` (optional list) | Verifies local CSV, JSONL, JSON, Parquet, SQLite, or DuckDB data, and tables on a Postgres connection or a MySQL one, read-only against `contracts/*.yaml`. |
+| `truequery_verify_query` | `truequery verify --query` / `--sql` | `path` (a `.sql` file in the root) or `sql`; `connection`, `grain`, `dataset`, `expect_rows`, `allow_empty`, `target`, `metric` (all optional) | Runs one SELECT read-only on a connection in `DATA.md` (SQLite, DuckDB, Postgres, or MySQL once released) and checks what it returns: rows repeated by a join, duplicate grain, an empty result, all-NULL columns, a string literal no row holds, an input column NULL in every row; a value named after a metric in `metrics/`, compared with the metric (also without `metric`); and, for a file named after a contract's dataset or listed in its `built_by:`, each `reconciles_with` comparison the contract declares (see [Databases](databases.md)). Shows up to 20 result rows, with `pii: true` columns as `<pii>`. |
 | `truequery_verify_reconcile` | `truequery verify --reconcile` | `left`, `right` (each a `.sql` file in the root or a table name); `connection`, `keys`, `measures`, `expect` (`equal`, `subset` or `none`) | Compares two queries or tables inside the database: row counts, keys on one side only, column totals. `isError` is false when an expectation fails: the first line says so. Shows at most 5 one-sided keys, none for `pii: true` key columns. |
 | `truequery_verify_schema` | `truequery verify --schema` | `connection` (optional) | Compares contracts with the tables on their connection, from the catalog only: columns, types, time zones, NOT NULL, keys. Reads no rows. |
 
-For the two database tools, the first line says `findings reported`, `nothing checked` (the query ran but no result check applied), `retry cap reached (3/3)` (stop fixing and tell the user what is still open), or `not run` with the reason (a role that can write, a refused or failing query, a connection that can't be opened); only `not run` is `isError: true`. `allow_result` (overriding a result finding) isn't exposed: that's the user's call, on the CLI. Both tools are annotated `readOnlyHint: true` and `openWorldHint: true` (a database is outside the project).
+For the two database tools, the first line says `findings reported`, `nothing checked` (the query ran but no result check applied), `retry cap reached (3/3)` (stop fixing and tell the user what is still open), or `not run` with the reason (a role that can write, `allow_write_role: true` left in `DATA.md` on a Postgres or MySQL connection, a refused or failing query, a connection that can't be opened); only `not run` is `isError: true`. When the receipt has a `Changed` line, `truequery_verify_query` and `truequery_review` add `contracts, metrics or ignores changed`, `the user's TrueQuery config changed`, or both, and `the session record is missing or out of date, so changes can't be checked` when the hook's record of the session was deleted, emptied or rewritten by an older TrueQuery, then `(see Changed below): tell the user`. `allow_result` (overriding a result finding) isn't exposed: that's the user's call, on the CLI. Both tools are annotated `readOnlyHint: true` and `openWorldHint: true` (a database is outside the project).
 
 ### Database connections over MCP
 
-The tools use only the connections in the root's own `DATA.md`. A Postgres connection must name its connection string with `dsn_env`, and that variable must be set in the MCP server's own environment: the tools never read a dbt profile, and a client usually doesn't pass your shell's variables on. Install with the driver (`uvx --from "truequery[postgres]" truequery mcp`), and set the variable in the client's MCP config, in an `env` block next to `command` (keep that file out of git when it holds a password, or use `~/.pgpass`):
+The tools use only the connections in the root's own `DATA.md`. A Postgres or MySQL connection must name its connection string with `dsn_env`, and that variable must be set in the MCP server's own environment: the tools never read a dbt profile, and a client usually doesn't pass your shell's variables on. Install with the driver (`uvx --from "truequery[postgres]" truequery mcp`; `truequery[mysql]` for MySQL), and set the variable in the client's MCP config, in an `env` block next to `command` (keep that file out of git when it holds a password, or use `~/.pgpass`):
 
 - **Claude Code:** `claude mcp add --env SHOP_PG_DSN=postgresql://… --transport stdio truequery -- …` (keep another option between `--env` and the name, as here, or the name is read as another variable), or `"env": {"SHOP_PG_DSN": "${SHOP_PG_DSN}"}` in `.mcp.json`, which passes your shell's value without writing it into the file. ([docs](https://code.claude.com/docs/en/mcp))
 - **Cursor:** `"env": {"SHOP_PG_DSN": "${env:SHOP_PG_DSN}"}` in the server's entry in `mcp.json`, or a literal value. ([docs](https://cursor.com/docs/context/mcp))
@@ -52,7 +52,7 @@ Verified live on 2026-11-28 and 2026-12-01. In the 2026-12-01 session, Claude Co
 For Claude Code users without the TrueQuery plugin, add the server from the CLI. This adds it to local scope (you only, in this project, stored in `~/.claude.json`); add `--scope project` to write the project's `.mcp.json` instead, or `--scope user` for all your projects:
 
 ```sh
-claude mcp add --transport stdio truequery -- uvx --from truequery==0.3.2 truequery mcp
+claude mcp add --transport stdio truequery -- uvx --from truequery==0.4.0 truequery mcp
 ```
 
 Or with a `pip`-installed `truequery`:
@@ -70,7 +70,7 @@ Or paste into the project's `.mcp.json` (shared with your team):
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.2",
+        "truequery==0.4.0",
         "truequery",
         "mcp"
       ]
@@ -95,7 +95,7 @@ Paste into the project file `.cursor/mcp.json` (`${workspaceFolder}` is the proj
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.2",
+        "truequery==0.4.0",
         "truequery",
         "mcp",
         "--root",
@@ -124,7 +124,7 @@ Paste into your personal file `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mc
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.2",
+        "truequery==0.4.0",
         "truequery",
         "mcp"
       ]
@@ -141,12 +141,12 @@ Older VS Code setups use `.vscode/mcp.json` or the profile's `mcp.json` (`MCP: O
 
 Docs: <https://learn.chatgpt.com/docs/extend/mcp> (checked 2026-11-28)
 
-Paste into project `.codex/config.toml` (trusted projects) or user `~/.codex/config.toml` (or run `codex mcp add truequery -- uvx --from truequery==0.3.2 truequery mcp`). Uses the folder Codex starts the server in; pass `--root <dir>` if needed:
+Paste into project `.codex/config.toml` (trusted projects) or user `~/.codex/config.toml` (or run `codex mcp add truequery -- uvx --from truequery==0.4.0 truequery mcp`). Uses the folder Codex starts the server in; pass `--root <dir>` if needed:
 
 ```toml
 [mcp_servers.truequery]
 command = "uvx"
-args = ["--from", "truequery==0.3.2", "truequery", "mcp"]
+args = ["--from", "truequery==0.4.0", "truequery", "mcp"]
 ```
 
 With `pip`-installed `truequery`, set `command = "truequery"` and `args = ["mcp"]`.
@@ -164,7 +164,7 @@ Antigravity (CLI: `agy`) replaced Gemini CLI; `truequery mcp --print-config gemi
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.3.2",
+        "truequery==0.4.0",
         "truequery",
         "mcp"
       ]
@@ -177,7 +177,7 @@ With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mc
 
 ### Other clients
 
-Windsurf isn't listed: its documentation now redirects to Devin's, and no current official page confirms its config file (checked 2026-11-28). Any client that starts a stdio server with a command and arguments can run `uvx --from truequery==0.3.2 truequery mcp --root <project>`.
+Windsurf isn't listed: its documentation now redirects to Devin's, and no current official page confirms its config file (checked 2026-11-28). Any client that starts a stdio server with a command and arguments can run `uvx --from truequery==0.4.0 truequery mcp --root <project>`.
 
 ## The project root and what can be written
 
@@ -190,7 +190,7 @@ Windsurf isn't listed: its documentation now redirects to Devin's, and no curren
   - `DATA.md`, `contracts/*.yaml` and `metrics/*.yaml` that are links out of the root (or inside a `contracts/` or `metrics/` folder that is one);
   - the lookups for contracts, metrics and `DATA.md` in parent folders: they stop at the root.
 - Three things outside the root are read on purpose, as on the CLI:
-  - your user settings (`~/.config/truequery/config.yaml`);
+  - your user settings (`~/.config/truequery/config.yaml`: rule settings, and `allow_write_role` when a database connection is opened; `truequery_review` and `truequery_verify_query` also compare it with the fingerprint the hook kept when the agent session started, to name the settings that changed, and read the hook's session marker in `~/.cache/truequery/sessions/` to tell when that record was deleted);
   - in a dbt project without its own `profiles.yml`, `~/.dbt/profiles.yml` (TrueQuery uses only its adapter type, to pick the SQL dialect);
   - data under a base declared in `DATA.md` (`bases:`) that points outside the root (an absolute path, or the folder its environment variable names): `truequery_verify` and `truequery_review` (`data: true`) read the data files there, because that is where the project says its data lives. Only read, never written.
 - If the root contains no project files (`DATA.md`, `contracts/`, `dbt_project.yml`, `.sql`, or `.py`), the tool says so and explains how to pass `--root`.
@@ -211,7 +211,7 @@ No MCP tool ever writes to `DATA.md`, `contracts/`, `metrics/`, `.truequery/igno
 ## What it never does
 
 - **No network calls, except to your database.** The server talks to the client only over stdin/stdout. The only connection it ever opens is to a Postgres connection declared in the root's `DATA.md`, when `truequery_verify_query`, `truequery_verify_reconcile`, `truequery_verify_schema`, `truequery_verify` or `truequery_review` (`data: true`) needs it; then the role check runs first, and every query runs in a read-only transaction. The other tools never load a database driver. (The `uvx` launcher downloads the package once; see Setup.)
-- **No writes to a database.** A role that can write is refused (unless `DATA.md` says `allow_write_role: true` for a local development database, and every result says so), and only one SELECT passes the read-only gate.
+- **No writes to a database.** A Postgres role or MySQL user that can write is refused (unless your own config, `~/.config/truequery/config.yaml`, allows it for this project and connection with `allow_write_role`, for a local development database, and every result says so; `DATA.md` can't allow it), and only one SELECT passes the read-only gate.
 - **No model calls.** Every check is deterministic Python (`sqlglot` and `ast`).
 
 ## Protocol versions
@@ -250,5 +250,5 @@ To verify `truequery mcp` live in Claude Code without the TrueQuery plugin:
 
 - **`uvx` not found:** install `uv` (<https://docs.astral.sh/uv/>), or install TrueQuery with `pip install truequery` and use the `"command": "truequery"` form shown above.
 - **Wrong project root:** if a tool reports no project files under the root, pass `--root <path-to-your-project>` in `args` (or use `${workspaceFolder}` in Cursor's project file; Claude Code passes `CLAUDE_PROJECT_DIR`).
-- **`invalid choice: 'mcp'`:** the `truequery` that ran is older than 0.3.0 (`truequery --version`). Upgrade it (`pip install -U truequery`), or pin the version in `uvx` (`uvx --from truequery==0.3.2 truequery mcp`): `uvx` may reuse an older cached copy.
+- **`invalid choice: 'mcp'`:** the `truequery` that ran is older than 0.3.0 (`truequery --version`). Upgrade it (`pip install -U truequery`), or pin the version in `uvx` (`uvx --from truequery==0.4.0 truequery mcp`): `uvx` may reuse an older cached copy.
 - **Local Parquet/CSV verification says the data reader isn't installed:** install DuckDB (`pip install "truequery[data]"`, or with `uvx`, add `--with "duckdb>=1.2.0"`). SQLite needs no extra.

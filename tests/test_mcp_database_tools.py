@@ -164,9 +164,10 @@ def test_postgres_refused_role_over_mcp(tmp_path, monkeypatch, pg):
                 encoding="utf-8")
         text, is_error = call(root, tool, args)
         assert is_error, tool
-        assert text.splitlines()[0] == ("not run: the connection's role can "
-                                        "write, so TrueQuery won't use it (the "
-                                        "fix is below)"), tool
+        assert text.splitlines()[0] == (
+            "not run: the connection's role can write, so TrueQuery won't use "
+            "it: give the user the fix below; don't change DATA.md or their "
+            "config yourself: tell the user"), tool
         assert "GRANT SELECT" in text
 
 

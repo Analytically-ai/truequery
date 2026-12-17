@@ -28,6 +28,7 @@ grouped one gives counts only, never a group's key.
 from __future__ import annotations
 
 import math
+import unicodedata
 from decimal import Decimal
 
 import sqlglot
@@ -301,6 +302,38 @@ def compile_sliced(metric: dict, plan: dict, dialect: str) -> str:
     return tree.sql(dialect=dialect)
 
 
+def _fold(text: str) -> str:
+    """Text as MySQL's default collation (utf8mb4_0900_ai_ci) compares it:
+    without case or accents."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text)
+                   if not unicodedata.combining(c)).casefold()
+
+
+def _group_maps(mine_rows, their_rows, dialect: str):
+    """{group key: value} for the query's groups and the metric's. A key is
+    the group's values as text. On MySQL the server compares text by the
+    column's collation, by default without case or accents, so 'Paid' and
+    'paid' are one group and either can stand for it: when folding case and
+    accents merges no two groups on either side, the groups are matched
+    that way, as the server would. If it would merge two, the server kept
+    them apart (a case-sensitive collation) and the keys stay exact."""
+    def exact(vals):
+        return tuple(str(_number(v)) for v in vals)
+
+    def folded(vals):
+        return tuple(_fold(v) if isinstance(v, str) else str(_number(v))
+                     for v in vals)
+
+    mine = {exact(k): v for k, v in mine_rows}
+    theirs = {exact(k): v for k, v in their_rows}
+    if dialect == "mysql":
+        f_mine = {folded(k): v for k, v in mine_rows}
+        f_theirs = {folded(k): v for k, v in their_rows}
+        if len(f_mine) == len(mine) and len(f_theirs) == len(theirs):
+            return f_mine, f_theirs
+    return mine, theirs
+
+
 def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
                  contract: dict | None, target: str, connection: str,
                  auto: bool = False):
@@ -351,10 +384,9 @@ def check_metric(runner, sql: str, result, *, name: str, metric: dict | None,
                 "filter), or check the join and filters that change it, or give "
                 "the column another name if it's a different measure; ask the "
                 "user if the query means something else", metrics=metrics)
-    norm = lambda row: tuple(  # noqa: E731
-        str(_number(row[i])) for i in gc)
-    mine = {norm(r): r[vc] for r in result.rows}
-    theirs = {tuple(str(_number(v)) for v in r[:len(gc)]): r[-1] for r in res.rows}
+    mine, theirs = _group_maps(
+        [([r[i] for i in gc], r[vc]) for r in result.rows],
+        [(list(r[:len(gc)]), r[-1]) for r in res.rows], runner.dialect)
     keys = set(mine) | set(theirs)
     left_out = 0
     if auto:

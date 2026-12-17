@@ -264,6 +264,8 @@ def load_config(root: str) -> dict | None:
             data["setup"] = validate_setup(data.get("setup"))
         if not isinstance(data.get("hook_result_checks", False), bool):
             raise ValueError("hook_result_checks must be true or false")
+        if "mysql_functions" in data:
+            raise ValueError(mysql_functions_refusal("mysql_functions"))
         if "connections" in data or "default_connection" in data:
             data["connections"], data["default_connection"] = (
                 validate_connections(data.get("connections"),
@@ -327,11 +329,12 @@ def validate_setup(block) -> dict:
     return dict(block)
 
 
-CONNECTION_KINDS = ("sqlite", "duckdb", "postgres")
+CONNECTION_KINDS = ("sqlite", "duckdb", "postgres", "mysql")
 _CONNECTION_KEYS = {
     "sqlite": ("kind", "path", "allow_write_role"),
     "duckdb": ("kind", "path", "allow_write_role"),
     "postgres": ("kind", "dsn_env", "dbt_profile", "allow_write_role"),
+    "mysql": ("kind", "dsn_env", "allow_write_role"),
 }
 # DATA.md is committed: a key with one of these in its name holds a secret.
 _SECRET_KEY_PARTS = ("password", "passwd", "token", "secret", "private_key",
@@ -377,18 +380,29 @@ def _find_secret(node, where: str) -> str | None:
     return None
 
 
+def mysql_functions_refusal(where: str) -> str:
+    """Why DATA.md can't list MySQL functions to allow."""
+    from truequery import settings
+    return (f"{where} can't be set in DATA.md: DATA.md is committed, so a "
+            "cloned repo could let any function run. List the functions you "
+            f"trust in your own config, {settings.user_config_label()}")
+
+
 def validate_connections(block, default=None) -> tuple[dict, str | None]:
     """`connections:` and `default_connection:` in tq-config.
 
         connections:
           shop_local: {kind: duckdb, path: data/shop.duckdb}
           prod_ro:    {kind: postgres, dsn_env: TRUEQUERY_PG_DSN}
+          sales_ro:   {kind: mysql, dsn_env: TRUEQUERY_MYSQL_DSN}
         default_connection: shop_local
 
-    A local path stays inside the project; a Postgres connection is named
-    only through an environment variable. Inline secrets are refused, and
+    A local path stays inside the project; a Postgres or MySQL connection
+    is named only through an environment variable. Inline secrets are refused, and
     the error names the key and the connection, never the value. Returns
-    ({name: {kind, path | dsn_env, allow_write_role}}, default)."""
+    ({name: {kind, path | dsn_env | dbt_profile}}, default); a connection
+    whose DATA.md entry says `allow_write_role: true` also carries
+    `allow_write_role_in_data_md: True`."""
     secret = _find_secret({"connections": block, "default_connection": default}, "")
     if secret:
         raise ValueError(secret.lstrip("."))
@@ -409,6 +423,8 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
         if kind not in CONNECTION_KINDS:
             raise ValueError(f"{where}.kind must be one of "
                              f"{', '.join(CONNECTION_KINDS)}")
+        if "mysql_functions" in spec:
+            raise ValueError(mysql_functions_refusal(f"{where}.mysql_functions"))
         unknown = sorted(_key_label(k) for k in spec
                          if k not in _CONNECTION_KEYS[kind])
         if unknown:
@@ -418,7 +434,14 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
         allow = spec.get("allow_write_role", False)
         if not isinstance(allow, bool):
             raise ValueError(f"{where}.allow_write_role must be true or false")
-        entry: dict = {"kind": kind, "allow_write_role": allow}
+        # DATA.md is shared with the project, so it can't let TrueQuery use
+        # a database user that can write: only the person's own config can
+        # (settings.write_role_allowed). `false` changes nothing; `true` is
+        # remembered so that opening this connection is refused with the
+        # fix (adapters.connect), while everything else in DATA.md works.
+        entry: dict = {"kind": kind}
+        if allow:
+            entry["allow_write_role_in_data_md"] = True
         if kind == "postgres":
             env = spec.get("dsn_env")
             prof = spec.get("dbt_profile")
@@ -443,6 +466,14 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
                     "(or use dbt_profile: {profile: …, target: …})")
             else:
                 entry["dsn_env"] = env
+        elif kind == "mysql":
+            env = spec.get("dsn_env")
+            if not isinstance(env, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*", env):
+                raise ValueError(
+                    f"{where}.dsn_env must name the environment variable that "
+                    "holds the connection string, such as TRUEQUERY_MYSQL_DSN")
+            entry["dsn_env"] = env
         else:
             path = spec.get("path")
             if not isinstance(path, str) or not contract_v2.is_safe_rel_path(path) \
@@ -492,10 +523,35 @@ class ContractError(ValueError):
     pass
 
 
+def _read_contract(path: str):
+    """The YAML of a contract. A key written twice is an error: YAML would
+    keep the last one, and with it drop a column or a `pii` mark."""
+    with open(path, encoding="utf-8") as handle:
+        loader = yaml.SafeLoader(handle)
+        try:
+            node = loader.get_single_node()
+            twice = contract_v2.repeated_key(node)
+            if twice:
+                raise ContractError(f"{path}: {twice[0]!r} is written twice in "
+                                    f"the same place (line {twice[1]})")
+            return None if node is None else loader.construct_document(node)
+        finally:
+            loader.dispose()
+
+
 def load_contract(path: str) -> dict:
     try:
-        with open(path, encoding="utf-8") as handle:
-            raw = yaml.safe_load(handle)
+        return _load_contract(path)
+    except (TypeError, AttributeError, LookupError, RecursionError) as exc:
+        # YAML that Python can't hold or compare (`1:` beside `foo:`)
+        raise ContractError(
+            f"{path}: can't be read as a contract ({type(exc).__name__}: "
+            f"{str(exc)[:120]})") from None
+
+
+def _load_contract(path: str) -> dict:
+    try:
+        raw = _read_contract(path)
     except yaml.YAMLError as exc:
         raise ContractError(f"{path}: not valid YAML: {_yaml_problem(exc)}") \
             from None
@@ -521,7 +577,61 @@ def load_contract(path: str) -> dict:
         raise ContractError(f"{path}: table must be a non-empty string")
     if not isinstance(raw["keys"], list):
         raise ContractError(f"{path}: keys must be a list")
+    unclear = contract_v2.unclear_mark(raw)
+    if unclear:
+        raise ContractError(f"{path}: {unclear}")
     return raw
+
+
+LINK_OUT = " (a link out of the project)"
+
+
+class Contracts(dict):
+    """{lower(table): contract}, plus what the files that were left out say
+    about personal columns: their keys and checks aren't used, their `pii`
+    marks are.
+
+    `left_out`: valid contracts that aren't used (a second one for a table).
+    `unreadable`: the files (or `contracts/` itself) that can't be read, or
+    that mark something personal and have a mistake, so no one can tell what
+    they want hidden. Pass the object itself on: a plain copy of the dict
+    drops both."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.left_out: list[dict] = []
+        self.unreadable: list[str] = []
+
+    def leave_out(self, rel: str, contract: dict) -> None:
+        """A valid contract that isn't used."""
+        self.left_out.append(contract)
+        if contract_v2.pii_marks(contract)[1]:
+            self.unreadable.append(rel)
+
+    def leave_out_invalid(self, root: str, rel: str) -> None:
+        """A file with a mistake. A link that leaves the project isn't
+        followed."""
+        path = os.path.join(root, rel)
+        real_root, real = os.path.realpath(root), os.path.realpath(path)
+        try:
+            if not real.startswith(real_root.rstrip(os.sep) + os.sep):
+                self.unreadable.append(rel + LINK_OUT)
+                return
+            with open(path, "rb") as handle:
+                text = handle.read()
+            if (b"pii" not in text.lower() and b"\0" not in text
+                    and b"\\" not in text):
+                return     # (UTF-16, or an escaped key, is parsed to be sure)
+            says = any([contract_v2.mentions_pii(node)
+                        for node in yaml.compose_all(text, yaml.SafeLoader)])
+            # `!pii string`, or a stray `!` or `&` before `pii: true`
+            says = says or any(
+                "pii" in str(t.value).lower() for t in yaml.scan(text, yaml.SafeLoader)
+                if isinstance(t, (yaml.TagToken, yaml.AnchorToken)))
+        except (OSError, yaml.YAMLError, ValueError, RecursionError):
+            says = True
+        if says:
+            self.unreadable.append(rel)
 
 
 def _format_keys(keys: list) -> str:
@@ -574,11 +684,15 @@ def load_contracts_reporting(root: str, sources: dict | None = None
     later duplicate for the same table is left out and named in problems,
     which the receipt prints under "not checked". `sources`, when given,
     is filled with {lower(table): "contracts/<file>"}."""
-    out: dict[str, dict] = {}
+    out = Contracts()
     seen_files: dict[str, str] = {} if sources is None else sources
     problems: list[str] = []
     cdir = os.path.join(root, "contracts")
     if not os.path.isdir(cdir):
+        if os.path.islink(cdir):
+            problems.append("contracts/: a link that doesn't lead to a folder "
+                            "that can be read")
+            out.unreadable.append("contracts/")
         return out, problems
     try:
         config = load_config(root)
@@ -589,20 +703,23 @@ def load_contracts_reporting(root: str, sources: dict | None = None
         names = sorted(os.listdir(cdir))
     except OSError as exc:
         problems.append(f"contracts/: cannot read directory: {exc}")
+        out.unreadable.append("contracts/")   # any file there could mark any column
         return out, problems
     for name in names:
-        if not name.endswith((".yaml", ".yml")):
+        if not name.lower().endswith((".yaml", ".yml")):
             continue
         rel_path = f"contracts/{name}"
         try:
             contract = load_contract(os.path.join(cdir, name))
         except (OSError, ValueError) as exc:
             problems.append(str(exc).replace(cdir + os.sep, "contracts/"))
+            out.leave_out_invalid(root, rel_path)
             continue
         base_problems = contract_v2.check_contract_bases(
             contract, bases, rel_path)
         if base_problems:
             problems.extend(base_problems)
+            out.leave_out(rel_path, contract)
             continue
         t_key = contract["table"].lower()
         if t_key in seen_files:
@@ -610,9 +727,12 @@ def load_contracts_reporting(root: str, sources: dict | None = None
             problems.append(
                 f"{rel_path}: duplicate contract for dataset "
                 f"{contract['table']!r} (already defined in {prev})")
+            out.leave_out(rel_path, contract)
             continue
         seen_files[t_key] = rel_path
         out[t_key] = contract
+        if contract_v2.pii_marks(contract)[1]:
+            out.unreadable.append(rel_path)
     return out, problems
 
 
@@ -688,6 +808,14 @@ def _find_project_root(start_path: str, fallback: str) -> str:
         cur = parent
 
 
+def _listed(folder: str, root: str) -> list[str]:
+    try:
+        return sorted(os.listdir(folder))
+    except OSError as exc:
+        raise ContextError(f"{_rel(folder, root)}/: cannot read directory: "
+                           f"{exc.strerror or exc}") from None
+
+
 def validate_contracts_and_metrics(
     root: str,
     paths: list[str] | None = None,
@@ -714,9 +842,12 @@ def validate_contracts_and_metrics(
                                ("metrics", "metric")):
             dpath = os.path.join(eff_root, kind_dir)
             if not os.path.isdir(dpath):
+                if os.path.islink(dpath):
+                    raise ContextError(f"{kind_dir}/: a link that doesn't lead "
+                                       "to a folder that can be read")
                 continue
-            for name in sorted(os.listdir(dpath)):
-                if name.endswith((".yaml", ".yml")):
+            for name in _listed(dpath, root):
+                if name.lower().endswith((".yaml", ".yml")):
                     target_files.append((os.path.join(dpath, name), kind))
     else:
         target_files = []
@@ -726,8 +857,8 @@ def validate_contracts_and_metrics(
                 base_name = os.path.basename(abs_p.rstrip("/\\"))
                 if base_name in ("contracts", "metrics"):
                     k = "contract" if base_name == "contracts" else "metric"
-                    for name in sorted(os.listdir(abs_p)):
-                        if name.endswith((".yaml", ".yml")):
+                    for name in _listed(abs_p, root):
+                        if name.lower().endswith((".yaml", ".yml")):
                             target_files.append(
                                 (os.path.join(abs_p, name), k))
                 else:
@@ -737,15 +868,15 @@ def validate_contracts_and_metrics(
                         sd = os.path.join(abs_p, sub_dir)
                         if os.path.isdir(sd):
                             found_sub = True
-                            for name in sorted(os.listdir(sd)):
-                                if name.endswith((".yaml", ".yml")):
+                            for name in _listed(sd, root):
+                                if name.lower().endswith((".yaml", ".yml")):
                                     target_files.append(
                                         (os.path.join(sd, name), k))
                     is_proj_root = any(
                         os.path.exists(os.path.join(abs_p, m))
                         for m in ("DATA.md", "dbt_project.yml", ".git"))
                     if not found_sub and not is_proj_root:
-                        for name in sorted(os.listdir(abs_p)):
+                        for name in _listed(abs_p, root):
                             full = os.path.join(abs_p, name)
                             if os.path.isfile(full) and name.endswith(
                                     (".yaml", ".yml")):
@@ -793,8 +924,8 @@ def validate_contracts_and_metrics(
     first_in_cdir: dict[str, str] = {}
     cdir_eff = os.path.abspath(os.path.join(eff_root, "contracts"))
     if os.path.isdir(cdir_eff):
-        for cname in sorted(os.listdir(cdir_eff)):
-            if not cname.endswith((".yaml", ".yml")):
+        for cname in _listed(cdir_eff, root):
+            if not cname.lower().endswith((".yaml", ".yml")):
                 continue
             cfull = os.path.abspath(os.path.join(cdir_eff, cname))
             crel = _rel(cfull, root)
@@ -812,8 +943,8 @@ def validate_contracts_and_metrics(
     first_in_mdir: dict[str, str] = {}
     mdir_eff = os.path.abspath(os.path.join(eff_root, "metrics"))
     if os.path.isdir(mdir_eff):
-        for mname in sorted(os.listdir(mdir_eff)):
-            if not mname.endswith((".yaml", ".yml")):
+        for mname in _listed(mdir_eff, root):
+            if not mname.lower().endswith((".yaml", ".yml")):
                 continue
             mfull = os.path.abspath(os.path.join(mdir_eff, mname))
             try:
@@ -1209,7 +1340,7 @@ def contracts_fingerprint(root: str, dirs=("contracts", "metrics")
         except OSError:
             continue
         for name in names:
-            if not name.endswith((".yaml", ".yml")):
+            if not name.lower().endswith((".yaml", ".yml")):
                 continue
             full = os.path.join(folder, name)
             try:
