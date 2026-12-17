@@ -396,8 +396,9 @@ def test_the_same_answer_in_every_process(shop):
         "      + [T.table(fx, a) for a in names]\n"
         "      + [T.path(fx, a, b) for a in names for b in names])\n")
     said = {subprocess.run(
-        [sys.executable, "-c", script], cwd=shop.root, text=True, capture_output=True,
+        [sys.executable, "-c", script], cwd=shop.root, encoding="utf-8", capture_output=True,
         check=True, env={**os.environ, "XDG_CACHE_HOME": str(shop.cache),
+                         "PYTHONIOENCODING": "utf-8",  # Windows' own has no letter for one name here
                          "PYTHONHASHSEED": str(seed)}).stdout for seed in range(1, 7)}
     assert len(said) == 1
 
