@@ -2851,9 +2851,9 @@ def test_a_day_that_doesnt_exist_is_reported_with_its_file(proj, capsys):
     bad.write_text("table: sales\npii: [x]\nupdated: 2026-02-31\n", encoding="utf-8")
     code, _out, err = run(capsys, "init", "--from-db", "shop", "--measure")
     assert code == 2
-    assert "a mistake (contracts/sales.yaml: not valid YAML: day is" in err
+    assert "a mistake (contracts/sales.yaml: not valid YAML: day " in err  # 3.14 words the rest its own way
     metric = proj / "metrics/m.yaml"
     metric.parent.mkdir()
     metric.write_text("name: m\nupdated: 2026-02-31\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="m.yaml: not valid YAML: day is"):
+    with pytest.raises(ValueError, match="m.yaml: not valid YAML: day "):
         contract_v2.load_metric(str(metric))
