@@ -38,6 +38,20 @@ def user_config_path(env: dict | None = None) -> str:
     return os.path.join(base, "truequery", "config.yaml")
 
 
+def cache_base(env: dict | None = None) -> str | None:
+    """$XDG_CACHE_HOME (only when absolute, as the XDG spec says), else
+    ~/.cache; None when neither is an absolute path (no home folder): then
+    nothing is cached, and nothing is ever written relative to the project.
+    The hook's session markers and the facts store (`facts.py`) live below
+    it."""
+    env = os.environ if env is None else env
+    xdg = env.get("XDG_CACHE_HOME")
+    if xdg and os.path.isabs(xdg):
+        return xdg
+    home = os.path.expanduser("~")
+    return os.path.join(home, ".cache") if os.path.isabs(home) else None
+
+
 def write_role_snippet(project_root: str, name: str) -> str:
     """`allow_write_role: {<project folder>: [<name>]}`, as one YAML line
     that a person can paste into their own config."""
@@ -181,6 +195,48 @@ def mysql_functions(path: str | None = None) -> frozenset[str]:
     return frozenset(n.upper() for n in raw)
 
 
+FACTS_VALUES_KEY = "facts_values"
+
+
+def _not_there(path: str) -> bool:
+    """Nothing at `path`, and no link on the way that leads nowhere (a home
+    folder's files kept elsewhere): then the file only can't be reached."""
+    while not os.path.lexists(path):
+        above = os.path.dirname(path)
+        if above == path:
+            return True
+        path = above
+    return os.path.exists(path)
+
+
+def facts_values_off(path: str | None = None) -> str:
+    """Why no database may keep values in its facts file (`facts.py`), or
+    "" when they may: `facts_values: false` in the user's own config. Only
+    there: a project can't decide it. A config that can't be read, or says
+    neither true nor false, counts as false."""
+    where, path = path or user_config_label(), path or user_config_path()
+    unread = f"{where} can't be read, so it counts as facts_values: false"
+    try:
+        raw = _open_regular(path)
+        if raw is None:
+            return unread
+        with raw:
+            data = yaml.safe_load(raw.read().decode("utf-8"))
+    except (FileNotFoundError, NotADirectoryError):
+        return "" if _not_there(path) else unread
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
+        return unread
+    if data is None:
+        return ""
+    if not isinstance(data, dict):
+        return unread
+    said = data.get(FACTS_VALUES_KEY, True)
+    if said is True:
+        return ""
+    return f"facts_values: false in {where}" if said is False else \
+        f"facts_values in {where} must be true or false, so it counts as false"
+
+
 # -- the user config changed during an agent session ------------------------------
 # The hook keeps a fingerprint of the user config when an agent session starts
 # (hook.record_user_config_baseline); the receipt and the end of the turn
@@ -193,8 +249,9 @@ USER_CONFIG_STATES = ("absent", "unreadable", "invalid", "large", "ok",
                       "broken")
 # Settings TrueQuery reads from the user config: always named in a Changed
 # line, never folded into "N other settings".
-KNOWN_USER_SETTINGS = ("allow_write_role", "mysql_functions", "rules",
-                       "hook_result_checks", "interrupt_edits", "version")
+KNOWN_USER_SETTINGS = ("allow_write_role", "mysql_functions", "facts_values",
+                       "rules", "hook_result_checks", "interrupt_edits",
+                       "version")
 SETTING_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _DIGEST_BUDGET = 100_000   # values (aliases counted once) hashed per file
 

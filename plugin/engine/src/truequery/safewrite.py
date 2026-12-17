@@ -32,6 +32,7 @@ import errno
 import os
 import re
 import stat
+from collections.abc import Iterable
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _BINARY = getattr(os, "O_BINARY", 0)  # Windows: no newline translation
@@ -152,9 +153,9 @@ def check(root: str, path: str) -> str:
     return path
 
 
-def makedirs(root: str, path: str) -> None:
+def makedirs(root: str, path: str, *, perm: int = 0o777) -> None:
     """`os.makedirs(path, exist_ok=True)`, one folder at a time, refusing
-    a link at every step."""
+    a link at every step. `perm` is for the folders it makes."""
     path = check(root, path)
     root = os.path.abspath(root)
     rel = os.path.relpath(path, root)
@@ -164,7 +165,7 @@ def makedirs(root: str, path: str) -> None:
     for part in rel.split(os.sep):
         current = os.path.join(current, part)
         try:
-            os.mkdir(current)
+            os.mkdir(current, perm)
         except FileExistsError:
             pass
         st = os.lstat(current)
@@ -176,13 +177,15 @@ def makedirs(root: str, path: str) -> None:
 
 
 def open_text(root: str, path: str, mode: str = "w", *,
-              encoding: str = "utf-8", newline: str | None = None):
+              encoding: str = "utf-8", newline: str | None = None,
+              perm: int = 0o666):
     """Like `open(path, mode, encoding=…, newline=…)` for mode "w", "a" or
     "x", after `check`, and with `O_NOFOLLOW` where the OS has it. The
-    parent folder must exist (see `makedirs`)."""
+    parent folder must exist (see `makedirs`). `perm` is for a file it
+    makes (less the umask)."""
     path = check(root, path)
     try:
-        fd = os.open(path, _FLAGS[mode] | _NOFOLLOW | _BINARY, 0o666)
+        fd = os.open(path, _FLAGS[mode] | _NOFOLLOW | _BINARY, perm)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)) and _NOFOLLOW:
             raise UnsafePathError(
@@ -192,22 +195,26 @@ def open_text(root: str, path: str, mode: str = "w", *,
     return os.fdopen(fd, mode, encoding=encoding, newline=newline)
 
 
-def replace_text(root: str, path: str, text: str, *,
-                 encoding: str = "utf-8", newline: str | None = None) -> None:
-    """Write `text` to `path` atomically (a temp file beside it, then
-    `os.replace`). The temp file is made with `O_EXCL | O_NOFOLLOW`."""
+def replace_text(root: str, path: str, text: str | Iterable[str], *,
+                 encoding: str = "utf-8", newline: str | None = None,
+                 perm: int = 0o666) -> None:
+    """Write `text`, whole or in pieces, to `path` atomically (a temp file
+    beside it, then `os.replace`). The temp file is made with `O_EXCL |
+    O_NOFOLLOW`."""
     path = check(root, path)
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        handle = open_text(root, tmp, "x", encoding=encoding, newline=newline)
+        handle = open_text(root, tmp, "x", encoding=encoding, newline=newline,
+                           perm=perm)
     except FileExistsError:
         # A temp file left by a crashed run with the same pid. Removing a
         # link removes the link, never its target.
         os.unlink(tmp)
-        handle = open_text(root, tmp, "x", encoding=encoding, newline=newline)
+        handle = open_text(root, tmp, "x", encoding=encoding, newline=newline,
+                           perm=perm)
     try:
         with handle:
-            handle.write(text)
+            handle.writelines([text] if isinstance(text, str) else text)
         os.replace(tmp, check(root, path))
     except BaseException:
         try:

@@ -356,7 +356,7 @@ gets no "uncommitted" note. A file git ignores (`metrics/` listed in
 
 Your own config (`~/.config/truequery/config.yaml`, or
 `$XDG_CONFIG_HOME/truequery/config.yaml`) holds `allow_write_role`,
-`mysql_functions` and your rule settings, so a change to it during an
+`mysql_functions`, `facts_values` and your rule settings, so a change to it during an
 agent session is named in the same places. At the session's first hook
 event (in Claude Code with the plugin, when the session starts, before
 the agent does anything, in a folder with a `DATA.md`) the hook keeps a fingerprint of it in
@@ -375,8 +375,8 @@ more gets its own wording (an invalid config also stops `review` and
 another way (the same `mysql_functions` in another order or case, a
 folder with a trailing `/`) is "edited, but no setting in it changed";
 restoring the exact bytes says nothing. The settings TrueQuery reads
-(`allow_write_role`, `mysql_functions`, `rules`, `hook_result_checks`,
-`interrupt_edits`, `version`) are always named; other names are named up
+(`allow_write_role`, `mysql_functions`, `facts_values`, `rules`,
+`hook_result_checks`, `interrupt_edits`, `version`) are always named; other names are named up
 to 10, and a name that isn't plain letters, digits, `_`, `.` or `-` is
 only counted. With no hook session (a terminal, CI, MCP without hooks)
 nothing is said: the file has no git history to compare with. Nothing is

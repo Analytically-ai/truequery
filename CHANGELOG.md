@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **A place for measured facts about a database, outside your project:**
+  `~/.cache/truequery/facts/` (or under `$XDG_CACHE_HOME`), readable only
+  by you, one folder per database. `truequery facts status` says what is
+  stored (how much, from when, with values from the data or without, where)
+  and `truequery facts forget --connection NAME` or `--all` removes it.
+  Neither connects to a database. Connection strings and passwords are
+  never stored, not even hashed. A cache folder inside the project is
+  refused. The hooks and the checker never read it. `facts_values: false`
+  in your own `~/.config/truequery/config.yaml` keeps values from your data
+  out of it for every database, and hides the ones stored before. `DATA.md`
+  can't set it, and the receipt names a change to it during an agent
+  session.
+
 ## 0.4.0 (2026-12-16)
 
 Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed
