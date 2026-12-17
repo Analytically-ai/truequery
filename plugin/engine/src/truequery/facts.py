@@ -129,6 +129,8 @@ class _Name:
 _TIME = _pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
 _HEX = _pattern(r"[0-9a-f]{8,64}")
 GO_ON = "run the same command again to go on with the rest"
+ADDED_NOTHING = ("the last run added nothing: what is left doesn't fit in one "
+                 "run, so running again won't help")
 # Why something isn't there. `code` is the database's error number.
 NOT_ASKED = "not asked for"
 # Where a run stops by itself, in words. The next run goes on from there,
@@ -175,17 +177,25 @@ _TABLE = {
     },
     "not_measured": _WHY_NOT, "read": _COST,
 }
+_RULE = _pattern(r"[a-z0-9_]{1,64}( (text|number|any))?")
 _END = {"table": _Name, "columns": [_Name]}
 _LINK = {
     "from": _END, "to": _END,
     "source": _word("declared", "measured"),
     "kind": _word("to a key", "unique where filled", "no key"),
     "why": [_word("same name", "named after the table", "refers to its own table",
-                  "values")],
+                  "part of the name", "values")],
     "chance": _is_number,
+    "small_table": _is_flag,     # `to` has too few rows to prove a key
     "measured": {"at": _TIME, "all_rows": _is_flag, "share": _is_number,
                  "share_back": _is_number},
     "rows_per_value": {"from": _ROWS_PER_VALUE, "to": _ROWS_PER_VALUE},
+    # The two sides don't agree on which values are equal (`a`, `A`; 1,
+    # `001`), so the rows are those a join gives, over matching values.
+    "counted_on_join": _is_flag,
+    # Two texts: which each column calls equal. A collation, or what a SQLite
+    # column's own values show of it.
+    "text_rules": {"from": _RULE, "to": _RULE},
     "not_measured": _WHY_NOT,
 }
 _NEAR_COPY = {
@@ -198,9 +208,29 @@ _NEAR_COPY = {
     "key": {"columns": [_Name], "share": [_is_number]},
     "source": _word("measured"), "at": _TIME, "not_measured": _WHY_NOT,
 }
+# Columns holding exactly the same values, unique in at least two tables, of
+# one type and one text rule: any two of them join. A link from or to one of
+# them holds for the others when all are spelled alike, byte for byte
+# (`same_spelling`), or when both ends of the link compare text by one rule.
+# Else the third column can tell `a` from `A` where these don't.
+_GROUP = {
+    "columns": [{"table": _Name, "column": _Name,
+                 "rows_per_value": _ROWS_PER_VALUE}],
+    "distinct": _is_count, "source": _word("measured"), "at": _TIME,
+    "all_rows": _is_flag, "same_spelling": _is_flag,
+}
+# A number column that may point at a key. Its values would fit this many
+# keys whose numbers only count, and any such column fits those, so whether it
+# points at one, or which, can't be told. `why`: the keys count 1, 2, 3 and
+# the name of the column says nothing; or it fits, but the keys aren't ids,
+# and number their rows (a `sort_order` of 1, 2, 3 or 10, 20, 30).
+VALUES_ONLY = "only its values say so"
+ROW_NUMBERS = "the name fits, but the keys only number their rows"
+_CANT_TELL = {"table": _Name, "column": _Name, "keys_that_fit": _is_count,
+              "why": _word(VALUES_ONLY, ROW_NUMBERS)}
 _NOT_CHECKED = {
     "what": _word("columns", "two-column keys", "links", "link", "rows per value",
-                  "near-copies"),
+                  "near-copies", "groups"),
     "table": _Name, "columns": [_Name], "to": _Name, "to_columns": [_Name],
     "count": _is_count, **_WHY_NOT,
 }
@@ -208,7 +238,9 @@ _FACTS = {
     "version": _word(VERSION), "truequery": _pattern(r"[0-9a-z.+]{1,30}"),
     "kind": _word("sqlite", "mysql"), "database": _Name,
     "started": _TIME, "finished": _TIME, "values": _is_flag,
-    "tables": _Map(_TABLE), "links": [_LINK], "near_copies": [_NEAR_COPY],
+    "tables": _Map(_TABLE), "links": [_LINK], "groups": [_GROUP],
+    "cant_tell": [_CANT_TELL], "cant_tell_more": _is_count,
+    "near_copies": [_NEAR_COPY],
     "not_checked": [_NOT_CHECKED], "read": _COST, "links_digest": _HEX,
     "digests": _Map(_HEX),
     # `missing`, counted as the file is written
@@ -217,9 +249,12 @@ _FACTS = {
 # One finished piece of a build (a line of progress.jsonl).
 _PIECE = {
     "piece": _word("table", "links"),
-    "kind": _word("to a key", "no key", "near-copies"), "digest": _HEX, "name": _Name,
+    "kind": _word("declared", "best names", "to a key", "no key", "near-copies",
+                  "groups"),
+    "digest": _HEX, "name": _Name,
     "values": _is_flag, "table": _TABLE, "links": [_LINK],
-    "near_copies": [_NEAR_COPY], "not_checked": [_NOT_CHECKED], "read": _COST,
+    "near_copies": [_NEAR_COPY], "groups": [_GROUP],
+    "not_checked": [_NOT_CHECKED], "read": _COST,
     # A limit cut it short in an earlier build: the pairs of columns
     # compared so far, as [column, other table, other column].
     "go_on": _is_flag, "tried": [[_Name]],
@@ -346,7 +381,8 @@ def kept_out_text(kept: dict) -> str:
 
 
 def to_keep_none() -> str:
-    return f"to keep none: facts_values: false in {settings.user_config_label()}"
+    return ("to keep none: --no-values for this database, or facts_values: false "
+            f"in {settings.user_config_label()} for all")
 
 
 def missing(doc: dict) -> dict:
@@ -519,8 +555,8 @@ def require_supported(connections: dict, name: str) -> str:
     """The connection's kind, or why it can't be measured."""
     spec = (connections or {}).get(name)
     if not isinstance(spec, dict):
-        raise FactsError(f"connection {name}: no such connection in DATA.md "
-                         "(declare it under `connections:`)")
+        from truequery import adapters
+        raise FactsError(f"connection {name}: {adapters.no_such_connection(connections)}")
     kind = spec["kind"]
     if kind not in ("sqlite", "mysql"):
         shown = {"postgres": "Postgres", "duckdb": "DuckDB"}.get(kind, kind)
@@ -939,9 +975,16 @@ def forget(store: Store) -> dict:
     return {"files": removed, "bytes": size, "left": len(other)}
 
 
+def refuse_values() -> None:
+    """`--values` can't turn on what the person's config turned off."""
+    off = settings.facts_values_off()
+    if off:
+        raise FactsError(f"--values can't be used: {off}. Nothing was changed")
+
+
 def remove_values(target: Target) -> str:
-    """What the rules don't allow any more goes first. What the
-    person's config turned off isn't remembered for the database:
+    """What the rules don't allow any more goes first, as for `--no-values`.
+    What the person's config turned off isn't remembered for the database:
     taking the line out of the config is enough to have values again. In
     words, what was removed, or ""."""
     store = Store(target.id, target.root)
@@ -976,10 +1019,11 @@ def choose_values(meta: dict, flag: bool | None, lost: bool = False
     if flag is None:
         if lost:
             return False, ("no values stored: the record of your choice about "
-                           "them can't be read, and it may have been no")
+                           "them can't be read, and it may have been "
+                           "--no-values (--values turns them on)")
         if meta.get("values") is False:
             return False, ("no values stored: they were turned off for this "
-                           "database before")
+                           "database before (--values turns them on)")
         return True, None
     return flag, None
 
@@ -1010,9 +1054,10 @@ def status_lines(name: str, store: Store) -> list[str]:
     head = f"connection {name}, {meta.get('kind', '?')} database " \
            f"{shown(meta.get('database', '?'))}"
     ours, _other = store.files()
-    off = why_off or ("as you chose" if meta.get("values") is False else "")
+    off = why_off or ("--no-values" if meta.get("values") is False else "")
     if not {FACTS, PROGRESS} & set(ours):
-        return [f"connection {name}: nothing measured yet"
+        return [f"connection {name}: nothing measured yet (truequery init "
+                f"--from-db {name} --measure)"
                 + (f". No values will be stored ({off})" if off else "")]
     lines, unread = [head], FACTS in ours and not doc
     if doc:
@@ -1027,7 +1072,11 @@ def status_lines(name: str, store: Store) -> list[str]:
             lines.append(f"  missing   {left}")
         if left_out(doc):
             lines.append(f"  left out  {left_out_text(doc)}")
-        lines.append(f"  measured  {doc['started']} to {doc['finished']}")
+        at = sorted(t["measured"]["at"] for t in done)
+        if at:
+            lines.append(f"  from      {at[0]}" + (
+                f" to {at[-1]}" if at[-1] != at[0] else "")
+                + " (rows added since aren't in them)")
     if unread:
         lines.append("  facts     not readable by this version of TrueQuery; "
                      "measure again")
@@ -1043,7 +1092,8 @@ def status_lines(name: str, store: Store) -> list[str]:
     elif doc:
         lines.append("  build     finished" + (
             f", with {_plural(asked, 'thing')} not measured" if asked else "")
-            + (f" ({GO_ON})" if limited(doc) else ""))
+            + (f" ({ADDED_NOTHING if meta.get('stuck') else GO_ON})"
+               if limited(doc) else ""))
     tables = {**(doc.get("tables") or {}), **{
         p["name"]: p["table"] for p in pieces if "table" in p}}
     older, kept = strip_ranges({"tables": tables}), values_kept(tables.values())
@@ -1053,14 +1103,14 @@ def status_lines(name: str, store: Store) -> list[str]:
                      + (f". They aren't shown ({off})" if why_off else ""))
     elif why_off and (has or older):
         lines.append(f"  values    not shown ({off}). Still in the file: "
-                     f"{has or _old_ranges(older)}. The next run removes them first")
+                     f"{has or _old_ranges(older)}. The next --measure removes them first")
     else:
         lines.append(f"  values    stored: {has}" + (f"; {out}" if out else "")
                      if has else "  values    none stored" + (f" ({off})" if off else ""))
         if has:
             lines.append(f"            {to_keep_none()}")
         if older:
-            lines.append(f"            not shown: {_old_ranges(older)}. The next run "
+            lines.append(f"            not shown: {_old_ranges(older)}. The next --measure "
                          "removes them first")
     lines.append(f"  size      {_size(store.size())}")
     lines.append(f"  where     {store.path(FACTS if FACTS in ours else PROGRESS)}")
@@ -1084,7 +1134,8 @@ def run_status(root: str, connections: dict, only: str | None) -> tuple[int, lis
         found = stores_for(target)
         mine.update(s.folder for s in found)
         if not found:
-            out.append(f"connection {name}: nothing measured yet")
+            out.append(f"connection {name}: nothing measured yet (truequery "
+                       f"init --from-db {name} --measure)")
         for store in found:
             out += status_lines(name, store)
     if not only:

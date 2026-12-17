@@ -3,17 +3,21 @@ contracts from it, and `truequery verify --schema` shows where the two
 disagree.
 
 Both read the catalog only (`TableMeta` from the adapter's
-`introspect_schema`): no table is scanned and no value is read. Nothing
-here runs in a hook, and the adapters are imported only by the caller.
+`introspect_schema`): no table is scanned and no value is read. With
+`init --from-db --measure` the caller also passes the keys `measure.py`
+found, and a draft asks about them: names and counts only. Nothing here
+runs in a hook, and the adapters are imported only by the caller.
 """
 
 from __future__ import annotations
 
 import os
+import re
 
 import yaml
 
 from truequery import contract_v2 as C2
+from truequery import facts as F
 from truequery import initfrom as IF
 from truequery import project as P
 from truequery import safewrite
@@ -25,14 +29,21 @@ HEADER = [
     "questions: answer them in the /truequery init interview (or edit this",
     "file), then remove `status: draft` from what you confirmed.",
 ]
+MEASURED_HEADER = [
+    "A draft written by `truequery init --from-db --measure` from the",
+    "database's catalog (column types, NOT NULL, primary and unique keys)",
+    "and from counting its rows. No value from the data is in it, and",
+    "nobody has confirmed it yet. The TODO lines are the",
+    *HEADER[3:],
+]
 
 
 def _key_entry(cols: tuple[str, ...]):
     return list(cols) if len(cols) > 1 else cols[0]
 
 
-def _render(contract: dict, comments: dict) -> str:
-    lines = [f"# {h}" for h in HEADER]
+def _render(contract: dict, comments: dict, header=HEADER) -> str:
+    lines = [f"# {h}" for h in header]
     s, c = IF._s, IF._comment
     for key in ("version", "dataset", "status", "inferred_from", "kind"):
         lines.append(f"{key}: {s(contract[key])}")
@@ -53,7 +64,10 @@ def _render(contract: dict, comments: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _draft(table, connection: str, dataset: str) -> dict:
+def _draft(table, connection: str, dataset: str, measured: dict | None = None
+           ) -> dict:
+    """`measured`: {"rows": n, "keys": [[column, …], …]} when the table's
+    rows were counted."""
     columns: dict[str, dict] = {}
     comments: dict = {}
     questions: list[str] = []
@@ -92,6 +106,13 @@ def _draft(table, connection: str, dataset: str) -> dict:
     elif table.unique_keys:
         grain = (f"TODO: one row per {', '.join(table.unique_keys[0])}? The "
                  "database enforces it as a unique key (no primary key)")
+    elif measured and measured["keys"]:
+        grain = (f"TODO: one row per {', '.join(measured['keys'][0])}? "
+                 f"measured: unique over {measured['rows']:,} rows (the "
+                 "database doesn't enforce it)")
+        if measured["keys"][1:]:
+            grain += "; also unique: " + "; ".join(
+                " + ".join(k) for k in measured["keys"][1:3])
     else:
         grain = ("TODO: the database enforces no primary or unique key: what "
                  "is one row?")
@@ -102,7 +123,8 @@ def _draft(table, connection: str, dataset: str) -> dict:
         "version": 2, "dataset": dataset, "status": "draft",
         "inferred_from": (f"truequery init --from-db: the catalog of "
                           f"connection {connection}, table {table.relation}; "
-                          "no rows read"),
+                          + ("its rows were counted" if measured else
+                             "no rows read")),
         "kind": "table",
         "location": {"connection": connection, "relation": table.relation},
         "grain": grain, "keys": keys, "columns": columns,
@@ -110,52 +132,121 @@ def _draft(table, connection: str, dataset: str) -> dict:
     return {"contract": contract, "comments": comments, "questions": questions}
 
 
-def plan(root: str, connection: str, tables: list) -> dict:
+def no_draft(table) -> str | None:
+    """Why a contract can't hold this table, by its names, or None."""
+    if not C2.is_valid_dotted_ident(table.relation):
+        return "a contract can't name this table"
+    bad = [c.name for c in table.columns if not C2.is_valid_ident(c.name)]
+    if bad:
+        return f"a contract can't hold the column name {bad[0]!r}" + (
+            f" (and {len(bad) - 1:,} more)" if bad[1:] else "")
+    return None
+
+
+def _described(root: str, connection: str) -> tuple[dict, dict]:
+    """({dataset: file}, {table of `connection`: file}), lower case, from
+    every contract file: one that isn't valid describes its table too. A
+    contract for a file only takes its dataset's name."""
+    datasets, tables = {}, {}
+    cdir = os.path.join(root, "contracts")
+    for name in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else ():
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in (".yaml", ".yml"):
+            continue
+        try:
+            with open(os.path.join(cdir, name), encoding="utf-8",
+                      errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        try:
+            raw = yaml.safe_load(text)
+        except (yaml.YAMLError, ValueError):       # ValueError: 2024-02-30
+            # The first of each: a note further down can name another table.
+            found = dict(reversed(_NAMES.findall(text)))
+            raw = {**found, "location": found}
+        if not isinstance(raw, dict):
+            continue
+        loc = raw.get("location") if isinstance(raw.get("location"), dict) else {}
+        dataset = str(raw.get("dataset") or raw.get("table") or "").lower()
+        datasets.setdefault(dataset, stem)
+        if loc.get("connection") in (None, connection) and not loc.get("path"):
+            tables.setdefault(str(loc.get("relation") or dataset).lower(), stem)
+    return datasets, tables
+
+
+# In a file that isn't YAML, a name is still on a line of its own.
+_NAMES = re.compile(r"^\s*(dataset|table|connection|relation):\s*[\"']?([\w.$-]+)",
+                    re.MULTILINE)
+
+
+def plan(root: str, connection: str, tables: list,
+         measured: dict | None = None) -> dict:
     """Drafts for `tables` (TableMeta), with the ones already covered by a
-    contract or that can't be a file name set aside."""
+    contract or that can't be a file name set aside. `measured`:
+    {relation: {"rows", "keys"}} from `init --measure`; then a table no
+    contract can hold is set aside too, instead of stopping a run that may
+    have taken hours."""
     config = P.load_config(root) or {}
-    existing, files, _locs = IF._existing(root)
-    covered = {}
-    for key, c in existing.items():
-        loc = c.get("location") if isinstance(c.get("location"), dict) else {}
-        if loc.get("connection") == connection:
-            covered[str(loc.get("relation") or c.get("dataset") or "").lower()] = key
+    _valid, files, _locs = IF._existing(root)
+    datasets, covered = _described(root, connection)
     by_name: dict[str, int] = {}
     for t in tables:
         name = t.relation.split(".")[-1].lower()
         by_name[name] = by_name.get(name, 0) + 1
     drafts, kept = [], []
     for t in tables:
-        if t.relation.lower() in covered or \
-                t.relation.split(".")[-1].lower() in covered:
-            kept.append({"table": t.relation, "reason": "already has a contract",
-                         "contract": covered.get(t.relation.lower()) or
-                         covered.get(t.relation.split(".")[-1].lower())})
-            continue
         bare = t.relation.split(".")[-1]
         raw = bare if by_name[bare.lower()] == 1 else t.relation.replace(".", "_")
         dataset = IF._safe_name(raw)
+        by = covered.get(t.relation.lower()) or covered.get(bare.lower())
+        if by:
+            kept.append({"table": t.relation, "reason": "already has a contract",
+                         "contract": by})
+            continue
+        if dataset.lower() in datasets:
+            kept.append({"table": t.relation, "contract": datasets[dataset.lower()],
+                         "reason": "a contract for a dataset of that name exists"})
+            continue
         if dataset.lower() in files:
             kept.append({"table": t.relation, "contract": dataset,
                          "reason": "a contract file with that name exists"})
             continue
+        counted = (measured or {}).get(t.relation)
+        why = None if measured is None else no_draft(t)
+        if not why:
+            try:
+                entry = _checked_draft(t, connection, dataset, counted, config)
+            except ValueError as exc:
+                if measured is None:
+                    raise
+                why = str(exc)
+        if why:
+            kept.append({"table": t.relation, "contract": None,
+                         "reason": f"no draft: {why}"})
+            continue
         files.add(dataset.lower())
-        entry = _draft(t, connection, dataset)
-        entry.update(name=dataset, table=t.relation,
-                     file=f"contracts/{dataset}.yaml",
-                     columns=len(t.columns))
-        text = _render(entry["contract"], entry["comments"])
-        if yaml.safe_load(text) != entry["contract"]:
-            raise ValueError(f"internal error: the draft for {t.relation} "
-                             "doesn't read back as written; nothing was written")
-        C2.validate_contract_v2(entry["contract"], entry["file"])
-        problems = C2.check_contract_connection(
-            entry["contract"], config.get("connections") or {}, entry["file"])
-        if problems:
-            raise ValueError("; ".join(problems))
-        entry["text"] = text
         drafts.append(entry)
-    return {"connection": connection, "drafts": drafts, "kept": kept}
+    return {"connection": connection, "drafts": drafts, "kept": kept,
+            "measured": measured is not None}
+
+
+def _checked_draft(t, connection: str, dataset: str, counted, config: dict) -> dict:
+    entry = _draft(t, connection, dataset, counted)
+    entry.update(name=dataset, table=t.relation,
+                 file=f"contracts/{dataset}.yaml",
+                 columns=len(t.columns), counted=bool(counted))
+    entry["text"] = text = _render(entry["contract"], entry["comments"],
+                                   MEASURED_HEADER if counted else HEADER)
+    if yaml.safe_load(text) != entry["contract"]:
+        raise ValueError(f"internal error: the draft for {t.relation} "
+                         "doesn't read back as written; nothing was written")
+    C2.validate_contract_v2(entry["contract"], entry["file"])
+    problems = C2.check_contract_connection(
+        entry["contract"], config.get("connections") or {}, entry["file"])
+    if problems:
+        raise ValueError("; ".join(problems))
+    return entry
 
 
 def write(root: str, result: dict) -> list[str]:
@@ -183,13 +274,14 @@ def render_text(result: dict, written: list[str]) -> list[str]:
         if e["file"] in written:
             lines.append(f"wrote {e['file']} (draft): connection "
                          f"{result['connection']}, table {e['table']}, "
-                         f"{IF._plural(e['columns'], 'column')}, no rows read")
+                         f"{IF._plural(e['columns'], 'column')}, "
+                         + ("rows counted" if e["counted"] else "no rows read"))
         else:
             lines.append(f"kept existing {e['file']} (a draft for {e['table']} "
                          "wasn't written over it)")
     for k in result["kept"]:
-        lines.append(f"kept: {k['table']}: {k['reason']} "
-                     f"(contracts/{k['contract']}.yaml)")
+        lines.append(f"kept: {k['table']}: {k['reason']}" + (
+            f" (contracts/{k['contract']}.yaml)" if k["contract"] else ""))
     qs = [(e["name"], q) for e in result["drafts"] if e["file"] in written
           for q in e["questions"]]
     if qs:
@@ -200,8 +292,10 @@ def render_text(result: dict, written: list[str]) -> list[str]:
                          else f"  {name}.{q}")
     lines.append(f"init --from-db: {IF._plural(len(written), 'draft contract')} "
                  f"written, {len(result['kept']) + len(result['drafts']) - len(written):,} "
-                 "kept. Read: the catalog only (no table was scanned)")
-    return lines
+                 "kept. Read: the catalog "
+                 + ("and the rows, for counts (below)" if result["measured"]
+                    else "only (no table was scanned)"))
+    return [F.shown(line) for line in lines]
 
 
 def public(result: dict, written: list[str]) -> dict:

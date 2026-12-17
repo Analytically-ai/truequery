@@ -361,7 +361,7 @@ def test_an_unreadable_choice_means_no_values(tmp_path):
             Path(store.path("store.json")).write_text(text, encoding="utf-8")
         assert store.meta_lost()
     keep, said = F.choose_values(store.meta(), None, store.meta_lost())
-    assert keep is False and "can't be read" in said
+    assert keep is False and "can't be read" in said and "--values" in said
     assert F.choose_values({}, True, True) == (True, None)
     store.remove("facts.json")
     assert not store.meta_lost()         # nothing here: a first build
@@ -521,7 +521,7 @@ def test_no_message_names_a_flag_there_isnt(tmp_path, monkeypatch, capsys):
 def test_the_choice_is_remembered():
     assert F.choose_values({}, None) == (True, None)
     assert F.choose_values({"values": False}, None)[0] is False
-    assert "turned off" in F.choose_values({"values": False}, None)[1]
+    assert "--values" in F.choose_values({"values": False}, None)[1]
     assert F.choose_values({"values": False}, True) == (True, None)
     assert F.choose_values({"values": True}, False) == (False, None)
 
@@ -763,6 +763,9 @@ def test_values_turned_off_for_all_go_but_arent_a_choice_for_the_database(tmp_pa
     assert F.remove_values(target) == F.REMOVED and F.remove_values(target) == ""
     assert SECRET not in Path(store.path(F.FACTS)).read_text(encoding="utf-8")
     assert store.meta()["values"] is True
+    with pytest.raises(F.FactsError, match="--values can't be used: facts_values: false "
+                                           "in .*config.yaml. Nothing was changed"):
+        F.refuse_values()
     F.forget(store)
     assert F.remove_values(target) == "" and not os.path.exists(store.folder)
 
@@ -784,11 +787,12 @@ def test_status_says_what_is_stored_and_how_to_keep_none(tmp_path):
     assert ("  values    stored: the list of values of 1 column (at most 50 different), "
             "and the first and last date of 1 column; no value of 4 "
             "other columns: 2 may be personal, 1 marked pii in a contract, 1 long text\n"
-            f"            to keep none: facts_values: false in {where}\n") in said()
+            "            to keep none: --no-values for this database, or facts_values: "
+            f"false in {where} for all\n") in said()
     config("facts_values: false\n")
     assert (f"  values    not shown (facts_values: false in {where}). Still in the file: "
             "the list of values of 1 column") in said()
-    assert "The next run removes them first" in said()
+    assert "The next --measure removes them first" in said()
     with store.lock():
         store.drop_values()
     assert f"none stored (facts_values: false in {where})" in said()
@@ -835,7 +839,7 @@ def test_the_ranges_of_numbers_in_an_older_file(tmp_path, text):
     assert store.facts()["tables"]["main.orders"]["measured"]["columns"]["id"] == {
         "nulls": 0, "distinct": 30, "whole": True}
     status = "\n".join(F.status_lines("shop", store))
-    assert "The next run removes them first" in status and not extremes(status)
+    assert "The next --measure removes them first" in status and not extremes(status)
     if not text:
         assert ("            not shown: the smallest and largest of 1 number column, "
                 "stored by an earlier version. The next") in status
