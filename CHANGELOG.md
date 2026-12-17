@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (2026-12-15)
+## 0.4.0 (2026-12-16)
 
 Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed
 `contract validate` but hid nothing. `verify --query` printed the values
@@ -44,7 +44,11 @@ there.
    `pii: all` or a number is now an error, and that contract's checks don't
    run until it's fixed. Where contracts mark personal data, more columns
    show as `<pii>`, including every column of a query that can't be traced
-   to its tables.
+   to its tables. While a contract that mentions `pii` has a mistake in the
+   file itself, every value is hidden, for every table, and the output names
+   the file. These are now mistakes too: a key written twice in one place,
+   an empty or null `pii:` under a column, and version 1 `columns` that mention `pii`
+   without marking (`email: "string, pii"`).
 3. **`verify_query.timeout_ms` in `DATA.md` is at most five minutes.** A
    larger value is an error.
 4. **The plugin also runs its hook when a Claude Code session starts**, in a
@@ -57,7 +61,9 @@ there.
     or `dataset: customer_data` with `relation: "main.customer data"`, as
     `init --from-db` writes it;
   - a version 1 mark that isn't a plain list: `pii: email`, a map,
-    `[{name: email}]`, `[person.email]`;
+    `[{name: email}]`, `[person.email]`, or a quoted or dotted name under
+    `columns` (`person.email: {pii: true}`), a list entry with both `name` and `column`, or a column YAML reads as a
+    word of its own (`pii: [No]`);
   - the query renames the column in a CTE's or subquery's column list,
     takes it from a later branch of a `UNION`, reads it in a CTE named like
     its table (`with person as (select * from raw.person)`), or returns the
@@ -69,16 +75,27 @@ there.
   `--reconcile`'s example keys. A query whose columns can't be traced has
   them all hidden.
 
-  Marks in a contract that isn't used (a mistake elsewhere in the file, a
-  second file for the same table) count too. That includes `truequery
-  verify`, which could print such a key's values and keep them in
-  `.truequery/evidence.jsonl`. When a file's marks can't be read, every
-  value is hidden and the file is named. A view that renames a marked
+  Marks in a second contract for the same table count too. That includes
+  `truequery verify`, which could print such a key's values and keep them
+  in `.truequery/evidence.jsonl`. **A contract that mentions `pii` and has a
+  mistake in the file itself hides every value until it's fixed**, as the
+  mistake can be in the line that names the table (`relaton: main.person`). So does a
+  `contracts/` folder that can't be read. The output names the file, and
+  `truequery contract validate` says what is wrong. A view that renames a marked
   column still needs its own contract.
 
   **Behaviour change:** a version 1 contract whose `pii` key names no
-  column (`pii: true`, `pii: all`, `pii: 3`) is now an error: `contract validate` fails on
-  it, its checks don't run, and values stay hidden until it's fixed.
+  column (`pii: true`, `pii: all`, `pii: [all]`, `pii: 3`) is now an error: `contract validate` fails on
+  it, its checks don't run, and values stay hidden until it's fixed. So is
+  a contract with the same key twice in one place: YAML keeps the last one,
+  which could drop a column or a mark without a word. And so is `pii:` with
+  nothing or `null` after it under a column, or version 1 `columns` whose text mentions
+  `pii` (`email: "string, pii"`, `[string, pii]`), a `pii` there that is
+  neither yes nor no (`pii: {level: high}`), or a list entry there that
+  mentions `pii` and doesn't name its column under `name` or `column`
+  (`{field: email, class: pii}`): write `pii: true` or
+  `pii: false` under the column. Files ending in
+  `.YAML` or `.YML` in `contracts/` and `metrics/` are read too.
 - **The receipt names a change to your own config during an agent
   session:** `review`, `verify --query`, the end of the turn and the MCP
   tools' first line name the settings (never values) changed in

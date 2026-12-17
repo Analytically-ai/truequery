@@ -835,7 +835,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
         bare = label.rpartition(".")[2]
         if bare.lower() not in pii_cache:
             pii_cache[bare.lower()] = (
-                EVERY_NAME if marks_unreadable(contracts)
+                piimask.every_name(unreliable(contracts))
+                if marks_unreadable(contracts)
                 else set() if contracts is None
                 else built if built is EVERY_NAME
                 else contract_pii(contracts, [label, bare]) | built)
@@ -1250,8 +1251,8 @@ def shown_attempt(attempts) -> int:
 # -- the result table (stdout only) and the catalog list -------------------------
 def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
     """Lowercase column names marked pii in the contracts for `tables`
-    (every contract when the tables aren't known). A contract that isn't
-    valid counts too, and for every table when it names none."""
+    (every contract when the tables aren't known), a second contract for the
+    same table included. A contract with a mistake is in `unreadable`."""
     from truequery.assertions import _pii_columns
     from truequery.contract_v2 import dataset_names
     wanted = None if tables is None else {t.lower() for t in tables}
@@ -1261,22 +1262,29 @@ def contract_pii(contracts: dict, tables: list[str] | None) -> set[str]:
         if wanted is None or names & wanted:
             out |= _pii_columns(contract)
     for raw in getattr(contracts, "left_out", ()):
-        names = dataset_names(raw)
-        if wanted is None or not names or names & wanted:
+        if wanted is None or dataset_names(raw) & wanted:
             out |= _pii_columns(raw)
     return out
 
 
 def marks_unreadable(contracts) -> list[str]:
-    """The contracts that mark personal columns in a way that can't be
-    read. When there is one, every value is treated as marked."""
+    """The contracts that can't be read, or that mark personal columns and
+    have a mistake. When there is one, every value is treated as marked."""
     return getattr(contracts, "unreadable", [])
 
 
+def unreliable(contracts) -> str:
+    return (f"the pii marks of {', '.join(marks_unreadable(contracts))} can't "
+            "be read, or can't be relied on while the file has a mistake")
+
+
 def hidden_why(contracts) -> str:
-    return (f"every value is hidden: the pii marks of "
-            f"{', '.join(marks_unreadable(contracts))} can't be read. Ask the "
-            "user about that file; don't remove a mark to see the values")
+    from truequery import project
+    how = ("put the file itself there" if all(
+        rel.endswith(project.LINK_OUT) for rel in marks_unreadable(contracts))
+        else "fix it (`truequery contract validate` says what is wrong)")
+    return (f"every value is hidden: {unreliable(contracts)}. Ask the user to "
+            f"{how}; don't remove a mark to see the values")
 
 
 def builds(contracts: dict, rel: str | None, dataset: str | None = None) -> list[str]:
@@ -1333,6 +1341,15 @@ def masked_keys(sql: str, dialect: str, keys, contracts: dict,
         for k in (str(key).lower() for key in keys))
 
 
+def hidden_keys(sides, dialect: str, keys, contracts: dict) -> bool | str:
+    """Whether example keys of these two sides are hidden, or why when it
+    isn't a mark that hides them."""
+    if marks_unreadable(contracts):
+        return unreliable(contracts)
+    return any(masked_keys(side.sql, dialect, keys, contracts,
+                           builds(contracts, side.label)) for side in sides)
+
+
 def _cell(value) -> str:
     if value is None:
         return "NULL"
@@ -1361,7 +1378,8 @@ def render_result_table(result, masked: set[int], contracts=None) -> str:
     if masked and marks_unreadable(contracts):
         title += f"; {hidden_why(contracts)}"
     elif masked:
-        title += f"; {PII_MASK} = a column a contract marks pii"
+        title += (f"; {PII_MASK} = a column a contract marks pii, or one "
+                  "that can't be told apart from it")
     header = [str(c) for c in result.columns]
     body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]
             for row in result.rows[:RESULT_ROWS]]

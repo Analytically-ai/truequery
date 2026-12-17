@@ -523,10 +523,35 @@ class ContractError(ValueError):
     pass
 
 
+def _read_contract(path: str):
+    """The YAML of a contract. A key written twice is an error: YAML would
+    keep the last one, and with it drop a column or a `pii` mark."""
+    with open(path, encoding="utf-8") as handle:
+        loader = yaml.SafeLoader(handle)
+        try:
+            node = loader.get_single_node()
+            twice = contract_v2.repeated_key(node)
+            if twice:
+                raise ContractError(f"{path}: {twice[0]!r} is written twice in "
+                                    f"the same place (line {twice[1]})")
+            return None if node is None else loader.construct_document(node)
+        finally:
+            loader.dispose()
+
+
 def load_contract(path: str) -> dict:
     try:
-        with open(path, encoding="utf-8") as handle:
-            raw = yaml.safe_load(handle)
+        return _load_contract(path)
+    except (TypeError, AttributeError, LookupError, RecursionError) as exc:
+        # YAML that Python can't hold or compare (`1:` beside `foo:`)
+        raise ContractError(
+            f"{path}: can't be read as a contract ({type(exc).__name__}: "
+            f"{str(exc)[:120]})") from None
+
+
+def _load_contract(path: str) -> dict:
+    try:
+        raw = _read_contract(path)
     except yaml.YAMLError as exc:
         raise ContractError(f"{path}: not valid YAML: {_yaml_problem(exc)}") \
             from None
@@ -552,51 +577,61 @@ def load_contract(path: str) -> dict:
         raise ContractError(f"{path}: table must be a non-empty string")
     if not isinstance(raw["keys"], list):
         raise ContractError(f"{path}: keys must be a list")
-    if contract_v2.pii_marks({"pii": raw.get("pii")})[1]:
-        raise ContractError(f"{path}: pii must be a list of column names")
+    unclear = contract_v2.unclear_mark(raw)
+    if unclear:
+        raise ContractError(f"{path}: {unclear}")
     return raw
 
 
-class Contracts(dict):
-    """{lower(table): contract}, plus what the files that were left out
-    (invalid, or a second one for a table) say about personal columns: their
-    keys and checks aren't used, their `pii` marks are.
+LINK_OUT = " (a link out of the project)"
 
-    `left_out`: the data of each such file. `unreadable`: the files that
-    can't be read, or mark something without saying which column, so no one
-    can tell what they want hidden. Pass the object itself on: a plain
-    copy of the dict drops both."""
+
+class Contracts(dict):
+    """{lower(table): contract}, plus what the files that were left out say
+    about personal columns: their keys and checks aren't used, their `pii`
+    marks are.
+
+    `left_out`: valid contracts that aren't used (a second one for a table).
+    `unreadable`: the files (or `contracts/` itself) that can't be read, or
+    that mark something personal and have a mistake, so no one can tell what
+    they want hidden. Pass the object itself on: a plain copy of the dict
+    drops both."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.left_out: list[dict] = []
         self.unreadable: list[str] = []
 
-    def leave_out(self, root: str, rel: str) -> None:
-        """Remember what `rel`, a contract that isn't used, marks. A link
-        that leaves the project isn't followed."""
+    def leave_out(self, rel: str, contract: dict) -> None:
+        """A valid contract that isn't used."""
+        self.left_out.append(contract)
+        if contract_v2.pii_marks(contract)[1]:
+            self.unreadable.append(rel)
+
+    def leave_out_invalid(self, root: str, rel: str) -> None:
+        """A file with a mistake. A link that leaves the project isn't
+        followed."""
         path = os.path.join(root, rel)
         real_root, real = os.path.realpath(root), os.path.realpath(path)
-        if not real.startswith(real_root.rstrip(os.sep) + os.sep):
-            self.unreadable.append(rel)
-            return
         try:
+            if not real.startswith(real_root.rstrip(os.sep) + os.sep):
+                self.unreadable.append(rel + LINK_OUT)
+                return
             with open(path, "rb") as handle:
                 text = handle.read()
-        except OSError:
+            if (b"pii" not in text.lower() and b"\0" not in text
+                    and b"\\" not in text):
+                return     # (UTF-16, or an escaped key, is parsed to be sure)
+            says = any([contract_v2.mentions_pii(node)
+                        for node in yaml.compose_all(text, yaml.SafeLoader)])
+            # `!pii string`, or a stray `!` or `&` before `pii: true`
+            says = says or any(
+                "pii" in str(t.value).lower() for t in yaml.scan(text, yaml.SafeLoader)
+                if isinstance(t, (yaml.TagToken, yaml.AnchorToken)))
+        except (OSError, yaml.YAMLError, ValueError, RecursionError):
+            says = True
+        if says:
             self.unreadable.append(rel)
-            return
-        if b"pii" not in text.lower() and b"\0" not in text and b"\\" not in text:
-            return     # (UTF-16, or an escaped key, is parsed to be sure)
-        try:
-            raw = yaml.safe_load(text)
-        except (yaml.YAMLError, ValueError, RecursionError):
-            self.unreadable.append(rel)
-            return
-        if not isinstance(raw, dict) or contract_v2.pii_marks(raw)[1]:
-            self.unreadable.append(rel)
-        if isinstance(raw, dict):
-            self.left_out.append(raw)
 
 
 def _format_keys(keys: list) -> str:
@@ -654,6 +689,10 @@ def load_contracts_reporting(root: str, sources: dict | None = None
     problems: list[str] = []
     cdir = os.path.join(root, "contracts")
     if not os.path.isdir(cdir):
+        if os.path.islink(cdir):
+            problems.append("contracts/: a link that doesn't lead to a folder "
+                            "that can be read")
+            out.unreadable.append("contracts/")
         return out, problems
     try:
         config = load_config(root)
@@ -664,22 +703,23 @@ def load_contracts_reporting(root: str, sources: dict | None = None
         names = sorted(os.listdir(cdir))
     except OSError as exc:
         problems.append(f"contracts/: cannot read directory: {exc}")
+        out.unreadable.append("contracts/")   # any file there could mark any column
         return out, problems
     for name in names:
-        if not name.endswith((".yaml", ".yml")):
+        if not name.lower().endswith((".yaml", ".yml")):
             continue
         rel_path = f"contracts/{name}"
         try:
             contract = load_contract(os.path.join(cdir, name))
         except (OSError, ValueError) as exc:
             problems.append(str(exc).replace(cdir + os.sep, "contracts/"))
-            out.leave_out(root, rel_path)
+            out.leave_out_invalid(root, rel_path)
             continue
         base_problems = contract_v2.check_contract_bases(
             contract, bases, rel_path)
         if base_problems:
             problems.extend(base_problems)
-            out.leave_out(root, rel_path)
+            out.leave_out(rel_path, contract)
             continue
         t_key = contract["table"].lower()
         if t_key in seen_files:
@@ -687,7 +727,7 @@ def load_contracts_reporting(root: str, sources: dict | None = None
             problems.append(
                 f"{rel_path}: duplicate contract for dataset "
                 f"{contract['table']!r} (already defined in {prev})")
-            out.leave_out(root, rel_path)
+            out.leave_out(rel_path, contract)
             continue
         seen_files[t_key] = rel_path
         out[t_key] = contract
@@ -768,6 +808,14 @@ def _find_project_root(start_path: str, fallback: str) -> str:
         cur = parent
 
 
+def _listed(folder: str, root: str) -> list[str]:
+    try:
+        return sorted(os.listdir(folder))
+    except OSError as exc:
+        raise ContextError(f"{_rel(folder, root)}/: cannot read directory: "
+                           f"{exc.strerror or exc}") from None
+
+
 def validate_contracts_and_metrics(
     root: str,
     paths: list[str] | None = None,
@@ -794,9 +842,12 @@ def validate_contracts_and_metrics(
                                ("metrics", "metric")):
             dpath = os.path.join(eff_root, kind_dir)
             if not os.path.isdir(dpath):
+                if os.path.islink(dpath):
+                    raise ContextError(f"{kind_dir}/: a link that doesn't lead "
+                                       "to a folder that can be read")
                 continue
-            for name in sorted(os.listdir(dpath)):
-                if name.endswith((".yaml", ".yml")):
+            for name in _listed(dpath, root):
+                if name.lower().endswith((".yaml", ".yml")):
                     target_files.append((os.path.join(dpath, name), kind))
     else:
         target_files = []
@@ -806,8 +857,8 @@ def validate_contracts_and_metrics(
                 base_name = os.path.basename(abs_p.rstrip("/\\"))
                 if base_name in ("contracts", "metrics"):
                     k = "contract" if base_name == "contracts" else "metric"
-                    for name in sorted(os.listdir(abs_p)):
-                        if name.endswith((".yaml", ".yml")):
+                    for name in _listed(abs_p, root):
+                        if name.lower().endswith((".yaml", ".yml")):
                             target_files.append(
                                 (os.path.join(abs_p, name), k))
                 else:
@@ -817,15 +868,15 @@ def validate_contracts_and_metrics(
                         sd = os.path.join(abs_p, sub_dir)
                         if os.path.isdir(sd):
                             found_sub = True
-                            for name in sorted(os.listdir(sd)):
-                                if name.endswith((".yaml", ".yml")):
+                            for name in _listed(sd, root):
+                                if name.lower().endswith((".yaml", ".yml")):
                                     target_files.append(
                                         (os.path.join(sd, name), k))
                     is_proj_root = any(
                         os.path.exists(os.path.join(abs_p, m))
                         for m in ("DATA.md", "dbt_project.yml", ".git"))
                     if not found_sub and not is_proj_root:
-                        for name in sorted(os.listdir(abs_p)):
+                        for name in _listed(abs_p, root):
                             full = os.path.join(abs_p, name)
                             if os.path.isfile(full) and name.endswith(
                                     (".yaml", ".yml")):
@@ -873,8 +924,8 @@ def validate_contracts_and_metrics(
     first_in_cdir: dict[str, str] = {}
     cdir_eff = os.path.abspath(os.path.join(eff_root, "contracts"))
     if os.path.isdir(cdir_eff):
-        for cname in sorted(os.listdir(cdir_eff)):
-            if not cname.endswith((".yaml", ".yml")):
+        for cname in _listed(cdir_eff, root):
+            if not cname.lower().endswith((".yaml", ".yml")):
                 continue
             cfull = os.path.abspath(os.path.join(cdir_eff, cname))
             crel = _rel(cfull, root)
@@ -892,8 +943,8 @@ def validate_contracts_and_metrics(
     first_in_mdir: dict[str, str] = {}
     mdir_eff = os.path.abspath(os.path.join(eff_root, "metrics"))
     if os.path.isdir(mdir_eff):
-        for mname in sorted(os.listdir(mdir_eff)):
-            if not mname.endswith((".yaml", ".yml")):
+        for mname in _listed(mdir_eff, root):
+            if not mname.lower().endswith((".yaml", ".yml")):
                 continue
             mfull = os.path.abspath(os.path.join(mdir_eff, mname))
             try:
@@ -1289,7 +1340,7 @@ def contracts_fingerprint(root: str, dirs=("contracts", "metrics")
         except OSError:
             continue
         for name in names:
-            if not name.endswith((".yaml", ".yml")):
+            if not name.lower().endswith((".yaml", ".yml")):
                 continue
             full = os.path.join(folder, name)
             try:

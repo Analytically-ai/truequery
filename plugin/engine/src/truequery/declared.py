@@ -205,7 +205,7 @@ def invalid_declarations(root: str) -> list[str]:
                            (m_problems, "its checks didn't run")):
         for problem in problems:
             path, sep, why = problem.partition(": ")
-            if not sep or not path.endswith((".yaml", ".yml")):
+            if not sep or not path.lower().endswith((".yaml", ".yml")):
                 path, why = "a contract or metric", problem
             out.append(f"{path} is not valid ({why.strip()}): {tail}")
     return out

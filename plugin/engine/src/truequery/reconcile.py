@@ -166,7 +166,7 @@ def _plural(n: int, word: str) -> str:
 
 
 def run(runner, left: Side, right: Side, *, keys, measures, expect,
-        pii_keys: bool, only=("left", "right"),
+        pii_keys: bool | str, only=("left", "right"),
         distinct: bool = True, left_columns=None) -> Reconciliation:
     """The comparison. `runner` is resultcheck.Runner (gate, caps). Raises
     RuntimeError(reason) when not even the row counts could be read.
@@ -244,8 +244,10 @@ def run(runner, left: Side, right: Side, *, keys, measures, expect,
                 if ex is not None:
                     rec.examples[tag] = [list(r) for r in ex.rows[:EXAMPLE_KEYS]]
             elif n and pii_keys:
-                rec.examples_hidden = ("examples not shown: a key column is "
-                                       "personal data (pii) in a contract")
+                rec.examples_hidden = "examples not shown: " + (
+                    pii_keys if isinstance(pii_keys, str) else
+                    "a key column is personal data (pii) in a contract, or "
+                    "can't be told apart from one that is")
     else:
         rec.not_checked.append("key overlap: no --keys given, so only the row "
                                "counts" + (" and totals" if measures else "")
@@ -350,6 +352,8 @@ def to_dict(rec: Reconciliation, *, with_values: bool = True) -> dict:
         out["totals"] = {c: [None if v is None else str(v) if isinstance(v, Decimal)
                              else v for v in pair] for c, pair in rec.totals.items()}
         out["examples"] = rec.examples
+        if rec.examples_hidden:
+            out["examples_hidden"] = rec.examples_hidden
     return out
 
 
@@ -576,9 +580,7 @@ def check_declared(runner, sql: str, plan: dict, *, target: str,
     gate = sql_gate.check_readonly(right.sql, dialect)
     if not gate.ok:
         return undecided(f"{against} isn't a read-only query ({gate.reason})")
-    pii_keys = any(RC.masked_keys(side.sql, dialect, keys, contracts,
-                                  RC.builds(contracts, side.label))
-                   for side in (left, right)) or any(
+    pii_keys = RC.hidden_keys((left, right), dialect, keys, contracts) or any(
         (plan.get("columns") or {}).get(c, {}).get("pii") for c in keys)
     only = {"equal": ("left", "right"), "subset_of": ("left",),
             "superset_of": ("right",)}[relation]

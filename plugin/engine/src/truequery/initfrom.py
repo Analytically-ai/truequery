@@ -1541,7 +1541,7 @@ def _existing(root: str) -> tuple[dict, set, list]:
     files = set()
     if os.path.isdir(cdir):
         files = {os.path.splitext(n)[0].lower() for n in os.listdir(cdir)
-                 if n.endswith((".yaml", ".yml"))}
+                 if n.lower().endswith((".yaml", ".yml"))}
     return contracts, files, locations
 
 
