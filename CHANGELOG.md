@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (2026-12-15)
+## 0.4.0 (2026-12-16)
 
 Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed
 `contract validate` but hid nothing. `verify --query` printed the values
