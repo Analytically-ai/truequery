@@ -36,6 +36,7 @@ BANNED_IMPORT_PREFIXES = (
     "snowflake",
     "truequery.adapters",
     "truequery.facts",
+    "truequery.factstool",
     "truequery.measure",
     "truequery.measurelinks",
     "truequery.measuresql",
@@ -239,6 +240,9 @@ def test_call_guard_mcp_subprocess_all_tools(tmp_path):
          "params": {"name": "truequery_review", "arguments": {"paths": ["q.sql"]}}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
          "params": {"name": "truequery_rules", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+         "params": {"name": "truequery_facts",
+                    "arguments": {"question": "search", "text": "orders"}}},
     ]
     if duckdb_ready:
         requests.append({
@@ -267,8 +271,12 @@ sys.exit(main(["mcp", "--root", {str(proj)!r}]))
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     frames = [json.loads(line.decode("utf-8"))
               for line in proc.stdout.split(b"\n") if line]
-    expected_count = 6 if duckdb_ready else 5
+    expected_count = 7 if duckdb_ready else 6
     assert len(frames) == expected_count
+    # No facts here: an answer, not a crash (tests/test_facts_tool.py asks
+    # the questions with sockets and SQLite blocked).
+    facts = frames.pop(5)["result"]
+    assert facts["isError"] and "DATA.md declares none" in facts["content"][0]["text"]
     for frame in frames[1:]:
         assert frame["result"]["isError"] is False, frame
     if duckdb_ready:

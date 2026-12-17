@@ -750,6 +750,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             except AE.AdapterError as exc:
                 print(f"truequery: the query couldn't run: {exc}",
                       file=sys.stderr)
+                if getattr(exc, "unknown", None):
+                    from truequery import factstool
+                    close = factstool.hint(root, name, connections, exc.unknown, sql)
+                    if close:
+                        print(f"truequery: {close}", file=sys.stderr)
                 return EXIT_UNVERIFIED
             # 5. The result checks.
             checks, extra = RC.run_checks(
@@ -904,9 +909,12 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_facts(args: argparse.Namespace) -> int:
-    """`facts status` and `facts forget`: connect to nothing."""
+    """`facts`: what is stored, the questions about it (`factstool.py`),
+    and how it goes away. Connects to nothing."""
     from truequery import facts  # not loaded by hooks
     root = os.path.abspath(".")
+    if args.facts_command in FACTS_QUESTIONS:
+        return _ask_facts(root, args)
     only = args.connection
     forget_all = getattr(args, "all", False)
     if args.facts_command == "forget" and bool(only) == forget_all:
@@ -927,6 +935,29 @@ def cmd_facts(args: argparse.Namespace) -> int:
         print(line)
     for line in err:
         print(line, file=sys.stderr)
+    return code
+
+
+# `truequery facts <question>`: the names of its arguments.
+FACTS_QUESTIONS = {"search": ("words",), "table": ("table",),
+                   "path": ("table", "other"), "name": ("name",)}
+
+
+def _ask_facts(root: str, args: argparse.Namespace) -> int:
+    from truequery import factstool
+    asked = [" ".join(v) if isinstance(v, list) else v for v in
+             (getattr(args, a) for a in FACTS_QUESTIONS[args.facts_command])]
+    try:
+        config = P.load_config(root) or {}
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    code, out, err = factstool.answer(root, config, args.facts_command, asked,
+                                      args.connection, args.page)
+    if out:
+        print(out)
+    if err:
+        print(err, file=sys.stderr)
     return code
 
 
@@ -1325,6 +1356,10 @@ def cmd_context(args: argparse.Namespace) -> int:
             "--query <file.sql> (or --sql \"...\")")
         directives.append(_context_catalog(root, conn_name, conns,
                                            tables if args.target else None))
+    if conns:
+        with contextlib.suppress(Exception):   # context must never fail on this
+            from truequery import factstool
+            directives += factstool.context_lines(root, config)
     if data["readable"]:
         names = data["readable"]
         if len(names) <= CONTEXT_DATA_LIMIT:
@@ -2203,8 +2238,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_facts = sub.add_parser(
         "facts", help="the facts `truequery init --from-db NAME --measure` "
-                      "keeps about a database, outside the project: what is "
-                      "stored, and how to remove it (never connects)")
+                      "keeps about a database, outside the project: find a "
+                      "table, its links and how to join two, see what is "
+                      "stored, remove it (never connects)")
     p_facts_sub = p_facts.add_subparsers(dest="facts_command", required=True)
     p_fstat = p_facts_sub.add_parser(
         "status", help="what is stored, from when, with or without values, "
@@ -2218,6 +2254,25 @@ def build_parser() -> argparse.ArgumentParser:
                           help="this connection's facts")
     p_forget.add_argument("--all", action="store_true",
                           help="every database's facts on this machine")
+    for question, about, what in (
+            ("search", "tables, columns and stored values that match some words",
+             {"words": "what to look for"}),
+            ("table", "one table: keys, look-alikes, links, then its columns",
+             {"table": "a table, or TABLE.COLUMN for all that is known of one "
+                       "column"}),
+            ("path", "how to join two tables, and which rows that repeats",
+             {"table": "one table", "other": "the other table"}),
+            ("name", "the closest real names for a table or column that "
+                     "doesn't exist", {"name": "the name that doesn't exist"})):
+        p_ask = p_facts_sub.add_parser(question, help=about)
+        for arg, text in what.items():
+            p_ask.add_argument(arg, metavar=arg.upper(), help=text,
+                               **({"nargs": "+"} if arg == "words" else {}))
+        p_ask.add_argument("--connection", default=None, metavar="NAME",
+                           help="the connection in DATA.md (default: "
+                                "default_connection, or the only one)")
+        p_ask.add_argument("--page", type=int, default=1, metavar="N",
+                           help="a later page of a long answer")
     p_facts.set_defaults(func=cmd_facts)
 
     p_scaffold = sub.add_parser(

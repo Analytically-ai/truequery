@@ -34,6 +34,35 @@
   `pii` never get one. Without `--measure`, `init --from-db` reads no
   rows, as before.
   [Databases →](docs/databases.md#measured-facts-sqlite-and-mysql)
+- **Ask those facts before writing SQL:** `truequery facts search`, `table`,
+  `path` and `name`, and one new MCP tool, `truequery_facts` (nine in all).
+  They find the tables for a question with look-alikes side by side, show one
+  table's keys, links and columns, write out the join between two tables and
+  say whose rows it repeats, and find the real name behind a wrong one. They
+  read only the facts file: no database, no network, no model. Every answer
+  says when the facts were measured and that nobody confirmed them. When
+  `verify --query` fails because the database doesn't know a table or a
+  column, the message adds the closest real names, if there are facts.
+  `truequery context` says when there are facts. The skill looks tables up
+  first then, and never makes facts by itself.
+- **The facts also name what is only likely, as candidates to judge:**
+  - `facts table` and `facts search` list up to 8 tables that may hold the
+    same thing as one: they share rare words of its name or many of its
+    columns, or they match on three columns or more (at least half of one
+    side's values are in the other), without being near-copies. A table that
+    only resembles one of those comes last and says so. Beside each is what
+    differs: rows, what one row is, columns only one of them has, dates, short
+    lists. Expect wrong ones too, above all in large schemas.
+  - pairs of columns below the bar for a link (the names fit and some values
+    are found, or most are and the names say nothing) are measured and kept in
+    a list of their own. `facts path` and `facts table` show them with the
+    share found each way and the rows per value in both. They are never used
+    as a link. The build asks at most one more query per table for them (30 in
+    a small database). Facts measured before work out their links once again,
+    and keep their tables.
+  - `facts path` also names the columns that have the same name in both tables
+    and aren't in the joins it shows, with the share of values in common where
+    the database has counted it.
 - **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
   too) with "stopped" and exit 130. On SQLite it was reported as a failed
   query.

@@ -354,7 +354,8 @@ may suggest a pair and ask the owner for the relation.
 
 **Over MCP,** `truequery_verify_query`, `truequery_verify_schema`,
 `truequery_verify_reconcile` and `truequery_verify` do the same, with the connection string only from the
-MCP server's environment (`dsn_env`): see [MCP](mcp.md).
+MCP server's environment (`dsn_env`): see [MCP](mcp.md). `truequery_facts`
+answers questions from [measured facts](#measured-facts-sqlite-and-mysql).
 
 ## MySQL, read-only
 
@@ -626,6 +627,23 @@ project is refused. The file holds:
   the columns in either), and how they differ. Also tables cut down from a
   larger one: at least 8 columns in common, and 90% of the smaller table's.
   At most 5 pairs per table;
+- link candidates: pairs of columns that are no link but may have something to
+  them. Either the names fit and at least 10% of the values are found, or the
+  names say nothing and at least half are, more than by accident. They are in
+  a list of their own (`link_candidates`), with the same numbers as a link.
+  TrueQuery never joins on them, works nothing out from them and leaves them
+  out of the draft contracts. At most 2 per column (4 for a key) and 6 per
+  table, and for all of them together at most one query per table of the
+  database (30 in a small one). The rest are counted;
+- same names: for two columns of one name that are no link, how many of each
+  one's values the other has (`same_names`). The database counted it, the way
+  a join compares the two. Part of it comes from the search for links; the
+  queries that the candidates didn't need are spent on the rest, names in the
+  fewest tables first. Dates, and numbers that are no id and no table's key,
+  aren't asked about, and a name in more than 12 tables only against a key. At
+  most 10 pairs per table are kept. Where SQLite would find other values with
+  the two columns written the other way round (a `COLLATE` on one of them),
+  nothing is kept;
 - what wasn't measured, and why, with one count of it (`missing`). The
   summary and `truequery facts status` show it too, apart from the pairs
   left out by choice (only the likeliest few per column or table are looked
@@ -675,8 +693,9 @@ stored unless you turn them off. A number column with more than 50 different
 values keeps none, not even its smallest and largest. Nor does a column
 that holds dates as text or as numbers (`20240131`, or seconds since 1970)
 under another type: TrueQuery goes by the type and doesn't guess. Values are
-only in that file: no command prints them, and none goes into a
-contract, the evidence or a receipt. The summary says how many columns have
+only in that file. The questions below print them, in quotes, to standard
+output or the MCP answer and nowhere else: none goes into a contract, the
+evidence, a receipt or an error message. The summary says how many columns have
 values in the file, which have lists (the first five; `--json` names them
 all), how many were left out, where the file is and how to keep none:
 
@@ -728,6 +747,92 @@ Either way the next `--measure` first removes the values stored before, also
 when the run then fails. Until then your config already hides them:
 nothing that reads the facts sees a value. `truequery facts forget` removes
 everything at once.
+
+**Ask before you write SQL.** Four questions read the facts file. They
+never connect to the database, and they work in any agent or terminal:
+
+```
+truequery facts search unpaid orders by region   # tables, columns and values that match
+truequery facts table orders                     # one table (orders.status: one column)
+truequery facts path orders customers            # how to join two tables, in up to 3 steps
+truequery facts name custmer_id                  # the closest real names
+```
+
+- `search` lists the best tables first (at most 25) and puts tables that
+  look alike next to each other, with what tells them apart. It matches
+  words and parts of words, not meanings: a search for "women" won't find a
+  `gender` column. It names every word it didn't find, and those it found
+  only as a part of a name. A small word ("in",
+  "or", "show") counts only when it is a whole table, column or value name;
+  otherwise the answer lists it as ignored. In small letters it never puts a
+  table before one that matches another word. It never says which of two
+  similar tables is right.
+- `table` shows keys, look-alikes and joins first, then every column. "One
+  row per X" is said only of a key with no empty cells. A unique column with
+  empty cells reads "no value twice where filled", with how many are empty.
+- `search` and `table` also name tables that **may hold the same thing**: up
+  to 8 that share rare words of their name or many of their columns with the
+  table, or match it on three columns or more, without being near-copies. A
+  column matches another when at least half of the values of one are in the
+  other; the line says the lowest share. A word or a column that half the
+  tables have says nothing, and neither does a column that 40 tables have.
+  Tables that only resemble one of these come last, marked "like X". `table`
+  puts the differences beside each: rows, what one row is, the columns only
+  one of them has, dates and short lists of values that differ. With more than
+  four such tables the lines are shorter: how many columns match, and two that
+  only the other has. These are candidates from names, types and values:
+  TrueQuery doesn't know what a name means, so you (or the agent) choose. In a
+  large schema expect wrong ones too, above all tables of one shape, such as
+  many lists of codes or many event logs.
+- `path` writes the join out and says whose rows it repeats, how many times,
+  and what to do about it. Those are counts of the values both tables have.
+  "May be REPEATED" means the two columns weren't compared with each other, so
+  only the most it can be is known. Where the join or one of its columns calls
+  values equal that are written in different ways (`a` and `A`, or `1` and
+  `01`), it says so, and to bring both columns to one type and one text rule before you aggregate. For a
+  column that only holds the same values as the one compared, the rows per
+  value of such a join "weren't measured", unless both have each value once or
+  compare text by one rule. They weren't either when the two may not spell all
+  the values alike and the join may tell spellings apart; then it doesn't say
+  how many values match.
+  It says what each link is based on: declared, measured, or columns that hold
+  the same values. A join that returns no rows, such as a declared link nobody
+  filled, says so and comes last. When it finds none it says what wasn't
+  measured anywhere in the database, and names the columns TrueQuery never
+  compares: bytes, JSON, true/false, times, numbers with fractions and texts
+  over 100 characters. "No path" never means there is none. A column that
+  fits another by name only, where the other just counts rows (a
+  `sort_order`), is named as a guess to check, not as a link; `table` lists
+  it under "Can't tell". A link candidate is shown under "Not counted as
+  links", with the share of values found each way, the rows per value in both
+  and the share a link would need. It never becomes a path. Another line
+  names up to 8 columns that have the same name in both tables and aren't in
+  the joins above, with the share of the first table's values that the second
+  has, where the database counted it, else under "share not known", "never
+  compared" or "empty in one of them". Names that more than half of the
+  tables have, such as a load date, are only counted there. Both come before
+  a list of paths.
+- `name` finds the real name behind a wrong one.
+
+`path` lists links in one step first. When each of them repeats rows of
+both tables, it also looks for a path through another table that doesn't,
+and the first line says so.
+
+Add `--connection NAME` when `DATA.md` declares several and no default. An
+answer has at most 4,000 characters; its last line says how to get the next
+page. Exit codes: 0 answered (also when nothing matched), 2 nothing is
+measured yet, or no such table or page. The facts are as old as the date on
+the first line, and nobody has confirmed them. A column marked `pii: true`
+after the facts were made shows no values. While a contract that
+mentions `pii` has a mistake in the file, no value is shown at all, and
+`search` and `table` name the file and the mistake.
+
+When there are facts, `truequery context` says so in one line, with how many
+tables and from when.
+
+When a database refuses a query in `verify --query` because a table or
+column doesn't exist, and there are facts for it, the message ends with the
+closest real names. The query itself is never refused or changed for it.
 
 ```
 truequery facts status                       # what is stored, and where
