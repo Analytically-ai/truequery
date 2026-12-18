@@ -8,8 +8,10 @@ joined rows": the usual fix, COUNT(DISTINCT u.id), could only answer 1.
 
 `settle` turns such a finding into a pass that says what was counted, when
 the query and the data both show it. It runs after every other check, asks
-at most MAX_QUERIES extra queries per verify, and leaves the finding as it
-was when one can't run. Its queries return counts only.
+at most MAX_QUERIES extra queries for each SELECT the fan-out check
+measured (the main query, a CTE, a derived table, a set-operation branch),
+all within the result checks' budget, and leaves the finding as it was
+when one can't run. Its queries return counts only.
 """
 
 from __future__ import annotations
@@ -39,6 +41,11 @@ class Case:
     aggs: list
     joined: int
     distinct: int
+    # " per group", " per partition" (a window) or "": None reads the
+    # query's GROUP BY.
+    per: str | None = None
+    # A window measure's PARTITION BY list (its groups); None: GROUP BY.
+    partition: list | None = None
 
 
 class _Data:
@@ -46,14 +53,17 @@ class _Data:
 
     def __init__(self, runner, contract_keys: dict, catalog: dict):
         self.runner, self.contract_keys = runner, contract_keys
-        self.catalog, self.left = catalog, MAX_QUERIES
+        self.catalog = catalog
+        self.spent: dict = {}   # queries asked per scope (one SELECT)
+        self.scope = None
 
     def counts(self, sql: str, name: str) -> tuple[int, ...] | None:
         runner = self.runner
-        if self.left < 1 or runner.attempts >= runner.max_probes \
+        spent = self.spent.get(self.scope, 0)
+        if spent >= MAX_QUERIES or runner.attempts >= runner.max_probes \
                 or runner.left_ms() < 1:
             return None
-        self.left -= 1
+        self.spent[self.scope] = spent + 1
         res, _ = runner.run(sql, f"{RC.FANOUT} on {name}: what COUNT counts")
         return None if res is None else tuple(int(v or 0) for v in res.rows[0])
 
@@ -62,6 +72,7 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
            catalog: dict) -> None:
     data = _Data(runner, contract_keys, catalog)
     for case in cases:
+        data.scope = id(case.shape)   # MAX_QUERIES per SELECT measured
         found = findings[case.index]
         kind = _sign(case, data)
         ratio = _under_conditional_count(case, data)
@@ -69,20 +80,27 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
         if source is None:
             continue
         if kind and _confirmed(case, kind, data):
-            how = (f"each group is one {case.name} row" if kind == GROUPED
+            group = "group" if case.partition is None else "partition"
+            how = (f"each {group} is one {case.name} row" if kind == GROUPED
                    else f"the WHERE picks one {case.name} row")
             findings[case.index] = replace(
                 found, status="pass", fix="",
                 why=f"{found.why.partition(':')[0]} ({case.joined:,} joined "
                     f"rows for {case.distinct:,} distinct {case.name} "
                     f"({', '.join(case.key)})"
-                    f"{' per group' if case.shape.grouped else ''}) and "
+                    f"{_per(case)}) and "
                     f"{_counted(case)}, one per {source} row ({how})",
                 metrics={**found.metrics, "counts_joined_rows": kind})
         elif ratio:
             findings[case.index] = replace(found, fix=(
                 f"{found.fix}; or, if the ratio is about the joined rows and "
                 f"not about {case.name} rows, write COUNT(*)"))
+
+
+def _per(case: Case) -> str:
+    if case.per is not None:
+        return case.per
+    return " per group" if case.shape.grouped else ""
 
 
 # -- the sign in the query, and what the data has to confirm ----------------------
@@ -95,7 +113,8 @@ def _sign(case: Case, data) -> str | None:
         return None
     if _grouped_by_key(case, data):
         return GROUPED
-    if _pins(case, data) and (case.shape.grouped or case.distinct == 1):
+    if _pins(case, data) and (case.shape.grouped or case.partition
+                              or case.distinct == 1):
         return PICKED
     return None
 
@@ -131,11 +150,15 @@ def _confirmed(case: Case, kind: str, data) -> bool:
 
 
 def _grouped_by_key(case: Case, data) -> bool:
-    group = case.shape.select.args.get("group")
-    if group is None or any(v for k, v in group.args.items()
-                            if k != "expressions"):
-        return False   # WITH ROLLUP adds a row over every group
-    exprs, _ = RC._group_exprs(case.shape.select)
+    """GROUP BY (or a window's PARTITION BY) holds the table's whole key."""
+    if case.partition is not None:
+        exprs = case.partition
+    else:
+        group = case.shape.select.args.get("group")
+        if group is None or any(v for k, v in group.args.items()
+                                if k != "expressions"):
+            return False   # WITH ROLLUP adds a row over every group
+        exprs, _ = RC._group_exprs(case.shape.select)
     held = {e.name.lower() for e in map(_unparen, exprs or [])
             if isinstance(e, exp.Column) and _owner(e, case, data) == case.alias}
     return {k.lower() for k in case.key} <= held
@@ -183,8 +206,8 @@ def _row_source(case: Case, data) -> str | None:
         key = RC._key_for(name, node, data.contract_keys,
                           data.runner.adapter, data.runner.dialect)
         if not key or data.counts(RC.fanout_sql(
-                case.shape, joined[0], key, data.runner.dialect),
-                case.name) != (case.joined, case.joined):
+                case.shape, joined[0], key, data.runner.dialect,
+                case.partition), case.name) != (case.joined, case.joined):
             return None
     return f"{name} ({joined[0]})" if name == case.name else name
 

@@ -1,5 +1,106 @@
 # Changelog
 
+## Unreleased
+
+- **`result/join-fanout` checks window functions.** A query with
+  `ROW_NUMBER`, `RANK`, `LAG` or another ranking or navigation function
+  used to be skipped whole ("it uses window functions"). Those add nothing
+  up, so they no longer stop the check. `SUM`, `AVG` or `COUNT` used as a
+  window over a whole partition (`AVG(i.mem) OVER (PARTITION BY m.status)`,
+  or `OVER ()`) is now checked like a grouped aggregate, with the partition
+  as the group: a join that repeats a table's rows inside a partition is a
+  finding that says it is a window. Not checked, and named under "Not
+  checked": a running or framed window aggregate (`ORDER BY` or a frame in
+  `OVER`), and a window aggregate in a query that also groups, which adds
+  up group rows, not table rows. The grouped aggregates beside it are
+  checked as before. A `COUNT` of a table's key in a window partitioned by
+  that key counts the joined rows, as it does with `GROUP BY` that key.
+  `STDDEV`, `VARIANCE` and their `_SAMP`/`_POP` forms (MySQL's `STD`,
+  T-SQL's `STDEV`, `STDEVP`, `VAR`, `VARP`) are now measured like `AVG`,
+  grouped or as a window: repeated rows weight them the same way.
+  An `AVG` over a table whose database key (primary or unique, not only
+  a contract's) is in the `GROUP BY` or `PARTITION BY` now passes, grouped
+  or as a window: each group holds one of its rows, so the repeats all
+  carry the same value (`SUM` there is still a finding, and so is
+  `STDDEV_SAMP`: one row gives NULL, its repeats 0).
+  A window beside a function TrueQuery doesn't know isn't measured (the
+  function may be an aggregate).
+- **`result/join-fanout` checks aggregates in CTEs, derived tables and
+  set-operation branches.** Before, it looked only at the main `SELECT`:
+  an aggregate in a CTE whose outer query only joins or lists its results
+  said "no aggregate in the SELECT list", and any `UNION`, `INTERSECT` or
+  `EXCEPT` skipped the whole query. Now each `SELECT` with both a join
+  and an aggregate is checked on its own: the main query first, then each
+  CTE, derived table and branch in the order they are written, at most 4
+  per query (the rest are named under "Not checked", the first 3 by name).
+  Its line names it ("orders rows repeat after the join in the CTE `st`:
+  …"), and `--json` has it as `scope` on every fan-out line ("the main
+  query" for the main one). A CTE, derived table or branch is measured
+  only when one of its totals reaches the answer over all of its rows;
+  otherwise it is named as not checked: "the outer query keeps only some
+  of its rows" (a `WHERE`, `HAVING`, `QUALIFY`, `LIMIT`, `OFFSET` or
+  `DISTINCT ON` in a `SELECT` on the way out, unless it reads only the
+  totals and the totals are in the output (`SELECT id, s … WHERE s > 100`
+  and `SELECT id, s … ORDER BY s DESC LIMIT 1` stay measured; such a
+  condition keeps the check on even when it happens to keep only groups
+  without repeats); a
+  join of it on anything but equalities of its group columns; an inner
+  join to a filtered side, such as `JOIN vip ON vip.id = pu.id` with `vip`
+  a CTE with a `WHERE`, unless it is the preserved side of an outer join;
+  `INTERSECT` or `EXCEPT`), or "its total isn't used in the answer" (an
+  unused CTE, or a total nobody reads). So `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu
+  WHERE id = 3` is not a finding, though `pu` repeats rows for other
+  users. Also named as not checked: one that reads a column of an outer
+  query, a `LATERAL` subquery (or `APPLY`), one that reads a CTE defined
+  after it (SQLite reads that CTE; other databases read a table of that
+  name) or a name that is a CTE elsewhere in the query. A query whose
+  `WITH` is `RECURSIVE` isn't checked at all (one line says so). The
+  CTEs it reads are carried into its counting query. `GROUP BY ALL` is
+  read as the `SELECT` list's other columns (before, the whole query was
+  one group, a false alarm); `ROLLUP`, `CUBE` and `GROUPING SETS` are
+  named as not checked. A window that partitions by a name from its own
+  `SELECT` list is named as not checked, not a database error. The 40-query budget
+  and the time cap are shared by the whole query; the CTEs, derived tables
+  and branches run last, after the checks on the final result, so they
+  can't use up the budget first. The empty-result, all-NULL, value and
+  NULL-input checks are about the final result and stay on the main query.
+- **`sql/accidental-cross-join` is quiet when a side is at most one row
+  and nothing adds it up.** `WITH m AS (SELECT COUNT(*) c FROM a WHERE …),
+  i AS (SELECT COUNT(*) c, AVG(x) v FROM b WHERE …) SELECT m.c, i.c, i.v
+  FROM m, i` puts two totals side by side, and pairing with one row
+  repeats nothing. The rule is now quiet when both sides are at most one
+  row, or when one side is and no additive aggregate of that `SELECT`
+  adds up the one-row side's value on its own. It still fires on `SUM`,
+  `COUNT` of a column, SQLite's `TOTAL`, `GROUP_CONCAT`, `STRING_AGG`,
+  `LISTAGG` or `ARRAY_AGG` whose argument reads the one-row side and no
+  column of the other side, as in `SELECT SUM(m.c) FROM m, orders`, and
+  says so: "m is at most one row, but it has no join predicate: its value
+  is repeated once per row of orders, and SUM(m.c) adds up every copy",
+  with the fix to aggregate orders first. Quiet: `SELECT o.*, m.c FROM
+  orders o, m`, `COUNT(*)`, `AVG`, `MIN`, `MAX`, `STDDEV` or `VARIANCE` of
+  the one-row side (one repeated value gives that value), a `DISTINCT`
+  aggregate, and an aggregate that also reads the other side
+  (`SUM(o.amount * m.fx)` counts each order once). A known limit of that:
+  `SUM(CASE WHEN o.status = 'paid' THEN m.c END) FROM orders o, m` is
+  quiet, though it adds `m.c` once per paid order. When the one-row side
+  is a `*` and an unqualified column can't be placed, the rule fires with
+  its general message, not "its value is repeated". A side is at most one row, from the SQL
+  alone, when it is a CTE or derived table whose `SELECT` has aggregates and no
+  `GROUP BY` (and no window or set-returning function in its `SELECT`
+  list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW
+  ONLY`), a `SELECT` with no `FROM`, or a CTE that only joins such sides.
+  Still flagged: a CTE with a `GROUP BY`, plain tables on both sides, any
+  CTE of a `WITH RECURSIVE`, a side with a function TrueQuery doesn't know
+  in its `SELECT` list (it may return many rows), and, outside SQLite, a
+  name inside a CTE that only a later CTE defines (a table there). An
+  unqualified column in an aggregate counts as the one-row side's unless
+  its column list shows otherwise, and as the other side's when it does. An explicit `CROSS JOIN` stays quiet,
+  as before. Not seen: an outer query that adds up the repeated value
+  through a derived table or CTE (`SELECT SUM(x.c) FROM (SELECT m.c FROM
+  orders, m) x`). Past 50 levels of CTEs or derived tables (or on a
+  `RecursionError`) the rule doesn't decide one row and fires as before;
+  a long chain of CTEs is read once each, not once per reference.
+
 ## 0.4.0 (2026-12-16)
 
 Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed

@@ -372,6 +372,7 @@ def _same_column_eq(cond):
 
 def accidental_cross_join(stmt, loc, ctx):
     out = []
+    memo: dict = {}   # one-row answers per CTE and derived table
     for join in stmt.find_all(exp.Join):
         if _is_generator(join.this):
             continue
@@ -391,24 +392,295 @@ def accidental_cross_join(stmt, loc, ctx):
         others = _from_keys(sel, join, right_alias) if sel is not None else set()
         if _is_correlated(join.this, others, ctx.dialect):
             continue  # LATERAL / function over earlier columns: linked
+        try:
+            quiet, repeated = _one_row_side(join, sel, ctx.dialect, memo)
+        except (RecursionError, _TooDeep):
+            quiet, repeated = False, None   # can't tell: the finding stands
+        if quiet:
+            continue  # pairing with at most one row repeats no row
+
+        def emit(why, fix):
+            # a one-row side added up across the other: say so instead
+            out.append((join, *(repeated or (why, fix))))
         constraint = join.args.get("on")
         if constraint is not None:
             if _is_tautology(constraint) or _same_column_eq(constraint):
-                out.append((join, "join condition is always true",
-                            "add the real join predicate or use CROSS JOIN explicitly"))
+                emit("join condition is always true",
+                     "add the real join predicate or use CROSS JOIN explicitly")
                 continue
             if _on_links_both_sides(join, _alias_key(join.this)):
                 continue
-            out.append((join, "join predicate references only one side: "
-                              "no linking predicate (cartesian)",
-                        "link both sides with ON <keys>, or use CROSS JOIN explicitly"))
+            emit("join predicate references only one side: "
+                 "no linking predicate (cartesian)",
+                 "link both sides with ON <keys>, or use CROSS JOIN explicitly")
             continue
         this_alias = _alias_key(join.this)
         if not _joined_on_ast(join, this_alias):
-            out.append((join, f"no predicate links {_alias_display(join.this)}: "
-                              "every row pairs with every row on the other side",
-                        "add ON <keys>, or CROSS JOIN if cartesian is intended"))
+            emit(f"no predicate links {_alias_display(join.this)}: "
+                 "every row pairs with every row on the other side",
+                 "add ON <keys>, or CROSS JOIN if cartesian is intended")
     return out
+
+
+# A side that is at most one row, from the SQL alone: a total (aggregates,
+# no GROUP BY), LIMIT 0 or 1, a SELECT with no FROM, or a join of such
+# sides. Pairing with it can't repeat the other side's rows.
+_SET_RETURNING = tuple(c for c in (
+    getattr(exp, name, None) for name in (
+        "Unnest", "Explode", "ExplodeOuter", "Posexplode", "PosexplodeOuter",
+        "Inline", "GenerateSeries", "ExplodingGenerateSeries", "Flatten"))
+    if c is not None)
+
+
+class _TooDeep(Exception):
+    """CTEs or derived tables nested past ONE_ROW_DEPTH: not provably one
+    row, so the finding stands."""
+
+
+ONE_ROW_DEPTH = 50
+
+
+def _one_row_side(join, sel, dialect=None, memo=None):
+    """(quiet, repeated). Quiet: the cross join repeats nothing that is
+    added up: both sides yield at most one row (see `_at_most_one_row`),
+    or one side does and no aggregate of the SELECT reads it. `repeated`
+    is (why, fix) when one side is one row but an aggregate reads its
+    value, which the join repeats once per row of the other side."""
+    memo = {} if memo is None else memo
+    joined = _at_most_one_row(join.this, memo, dialect)
+    if not isinstance(sel, exp.Select):
+        return joined, None   # UPDATE / DELETE: the target is a table
+    frm = sel.args.get("from_")
+    items = ([frm.this] if frm is not None and frm.this is not None else [])
+    items += [j.this for j in sel.args.get("joins") or [] if j is not join]
+    others = bool(items) and all(_at_most_one_row(i, memo, dialect)
+                                 for i in items)
+    if joined and others:
+        return True, None
+    if not (joined or others):
+        return False, None
+    one, many = ([join.this], items) if joined else (items, [join.this])
+    reader = _aggregate_reads(sel, one, dialect)
+    if reader is None:
+        return True, None
+    agg, col = reader
+    if col is None:
+        return False, None   # the general message
+    one_name = ", ".join(_alias_display(i) for i in one)
+    many_name = ", ".join(_alias_display(i) for i in many)
+    agg_sql, col_sql = agg.sql(dialect=dialect), col.sql(dialect=dialect)
+    verb = "is" if len(one) == 1 else "are"
+    return False, (
+        f"{one_name} {verb} at most one row, but it has no join predicate: "
+        f"its value is repeated once per row of {many_name}, and {agg_sql} "
+        "adds up every copy",
+        f"aggregate {many_name} first and use {one_name}'s value outside the "
+        f"aggregate (move {col_sql} out of {agg_sql}), or add the join "
+        "predicate")
+
+
+# Aggregates that add up every row they see: over a cross join, copies of
+# a one-row side's value are each counted. AVG, MIN, MAX and STDDEV of one
+# repeated value are that value, so they aren't here.
+_ADDITIVE = (exp.Sum, exp.Count, exp.GroupConcat, exp.ArrayAgg)
+
+
+def _additive(agg, dialect=None) -> bool:
+    if isinstance(agg, exp.Anonymous):   # SQLite's TOTAL(x)
+        return (dialect in (None, "sqlite") and str(agg.this).lower()
+                == "total" and len(agg.expressions) == 1)
+    if not isinstance(agg, _ADDITIVE):
+        return False
+    return not isinstance(agg.this, exp.Distinct)   # one value, counted once
+
+
+def _aggregate_reads(sel, side, dialect=None):
+    """(aggregate, column) for an additive aggregate of `sel` (its own
+    level) whose argument reads a column of the one-row `side` and no
+    column of the other side: it adds up the copies the cross join makes.
+    A column qualified with the side's name is its; an unqualified one is
+    its unless its column list shows otherwise. None when there is none."""
+    names = {i.alias_or_name.lower() for i in side if i.alias_or_name}
+    outputs: set | None = set()
+    for item in side:
+        cols = _side_columns(item, dialect)
+        if cols is None:
+            outputs = None
+            break
+        outputs |= cols
+    nodes = list(sel.expressions)
+    for key in ("having", "qualify", "order"):
+        if sel.args.get(key) is not None:
+            nodes.append(sel.args[key])
+    for node in nodes:
+        for agg in _own_level(node):
+            if not (_is_aggregate(agg) or isinstance(agg, exp.Anonymous)) \
+                    or not _additive(agg, dialect):
+                continue
+            mine = None
+            other = unsure = False
+            for col in agg.find_all(exp.Column):
+                table = col.table.lower() if col.table else ""
+                if table:
+                    ours = table in names
+                else:
+                    ours = outputs is None or col.name.lower() in outputs
+                    unsure = unsure or outputs is None
+                if ours:
+                    mine = mine or col
+                else:
+                    other = True
+            if mine is not None and not other:
+                # behind a `*`, an unqualified column may be the other
+                # side's: the finding stands, without claiming whose
+                return agg, (None if unsure else mine)
+    return None
+
+
+def _side_columns(item, dialect=None) -> set | None:
+    """Column names a one-row FROM item gives, or None when unknown (a
+    star, a column list the parser can't read)."""
+    query = None
+    alias = item.args.get("alias")
+    if alias is not None and alias.args.get("columns"):
+        return {c.name.lower() for c in alias.args["columns"]}
+    if isinstance(item, exp.Subquery):
+        query = item.this
+    elif isinstance(item, exp.Table) and item.name:
+        found = _cte_named(item, item.name.lower(), dialect)
+        if found is not None:
+            cte = found[0]
+            calias = cte.args.get("alias")
+            if calias is not None and calias.args.get("columns"):
+                return {c.name.lower() for c in calias.args["columns"]}
+            query = cte.this
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return None
+    if any(p.is_star for p in query.expressions):
+        return None
+    return {n.lower() for n in query.named_selects}
+
+
+_BUSY = object()
+
+
+def _at_most_one_row(item, memo=None, dialect=None, depth=0) -> bool:
+    """A FROM item that yields at most one row: a derived table or a CTE
+    (not one of a WITH RECURSIVE) whose query does. `memo` keeps each
+    CTE's and derived table's answer, so a chain of CTEs that each read
+    the one before twice takes linear time; past ONE_ROW_DEPTH levels it
+    raises _TooDeep."""
+    memo = {} if memo is None else memo
+    if depth > ONE_ROW_DEPTH:
+        raise _TooDeep
+    if isinstance(item, exp.Subquery):
+        node, query = item, item.this
+    elif isinstance(item, exp.Table) and item.args.get("db") is None \
+            and item.name:
+        found = _cte_named(item, item.name.lower(), dialect)
+        if found is None:
+            return False   # a table
+        node, recursive = found
+        if recursive:
+            return False
+        query = node.this
+    else:
+        return False
+    known = memo.get(id(node))
+    if known is _BUSY:
+        return False   # a CTE that reads itself (SQLite's later CTE)
+    if known is not None:
+        return known
+    memo[id(node)] = _BUSY
+    try:
+        answer = _query_one_row(query, memo, dialect, depth + 1)
+    except BaseException:
+        memo.pop(id(node), None)
+        raise
+    memo[id(node)] = answer
+    return answer
+
+
+def _cte_named(node, name: str, dialect=None):
+    """(CTE, its WITH is recursive) for the nearest WITH above `node` that
+    defines `name`, or None. Inside a CTE, a CTE defined after it in the
+    same WITH counts only in SQLite: Postgres, DuckDB and the others read
+    a table of that name there."""
+    inside, current = None, node.parent
+    while current is not None:
+        with_ = current.args.get("with_") or current.args.get("with")
+        if isinstance(with_, exp.With):
+            ctes = list(with_.expressions)
+            limit = len(ctes)
+            if dialect != "sqlite":
+                limit = next((i for i, c in enumerate(ctes) if c is inside),
+                             limit)
+            for cte in ctes[:limit]:
+                if cte.alias_or_name.lower() == name:
+                    return cte, bool(with_.args.get("recursive"))
+        if isinstance(current, exp.CTE):
+            inside = current
+        current = current.parent
+    return None
+
+
+def _query_one_row(query, memo, dialect=None, depth=0) -> bool:
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if _limits_to_one(query):
+        return True
+    if not isinstance(query, exp.Select):
+        return False
+    own = [n for p in query.expressions for n in _own_level(p)]
+    # A function the parser doesn't know may return a set
+    # (json_populate_recordset, …): only known functions prove one row.
+    if any(isinstance(n, (_SET_RETURNING, exp.Anonymous)) for n in own):
+        return False
+    frm = query.args.get("from_")
+    if frm is None and not query.args.get("joins"):
+        return True   # SELECT 42 AS v
+    if query.args.get("group") is None and not any(
+            isinstance(n, exp.Window) for n in own) and any(
+            _is_aggregate(n) for n in own):
+        return True   # a total: one row (HAVING may leave none)
+    items = ([frm.this] if frm is not None else []) + [
+        j.this for j in query.args.get("joins") or []]
+    return bool(items) and all(_at_most_one_row(i, memo, dialect, depth)
+                               for i in items)
+
+
+def _is_aggregate(node) -> bool:
+    """An aggregate function; MAX(a, b) and MIN(a, b) with two arguments
+    are SQLite's and MySQL's row-by-row ones."""
+    return isinstance(node, exp.AggFunc) and not (
+        isinstance(node, (exp.Max, exp.Min)) and node.args.get("expressions"))
+
+
+def _own_level(node):
+    """`node` and what's under it, not inside a nested query."""
+    return node.walk(prune=lambda n: n is not node and isinstance(
+        n, (exp.Select, exp.Subquery, exp.SetOperation)))
+
+
+def _limits_to_one(query) -> bool:
+    """LIMIT 0 or 1 (FETCH FIRST 1 ROW ONLY, TOP 1), without WITH TIES or
+    PERCENT."""
+    limit = query.args.get("limit")
+    if limit is None:
+        return False
+    options = limit.args.get("limit_options")
+    if options is not None and (options.args.get("percent")
+                                or options.args.get("with_ties")):
+        return False
+    if limit.args.get("percent") or limit.args.get("with_ties") \
+            or limit.args.get("expressions"):
+        return False   # ClickHouse LIMIT 1 BY x: one row per x
+    count = limit.args.get("count") if isinstance(limit, exp.Fetch) \
+        else limit.args.get("expression")
+    return (isinstance(count, exp.Literal) and not count.is_string
+            and count.this.isdigit() and int(count.this) <= 1)
 
 
 _JOIN_WORD = re.compile(r",|\bJOIN\b", re.IGNORECASE)
