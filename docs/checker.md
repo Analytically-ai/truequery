@@ -200,7 +200,8 @@ the query gives a sign and the data confirms it:
   must also mostly tell the table's rows apart (fewer than two rows per
   value), so a plan or a country that happens to hold one row isn't enough.
 - **Grouped by the key:** the query groups by the table's key
-  (`GROUP BY u.id`), and that key really is unique in the table.
+  (`GROUP BY u.id`, or a window's `PARTITION BY u.id`), and that key really
+  is unique in the table.
 - **In both:** each joined row is one row of the table joined on that key. A
   second join that repeats the rows again (the items of each order) still
   fails, and so do a join on that key to a CTE or subquery, whose own rows
@@ -220,6 +221,106 @@ doesn't. A view counts as a table here: if the view itself repeats orders,
 ```
 Result       ann.sql on shop (sqlite): users rows repeat after the join (2 joined rows for 1 distinct users (id)) and COUNT(u.id) counts joined rows, one per orders row (the WHERE picks one users row), the total covers rows, …
 ```
+
+**Window functions.** Ranking and navigation functions (`ROW_NUMBER`,
+`RANK`, `LAG`, `FIRST_VALUE`, …) add nothing up, so the check ignores
+them. `SUM`, `AVG`, `COUNT`, `STDDEV` or `VARIANCE` (and their
+`_SAMP`/`_POP` forms, MySQL's `STD`, T-SQL's `STDEV`, `STDEVP`, `VAR`,
+`VARP`) used as a window over a whole partition
+(`OVER (PARTITION BY …)` or `OVER ()`, no `ORDER BY`, no frame; a named
+`WINDOW` too) is checked like a grouped aggregate, with the partition as
+the group:
+
+```
+w.sql [result/join-fanout] inst rows repeat after the join: 7 joined rows for 3 distinct inst (uuid) per partition, so they are counted 2.33 times each on average; AVG over inst (a window, PARTITION BY m.status) is weighted toward the repeated rows (fix: pre-aggregate the joined table to one row per inst key (i.uuid) in a CTE or subquery before the join)
+```
+
+Not checked, with the reason: a running or framed window aggregate (each
+row adds up a different set of rows), and a window aggregate in a query
+that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
+the table's rows; the grouped aggregates beside it are checked. `STDDEV`
+and `VARIANCE` are weighted by repeated rows as `AVG` is, and say so. `MIN`,
+`MAX` and `COUNT(*)` aren't measured, as a window or grouped. An `AVG`
+over a table whose key (from the database: a primary or unique key) is in
+the `GROUP BY` or `PARTITION BY` passes: each group holds one of its rows,
+so the average is that row's value (not `STDDEV` or `VARIANCE`: the
+sample forms give NULL for one row and 0 for its repeats). A key from a
+contract alone isn't
+enough there: the database doesn't enforce it. A window
+beside a function TrueQuery doesn't know isn't measured: the function may
+be an aggregate.
+
+**CTEs, derived tables and set operations.** Each `SELECT` with both a
+join and an aggregate is checked on its own: the main query first, then
+each CTE, derived table (in `FROM` or `JOIN`) and `UNION`, `INTERSECT` or
+`EXCEPT` branch, in the order they are written. The line and `--json`
+(`scope`) name it:
+
+```
+inline query [result/join-fanout] orders rows repeat after the join in the CTE `st`: 9 joined rows for 6 distinct orders (id) per group, so they are counted 1.50 times each on average; SUM over orders counts some orders more than once (fix: the join only filters orders: use WHERE EXISTS (SELECT 1 FROM order_items …) instead of the join)
+```
+
+When other `SELECT`s are measured too, the main query's lines say "in
+the main query"; `--json` has `scope` on every line ("the main query"
+for the main one). At most 4 per query; the rest are named under "Not
+checked", the first 3 by name (`6 more scopes not checked: limit of 4
+(the CTE `c5`, the CTE `c6`, the CTE `c7` and 3 more)`). The CTEs a
+`SELECT` reads are carried into its counting query.
+
+A CTE, derived table or branch is measured only when one of its totals
+reaches the answer over all of its rows. Otherwise it is named as not
+checked, with the reason:
+
+- "the outer query keeps only some of its rows": a `SELECT` between it
+  and the answer has a `WHERE`, `HAVING` or `QUALIFY` that reads more
+  than its totals, a `LIMIT`, `TOP`, `FETCH` or `OFFSET` not ordered by
+  its totals alone, or `DISTINCT ON`; or it is joined to it on anything
+  but equalities of its group (or partition) columns, or joined to it by
+  a comma, `CROSS`, `NATURAL`, `SEMI` or `ANTI` join; or an inner join (or
+  a `LEFT JOIN` with the scope on the right) pairs it with a filtered
+  side: a CTE or derived table with a `WHERE`, `HAVING`, `QUALIFY`,
+  `LIMIT` or `DISTINCT ON`, a total over no groups, `VALUES`, a `SELECT`
+  with no `FROM`, or a join `ON` that compares with a literal or uses `IN`
+  or `EXISTS`; or it is an `INTERSECT` or `EXCEPT` branch.
+  `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu WHERE id = 3` is this
+  case, and so is `… FROM pu JOIN vip ON vip.id = pu.id` with `vip` a
+  filtered CTE: `pu` may repeat rows for other users, and the answer is
+  still right. A scope that is the preserved side of a `LEFT`, `RIGHT` or
+  `FULL` join, or joined on its group to a base table or an unfiltered
+  CTE, stays measured. The trade-off: an inner join to a table that lacks
+  some of the scope's keys also keeps only some of its rows, and isn't
+  detected.
+- A condition or an ordering on the totals themselves keeps the scope
+  measured when the totals are also in the output:
+  `SELECT id, s … WHERE s > 100`, `SELECT id, s … ORDER BY s DESC LIMIT 1`
+  (every group's total decides the answer). An output alias of a total
+  counts in a `WHERE`, `HAVING` or `QUALIFY` only when no column of the
+  `FROM` item has the same name (`SELECT pu.s AS id FROM pu WHERE id = 3`
+  filters on `pu.id`). Such a condition keeps the check on even when it
+  happens to keep only groups without repeats (`WHERE s < 100` can leave
+  out exactly the user whose orders repeat): the check measures every
+  group, as it does on the main query, whose `HAVING` the counting query
+  doesn't apply. Likewise a `HAVING` in a measured CTE or derived table
+  itself isn't applied to its counting query (`… GROUP BY u.id HAVING
+  COUNT(*) = 1` is still measured over every group).
+- "its total isn't used in the answer": an unused CTE, or one whose total
+  the outer query doesn't read (or reads only in `WHERE`). A total that
+  only chooses the rows without being selected is this case today:
+  `SELECT id FROM pu ORDER BY s DESC LIMIT 1` and
+  `SELECT id FROM pu WHERE s = (SELECT MAX(s) FROM pu)`.
+
+Also not checked, with the reason: a `SELECT` that reads a column of an
+outer query (DuckDB's implicit `LATERAL`), a `LATERAL` subquery or
+`APPLY`, one that reads a CTE defined after it, one that reads a name
+that is a CTE elsewhere in the query, and one with a subquery in its
+`SELECT` list. A query whose `WITH` is `RECURSIVE` isn't checked at all.
+Subqueries in `WHERE` aren't looked at.
+
+`GROUP BY ALL` is read as the `SELECT` list's other columns. `ROLLUP`,
+`CUBE` and `GROUPING SETS`, and a window that partitions by a name from
+its own `SELECT` list, are named as not checked. The budget of 40 extra queries
+and the time cap are shared by the whole query; the CTEs, derived tables
+and branches run after the checks on the final result.
 
 `result/value-not-in-column` looks at every comparison of a table's column
 with a string literal (`=`, `IN`, `LIKE`, in WHERE, ON, CASE WHEN or a

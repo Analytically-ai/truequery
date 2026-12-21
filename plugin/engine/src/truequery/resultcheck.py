@@ -141,6 +141,15 @@ class Shape:
     table_sql: dict = field(default_factory=dict)     # label -> its SQL name
     sources: dict = field(default_factory=dict)       # alias -> (name|None, node)
     has_join: bool = False
+    # The fan-out check also runs on CTEs, derived tables and set-operation
+    # branches (`fanout_scopes`): each is a Shape with a label ("the CTE
+    # `st`"; "" for the main query) and the outer CTEs it reads, carried
+    # into its counting query.
+    label: str = ""
+    ctes: list = field(default_factory=list)
+    tree: exp.Expression | None = None
+    cte_names: set = field(default_factory=set)
+    named_main: bool = False   # other SELECTs are measured too: say "main"
 
 
 def _arg(node, name):
@@ -149,8 +158,49 @@ def _arg(node, name):
     return value if value is not None else node.args.get(name + "_")
 
 
-_AGGS = (exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max)
-_MEASURES = (exp.Sum, exp.Avg, exp.Count)
+# Spread: repeated rows weight STDDEV and VARIANCE as they weight AVG.
+_SPREAD = (exp.Stddev, exp.StddevSamp, exp.StddevPop, exp.Variance,
+           exp.VariancePop)
+_SPREAD_NAMES = {"Stddev": "STDDEV", "StddevSamp": "STDDEV_SAMP",
+                 "StddevPop": "STDDEV_POP", "Variance": "VARIANCE",
+                 "VariancePop": "VAR_POP"}
+# Spellings sqlglot leaves as unknown functions (it reads STDEV as STDDEV),
+# only in the dialect that has them built in: elsewhere the name may be a
+# user's own scalar function.
+_SPREAD_FNS = {"mysql": frozenset({"std"}),
+               "tsql": frozenset({"stdevp", "var", "varp"})}
+_AGGS = (exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max) + _SPREAD
+_MEASURES = (exp.Sum, exp.Avg, exp.Count) + _SPREAD
+
+
+def _mark_spread(tree, dialect) -> None:
+    names = _SPREAD_FNS.get((dialect or "").lower(), frozenset())
+    if not names:
+        return
+    for node in tree.find_all(exp.Anonymous):
+        if str(node.this).lower() in names and len(node.expressions) == 1:
+            node.meta["spread"] = True
+
+
+def _spread_fn(node) -> bool:
+    """MySQL's STD(x), T-SQL's STDEV(x), VAR(x), … (marked at parse)."""
+    return isinstance(node, exp.Anonymous) and bool(node.meta.get("spread"))
+
+
+def _has_agg(node) -> bool:
+    return node.find(*_AGGS) is not None or any(
+        _spread_fn(n) for n in node.find_all(exp.Anonymous))
+
+
+def _agg_name(agg) -> str:
+    """The function as the finding names it: SUM, AVG, STDDEV_SAMP, …"""
+    if isinstance(agg, exp.Anonymous):
+        return str(agg.this).upper()
+    return _SPREAD_NAMES.get(type(agg).__name__, type(agg).__name__.upper())
+
+
+def _measure_arg(agg):
+    return agg.expressions[0] if isinstance(agg, exp.Anonymous) else agg.this
 
 
 def table_label(node) -> str:
@@ -176,7 +226,10 @@ def parse_shape(sql: str, dialect: str) -> Shape:
         return shape
     while isinstance(tree, exp.Subquery):
         tree = tree.this
+    shape.tree = tree
+    _mark_spread(tree, dialect)
     cte_names = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    shape.cte_names = cte_names
     for t in tree.find_all(exp.Table):
         if t.name and t.name.lower() not in cte_names:
             shape.table_sql[table_label(t)] = relation_sql(t, dialect)
@@ -187,28 +240,814 @@ def parse_shape(sql: str, dialect: str) -> Shape:
     if not isinstance(tree, exp.Select):
         shape.unsupported = "it isn't a plain SELECT"
         return shape
-    shape.select = tree
-    projections = tree.expressions
-    shape.aggregate = any(p.find(*_AGGS) for p in projections)
-    shape.grouped = tree.args.get("group") is not None
-    shape.has_join = bool(tree.args.get("joins"))
-    from_ = _arg(tree, "from")
+    _fill(shape, tree, cte_names)
+    with_ = _arg(tree, "with")
+    if with_ is not None and with_.args.get("recursive"):
+        shape.unsupported = "it has a recursive CTE"
+    elif any(p.find(exp.Subquery, exp.Select) for p in tree.expressions):
+        shape.unsupported = "it has a subquery in the SELECT list"
+    return shape
+
+
+def _fill(shape: Shape, select: exp.Select, cte_names: set) -> None:
+    """The SELECT's own facts: aggregates, GROUP BY, joins, FROM items."""
+    shape.select = select
+    projections = select.expressions
+    shape.aggregate = any(_has_agg(p) for p in projections)
+    shape.grouped = select.args.get("group") is not None
+    shape.has_join = bool(select.args.get("joins"))
+    from_ = _arg(select, "from")
     nodes = ([from_.this] if from_ is not None else []) + [
-        j.this for j in tree.args.get("joins") or []]
+        j.this for j in select.args.get("joins") or []]
     for node in nodes:
         alias = node.alias_or_name
         if isinstance(node, exp.Table) and node.name.lower() not in cte_names:
             shape.sources[alias.lower()] = (table_label(node), node)
         else:
             shape.sources[alias.lower()] = (None, node)
-    with_ = _arg(tree, "with")
-    if with_ is not None and with_.args.get("recursive"):
-        shape.unsupported = "it has a recursive CTE"
-    elif any(p.find(exp.Window) for p in projections):
-        shape.unsupported = "it uses window functions"
-    elif any(p.find(exp.Subquery, exp.Select) for p in projections):
+
+
+# -- CTEs, derived tables and set-operation branches ------------------------------
+MAX_SCOPES = 4   # SELECTs the fan-out check measures per query
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth",
+             "seventh", "eighth", "ninth", "tenth")
+
+
+def _within(inner: str, outer: str) -> str:
+    return f"{inner} in {outer}" if outer else inner
+
+
+def _ctes_of(node) -> tuple[list, bool]:
+    with_ = _arg(node, "with")
+    if with_ is None:
+        return [], False
+    return list(with_.expressions), bool(with_.args.get("recursive"))
+
+
+def _branches(node) -> tuple[list, list]:
+    """The branches of a chain of UNION / INTERSECT / EXCEPT, in source
+    order, and the operators that join them. A parenthesised set
+    operation is one branch (its own branches are named inside it)."""
+    branches, ops = [], []
+    # Iterative: a chain of thousands of branches mustn't hit the
+    # recursion limit. Items are nodes to open, or an operator word.
+    todo: list = [node]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, str):
+            ops.append(item)
+        elif (isinstance(item, exp.SetOperation) and item is not node
+              and _arg(item, "with") is None) or (
+                item is node and isinstance(item, exp.SetOperation)):
+            todo += [item.expression, type(item).__name__.upper(), item.this]
+        else:
+            branches.append(item)
+    return branches, ops
+
+
+def _walk(node, label: str, visible: list, recursive: bool, out: list,
+          top: bool = False, lateral: bool = False) -> None:
+    """Every SELECT the fan-out check may measure, in source order, as
+    (select, label, the CTEs it can see, whether one of them is recursive,
+    top, inside a LATERAL subquery). `visible` is [(name, CTE, recursive)]
+    from the enclosing WITH clauses: only the CTEs before it, for a CTE.
+    Subqueries in WHERE or the SELECT list aren't scopes."""
+    while isinstance(node, exp.Subquery):
+        node = node.this
+    if not isinstance(node, (exp.Select, exp.SetOperation)):
+        return
+    ctes, rec = _ctes_of(node)
+    if isinstance(node, exp.Select):
+        out.append((node, label, list(visible), recursive, top, lateral))
+    seen = list(visible)
+    for cte in ctes:
+        name = cte.alias_or_name
+        _walk(cte.this, _within(f"the CTE `{name}`", label), seen,
+              recursive or rec, out, lateral=lateral)
+        seen.append((name.lower(), cte, rec))
+    recursive = recursive or rec
+    if isinstance(node, exp.SetOperation):
+        branches, ops = _branches(node)
+        word = ops[0] if len(set(ops)) == 1 else "set-operation"
+        for i, branch in enumerate(branches):
+            name = (f"the {_ORDINALS[i]} {word} branch" if i < len(_ORDINALS)
+                    else f"{word} branch number {i + 1}")
+            _walk(branch, _within(name, label), seen, recursive, out,
+                  lateral=lateral)
+        return
+    from_ = _arg(node, "from")
+    items = ([from_.this] if from_ is not None else []) + [
+        j.this for j in node.args.get("joins") or []]
+    for item in items:
+        if isinstance(item, exp.Subquery):
+            alias = item.alias_or_name
+            name = f"the derived table `{alias}`" if alias else "a derived table"
+            _walk(item.this, _within(name, label), seen, recursive, out,
+                  lateral=lateral)
+        elif isinstance(item, exp.Lateral) and isinstance(
+                item.this, (exp.Subquery, exp.Select)):
+            # LATERAL and CROSS / OUTER APPLY: named as not checked
+            alias = item.alias_or_name or item.this.alias_or_name
+            name = (f"the LATERAL subquery `{alias}`" if alias
+                    else "a LATERAL subquery")
+            _walk(item.this, _within(name, label), seen, recursive, out,
+                  lateral=True)
+
+
+def _is_candidate(select) -> bool:
+    return bool(select.args.get("joins")) and any(
+        _has_agg(p) for p in select.expressions)
+
+
+def fanout_scopes(shape: Shape, dialect: str) -> list:
+    """The SELECTs with both a join and an aggregate: the main query first,
+    then each CTE, derived table (in FROM or JOIN) and set-operation
+    branch, in source order. Each is a Shape the fan-out check can run
+    on its own."""
+    found: list = []
+    _walk(shape.tree, "", [], False, found, top=True)
+    out = []
+    for select, label, visible, recursive, top, lateral in found:
+        if not _is_candidate(select):
+            continue
+        if top:
+            out.append(shape)
+            continue
+        if len(out) >= MAX_SCOPES:
+            out.append(Shape(label=label))   # past the limit: only named
+            continue
+        scope = _scope_shape(select, label, visible, recursive,
+                             shape.cte_names)
+        if lateral:
+            scope.unsupported = LATERAL_WHY
+        elif scope.unsupported is None:
+            scope.unsupported = _reaches_answer(scope, shape.tree)
+        out.append(scope)
+    return out
+
+
+def _scope_shape(select, label, visible, recursive, cte_names) -> Shape:
+    """A Shape for a CTE, derived table or set-operation branch. It is
+    measured only when its SQL runs on its own: no column of an outer
+    query, the outer CTEs it reads carried along, none recursive."""
+    shape = Shape(label=label, cte_names=cte_names)
+    _fill(shape, select, cte_names)
+    own, own_rec = _ctes_of(select)
+    needed = _needed_ctes(select, visible)
+    names = [n for n, _, _ in visible] + [c.alias_or_name.lower() for c in own]
+    outer = _outer_column(select)
+    if any(p.find(exp.Subquery, exp.Select) for p in select.expressions):
         shape.unsupported = "it has a subquery in the SELECT list"
+    elif outer:
+        shape.unsupported = (f"it reads {outer}, a column from outside it, so "
+                             "it can't run on its own")
+    elif own_rec or recursive or any(rec for _, _, rec in needed):
+        shape.unsupported = "it is part of or reads a recursive CTE"
+    elif len(names) != len(set(names)):
+        shape.unsupported = "a CTE name is defined twice in the query"
+    else:
+        later = _uncarried_cte(select, needed, cte_names)
+        if later and later.lower() in _defined_after(select):
+            # SQLite reads a CTE defined later in the same WITH; Postgres
+            # and DuckDB read a table of that name: no counting query can
+            # be sure to read what the query reads.
+            shape.unsupported = (f"it reads {later}, a CTE it can't carry "
+                                 "(defined after it), so it can't run on its "
+                                 "own")
+        elif later:
+            shape.unsupported = (f"{later} is also the name of a CTE "
+                                 "elsewhere in the query, so it can't run on "
+                                 "its own")
+    shape.ctes = [cte for _, cte, _ in needed]
     return shape
+
+
+def _defined_after(select) -> set:
+    """Names of the CTEs defined after `select`'s own CTE in its WITH."""
+    cte = select.parent
+    while isinstance(cte, exp.Subquery):
+        cte = cte.parent
+    if not isinstance(cte, exp.CTE) or not isinstance(cte.parent, exp.With):
+        return set()
+    ctes = list(cte.parent.expressions)
+    at = next((i for i, c in enumerate(ctes) if c is cte), len(ctes))
+    return {c.alias_or_name.lower() for c in ctes[at + 1:]}
+
+
+def _uncarried_cte(select, needed: list, cte_names: set) -> str | None:
+    """A name the scope reads that is a CTE somewhere in the query but
+    neither carried nor defined inside the scope itself."""
+    inner = {c.alias_or_name.lower() for c in select.find_all(exp.CTE)}
+    carried = {n for n, _, _ in needed}
+    for node in [select] + [cte.this for _, cte, _ in needed]:
+        for t in node.find_all(exp.Table):
+            name = t.name.lower()
+            if t.args.get("db") is None and name in cte_names \
+                    and name not in carried and name not in inner:
+                return t.name
+    return None
+
+
+def _needed_ctes(select, visible: list) -> list:
+    """The visible CTEs `select` reads, directly or through each other, in
+    their order of definition."""
+    by_name = {n: (n, cte, rec) for n, cte, rec in visible}
+    wanted: set = set()
+    todo = [select]
+    while todo:
+        node = todo.pop()
+        for t in node.find_all(exp.Table):
+            name = t.name.lower()
+            if t.args.get("db") is None and name in by_name \
+                    and name not in wanted:
+                wanted.add(name)
+                todo.append(by_name[name][1].this)
+    return [v for v in visible if v[0] in wanted]
+
+
+def _outer_column(select) -> str | None:
+    """A qualified column whose table isn't defined inside `select` (a
+    correlated reference), as `alias.column`; None when there is none."""
+    defined: set = set()
+    for node in select.walk():
+        if isinstance(node, (exp.Table, exp.Subquery, exp.Lateral,
+                             exp.Unnest, exp.CTE, exp.TableAlias)):
+            if node.alias_or_name:
+                defined.add(node.alias_or_name.lower())
+            if isinstance(node, exp.Table) and node.name:
+                defined.add(node.name.lower())
+    for col in select.find_all(exp.Column):
+        if col.table and col.table.lower() not in defined:
+            return f"{col.table}.{col.name}"
+    return None
+
+
+# -- does a scope's total reach the answer? ---------------------------------------
+# A CTE, derived table or branch is measured only when one of its measured
+# totals reaches the main query's output over all of its rows. Otherwise
+# the answer may be right though the scope repeats rows the outer query
+# never keeps (`… SELECT s FROM pu WHERE id = 3`), or it may not use the
+# total at all: a missed check is better than a false alarm.
+NARROWED = "the outer query keeps only some of its rows"
+UNUSED = "its total isn't used in the answer"
+UNFOLLOWED = "TrueQuery can't follow its total to the answer"
+LATERAL_WHY = ("it is a LATERAL subquery, which reads the outer query's rows, "
+               "so it can't run on its own")
+_REACH_STEPS = 5000   # a bound on the paths followed; past it: UNFOLLOWED
+
+
+def _reaches_answer(scope: Shape, root) -> str | None:
+    """None when a measured total of `scope` reaches the main query's
+    output with nothing on the way narrowing its rows: no WHERE, HAVING,
+    QUALIFY, LIMIT/TOP/FETCH/OFFSET or DISTINCT ON in an enclosing SELECT,
+    each join of it the FROM source or an inner or left join on equalities
+    of its group (or partition) columns, no INTERSECT or EXCEPT. Else the
+    reason it isn't measured."""
+    measures, problem, _ = _all_measures(scope)
+    if problem or not measures:
+        return None   # _check_scope says why it measures nothing
+    select = scope.select
+    totals, groups = _scope_columns(select, measures)
+    if not totals:
+        return UNUSED
+    seen: set = set()
+    found: set = set()
+    memo: dict = {}   # unfiltered answers per CTE and derived table
+    work = [(select, frozenset(totals), frozenset(groups))]
+    steps = 0
+    while work:
+        steps += 1
+        if steps > _REACH_STEPS:
+            found.add(UNFOLLOWED)
+            break
+        node, t, g = work.pop()
+        key = (id(node), t, g)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not t:
+            found.add(UNUSED)
+            continue
+        cur = node
+        while True:
+            parent = cur.parent
+            if cur is root or parent is None:
+                if _wrapper_limits(root):
+                    found.add(NARROWED)
+                    break
+                return None   # the main query's output
+            if isinstance(parent, exp.Subquery) and not isinstance(
+                    parent.parent, (exp.From, exp.Join)):
+                cur = parent   # parentheses
+                continue
+            break
+        if cur is root or parent is None:
+            continue
+        if isinstance(parent, exp.CTE):
+            own = _out_names(cur)
+            carried = _carry(own, parent, t, g)
+            if carried is None:
+                found.add(UNFOLLOWED)
+                continue
+            refs = _cte_refs(parent, memo)
+            if not refs:
+                found.add(UNUSED)
+            for ref in refs:
+                again = _carry(carried[0], ref, carried[1], carried[2])
+                if again is None:
+                    found.add(UNFOLLOWED)
+                    continue
+                _follow(ref, again[1], again[2], work, found, memo)
+        elif isinstance(parent, exp.Subquery):   # a derived table
+            carried = _carry(_out_names(cur), parent, t, g)
+            if carried is None:
+                found.add(UNFOLLOWED)
+                continue
+            _follow(parent, carried[1], carried[2], work, found, memo)
+        elif isinstance(parent, exp.SetOperation):
+            # the whole chain of set operations above it at once (a long
+            # UNION ALL is one deep tree)
+            top, narrowed = parent, False
+            while True:
+                if not isinstance(top, exp.Union) or any(
+                        top.args.get(k) for k in ("limit", "offset")):
+                    narrowed = True
+                    break
+                nxt = top.parent
+                while isinstance(nxt, exp.Subquery) and not isinstance(
+                        nxt.parent, (exp.From, exp.Join)):
+                    nxt = nxt.parent
+                if not isinstance(nxt, exp.SetOperation):
+                    break
+                top = nxt
+            if narrowed:
+                found.add(NARROWED)
+                continue
+            parent = top
+            own, out = _out_names(cur), _out_names(parent)
+            if parent.args.get("by_name") or own == out:
+                work.append((parent, t, g))
+            elif own is None or out is None or len(own) != len(out):
+                found.add(UNFOLLOWED)
+            else:
+                work.append((parent,
+                             frozenset(n for n, o in zip(out, own) if o in t),
+                             frozenset(n for n, o in zip(out, own) if o in g)))
+        else:
+            # a subquery in WHERE, ON or HAVING filters; elsewhere (the
+            # SELECT list, a LATERAL) its value can't be followed
+            filters = parent.find_ancestor(exp.Where, exp.Having, exp.Join)
+            found.add(UNUSED if isinstance(parent, (exp.Where, exp.Having))
+                      or filters is not None else UNFOLLOWED)
+    for reason in (NARROWED, UNFOLLOWED, UNUSED):
+        if reason in found:
+            return reason
+    return UNUSED
+
+
+def _wrapper_limits(root) -> bool:
+    """`(… UNION ALL …) LIMIT 3`: the parentheses around the query hold a
+    LIMIT or OFFSET that parse_shape stepped past."""
+    node = root.parent
+    while isinstance(node, exp.Subquery):
+        if any(node.args.get(k) for k in ("limit", "offset")):
+            return True
+        node = node.parent
+    return False
+
+
+def _scope_columns(select, measures) -> tuple[set, set]:
+    """(names of the output columns holding a measured total, names of
+    those holding its group or partition columns)."""
+    projections = select.expressions
+    totals: set = set()
+    for _, agg, _ in measures:
+        node = agg
+        while node.parent is not None and node.parent is not select:
+            node = node.parent
+        if node in projections:
+            totals.add(node.alias_or_name.lower())
+    windows = [w for _, _, w in measures if w is not None]
+    if select.args.get("group") is not None:
+        exprs, _ = _group_exprs(select)
+    elif windows:
+        common = None
+        for w in windows:
+            texts = {e.sql() for e in w}
+            common = texts if common is None else common & texts
+        exprs = [e for e in windows[0] if e.sql() in (common or set())]
+    else:
+        exprs = []
+    texts = {e.sql() for e in exprs or []}
+    groups = {p.alias_or_name.lower() for p in projections
+              if not _has_agg(p) and not p.find(exp.Window)
+              and (p.this if isinstance(p, exp.Alias) else p).sql() in texts}
+    return totals, groups
+
+
+def _out_names(node) -> list | None:
+    """The output column names of a SELECT or set operation (its first
+    branch's), lowercased; None behind a `*`."""
+    while isinstance(node, (exp.Subquery, exp.SetOperation)):
+        node = node.this
+    if not isinstance(node, exp.Select) or any(
+            p.is_star for p in node.expressions):
+        return None
+    return [p.alias_or_name.lower() for p in node.expressions]
+
+
+def _carry(names, holder, totals, groups):
+    """(names, totals, groups) as `holder` (a CTE, a derived table or a
+    table reference) shows them: renamed by position by a column list on
+    its alias (`AS s(a, b)`); None when names behind a `*` are renamed."""
+    alias = holder.args.get("alias")
+    columns = alias.args.get("columns") if alias is not None else None
+    if not columns:
+        return names, set(totals), set(groups)
+    if names is None or len(columns) > len(names):
+        return None
+    new = [c.name.lower() for c in columns] + names[len(columns):]
+    return (new, {n for n, o in zip(new, names) if o in totals},
+            {n for n, o in zip(new, names) if o in groups})
+
+
+def _cte_refs(cte, memo: dict | None = None) -> list:
+    """The table references that read `cte`: in the query its WITH belongs
+    to, outside the CTE's own body. The references by name are gathered
+    once per query (`memo`)."""
+    with_ = cte.parent
+    owner = with_.parent if with_ is not None else None
+    if owner is None:
+        return []
+    memo = {} if memo is None else memo
+    by_name = memo.get(("refs", id(owner)))
+    if by_name is None:
+        by_name = {}
+        for t in owner.find_all(exp.Table):
+            if t.args.get("db") is None and t.name:
+                by_name.setdefault(t.name.lower(), []).append(t)
+        memo[("refs", id(owner))] = by_name
+    return [t for t in by_name.get(cte.alias_or_name.lower(), [])
+            if t.find_ancestor(exp.CTE) is not cte]
+
+
+def _follow(ref, totals: set, groups: set, work: list, found: set,
+            memo: dict | None = None) -> None:
+    """One reference to a scope (a table name or a derived table) in a
+    FROM or JOIN: what its SELECT reads of it, and whether it narrows."""
+    holder = ref.parent
+    if not isinstance(holder, (exp.From, exp.Join)) or not isinstance(
+            holder.parent, exp.Select):
+        found.add(UNUSED if ref.find_ancestor(exp.Where, exp.Having)
+                  else UNFOLLOWED)
+        return
+    select = holder.parent
+    alias = (ref.alias_or_name or "").lower()
+    out_totals, out_groups = set(), set()
+    for p in select.expressions:
+        if isinstance(p, exp.Star) or (isinstance(p, exp.Column)
+                                       and isinstance(p.this, exp.Star)
+                                       and p.table.lower() == alias):
+            out_totals |= totals
+            out_groups |= groups
+            continue
+        name = p.alias_or_name.lower()
+        for col in p.find_all(exp.Column):
+            if col.name.lower() in totals and (
+                    not col.table or col.table.lower() == alias):
+                out_totals.add(name)
+                break
+        bare = p.this if isinstance(p, exp.Alias) else p
+        if isinstance(bare, exp.Column) and bare.name.lower() in groups and (
+                not bare.table or bare.table.lower() == alias):
+            out_groups.add(name)
+    if not out_totals:
+        found.add(UNUSED)
+        return
+    if _narrows(select, ref, holder, alias, groups, totals, out_totals,
+                {} if memo is None else memo):
+        found.add(NARROWED)
+        return
+    work.append((select, frozenset(out_totals), frozenset(out_groups)))
+
+
+def _narrows(select, ref, holder, alias: str, groups: set, totals: set,
+             out_totals: set, memo: dict) -> bool:
+    """`select` keeps only some of the scope's rows. A condition or an
+    ordering on its totals alone doesn't count: every group's total
+    decides the answer then."""
+    # An output alias of a total counts in a WHERE, HAVING or QUALIFY only
+    # when no FROM item has a column of that name: databases that accept
+    # the alias there read the column first (`SELECT pu.s AS id FROM pu
+    # WHERE id = 3` filters on pu.id). ORDER BY reads the alias first.
+    shown = _visible_columns(ref, holder, memo) \
+        if not select.args.get("joins") else None
+    safe_aliases = {n for n in out_totals
+                    if shown is not None and n not in shown}
+
+    def on_totals(node, aliases) -> bool:
+        cols = list(node.find_all(exp.Column))
+        return bool(cols) and not node.find(exp.Select) and all(
+            (c.table.lower() == alias and c.name.lower() in totals)
+            or (not c.table and (c.name.lower() in totals
+                                 or c.name.lower() in aliases))
+            for c in cols)
+    for key in ("where", "having", "qualify"):
+        cond = select.args.get(key)
+        if cond is not None and not on_totals(cond, safe_aliases):
+            return True
+    if select.args.get("limit") is not None \
+            or select.args.get("offset") is not None:
+        order = select.args.get("order")
+        if order is None or not all(on_totals(o, out_totals)
+                                    for o in order.expressions):
+            return True
+    distinct = select.args.get("distinct")
+    if distinct is not None and distinct.args.get("on") is not None:
+        return True
+    joins = select.args.get("joins") or []
+    from_ = _arg(select, "from")
+    before = [from_.this] if from_ is not None and from_.this is not None \
+        else []
+    present = holder is not None and not isinstance(holder, exp.Join)
+    for join in joins:
+        side = (join.args.get("side") or "").upper()
+        kind = (join.args.get("kind") or "").upper()
+        method = (join.args.get("method") or "").upper()
+        on, using = join.args.get("on"), join.args.get("using")
+        if method == "NATURAL" or kind in ("SEMI", "ANTI"):
+            return True
+        if on is not None and _on_filters(on, alias, groups):
+            return True
+        cross = (on is None and not using) or kind == "CROSS"
+        if join is holder:
+            if cross:
+                return True   # the scope joined by a comma or CROSS JOIN
+            if using:
+                if not all(u.name.lower() in groups for u in using):
+                    return True
+            elif not _on_groups(on, alias, groups):
+                return True
+            # kept whole only as the preserved side, or beside sides that
+            # keep every group
+            if side not in ("RIGHT", "FULL") and not all(
+                    _unfiltered(i, memo) for i in before):
+                return True
+            present = True
+        elif present and not cross and side not in ("LEFT", "FULL") \
+                and not _unfiltered(join.this, memo):
+            return True   # an inner or right join to a filtered side
+        before.append(join.this)
+    return False
+
+
+def _visible_columns(ref, holder, memo: dict) -> set | None:
+    """The column names a scope reference shows in its SELECT (renamed by
+    a column list on its alias), or None when unknown (a `*`)."""
+    if not isinstance(holder, exp.From):
+        return None
+    if isinstance(ref, exp.Subquery):
+        body = ref.this
+    else:
+        cte = _cte_for(ref, memo) if isinstance(ref, exp.Table) else None
+        if cte is None:
+            return None
+        carried = _carry(_out_names(cte.this), cte, set(), set())
+        if carried is None or carried[0] is None:
+            return None
+        body, names = None, carried[0]
+    if body is not None:
+        names = _out_names(body)
+        if names is None:
+            return None
+    carried = _carry(names, ref, set(), set())
+    if carried is None or carried[0] is None:
+        return None
+    return set(carried[0])
+
+
+def _on_filters(on, alias: str, groups: set) -> bool:
+    """A join condition that picks rows: a comparison with a literal, an
+    IN or EXISTS, or a column of the scope that isn't a group column."""
+    if on.find(exp.In, exp.Exists, exp.Subquery, exp.Select):
+        return True
+    for cmp in on.find_all(exp.Binary):
+        if isinstance(cmp, (exp.Predicate,)) and not isinstance(
+                cmp, (exp.And, exp.Or)) and any(
+                isinstance(x, (exp.Literal, exp.Null, exp.Boolean)) or (
+                    isinstance(x, exp.Neg) and isinstance(x.this, exp.Literal))
+                for x in (cmp.this, cmp.expression)):
+            return True
+    return any(c.table.lower() == alias and c.name.lower() not in groups
+               for c in on.find_all(exp.Column))
+
+
+_UNFILTERED_DEPTH = 50
+
+
+def _unfiltered(item, memo: dict, depth: int = 0) -> bool:
+    """A FROM item that keeps every row of what it reads: a base table, or
+    a CTE or derived table with no WHERE, HAVING, QUALIFY, LIMIT, OFFSET or
+    DISTINCT ON, not a total over no groups, whose own inner joins are to
+    such sides. VALUES and a SELECT with no FROM pick rows. Each CTE and
+    derived table is decided once (`memo`); past _UNFILTERED_DEPTH levels,
+    or for a CTE that reads itself, the answer is no."""
+    if depth > _UNFILTERED_DEPTH:
+        return False
+    if isinstance(item, exp.Table) and item.name:
+        node = _cte_for(item, memo)
+        if node is None:
+            return True   # a table
+        query = node.this
+    elif isinstance(item, exp.Subquery):
+        node, query = item, item.this
+    else:
+        return False
+    if id(node) in memo:
+        return bool(memo[id(node)])   # None while being decided: no
+    memo[id(node)] = None
+    memo[id(node)] = _query_unfiltered(query, memo, depth + 1)
+    return memo[id(node)]
+
+
+def _cte_for(table, memo: dict):
+    """The CTE a table reference reads (the nearest WITH defining its
+    name), or None for a table."""
+    if table.args.get("db") is not None:
+        return None
+    name, node = table.name.lower(), table.parent
+    while node is not None:
+        with_ = _arg(node, "with")
+        if isinstance(with_, exp.With):
+            names = memo.get(("with", id(with_)))
+            if names is None:
+                names = {}
+                for cte in with_.expressions:
+                    names.setdefault(cte.alias_or_name.lower(), cte)
+                memo[("with", id(with_))] = names
+            cte = names.get(name)
+            if cte is not None and table.find_ancestor(exp.CTE) is not cte:
+                return cte
+        node = node.parent
+    return None
+
+
+def _query_unfiltered(query, memo: dict, depth: int) -> bool:
+    while isinstance(query, exp.Subquery):
+        if any(query.args.get(k) for k in ("limit", "offset")):
+            return False
+        query = query.this
+    if isinstance(query, exp.SetOperation):
+        if not isinstance(query, exp.Union) or any(
+                query.args.get(k) for k in ("limit", "offset")):
+            return False
+        return _query_unfiltered(query.this, memo, depth + 1) and \
+            _query_unfiltered(query.expression, memo, depth + 1)
+    if not isinstance(query, exp.Select):
+        return False
+    if any(query.args.get(k) is not None for k in (
+            "where", "having", "qualify", "limit", "offset")):
+        return False
+    distinct = query.args.get("distinct")
+    if distinct is not None and distinct.args.get("on") is not None:
+        return False
+    if query.args.get("group") is None and any(
+            _has_agg(p) and not p.find(exp.Window)
+            for p in query.expressions):
+        return False   # one total row
+    from_ = _arg(query, "from")
+    if from_ is None or from_.this is None:
+        return False   # SELECT 3 AS id
+    if not _unfiltered(from_.this, memo, depth + 1):
+        return False
+    for join in query.args.get("joins") or []:
+        side = (join.args.get("side") or "").upper()
+        kind = (join.args.get("kind") or "").upper()
+        method = (join.args.get("method") or "").upper()
+        on = join.args.get("on")
+        if method == "NATURAL" or kind in ("SEMI", "ANTI") \
+                or side in ("RIGHT", "FULL"):
+            return False
+        if on is not None and _on_filters(on, "", set()):
+            return False
+        if side != "LEFT" and not _unfiltered(join.this, memo, depth + 1):
+            return False
+    return True
+
+
+def _on_groups(on, alias: str, groups: set) -> bool:
+    """`on` is only equalities, each with a group column of `alias` on one
+    side and nothing of it on the other."""
+    parts, todo = [], [on]
+    while todo:
+        node = todo.pop()
+        while isinstance(node, exp.Paren):
+            node = node.this
+        if isinstance(node, exp.And):
+            todo += [node.this, node.expression]
+        else:
+            parts.append(node)
+    for part in parts:
+        if not isinstance(part, exp.EQ):
+            return False
+        sides = [part.this, part.expression]
+        mine = [isinstance(x, exp.Column) and x.table.lower() == alias
+                and x.name.lower() in groups for x in sides]
+        other = [any(c.table.lower() == alias for c in x.find_all(exp.Column))
+                 for x in sides]
+        if not ((mine[0] and not other[1]) or (mine[1] and not other[0])):
+            return False
+    return True
+
+
+# -- window functions ------------------------------------------------------------
+# Ranking and navigation functions (ROW_NUMBER, RANK, LAG, FIRST_VALUE, …)
+# add nothing up, so they are never measured. SUM, AVG or COUNT used as a
+# window over a whole partition is a measure, like a grouped aggregate.
+GROUPED_WINDOW = ("a window aggregate over grouped rows adds up group rows, "
+                  "not table rows, so it isn't measured")
+RUNNING_WINDOW = ("it has a running or framed window aggregate (ORDER BY or a "
+                  "frame in OVER), which isn't measured")
+UNKNOWN_WINDOW = ("it has a function TrueQuery doesn't know, which may be an "
+                  "aggregate (then windows add up groups, not table rows), so "
+                  "its window aggregates aren't measured")
+UNNAMED_WINDOW = ("a window it names isn't defined in the query's WINDOW "
+                  "clause, so that window aggregate isn't measured")
+
+
+def _alias_partition(partition, select) -> str | None:
+    """A PARTITION BY name that is an alias of the SELECT list (not a
+    column of that name): the counting query can't read it."""
+    aliases = {p.alias.lower(): p.this for p in select.expressions
+               if isinstance(p, exp.Alias)}
+    for e in partition:
+        if isinstance(e, exp.Column) and not e.table \
+                and e.name.lower() in aliases:
+            inner = aliases[e.name.lower()]
+            if not (isinstance(inner, exp.Column)
+                    and inner.name.lower() == e.name.lower()):
+                return e.name
+    return None
+
+
+def _window_of(agg):
+    """The Window whose function `agg` is (through FILTER, IGNORE NULLS),
+    or None. An aggregate inside a window's argument or ORDER BY
+    (SUM(SUM(x)) OVER (), RANK() OVER (ORDER BY SUM(x))) is a grouped one."""
+    node = agg
+    while isinstance(node.parent, (exp.Filter, exp.IgnoreNulls,
+                                   exp.RespectNulls)) \
+            and node.parent.this is node:
+        node = node.parent
+    parent = node.parent
+    return parent if isinstance(parent, exp.Window) and parent.this is node \
+        else None
+
+
+def _window_spec(win, select):
+    """(PARTITION BY expressions, has ORDER BY, has a frame) with a named
+    window (`OVER w`, `WINDOW w AS (…)`) resolved; None when a name isn't
+    defined."""
+    partition = list(win.args.get("partition_by") or [])
+    order, frame = win.args.get("order"), win.args.get("spec")
+    name, seen = win.args.get("alias"), set()
+    while name is not None:
+        key = name.name.lower()
+        if key in seen:
+            return None
+        seen.add(key)
+        named = next((w for w in select.args.get("windows") or []
+                      if isinstance(w.this, exp.Identifier)
+                      and w.this.name.lower() == key), None)
+        if named is None:
+            return None
+        partition = partition or list(named.args.get("partition_by") or [])
+        order = order or named.args.get("order")
+        frame = frame or named.args.get("spec")
+        name = named.args.get("alias")
+    return partition, order is not None, frame is not None
+
+
+def _plain_aggregates(select) -> bool:
+    """An aggregate that isn't itself a window function: the query is
+    grouped (one group without GROUP BY), and windows run on its groups."""
+    nodes = list(select.expressions)
+    if select.args.get("having") is not None:
+        nodes.append(select.args["having"])
+    return any(_window_of(agg) is None
+               for node in nodes for agg in node.find_all(exp.AggFunc,
+                                                          exp.Anonymous)
+               if not isinstance(agg, exp.Anonymous) or _spread_fn(agg))
+
+
+def window_text(partition) -> str:
+    """`PARTITION BY m.status`, or `OVER ()`; `PARTITION BY …` when an
+    expression is more than a column (it may hold a literal)."""
+    if not partition:
+        return "OVER ()"
+    if all(isinstance(e, exp.Column) for e in partition):
+        return "PARTITION BY " + ", ".join(e.sql() for e in partition)
+    return "PARTITION BY …"
 
 
 def _value_columns(node) -> list:
@@ -237,21 +1076,64 @@ def _value_columns(node) -> list:
 
 
 def _measures(shape: Shape):
-    """(alias or None, aggregate) for SUM/AVG/COUNT(x) in the SELECT list,
-    DISTINCT aggregates and COUNT(*) left out; plus a reason when one
-    can't be tied to a single table. Only the columns an aggregate adds up
-    or counts tie it to a table (see _value_columns); one whose value is a
-    constant, like COUNT(CASE WHEN … THEN 1 END), counts rows, as COUNT(*)
-    does, and is left out too."""
-    out, problem, distinct_only = [], None, False
-    for proj in shape.select.expressions:
-        for agg in proj.find_all(*_MEASURES):
-            arg = agg.this
+    """(alias, aggregate) for each grouped SUM/AVG/COUNT(x) in the SELECT
+    list, and a reason when one can't be tied to a single table (see
+    `_all_measures`; window measures are left out here)."""
+    found, problem, _ = _all_measures(shape)
+    return [(alias, agg) for alias, agg, window in found
+            if window is None], problem
+
+
+def _all_measures(shape: Shape):
+    """(measures, problem, notes). Each measure is (alias, aggregate,
+    window): window is None for a grouped SUM/AVG/COUNT(x), or the
+    PARTITION BY list of a SUM/AVG/COUNT(x) used as a window over its
+    whole partition (no ORDER BY, no frame). DISTINCT aggregates and
+    COUNT(*) are left out. `problem` says when one can't be tied to a
+    single table. Only the columns an aggregate adds up or counts tie it
+    to a table (see _value_columns); one whose value is a constant, like
+    COUNT(CASE WHEN … THEN 1 END), counts rows, as COUNT(*) does, and is
+    left out too. `notes` are why window aggregates weren't measured:
+    after grouping they add up groups, not table rows; a running or
+    framed window adds up a different set for each row."""
+    out, problem, distinct_only, notes = [], None, False, []
+    select = shape.select
+    grouped = shape.grouped or _plain_aggregates(select)
+    having = select.args.get("having")
+    unknown = any(isinstance(n, exp.Anonymous) and not _spread_fn(n)
+                  for p in list(select.expressions)
+                  + ([having] if having is not None else [])
+                  for n in p.walk())
+    for proj in select.expressions:
+        for agg in proj.find_all(*_MEASURES, exp.Anonymous):
+            if isinstance(agg, exp.Anonymous) and not _spread_fn(agg):
+                continue
+            arg = _measure_arg(agg)
             if isinstance(arg, exp.Distinct):
                 distinct_only = True
                 continue
             if isinstance(arg, exp.Star) or arg is None:
                 continue
+            window = None
+            win = _window_of(agg)
+            if win is not None:
+                spec = _window_spec(win, select)
+                why = (GROUPED_WINDOW if grouped else UNKNOWN_WINDOW
+                       if unknown else UNNAMED_WINDOW
+                       if spec is None else RUNNING_WINDOW
+                       if spec[1] or spec[2] else None)
+                named = None if why or spec is None else _alias_partition(
+                    spec[0], select)
+                if named:
+                    why = (f"its window partitions by {named}, a name from "
+                           "its own SELECT list, which the counting query "
+                           "can't read, so that window aggregate isn't "
+                           "measured")
+                if why:
+                    if why not in notes:
+                        notes.append(why)
+                    continue
+                window = spec[0]
             aliases = set()
             for col in _value_columns(arg):
                 if col.table:
@@ -266,18 +1148,30 @@ def _measures(shape: Shape):
             if len(aliases) > 1:
                 problem = "an aggregate's expression spans tables"
             elif aliases:
-                out.append((aliases.pop(), agg))
+                out.append((aliases.pop(), agg, window))
     if not out and distinct_only and problem is None:
         problem = ("its only aggregates are DISTINCT ones, which repeated rows "
                    "don't change")
-    return out, problem
+    return out, problem, notes
 
 
 def _group_exprs(select: exp.Select):
+    """The GROUP BY expressions (positions and select aliases resolved;
+    GROUP BY ALL as the SELECT list's other columns), or a reason."""
     group = select.args.get("group")
     if group is None:
         return [], None
     projections = select.expressions
+    if any(isinstance(g, (exp.Rollup, exp.Cube, exp.GroupingSets))
+           for g in group.expressions) or any(
+            group.args.get(k) for k in ("grouping_sets", "cube")):
+        return None, "GROUP BY ROLLUP, CUBE or GROUPING SETS isn't read yet"
+    if group.args.get("all"):
+        if any(p.is_star or p.find(exp.Window) for p in projections):
+            return None, ("GROUP BY ALL beside a * or a window function "
+                          "isn't read yet")
+        return [(p.this if isinstance(p, exp.Alias) else p).copy()
+                for p in projections if not _has_agg(p)], None
     by_alias = {p.alias.lower(): p.this for p in projections
                 if isinstance(p, exp.Alias)}
     out = []
@@ -291,22 +1185,25 @@ def _group_exprs(select: exp.Select):
         elif isinstance(g, exp.Column) and not g.table and \
                 g.name.lower() in by_alias:
             g = by_alias[g.name.lower()]
-        if g.find(*_AGGS):
+        if _has_agg(g):
             return None, "GROUP BY has an aggregate in it"
         out.append(g.copy())
     return out, None
 
 
 def fanout_sql(shape: Shape, alias: str, key: tuple[str, ...],
-               dialect: str) -> str:
+               dialect: str, groups=None) -> str:
     """The counting query: the original's CTEs, FROM, JOINs and WHERE,
-    projecting the GROUP BY values and T's key. `joined_rows` counts rows
-    whose key is non-NULL (an outer join's NULL-extended rows aren't T's
-    rows); `distinct_keys` counts distinct (group, key) pairs among them.
-    joined_rows > distinct_keys means a row of T is counted twice in the
-    same group."""
+    projecting the GROUP BY values (or `groups`: a window's PARTITION BY
+    list) and T's key. `joined_rows` counts rows whose key is non-NULL (an
+    outer join's NULL-extended rows aren't T's rows); `distinct_keys`
+    counts distinct (group, key) pairs among them. joined_rows >
+    distinct_keys means a row of T is counted twice in the same group."""
     select = shape.select
-    groups, _ = _group_exprs(select)
+    if groups is None:
+        groups, _ = _group_exprs(select)
+    else:
+        groups = [g.copy() for g in groups]
     base = select.copy()
     with_ = _arg(base, "with")
     for arg in ("with", "with_", "group", "having", "order", "limit", "offset",
@@ -318,7 +1215,8 @@ def fanout_sql(shape: Shape, alias: str, key: tuple[str, ...],
                                    table=exp.to_identifier(alias)), name)
              for k, name in zip(key, keys)]
     base.set("expressions", cols)
-    ctes = [c.sql(dialect=dialect) for c in (with_.expressions if with_ else [])]
+    ctes = [c.sql(dialect=dialect) for c in shape.ctes]
+    ctes += [c.sql(dialect=dialect) for c in (with_.expressions if with_ else [])]
     ctes.append(f"_tq_base AS ({base.sql(dialect=dialect)})")
     not_null = " AND ".join(f"{k} IS NOT NULL" for k in keys)
     every = ", ".join([f"_tq_g{i}" for i in range(len(groups))] + keys)
@@ -474,96 +1372,263 @@ def _key_for(name: str, node, contract_keys: dict, adapter,
 
 
 def check_fanout(shape, runner, contract_keys, target, connection,
-                 cases: list | None = None) -> list:
-    """One finding per measured table. A repeated table that is only counted
-    is also added to `cases`: run_checks has joinedrows.py settle, last,
-    whether the COUNT means the joined rows."""
+                 cases: list | None = None, deferred: list | None = None
+                 ) -> list:
+    """One finding per measured table (per window partition, for a window
+    measure), for each SELECT measured (`fanout_scopes`). A repeated table
+    that is only counted is also added to `cases`: run_checks has
+    joinedrows.py settle, last, whether the COUNT means the joined rows.
+    With `deferred`, only the main query runs now; the CTEs, derived
+    tables and branches are put in `deferred` for `check_deferred`, which
+    run_checks calls after the checks on the final result, so they can't
+    use up the budget before those run."""
+    out: list = []
+    tree = shape.tree
+    if tree is None or (shape.unsupported and not isinstance(
+            tree, exp.SetOperation)
+            and shape.unsupported != "it has a subquery in the SELECT list"):
+        # unparseable, not a SELECT, or a recursive CTE: nothing to measure
+        _check_scope(shape, runner, contract_keys, target, connection, cases,
+                     out)
+        return out
+    try:
+        scopes = fanout_scopes(shape, runner.dialect)
+    except RecursionError:
+        out.append(ResultFinding(
+            FANOUT, "warning", "not_applicable", target, connection,
+            "the query is nested too deeply to be read for the counting "
+            "query", "", {}))
+        return out
+    if not scopes:
+        if isinstance(tree, exp.SetOperation):
+            out.append(ResultFinding(
+                FANOUT, "warning", "not_applicable", target, connection,
+                "no SELECT in it (set-operation branch, CTE or derived table) "
+                "has both a join and an aggregate", "", {}))
+        else:
+            _check_scope(shape, runner, contract_keys, target, connection,
+                         cases, out)
+        return out
+    later = []
+    shape.named_main = len(scopes) > 1
+    for scope in scopes[:MAX_SCOPES]:
+        if scope is shape or deferred is None:
+            _check_scope(scope, runner, contract_keys, target, connection,
+                         cases, out)
+        else:
+            later.append(scope)
+    rest = [s.label or "the main query" for s in scopes[MAX_SCOPES:]]
+    if deferred is not None:
+        deferred += later
+        deferred.append(rest)
+    else:
+        _too_many(rest, target, connection, out)
+    return out
+
+
+def check_deferred(deferred: list, runner, contract_keys, target, connection,
+                   cases: list | None, out: list) -> None:
+    """Run the scopes `check_fanout` put off, adding to `out` (the main
+    query's fan-out findings, so the order stays main query first)."""
+    for item in deferred:
+        if isinstance(item, Shape):
+            _check_scope(item, runner, contract_keys, target, connection,
+                         cases, out)
+        else:
+            _too_many(item, target, connection, out)
+
+
+def _too_many(rest: list, target, connection, out: list) -> None:
+    """One line for the scopes past the limit: the first 3 by their own
+    name (not the path to them), then how many more; the full list is in
+    the metrics."""
+    if rest:
+        n = len(rest)
+        names = [label.split(" in the ")[0] for label in rest[:3]]
+        shown = ", ".join(names)
+        if n > 3:
+            shown += f" and {n - 3} more"
+        out.append(ResultFinding(
+            FANOUT, "warning", "not_applicable", target, connection,
+            f"{n} more scope{'s' if n > 1 else ''} not checked: limit of "
+            f"{MAX_SCOPES} ({shown})", "",
+            {"scopes_not_checked": rest}))
+
+
+def _check_scope(shape, runner, contract_keys, target, connection, cases,
+                 out: list) -> None:
+    """The fan-out check on one SELECT, its findings added to `out`. A
+    CTE's, derived table's or branch's findings name it, in their text and
+    as `scope` in their metrics."""
+    label = shape.label
+    shown = label or ("the main query" if shape.named_main else "")
+    at = f" in {shown}" if shown else ""
+    tag = f" (in {shown})" if shown else ""
+
+    def scoped(metrics: dict) -> dict:
+        return {**metrics, "scope": label or "the main query"}
+
     def na(why, table=None):
         metrics = {"table": table} if table else {}
-        return ResultFinding(FANOUT, "warning", "not_applicable", target,
-                             connection, why, "", metrics)
+        out.append(ResultFinding(FANOUT, "warning", "not_applicable", target,
+                                 connection, why + tag, "", scoped(metrics)))
     if shape.unsupported:
-        return [na(shape.unsupported)]
+        return na(shape.unsupported)
     if not shape.has_join:
-        return [na("the query has no join")]
+        return na("the query has no join")
     if not shape.aggregate:
-        return [na("no aggregate in the SELECT list (row-level duplicates "
-                   "are the grain check's job: pass --grain)")]
-    measures, problem = _measures(shape)
+        return na("no aggregate in the SELECT list (row-level duplicates "
+                  "are the grain check's job: pass --grain)")
+    measures, problem, notes = _all_measures(shape)
     _, gproblem = _group_exprs(shape.select)
     problem = problem or gproblem
     if problem:
-        return [na(problem)]
+        return na(problem)
     if not measures:
-        return [na("no SUM, AVG or COUNT over a table's column")]
-    out = []
-    seen = []
-    for alias, agg in measures:
-        if alias in seen:
-            continue
-        seen.append(alias)
+        for note in notes:
+            na(note)
+        return None if notes else na(
+            "no SUM, AVG or COUNT over a table's column")
+    units: dict = {}
+    for alias, agg, window in measures:
+        wkey = None if window is None else tuple(
+            e.sql(dialect=runner.dialect) for e in window)
+        units.setdefault((alias, wkey), (window, []))[1].append(agg)
+    flat = [(alias, agg) for alias, agg, _ in measures]
+    failed_alias: set = set()
+    keys: dict = {}
+    for (alias, wkey), (window, aggs) in units.items():
         name, node = shape.sources.get(alias, (None, None))
+        if alias in failed_alias:
+            continue
         if name is None:
-            out.append(na(f"{alias} is a CTE or subquery, so it has no "
-                          "confirmed key", alias))
+            failed_alias.add(alias)
+            na(f"{alias} is a CTE or subquery, so it has no confirmed key",
+               alias)
             continue
-        key = _key_for(name, node, contract_keys, runner.adapter,
-                       runner.dialect)
+        if alias not in keys:
+            keys[alias] = _key_for(name, node, contract_keys, runner.adapter,
+                                   runner.dialect)
+        key = keys[alias]
         if not key:
-            out.append(na(f"no confirmed key for {name}", name))
+            failed_alias.add(alias)
+            na(f"no confirmed key for {name}", name)
             continue
-        sql = fanout_sql(shape, alias, key, runner.dialect)
+        wtext = None if window is None else window_text(window)
+        written = aggs   # as the query has them, for joinedrows below
+        if _groups_hold_key(shape, alias, key, window) and not _declared_key(
+                name, contract_keys):
+            # Each group holds one row of the table: its repeats all carry
+            # the same value, so an average of them is that value.
+            aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
+            if not aggs:
+                group = "group" if window is None else "partition"
+                out.append(ResultFinding(
+                    FANOUT, "warning", "pass", target, connection,
+                    f"no fan-out effect on {name}{at}: each {group} is one "
+                    f"{name} row, so AVG over it is that row's value",
+                    "", scoped({"table": name, "key": list(key),
+                                "avg_within_key": True,
+                                **({"window": wtext} if wtext else {})})))
+                continue
+        sql = fanout_sql(shape, alias, key, runner.dialect, window)
         res, reason = runner.run(sql, f"{FANOUT} on {name}")
         if res is None:
             out.append(ResultFinding(FANOUT, "warning", "not_verified", target,
-                                     connection, reason, "", {"table": name}))
+                                     connection, reason + tag, "",
+                                     scoped({"table": name})))
             continue
         joined, distinct = (int(v or 0) for v in res.rows[0])
-        metrics = {"table": name, "key": list(key), "joined_rows": joined,
-                   "distinct_keys": distinct}
+        metrics = scoped({"table": name, "key": list(key),
+                          "joined_rows": joined, "distinct_keys": distinct})
+        if wtext:
+            metrics["window"] = wtext
         if distinct > 0 and joined > distinct:
-            per = " per group" if shape.grouped else ""
+            per = ((" per group" if shape.grouped else "") if window is None
+                   else " per partition" if window else "")
             ratio = joined / distinct
             metrics["rows_per_key"] = round(ratio, 2)
             keyname = ", ".join(key)
             # Only the row ratio is measured: never a size or direction for
             # the value (larger rows may repeat more; AVG can go either way).
-            why = (f"{name} rows repeat after the join: {_n(joined)} joined "
+            why = (f"{name} rows repeat after the join{at}: {_n(joined)} joined "
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
                    f"so they are counted {ratio:.2f} times each on average; "
-                   + _agg_effect(measures, alias, name))
-            aggs = [a for al, a in measures if al == alias]
+                   + _agg_effect([(alias, a) for a in aggs], alias, name,
+                                 wtext))
+            # A COUNT beside an AVG stays a finding (joinedrows settles a
+            # COUNT on its own), even when the AVG itself is exact.
             if cases is not None and all(isinstance(a, exp.Count)
-                                         for a in aggs):
+                                         for a in written):
                 from truequery import joinedrows
                 cases.append(joinedrows.Case(len(out), shape, alias, name, node,
-                                             key, aggs, joined, distinct))
+                                             key, aggs, joined, distinct,
+                                             per=per, partition=window))
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
-                                                 measures), metrics))
+                                                 flat, window is not None),
+                                     metrics))
         else:
             out.append(ResultFinding(FANOUT, "warning", "pass", target,
-                                     connection, f"no fan-out on {name}", "",
-                                     metrics))
-    return out
+                                     connection, f"no fan-out on {name}{at}"
+                                     + (f" ({wtext} window)" if wtext else ""),
+                                     "", metrics))
+    for note in notes:
+        na(note)
+    return None
 
 
-def _agg_effect(measures, alias, name) -> str:
+def _declared_key(name: str, contract_keys: dict) -> bool:
+    """The key comes from a contract, which the database doesn't enforce:
+    it may repeat in the data, so it proves no group is one row."""
+    bare = name.rpartition(".")[2]
+    return bool(contract_keys.get(name.lower())
+                or contract_keys.get(bare.lower()))
+
+
+def _groups_hold_key(shape, alias, key, window) -> bool:
+    """The GROUP BY (or the window's PARTITION BY) has every column of the
+    table's key, written as its own columns."""
+    if window is None:
+        group = shape.select.args.get("group")
+        if group is None or any(v for k, v in group.args.items()
+                                if k != "expressions"):
+            return False   # ROLLUP / CUBE add rows over several keys
+        exprs, _ = _group_exprs(shape.select)
+    else:
+        exprs = window
+    held = set()
+    for e in exprs or []:
+        while isinstance(e, exp.Paren):
+            e = e.this
+        if isinstance(e, exp.Column) and (
+                (e.table and e.table.lower() == alias)
+                or (not e.table and len(shape.sources) == 1)):
+            held.add(e.name.lower())
+    return bool(key) and {k.lower() for k in key} <= held
+
+
+def _agg_effect(measures, alias, name, window: str | None = None) -> str:
     """What repeated rows do to each aggregate kind, as a fact, not a size."""
-    kinds = {type(a).__name__.upper() for al, a in measures if al == alias}
+    kinds = {_agg_name(a) for al, a in measures if al == alias}
+    over = f"{name} (a window, {window})" if window else name
     bits = []
     counting = [k for k in ("SUM", "COUNT") if k in kinds]
     if counting:
         verb = "count" if len(counting) > 1 else "counts"
-        bits.append(f"{' and '.join(counting)} over {name} {verb} some {name} "
+        bits.append(f"{' and '.join(counting)} over {over} {verb} some {name} "
                     "more than once")
-    if "AVG" in kinds:
-        bits.append(f"AVG over {name} is weighted toward the repeated rows")
+    weighted = [k for k in ["AVG"] + sorted(kinds - {"SUM", "COUNT", "AVG"})
+                if k in kinds]
+    if weighted:
+        verb = "are" if len(weighted) > 1 else "is"
+        bits.append(f"{' and '.join(weighted)} over {over} {verb} weighted "
+                    "toward the repeated rows")
     return "; ".join(bits)
 
 
-def _fanout_fix(shape, alias, name, key, measures) -> str:
+def _fanout_fix(shape, alias, name, key, measures, window=False) -> str:
     others = [a for a in shape.sources if a != alias]
     used = set()
     select = shape.select
@@ -576,7 +1641,8 @@ def _fanout_fix(shape, alias, name, key, measures) -> str:
     names = [shape.sources[a][0] or a for a in filtering]
     kinds = {type(a).__name__ for al, a in measures if al == alias}
     keytext = ", ".join(f"{alias}.{k}" for k in key)
-    if kinds == {"Count"}:
+    # Most databases have no COUNT(DISTINCT …) as a window.
+    if kinds == {"Count"} and not window:
         return f"count each {name} row once: COUNT(DISTINCT {keytext})"
     if filtering and len(filtering) == len(others):
         return (f"the join only filters {name}: use WHERE EXISTS (SELECT 1 "
@@ -856,8 +1922,10 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
         metric_findings.append(replace(found, metrics={
             **found.metrics, "declaration": D.metric_id(name)}))
     counted: list = []
-    findings = check_fanout(shape, runner, contract_keys, target, connection,
-                            counted)
+    deferred: list = []
+    fanout = check_fanout(shape, runner, contract_keys, target, connection,
+                          counted, deferred)
+    findings: list = []
     if not grains:
         findings.append(check_grain(result, runner, sql, None, target,
                                     connection))
@@ -892,6 +1960,11 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
             for f in [RN.check_declared(
                 runner, sql, plan, target=target, connection=connection,
                 contracts=contracts or {}, columns=result.columns)]])
+    # The CTEs, derived tables and set-operation branches are our own
+    # extra guesses: they run on what is left, after everything above.
+    check_deferred(deferred, runner, contract_keys, target, connection,
+                   counted, fanout)
+    findings = fanout + findings
     if counted:
         from truequery import joinedrows
         joinedrows.settle(findings, counted, runner, contract_keys, catalog)

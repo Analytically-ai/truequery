@@ -583,3 +583,309 @@ def test_count_star_names_the_join_that_is_not_unique():
            "d ON d.c_id = c.id LEFT JOIN o ON o.c_id = c.id GROUP BY c.id;")
     [f] = [f for f in check_text(sql)["findings"] if f["rule"] == COUNT_STAR]
     assert "COUNT(o.<key>)" in f["fix"]
+
+
+# -- a side that is at most one row -------------------------------------------------
+ONE_A = "m AS (SELECT COUNT(*) AS c FROM a WHERE a.k = 1)"
+ONE_B = "i AS (SELECT COUNT(*) AS c, AVG(b.x) AS v FROM b WHERE b.k = 2)"
+
+
+@pytest.mark.parametrize("sql", [
+    # Two one-row totals side by side: the shape that fired before.
+    f"WITH {ONE_A}, {ONE_B} SELECT m.c, i.c, i.v FROM m, i",
+    f"WITH {ONE_A}, {ONE_B} SELECT m.c, i.c FROM m JOIN i ON TRUE",
+    f"WITH {ONE_A}, {ONE_B} SELECT m.c, i.c FROM m JOIN i ON 1 = 1",
+    # One side one row is enough: each row pairs with at most one row.
+    f"WITH {ONE_A} SELECT t.id, m.c FROM t, m",
+    f"WITH {ONE_A} SELECT t.id, m.c FROM m, t",
+    "SELECT t.id, s.total FROM t, (SELECT SUM(x) AS total FROM u) s",
+    "SELECT t.id, s.total FROM t JOIN (SELECT SUM(x) AS total FROM u) s "
+    "ON t.flag = 1",
+    # HAVING leaves 0 or 1 rows.
+    "SELECT t.id, s.n FROM t, (SELECT COUNT(*) AS n FROM u HAVING COUNT(*) > 2) s",
+    # LIMIT 1 and LIMIT 0, and the dialects' other spellings.
+    "SELECT t.id, s.x FROM t, (SELECT x FROM u ORDER BY x DESC LIMIT 1) s",
+    "SELECT t.id, s.x FROM t, (SELECT x FROM u LIMIT 0) s",
+    "SELECT t.id, s.x FROM t, (SELECT x FROM u UNION SELECT y FROM w LIMIT 1) s",
+    # A CTE that is only a join of one-row sides, and a CTE used twice.
+    f"WITH {ONE_A}, {ONE_B}, both AS (SELECT m.c AS mc, i.c AS ic FROM m, i) "
+    "SELECT t.id, both.mc FROM t, both",
+    f"WITH {ONE_A} SELECT x.c, y.c FROM m AS x, m AS y",
+    # A nested WITH, quoted names, a FROM-less SELECT.
+    'WITH "Totals" AS (SELECT MAX(x) AS hi FROM u) SELECT t.id, "Totals".hi '
+    'FROM t, "Totals"',
+    "SELECT * FROM (WITH s AS (SELECT MIN(x) AS lo FROM u) "
+    "SELECT t.id, s.lo FROM t, s) q",
+    "SELECT t.id, k.v FROM t, (SELECT 42 AS v) k",
+    # An aggregate beside a correlated subquery in WHERE: still one row.
+    "SELECT t.id, s.n FROM t, (SELECT COUNT(*) AS n FROM u WHERE EXISTS "
+    "(SELECT 1 FROM w WHERE w.id = u.id)) s",
+])
+@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "sqlite",
+                                     "mysql"])
+def test_one_row_side_is_not_a_cross_join(sql, dialect):
+    assert CROSS not in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("sql,dialect", [
+    ("SELECT t.id, s.x FROM t, (SELECT TOP 1 x FROM u ORDER BY x) s", "tsql"),
+    ("SELECT t.id, s.x FROM t, (SELECT x FROM u FETCH FIRST 1 ROW ONLY) s",
+     "postgres"),
+    ("SELECT t.id, s.x FROM t, (SELECT x FROM u LIMIT 5, 1) s", "mysql"),
+    ("SELECT t.id, s.n FROM t, (SELECT COUNT(*) AS n FROM u) AS s",
+     "bigquery"),
+])
+def test_one_row_side_in_other_spellings(sql, dialect):
+    assert CROSS not in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("sql", [
+    # A GROUP BY can return many rows (on both sides here: a grouped side
+    # beside a one-row total is quiet, as either side being one row is).
+    "WITH m AS (SELECT a.k, COUNT(*) AS c FROM a GROUP BY a.k), "
+    "i AS (SELECT b.k, COUNT(*) AS c FROM b GROUP BY b.k) "
+    "SELECT m.c, i.c FROM m, i",
+    "WITH m AS (SELECT a.k, COUNT(*) AS c FROM a GROUP BY a.k) "
+    "SELECT t.id, m.c FROM t, m",
+    "SELECT t.id, s.c FROM t, (SELECT COUNT(*) AS c FROM u GROUP BY ()) s",
+    # Plain tables on both sides.
+    "SELECT a.id, b.id FROM a, b",
+    "SELECT a.id, b.id FROM a JOIN b ON a.flag = 1",
+    # A window or a set-returning function keeps every row.
+    "SELECT t.id, s.c FROM t, (SELECT COUNT(*) OVER () AS c FROM u) s",
+    "SELECT t.id, s.c FROM t, (SELECT SUM(x) OVER () AS c FROM u) s",
+    "SELECT t.id, s.c FROM t, (SELECT COUNT(*) AS c, UNNEST(ARRAY[1, 2]) AS e "
+    "FROM u) s",
+    "SELECT t.id, s.c FROM t, (SELECT COUNT(*) AS c, "
+    "generate_series(1, 3) AS e FROM u) s",
+    # The aggregate is in a scalar subquery: one row per row of u.
+    "SELECT t.id, s.c FROM t, (SELECT (SELECT COUNT(*) FROM w) AS c FROM u) s",
+    # LIMIT more than 1, a LIMIT that isn't a number, a set operation.
+    "SELECT t.id, s.x FROM t, (SELECT x FROM u LIMIT 2) s",
+    "SELECT t.id, s.x FROM t, (SELECT x FROM u LIMIT :n) s",
+    "SELECT t.id, s.x FROM t, (SELECT MAX(x) AS x FROM u UNION ALL "
+    "SELECT MAX(y) FROM w) s",
+    # A join with a table on the one-row side.
+    f"WITH {ONE_A}, mt AS (SELECT m.c, t.id FROM m, t) "
+    "SELECT u.id, mt.c FROM u, mt",
+    # A recursive CTE: neither it nor a total reached through it counts.
+    "WITH RECURSIVE r AS (SELECT COUNT(*) AS n FROM a UNION ALL "
+    "SELECT n + 1 FROM r WHERE n < 3) SELECT t.id, r.n FROM t, r",
+    "WITH RECURSIVE m AS (SELECT COUNT(*) AS c FROM a) "
+    "SELECT t.id, m.c FROM t, m",
+    "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r "
+    "WHERE n < 3), m AS (SELECT r.n FROM r LIMIT 1) SELECT t.id, m.n "
+    "FROM t, m",
+    # A table named like a CTE elsewhere is still a table.
+    f"SELECT t.id, m.c FROM t, (WITH {ONE_A} SELECT * FROM m) q, m",
+    # Two plain tables beside a one-row side.
+    f"WITH {ONE_A} SELECT t.id, u.id FROM m, t, u",
+])
+@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb"])
+def test_cross_join_still_fires_without_a_one_row_side(sql, dialect):
+    assert CROSS in _rules(sql + ";", dialect), sql
+
+
+# A one-row side's values repeat once per row of the other side: adding
+# them up beside a table counts them that often.
+ONE_M = "m AS (SELECT COUNT(*) AS c FROM a WHERE a.k = 1)"
+
+
+@pytest.mark.parametrize("sql", [
+    f"WITH {ONE_M} SELECT SUM(m.c) FROM m, orders",
+    f"WITH {ONE_M} SELECT COUNT(m.c), COUNT(*) FROM orders, m",
+    f"WITH {ONE_M} SELECT o.region, SUM(m.c) FROM orders o, m GROUP BY 1",
+    # Unqualified, but only the one-row side has the column.
+    f"WITH {ONE_M} SELECT SUM(c) FROM m, orders",
+    # A derived one-row side, and an aggregate in HAVING or ORDER BY.
+    "SELECT SUM(s.total) FROM orders, (SELECT SUM(x) AS total FROM u) s",
+    f"WITH {ONE_M} SELECT o.region FROM orders o, m GROUP BY o.region "
+    "HAVING SUM(m.c) > 3",
+    # A window aggregate over the one-row side's value repeats it too.
+    f"WITH {ONE_M} SELECT o.id, SUM(m.c) OVER () FROM orders o, m",
+    # A one-row side whose columns are unknown (a star): any unqualified
+    # column might be its own.
+    "SELECT SUM(x) FROM orders, (SELECT * FROM u LIMIT 1) s",
+    # The aggregate reads only the one-row side, through an expression.
+    f"WITH {ONE_M} SELECT SUM(m.c * 2) FROM orders o, m",
+])
+@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "sqlite"])
+def test_aggregate_over_the_one_row_side_still_fires(sql, dialect):
+    assert CROSS in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("sql", [
+    # No aggregate: each row of orders carries m's value once.
+    f"WITH {ONE_M} SELECT o.*, m.c FROM orders o, m",
+    # COUNT(*) reads no column of m; aggregates over the many side only.
+    f"WITH {ONE_M} SELECT COUNT(*) FROM orders o, m",
+    f"WITH {ONE_M} SELECT SUM(o.amount), m.c FROM orders o, m GROUP BY m.c",
+    # Unqualified, but the one-row side doesn't have the column.
+    f"WITH {ONE_M} SELECT SUM(amount) FROM orders, m",
+    # Every side is one row: nothing repeats.
+    "WITH tot AS (SELECT SUM(x) AS s FROM u), a AS (SELECT COUNT(*) AS n "
+    "FROM v), d AS (SELECT 42 AS k) SELECT SUM(tot.s), a.n, d.k "
+    "FROM tot, a, d",
+    "WITH tot AS (SELECT SUM(x) AS s FROM u), a AS (SELECT COUNT(*) AS n "
+    "FROM v), d AS (SELECT 42 AS k) SELECT tot.s, a.n, d.k FROM tot, a, d",
+    # A FROM-less SELECT is one row.
+    "SELECT o.id, k.v FROM orders o, (SELECT 42 AS v) k",
+    # The column list of the one-row side is named in its alias.
+    "SELECT SUM(amount) FROM orders, (SELECT COUNT(*) FROM u) AS s(n)",
+    # Linked by a real predicate: not a cross join at all.
+    f"WITH {ONE_M} SELECT SUM(m.c) FROM orders o JOIN m ON m.c = o.id",
+])
+@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "sqlite"])
+def test_one_row_side_not_aggregated_stays_quiet(sql, dialect):
+    assert CROSS not in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("join", ["orders o, m", "orders o JOIN m ON TRUE",
+                                  "orders o JOIN m ON o.id > 0"])
+def test_one_row_side_aggregated_says_which_side_and_the_fix(join):
+    sql = f"WITH {ONE_M} SELECT SUM(m.c) AS s FROM {join};"
+    [f] = [f for f in check_text(sql, dialect="postgres")["findings"]
+           if f["rule"] == CROSS]
+    assert f["why"] == ("m is at most one row, but it has no join predicate: "
+                        "its value is repeated once per row of o, and "
+                        "SUM(m.c) adds up every copy")
+    assert f["fix"] == ("aggregate o first and use m's value outside the "
+                        "aggregate (move m.c out of SUM(m.c)), or add the "
+                        "join predicate")
+
+
+# Review B1: CTE chains must not take exponential time or crash.
+def test_self_joined_cte_chain_is_fast():
+    import time
+    ctes = ["c0 AS (SELECT 1 AS x)"] + [
+        f"c{k} AS (SELECT a.x FROM c{k - 1} a, c{k - 1} b)" for k in range(1, 22)]
+    sql = "WITH " + ", ".join(ctes) + " SELECT o.id, c21.x FROM orders o, c21;"
+    start = time.perf_counter()
+    rules = _rules(sql, "postgres")
+    assert time.perf_counter() - start < 1.0
+    assert CROSS not in rules
+
+
+def test_long_cte_chain_falls_back_to_the_finding():
+    ctes = ["c0 AS (SELECT 1 AS x)"] + [
+        f"c{k} AS (SELECT x FROM c{k - 1})" for k in range(1, 400)]
+    sql = "WITH " + ", ".join(ctes) + " SELECT o.id, c399.x FROM orders o, c399;"
+    assert CROSS in _rules(sql, "postgres")
+
+
+def test_cte_chain_within_the_depth_bound_is_quiet():
+    ctes = ["c0 AS (SELECT 1 AS x)"] + [
+        f"c{k} AS (SELECT x FROM c{k - 1})" for k in range(1, 30)]
+    sql = "WITH " + ", ".join(ctes) + " SELECT o.id, c29.x FROM orders o, c29;"
+    assert CROSS not in _rules(sql, "postgres")
+
+
+def test_recursion_error_in_the_one_row_test_keeps_the_finding(monkeypatch):
+    from truequery.checks import sql as checks
+
+    def boom(*args, **kwargs):
+        raise RecursionError
+    monkeypatch.setattr(checks, "_query_one_row", boom)
+    sql = f"WITH {ONE_M} SELECT o.id, m.c FROM orders o, m;"
+    assert CROSS in _rules(sql, "postgres")
+
+
+# Fix round 3: only an additive aggregate of the one-row side's value alone
+# adds up its copies. AVG, MIN, MAX, STDDEV of one repeated value are that
+# value; SUM(o.amount * m.fx) counts each order once.
+ONE_F = ("m AS (SELECT MAX(s.v) AS fx, MAX(s.name) AS name, COUNT(*) AS c "
+         "FROM settings s)")
+FOUR = ["postgres", "duckdb", "sqlite", "mysql"]
+
+
+@pytest.mark.parametrize("sql", [
+    f"WITH {ONE_F} SELECT SUM(m.c) FROM orders o, m",
+    f"WITH {ONE_F} SELECT COUNT(m.c) FROM orders o, m",
+    f"WITH {ONE_F} SELECT GROUP_CONCAT(m.name) FROM orders o, m",
+    f"WITH {ONE_F} SELECT o.region, SUM(m.fx + 1) FROM orders o, m GROUP BY 1",
+    f"WITH {ONE_F} SELECT SUM(m.c), AVG(m.c) FROM orders o, m",
+])
+@pytest.mark.parametrize("dialect", FOUR)
+def test_additive_aggregate_of_the_one_row_side_fires(sql, dialect):
+    assert CROSS in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("sql", [
+    f"WITH {ONE_F} SELECT SUM(o.amount * m.fx) FROM orders o, m",
+    f"WITH {ONE_F} SELECT AVG(m.c) FROM orders o, m",
+    f"WITH {ONE_F} SELECT MAX(m.c) FROM orders o, m",
+    f"WITH {ONE_F} SELECT MIN(m.c), COUNT(*) FROM orders o, m",
+    f"WITH {ONE_F} SELECT STDDEV(m.c), VARIANCE(m.fx) FROM orders o, m",
+    f"WITH {ONE_F} SELECT COUNT(DISTINCT m.c), SUM(DISTINCT m.c) "
+    "FROM orders o, m",
+    f"WITH {ONE_F} SELECT SUM(o.amount) * MAX(m.fx) FROM orders o, m",
+    f"WITH {ONE_F} SELECT COUNT(CASE WHEN o.amount > m.fx THEN 1 END) "
+    "FROM orders o, m",
+])
+@pytest.mark.parametrize("dialect", FOUR)
+def test_exact_aggregate_of_the_one_row_side_is_quiet(sql, dialect):
+    assert CROSS not in _rules(sql + ";", dialect), sql
+
+
+@pytest.mark.parametrize("dialect,fires", [
+    ("postgres", True), ("duckdb", True), ("snowflake", True),
+    ("bigquery", True)])
+def test_string_and_array_aggregates_of_the_one_row_side(dialect, fires):
+    fn = {"postgres": "STRING_AGG(m.name, ',')", "duckdb": "ARRAY_AGG(m.name)",
+          "snowflake": "LISTAGG(m.name, ',')",
+          "bigquery": "ARRAY_AGG(m.name)"}[dialect]
+    sql = f"WITH {ONE_F} SELECT {fn} FROM orders o, m;"
+    assert (CROSS in _rules(sql, dialect)) is fires
+
+
+def test_sqlite_total_of_the_one_row_side_fires():
+    sql = f"WITH {ONE_F} SELECT TOTAL(m.c) FROM orders o, m;"
+    assert CROSS in _rules(sql, "sqlite")
+
+
+# Round 4, F5: a column the one-row side may or may not hold gets the
+# general message, never "its value".
+@pytest.mark.parametrize("dialect", FOUR)
+def test_unplaceable_column_gets_the_general_message(dialect):
+    sql = "SELECT SUM(amount) FROM orders, (SELECT * FROM settings LIMIT 1) s;"
+    [f] = [f for f in check_text(sql, dialect=dialect)["findings"]
+           if f["rule"] == CROSS]
+    assert f["why"] == ("no predicate links s: every row pairs with every "
+                        "row on the other side"), f["why"]
+
+
+def test_explicit_cross_join_with_a_one_row_side_stays_quiet():
+    sql = f"WITH {ONE_A} SELECT t.id, m.c FROM t CROSS JOIN m;"
+    assert CROSS not in _rules(sql, "postgres")
+
+
+def test_unparseable_cross_join_input_does_not_crash():
+    findings = check_text("WITH m AS (SELECT COUNT(*) FROM a SELECT m.c "
+                          "FROM m, i;", dialect="postgres")["findings"]
+    assert CROSS not in [f["rule"] for f in findings]
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "mysql"])
+def test_two_argument_max_is_not_a_total(dialect):
+    sql = "SELECT t.id, s.m FROM t, (SELECT MAX(u.a, u.b) AS m FROM u) s;"
+    assert CROSS in _rules(sql, dialect)
+
+
+@pytest.mark.parametrize("dialect,fires", [
+    ("postgres", True), ("duckdb", True), (None, True), ("sqlite", False)])
+def test_a_cte_defined_later_is_a_table_outside_sqlite(dialect, fires):
+    # Inside a, `b` is the table b in Postgres and DuckDB; SQLite reads the
+    # CTE b defined after it.
+    sql = ("WITH a AS (SELECT t.id, b.c FROM t, b), "
+           "b AS (SELECT COUNT(*) AS c FROM u) SELECT a.id FROM a;")
+    assert (CROSS in _rules(sql, dialect)) is fires
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT t.id, s.x FROM t, (SELECT x FROM u LIMIT 1 BY x) s",
+    "SELECT t.id, s.r FROM t, (SELECT json_populate_recordset(NULL::r, "
+    "json_agg(u.x)) AS r FROM u) s",
+])
+def test_unknown_functions_and_limit_by_prove_nothing(sql):
+    dialect = "clickhouse" if "BY x" in sql else "postgres"
+    assert CROSS in _rules(sql + ";", dialect)
