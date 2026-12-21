@@ -35,7 +35,7 @@ The tools use only the connections in the root's own `DATA.md`. A Postgres or My
 
 Checked against each client's docs on 2026-11-29.
 
-Commands that write project files or change machine setup (`init`, `scaffold`, `setup`, `install`, `uninstall`, `ignore add`, `hook`, and `rules set`), plus `contract validate` and `status`, are not exposed through MCP and stay on the CLI.
+Commands that write project files or change machine setup (`init`, `scaffold`, `setup`, `install`, `uninstall`, `ignore add`, `hook`, and `rules set`), plus `contract validate`, `facts` and `status`, are not exposed through MCP and stay on the CLI.
 
 ## Setup by client
 

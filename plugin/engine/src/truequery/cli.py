@@ -903,6 +903,33 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return datasetup.run_setup(args, os.path.abspath("."))
 
 
+def cmd_facts(args: argparse.Namespace) -> int:
+    """`facts status` and `facts forget`: connect to nothing."""
+    from truequery import facts  # not loaded by hooks
+    root = os.path.abspath(".")
+    only = args.connection
+    forget_all = getattr(args, "all", False)
+    if args.facts_command == "forget" and bool(only) == forget_all:
+        print("truequery: facts forget needs --connection NAME (one "
+              "connection's facts) or --all (every database's)", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        # --all needs no project: it removes what is stored on this machine.
+        config = {} if forget_all else (P.load_config(root) or {})
+        connections = config.get("connections") or {}
+        if args.facts_command == "status":
+            code, out, err = facts.run_status(root, connections, only)
+        else:
+            code, out, err = facts.run_forget(root, connections, only)
+    except facts.FactsError as exc:
+        code, out, err = EXIT_ERROR, [], [f"truequery: {exc}"]
+    for line in out:
+        print(line)
+    for line in err:
+        print(line, file=sys.stderr)
+    return code
+
+
 def cmd_init_from_db(args: argparse.Namespace) -> int:
     from truequery import fromdb  # not loaded by hooks
     root = os.path.abspath(args.path or ".")
@@ -2027,6 +2054,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--json", action="store_true")
     p_init.add_argument("--sarif", action="store_true")
     p_init.set_defaults(func=cmd_init)
+
+    p_facts = sub.add_parser(
+        "facts", help="measured facts about a database, kept outside the "
+                      "project: what is stored, and how to remove it "
+                      "(never connects)")
+    p_facts_sub = p_facts.add_subparsers(dest="facts_command", required=True)
+    p_fstat = p_facts_sub.add_parser(
+        "status", help="what is stored, from when, with or without values, "
+                       "its size and where")
+    p_fstat.add_argument("--connection", default=None, metavar="NAME",
+                         help="only this connection (default: every "
+                              "connection in DATA.md)")
+    p_forget = p_facts_sub.add_parser(
+        "forget", help="remove stored facts; only files TrueQuery wrote")
+    p_forget.add_argument("--connection", default=None, metavar="NAME",
+                          help="this connection's facts")
+    p_forget.add_argument("--all", action="store_true",
+                          help="every database's facts on this machine")
+    p_facts.set_defaults(func=cmd_facts)
 
     p_scaffold = sub.add_parser(
         "scaffold", help="generate a pipeline's boundaries in plain pandas "

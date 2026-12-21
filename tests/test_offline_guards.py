@@ -35,6 +35,8 @@ BANNED_IMPORT_PREFIXES = (
     "google.cloud",
     "snowflake",
     "truequery.adapters",
+    "truequery.facts",
+    "truequery.measure",
     "duckdb",
     "urllib.request",
     "http.client",
@@ -157,6 +159,44 @@ def test_call_guard_hooks_offline(tmp_path, monkeypatch, capsys, harness):
     monkeypatch.setattr(hook, "read_stdin", lambda timeout=5.0: json.dumps(stop_payload))
     assert hook.main(_Args(harness)) == 0
     capsys.readouterr()
+
+
+def test_hooks_never_load_the_facts_store(tmp_path, isolated_home):
+    """Facts about the project's own database are in the cache, the hook
+    checks a query on that database, and still never loads the store."""
+    import sqlite3
+    from truequery import facts
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "DATA.md").write_text(
+        "# DATA.md\n\n```tq-config\nconnections:\n"
+        "  shop: {kind: sqlite, path: shop.sqlite}\n```\n", encoding="utf-8")
+    con = sqlite3.connect(proj / "shop.sqlite")
+    con.execute("CREATE TABLE orders (id INTEGER, status TEXT)")
+    con.commit()
+    con.close()
+    (proj / "q.sql").write_text("SELECT status FROM orders WHERE id = 1\n",
+                                encoding="utf-8")
+    target = facts.resolve(str(proj), "shop",
+                           {"shop": {"kind": "sqlite", "path": "shop.sqlite"}})
+    facts.Store(target.id).set_meta(kind="sqlite", database="main", values=True)
+    for event, tool in (("SessionStart", {}), ("PostToolUse", {
+            "tool_name": "Write", "tool_input": {"file_path": str(proj / "q.sql")}}),
+            ("Stop", {})):
+        payload = {"hook_event_name": event, "cwd": str(proj),
+                   "session_id": "facts-guard", **tool}
+        code = f"""
+import sys
+sys.path.insert(0, {SRC!r})
+from truequery.cli import main
+main(["hook", "--harness", "claude"])
+print(sorted(m for m in sys.modules
+             if m in ("truequery.facts", "truequery.measure")), file=sys.stderr)
+"""
+        proc = subprocess.run([sys.executable, "-c", code], cwd=proj, timeout=60,
+                              input=json.dumps(payload), capture_output=True,
+                              text=True)
+        assert proc.stderr.strip().endswith("[]"), (event, proc.stderr)
 
 
 def test_call_guard_mcp_subprocess_all_tools(tmp_path):

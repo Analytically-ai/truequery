@@ -503,20 +503,8 @@ MARKER_MAX_AGE = 7 * 24 * 3600
 _MARKER_NAME = re.compile(r"[0-9a-f]{32}\.json")
 
 
-def _cache_base(env: dict | None = None) -> str | None:
-    """$XDG_CACHE_HOME (only when absolute, as the XDG spec says), else
-    ~/.cache; None when neither is an absolute path (no home folder): the
-    marker is then skipped, never written relative to the project."""
-    env = os.environ if env is None else env
-    xdg = env.get("XDG_CACHE_HOME")
-    if xdg and os.path.isabs(xdg):
-        return xdg
-    home = os.path.expanduser("~")
-    return os.path.join(home, ".cache") if os.path.isabs(home) else None
-
-
 def _marker_dir() -> str:
-    base = _cache_base()
+    base = S.cache_base()
     if base is None:
         raise OSError("no cache folder")
     return os.path.join(base, "truequery", "sessions")
@@ -536,7 +524,7 @@ def read_marker(root: str) -> dict | None:
     formed; None otherwise. Never through a link (folders checked, the file
     opened with O_NOFOLLOW), never blocks."""
     try:
-        base = _cache_base()
+        base = S.cache_base()
         path = safewrite.check(base, _marker_path(root))
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0))
@@ -568,7 +556,7 @@ def write_marker(root: str, session_id: str | None) -> None:
     baselines are taken."""
     from datetime import datetime, timezone
     try:
-        base = _cache_base()
+        base = S.cache_base()
         folder = _marker_dir()
         os.makedirs(base, exist_ok=True)
         safewrite.makedirs(base, folder)
@@ -590,7 +578,7 @@ def prune_markers(now: float | None = None) -> int:
     meanwhile can't redirect the removals."""
     now = time.time() if now is None else now
     try:
-        base = _cache_base()
+        base = S.cache_base()
         folder = _marker_dir()
         safewrite.check(base, folder)
     except (OSError, ValueError):

@@ -130,6 +130,17 @@ def test_allow_write_role_added_is_named(shop, monkeypatch):
     assert changed_lines(out) == [want]
 
 
+def test_facts_values_changed_is_named(shop, monkeypatch):
+    """An agent that turns on the keeping of values is seen."""
+    others = {f"a{i}": i for i in range(12)}
+    write_config({"facts_values": False})
+    baseline(shop, monkeypatch)
+    write_config({"facts_values": True, **others})
+    _, out, _ = review(shop, monkeypatch)
+    (line,) = changed_lines(out)
+    assert f"changed {SINCE}: facts_values, a0 (added)" in line
+
+
 def test_mysql_functions_changed_is_named(shop, monkeypatch):
     write_config({"mysql_functions": ["my_fn"], "rules": {}})
     baseline(shop, monkeypatch)
