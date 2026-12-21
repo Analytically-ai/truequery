@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **No more crash on letters the terminal's encoding doesn't have.** On
+  Windows, where piped output often uses an older encoding, a table name or
+  a value such as `表` ended `verify --query`, `review`, `detect` or
+  `init --from-db` with a Python traceback and exit 1, the code for findings. The letter is
+  printed as `\u8868` now, and the exit code is the real one. Set
+  `PYTHONUTF8=1` to see the letter itself.
+
 ## 0.4.0 (2026-12-16)
 
 Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed

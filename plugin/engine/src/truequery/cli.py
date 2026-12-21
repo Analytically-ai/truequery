@@ -2163,8 +2163,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _never_fail_to_print() -> None:
+    """A letter the terminal's encoding doesn't have is printed as its
+    number (``\\u8868``). Windows often pipes text in an older encoding: a
+    table name or a value outside it ended the command with a traceback and
+    exit 1, the code for findings."""
+    for stream in (sys.stdout, sys.stderr):
+        if getattr(stream, "errors", None) == "strict" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
 @analyzer.quiet_sqlglot()
 def main(argv: list[str] | None = None) -> int:
+    _never_fail_to_print()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:
