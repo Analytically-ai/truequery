@@ -36,6 +36,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from truequery.adapters import errors
 from truequery.adapters.base import (
     ColumnMeta, DryRunEstimate, QueryResult, RoleCheckResult, TableMeta)
+from truequery.adapters.catalog import CatalogDetails, ForeignKey
 from truequery.adapters.sql_gate import check_readonly, text_to_run
 from truequery.adapters.sqlite import check_limits
 
@@ -870,6 +871,12 @@ class MySQLAdapter:
                 # statement, so it can't hit that one.
                 if watchdog.is_alive() and watchdog is not threading.current_thread():
                     watchdog.join(10)
+        except KeyboardInterrupt:
+            # PyMySQL closed the socket; the server wouldn't notice until
+            # the query ends.
+            self._broken = True
+            self._kill(thread_id, "")
+            raise
         except Exception as exc:  # noqa: BLE001 - every driver error is scrubbed
             code = errors.error_code(exc)
             if code is not None and int(code) in CR_SERVER_LOST:
@@ -884,7 +891,9 @@ class MySQLAdapter:
                 raise errors.QueryTimeout(
                     f"the query ran longer than {timeout_ms} ms and was "
                     "stopped", code=code) from None
-            raise errors.QueryFailed(errors.scrub(exc), code=code) from None
+            raise errors.QueryFailed(
+                errors.scrub(exc), code=code,
+                unknown=errors.unknown_name(exc, sql)) from None
         finally:
             self._end()
         duration_ms = int(round((time.monotonic() - start) * 1000))
@@ -985,6 +994,36 @@ class MySQLAdapter:
                 primary_key=pk, unique_keys=tuple(sorted(uniques)),
                 approx_rows=approx.get((sch, tbl))))
         return out
+
+    def catalog_details(self, *, schema: str | None = None) -> CatalogDetails:
+        """Views, declared foreign keys and generated columns, from
+        `information_schema`."""
+        views = self._catalog(
+            "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES "
+            "WHERE TABLE_TYPE LIKE '%%VIEW' AND (%s IS NULL OR TABLE_SCHEMA = %s)",
+            (schema, schema))
+        generated = self._catalog(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM "
+            "information_schema.COLUMNS WHERE GENERATION_EXPRESSION <> '' "
+            "AND (%s IS NULL OR TABLE_SCHEMA = %s)", (schema, schema))
+        parts: dict[tuple, list] = {}
+        for sch, tbl, name, col, to_sch, to_tbl, to_col in self._catalog(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, "
+                "REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, "
+                "REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE "
+                "WHERE REFERENCED_TABLE_NAME IS NOT NULL "
+                "AND (%s IS NULL OR TABLE_SCHEMA = %s) "
+                "ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, "
+                "ORDINAL_POSITION", (schema, schema)):
+            parts.setdefault((f"{sch}.{tbl}", str(name), f"{to_sch}.{to_tbl}"),
+                             []).append((str(col), str(to_col)))
+        return CatalogDetails(
+            views=frozenset(f"{s}.{t}" for s, t in views),
+            generated=frozenset((f"{s}.{t}", str(c)) for s, t, c in generated),
+            foreign_keys=tuple(
+                ForeignKey(table, tuple(c for c, _ in cols), to,
+                           tuple(c for _, c in cols))
+                for (table, _name, to), cols in parts.items()))
 
     def close(self) -> None:
         if self._con is not None:

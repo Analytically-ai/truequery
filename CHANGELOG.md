@@ -1,5 +1,225 @@
 # Changelog
 
+## 0.5.0 (2026-12-21)
+
+Facts about a database, measured, for an agent to ask before it writes
+SQL, and a double-counting check that looks inside the query.
+`truequery init --from-db NAME --measure` (SQLite and MySQL) reads the
+tables and works out what the database doesn't declare: keys, links
+between tables with how many rows each side has per value, near-copies
+and look-alike tables. `truequery facts` and one new MCP tool,
+`truequery_facts`, answer from those facts without connecting to the
+database. `result/join-fanout` now checks window totals and the totals in
+CTEs, derived tables and set-operation branches. Also fixed: a crash on
+Windows when the output held a letter its encoding lacks.
+
+**What changed for you:**
+1. **`result/join-fanout` checks more queries,** so a query that passed
+   before can now have a finding (exit 1): one with a window function, a
+   CTE, a derived table or a `UNION`, `INTERSECT` or `EXCEPT` was skipped,
+   or only its main `SELECT` was checked. What it still can't check is
+   named under "Not checked".
+2. **`sql/accidental-cross-join` is quiet on one-row totals put side by
+   side** (`FROM m, i` where both are a CTE with `COUNT(*)` and no
+   `GROUP BY`). It still fires when a total adds up the repeated value.
+3. **`verify --schema` on SQLite sees generated columns.** A contract that
+   matched its table before can now fail with "column … is in the table but
+   not in the contract". Add the column to the contract.
+4. **Ctrl-C on a running SQLite or MySQL query** prints "stopped" and exits
+   130. On SQLite it was reported as a failed query.
+5. **On Windows, a letter the output's encoding lacks** is printed as its
+   number (`\u8868`), and the exit code is the real one. It ended the
+   command with a traceback and exit 1, the code for findings.
+6. **Measured facts are kept only when you run `--measure`,** in
+   `~/.cache/truequery/facts/`, readable only by you. Short value lists and
+   the first and last date of date columns are values from your data and are
+   stored by default (never for columns that look personal or are marked
+   `pii`). `--no-values`, or `facts_values: false` in your own config, keeps
+   none. `truequery facts forget` removes them.
+7. **The MCP server has nine tools.** A config printed by an earlier
+   `--print-config` keeps working; print it again to pin `truequery==0.5.0`.
+
+- **No more crash on letters the terminal's encoding doesn't have.** On
+  Windows, where piped output often uses an older encoding, a table name or
+  a value such as `表` ended `verify --query`, `review`, `detect` or
+  `init --from-db` with a Python traceback and exit 1, the code for findings. The letter is
+  printed as `\u8868` now, and the exit code is the real one. Set
+  `PYTHONUTF8=1` to see the letter itself.
+- **`result/join-fanout` checks window functions.** A query with
+  `ROW_NUMBER`, `RANK`, `LAG` or another ranking or navigation function
+  used to be skipped whole ("it uses window functions"). Those add nothing
+  up, so they no longer stop the check. `SUM`, `AVG` or `COUNT` used as a
+  window over a whole partition (`AVG(i.mem) OVER (PARTITION BY m.status)`,
+  or `OVER ()`) is now checked like a grouped aggregate, with the partition
+  as the group: a join that repeats a table's rows inside a partition is a
+  finding that says it is a window. Not checked, and named under "Not
+  checked": a running or framed window aggregate (`ORDER BY` or a frame in
+  `OVER`), and a window aggregate in a query that also groups, which adds
+  up group rows, not table rows. The grouped aggregates beside it are
+  checked as before. A `COUNT` of a table's key in a window partitioned by
+  that key counts the joined rows, as it does with `GROUP BY` that key.
+  `STDDEV`, `VARIANCE` and their `_SAMP`/`_POP` forms (MySQL's `STD`,
+  T-SQL's `STDEV`, `STDEVP`, `VAR`, `VARP`) are now measured like `AVG`,
+  grouped or as a window: repeated rows weight them the same way.
+  An `AVG` over a table whose database key (primary or unique, not only
+  a contract's) is in the `GROUP BY` or `PARTITION BY` now passes, grouped
+  or as a window: each group holds one of its rows, so the repeats all
+  carry the same value (`SUM` there is still a finding, and so is
+  `STDDEV_SAMP`: one row gives NULL, its repeats 0).
+  A window beside a function TrueQuery doesn't know isn't measured (the
+  function may be an aggregate).
+- **`result/join-fanout` checks aggregates in CTEs, derived tables and
+  set-operation branches.** Before, it looked only at the main `SELECT`:
+  an aggregate in a CTE whose outer query only joins or lists its results
+  said "no aggregate in the SELECT list", and any `UNION`, `INTERSECT` or
+  `EXCEPT` skipped the whole query. Now each `SELECT` with both a join
+  and an aggregate is checked on its own: the main query first, then each
+  CTE, derived table and branch in the order they are written, at most 4
+  per query (the rest are named under "Not checked", the first 3 by name).
+  Its line names it ("orders rows repeat after the join in the CTE `st`:
+  …"), and `--json` has it as `scope` on every fan-out line ("the main
+  query" for the main one). A CTE, derived table or branch is measured
+  only when one of its totals reaches the answer over all of its rows;
+  otherwise it is named as not checked: "the outer query keeps only some
+  of its rows" (a `WHERE`, `HAVING`, `QUALIFY`, `LIMIT`, `OFFSET` or
+  `DISTINCT ON` in a `SELECT` on the way out, unless it reads only the
+  totals and the totals are in the output (`SELECT id, s … WHERE s > 100`
+  and `SELECT id, s … ORDER BY s DESC LIMIT 1` stay measured; such a
+  condition keeps the check on even when it happens to keep only groups
+  without repeats); a
+  join of it on anything but equalities of its group columns; an inner
+  join to a filtered side, such as `JOIN vip ON vip.id = pu.id` with `vip`
+  a CTE with a `WHERE`, unless it is the preserved side of an outer join;
+  `INTERSECT` or `EXCEPT`), or "its total isn't used in the answer" (an
+  unused CTE, or a total nobody reads). So `WITH pu AS (… GROUP BY u.id) SELECT s FROM pu
+  WHERE id = 3` is not a finding, though `pu` repeats rows for other
+  users. Also named as not checked: one that reads a column of an outer
+  query, a `LATERAL` subquery (or `APPLY`), one that reads a CTE defined
+  after it (SQLite reads that CTE; other databases read a table of that
+  name) or a name that is a CTE elsewhere in the query. A query whose
+  `WITH` is `RECURSIVE` isn't checked at all (one line says so). The
+  CTEs it reads are carried into its counting query. `GROUP BY ALL` is
+  read as the `SELECT` list's other columns (before, the whole query was
+  one group, a false alarm); `ROLLUP`, `CUBE` and `GROUPING SETS` are
+  named as not checked. A window that partitions by a name from its own
+  `SELECT` list is named as not checked, not a database error. The 40-query budget
+  and the time cap are shared by the whole query; the CTEs, derived tables
+  and branches run last, after the checks on the final result, so they
+  can't use up the budget first. The empty-result, all-NULL, value and
+  NULL-input checks are about the final result and stay on the main query.
+- **`sql/accidental-cross-join` is quiet when a side is at most one row
+  and nothing adds it up.** `WITH m AS (SELECT COUNT(*) c FROM a WHERE …),
+  i AS (SELECT COUNT(*) c, AVG(x) v FROM b WHERE …) SELECT m.c, i.c, i.v
+  FROM m, i` puts two totals side by side, and pairing with one row
+  repeats nothing. The rule is now quiet when both sides are at most one
+  row, or when one side is and no additive aggregate of that `SELECT`
+  adds up the one-row side's value on its own. It still fires on `SUM`,
+  `COUNT` of a column, SQLite's `TOTAL`, `GROUP_CONCAT`, `STRING_AGG`,
+  `LISTAGG` or `ARRAY_AGG` whose argument reads the one-row side and no
+  column of the other side, as in `SELECT SUM(m.c) FROM m, orders`, and
+  says so: "m is at most one row, but it has no join predicate: its value
+  is repeated once per row of orders, and SUM(m.c) adds up every copy",
+  with the fix to aggregate orders first. Quiet: `SELECT o.*, m.c FROM
+  orders o, m`, `COUNT(*)`, `AVG`, `MIN`, `MAX`, `STDDEV` or `VARIANCE` of
+  the one-row side (one repeated value gives that value), a `DISTINCT`
+  aggregate, and an aggregate that also reads the other side
+  (`SUM(o.amount * m.fx)` counts each order once). A known limit of that:
+  `SUM(CASE WHEN o.status = 'paid' THEN m.c END) FROM orders o, m` is
+  quiet, though it adds `m.c` once per paid order. When the one-row side
+  is a `*` and an unqualified column can't be placed, the rule fires with
+  its general message, not "its value is repeated". A side is at most one row, from the SQL
+  alone, when it is a CTE or derived table whose `SELECT` has aggregates and no
+  `GROUP BY` (and no window or set-returning function in its `SELECT`
+  list), one with `LIMIT 1` or `LIMIT 0` (`TOP 1`, `FETCH FIRST 1 ROW
+  ONLY`), a `SELECT` with no `FROM`, or a CTE that only joins such sides.
+  Still flagged: a CTE with a `GROUP BY`, plain tables on both sides, any
+  CTE of a `WITH RECURSIVE`, a side with a function TrueQuery doesn't know
+  in its `SELECT` list (it may return many rows), and, outside SQLite, a
+  name inside a CTE that only a later CTE defines (a table there). An
+  unqualified column in an aggregate counts as the one-row side's unless
+  its column list shows otherwise, and as the other side's when it does. An explicit `CROSS JOIN` stays quiet,
+  as before. Not seen: an outer query that adds up the repeated value
+  through a derived table or CTE (`SELECT SUM(x.c) FROM (SELECT m.c FROM
+  orders, m) x`). Past 50 levels of CTEs or derived tables (or on a
+  `RecursionError`) the rule doesn't decide one row and fires as before;
+  a long chain of CTEs is read once each, not once per reference.
+- **A place for measured facts about a database, outside your project:**
+  `~/.cache/truequery/facts/` (or under `$XDG_CACHE_HOME`), readable only
+  by you, one folder per database. `truequery facts status` says what is
+  stored (how much, from when, with values from the data or without, where)
+  and `truequery facts forget --connection NAME` or `--all` removes it.
+  Neither connects to a database. Connection strings and passwords are
+  never stored, not even hashed. A cache folder inside the project is
+  refused. The hooks and the checker never read it. `facts_values: false`
+  in your own `~/.config/truequery/config.yaml` keeps values from your data
+  out of it for every database, and hides the ones stored before. `DATA.md`
+  can't set it, and the receipt names a change to it during an agent
+  session.
+- **`truequery init --from-db NAME --measure` finds what the database
+  doesn't declare (SQLite and MySQL).** It reads the tables, read-only and
+  one query at a time, and keeps facts in the folder above: rows, NULLs and
+  different values per column, short value lists, unique columns and pairs,
+  links between tables with how many rows each side has per value, groups
+  of columns that hold the same values, near-copies of tables, and tables
+  with most of their columns in a larger one. A number
+  column that may be a link but can't be settled is listed as such. Each
+  fact says whether it's declared or measured.
+  Draft contracts get the measured key as a question; no value goes into a
+  contract. It can take hours on a large database, goes on where it was
+  stopped, by you or by a limit, and lists what it didn't reach.
+  The short lists, and the first and last date of date columns, are values
+  from your data, stored by default; no other value is. The command says how many
+  columns that is, how many it left out, where the file is and how to keep
+  none: `--no-values` for one database (remembered), or the config above.
+  Columns that look personal, hold long text, or that a contract marks
+  `pii` never get one. Without `--measure`, `init --from-db` reads no
+  rows, as before.
+  [Databases →](docs/databases.md#measured-facts-sqlite-and-mysql)
+- **Ask those facts before writing SQL:** `truequery facts search`, `table`,
+  `path` and `name`, and one new MCP tool, `truequery_facts` (nine in all).
+  They find the tables for a question with look-alikes side by side, show one
+  table's keys, links and columns, write out the join between two tables and
+  say whose rows it repeats, and find the real name behind a wrong one. They
+  read only the facts file: no database, no network, no model. Every answer
+  says when the facts were measured and that nobody confirmed them. When
+  `verify --query` fails because the database doesn't know a table or a
+  column, the message adds the closest real names, if there are facts.
+  `truequery context` says when there are facts. The skill looks tables up
+  first then, and never makes facts by itself.
+- **The facts also name what is only likely, as candidates to judge:**
+  - `facts table` and `facts search` list up to 8 tables that may hold the
+    same thing as one: they share rare words of its name or many of its
+    columns, or they match on three columns or more (at least half of one
+    side's values are in the other), without being near-copies. A table that
+    only resembles one of those comes last and says so. Beside each is what
+    differs: rows, what one row is, columns only one of them has, dates, short
+    lists. Expect wrong ones too, above all in large schemas.
+  - pairs of columns below the bar for a link (the names fit and some values
+    are found, or most are and the names say nothing) are measured and kept in
+    a list of their own. `facts path` and `facts table` show them with the
+    share found each way and the rows per value in both. They are never used
+    as a link. The build asks at most one more query per table for them (30 in
+    a small database). Facts measured before work out their links once again,
+    and keep their tables.
+  - `facts path` also names the columns that have the same name in both tables
+    and aren't in the joins it shows, with the share of values in common where
+    the database has counted it.
+- **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
+  too) with "stopped" and exit 130. On SQLite it was reported as a failed
+  query.
+- **`init --from-db` drafts no second contract** for a table that another
+  contract file already describes. It looked only at the file's name and at
+  valid contracts with the same connection, so it could write
+  `contracts/people.yaml` beside a `contracts/crm_people.yaml` for `people`,
+  which `contract validate` then reports as a duplicate.
+- **`init --from-db` says when `contracts/` can't be read** (exit 2) instead
+  of ending in a traceback.
+- **SQLite's generated columns** are listed by `context` and
+  `init --from-db`. They were left out. `verify --schema` sees them too, so
+  a contract that matched its table before can now fail: "column total is in
+  the table but not in the contract", exit 1 instead of 0. Add the column to
+  the contract.
+
 ## 0.4.0 (2026-12-16)
 
 Read-only MySQL 8.0 and later, and a privacy fix: some `pii` marks passed

@@ -27,6 +27,17 @@ agent.
 [Read the docs →](https://analytically.ai/truequery/docs)
 
 **New:**
+- **0.5: facts about your database, measured, for the agent to ask.**
+  `truequery init --from-db NAME --measure` (SQLite and MySQL) works out
+  the keys, links and look-alike tables a database doesn't declare, and
+  keeps them in your own cache, not the project. `truequery facts` and the
+  MCP tool `truequery_facts` answer from them before the agent writes SQL:
+  which tables fit a question, how to join two and whose rows that
+  repeats, the real name behind a wrong one.
+  [Measured facts →](docs/databases.md#measured-facts-sqlite-and-mysql)
+- **0.5: the double-counting check looks inside the query.** A join that
+  repeats rows is now found in window totals and in totals inside CTEs,
+  derived tables and `UNION` branches, not only in the main `SELECT`.
 - **0.4: read-only MySQL.** `pip install "truequery[mysql]"`. MySQL 8.0 and
   later works everywhere Postgres does, from drafting contracts to checking
   what a query returns. [Databases →](docs/databases.md#mysql-read-only)
@@ -50,7 +61,7 @@ agent.
   [Databases →](docs/databases.md)
 - **0.3: TrueQuery in any agent that speaks MCP.** `truequery mcp` gives
   Claude Code, Cursor, VS Code with GitHub Copilot, Codex and Antigravity
-  eight read-only tools: the checker, the receipt, your data and database
+  nine read-only tools: the checker, the receipt, your data and database
   checks. [Set it up →](#any-mcp-agent)
 - **0.2: contracts for your data.** Draft contracts from the CSV, JSONL and
   Parquet files you already have, check the data against them, and
@@ -247,9 +258,9 @@ also run it on its own.
   unit. Files and DuckDB need the data reader, installed only when you say
   yes (`truequery setup data`). See [Checking your data](docs/data.md).
 - **Runs as an MCP server too.** `truequery mcp` offers the
-  same checks to any MCP client as eight read-only tools: context, detect,
-  review, rules, verify, and verify_query, verify_schema and
-  verify_reconcile for a database declared in `DATA.md`. It runs your SQL
+  same checks to any MCP client as nine read-only tools: context, detect,
+  review, rules, verify, and verify_query, verify_schema,
+  verify_reconcile and facts for a database declared in `DATA.md`. It runs your SQL
   only in verify_query and verify_reconcile, read-only,
   never edits your project, and skips anything that links outside the
   project folder. See [the
@@ -333,8 +344,8 @@ agent:
 | Agent | What you get | Status |
 |---|---|---|
 | **Claude Code**, **Muse Code** | The plugin: the full skill, all commands, checks on every edit and at the end of each turn | Ready |
-| **Claude Code** | Also: the checker as eight read-only tools over MCP (`truequery mcp`) | Ready |
-| **Cursor**, **VS Code with GitHub Copilot**, **Codex**, **Antigravity**, any MCP client | The checker as eight read-only tools over MCP (`truequery mcp`) | Early access |
+| **Claude Code** | Also: the checker as nine read-only tools over MCP (`truequery mcp`) | Ready |
+| **Cursor**, **VS Code with GitHub Copilot**, **Codex**, **Antigravity**, any MCP client | The checker as nine read-only tools over MCP (`truequery mcp`) | Early access |
 | **Codex** | Also: checks as the agent works, through its hooks | Early access |
 | **Antigravity** (which replaced Gemini CLI), **Codex**, **Cursor**, **GitHub Copilot** | The full skill and all commands | Next |
 | **Any agent, terminal or CI** | The checker on its own: text, JSON or SARIF | Ready |
@@ -390,10 +401,10 @@ next.
 
 ### Any MCP agent
 
-`truequery mcp` runs the checker as a read-only MCP server with eight
-tools: context, detect, review, rules, verify, verify_query,
+`truequery mcp` runs the checker as a read-only MCP server with nine
+tools: context, detect, review, rules, facts, verify, verify_query,
 verify_schema and verify_reconcile. Only the last four connect to a database, the one declared
-in `DATA.md`, read-only; it never edits your project. Print
+in `DATA.md`, read-only (facts reads what was measured earlier); it never edits your project. Print
 the block to paste for your agent:
 
 ```bash
@@ -422,12 +433,12 @@ That installs `truequery` and the short alias `tq`.
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.4.0
+    rev: v0.5.0
     hooks:
       - id: truequery
 ```
 
-**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.4.0` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
+**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.5.0` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
 
 ### Try it on the demo shop
 

@@ -14,6 +14,7 @@ from truequery.resultcheck import MAX_TIMEOUT_MS
 from truequery.adapters import errors
 from truequery.adapters.base import (
     ColumnMeta, DryRunEstimate, QueryResult, RoleCheckResult, TableMeta)
+from truequery.adapters.catalog import CatalogDetails, ForeignKey
 from truequery.adapters.sql_gate import check_readonly
 
 # The progress handler runs every this many SQLite VM steps.
@@ -101,12 +102,17 @@ class SQLiteAdapter:
             fetched = cur.fetchmany(max_rows + 1)
             cur.close()
         except Exception as exc:  # noqa: BLE001 - every driver error is scrubbed
+            if errors.error_code(exc) == "SQLITE_INTERRUPT" and not timed_out:
+                # Only `_stop` ends a query, so it raised: Python handles
+                # Ctrl-C there, and SQLite turns it into this error.
+                raise KeyboardInterrupt from None
             if timed_out:
                 raise errors.QueryTimeout(
                     f"the query ran longer than {timeout_ms} ms and was stopped",
                     code=errors.error_code(exc)) from None
-            raise errors.QueryFailed(errors.scrub(exc),
-                                     code=errors.error_code(exc)) from None
+            raise errors.QueryFailed(
+                errors.scrub(exc), code=errors.error_code(exc),
+                unknown=errors.unknown_name(exc, sql)) from None
         finally:
             con.set_progress_handler(None, 0)
         truncated = len(fetched) > max_rows
@@ -123,7 +129,7 @@ class SQLiteAdapter:
 
     def introspect_schema(self, *, schema: str | None = None,
                           tables: list[str] | None = None) -> list[TableMeta]:
-        """Tables and views from `sqlite_master` and `PRAGMA table_info`:
+        """Tables and views from `sqlite_master` and `PRAGMA table_xinfo`:
         the catalog only, never a table scan. SQLite has one schema per
         file here, `main`."""
         if schema is not None and schema.lower() != "main":
@@ -146,9 +152,41 @@ class SQLiteAdapter:
             raise errors.QueryFailed(errors.scrub(exc),
                                      code=errors.error_code(exc)) from None
 
+    def catalog_details(self, *, schema: str | None = None) -> CatalogDetails:
+        """Views, declared foreign keys and generated columns, from PRAGMAs."""
+        con = self._conn()
+        try:
+            kinds = con.execute("SELECT name, type FROM sqlite_master WHERE "
+                                "type IN ('table', 'view') ORDER BY name").fetchall()
+            keys, generated = [], set()
+            for name, kind in kinds:
+                if kind != "table":
+                    continue
+                generated |= {(f"main.{name}", r[1]) for r in con.execute(
+                    f"PRAGMA table_xinfo({_quote_ident(name)})") if r[6] in (2, 3)}
+                parts: dict[int, list] = {}
+                for row in con.execute("PRAGMA foreign_key_list("
+                                       f"{_quote_ident(name)})").fetchall():
+                    parts.setdefault(row[0], []).append(row)
+                for _id, rows in sorted(parts.items()):
+                    rows.sort(key=lambda r: r[1])
+                    to = tuple(r[4] for r in rows)
+                    keys.append(ForeignKey(
+                        f"main.{name}", tuple(r[3] for r in rows),
+                        f"main.{rows[0][2]}", () if None in to else to))
+        except sqlite3.Error as exc:
+            raise errors.QueryFailed(errors.scrub(exc),
+                                     code=errors.error_code(exc)) from None
+        return CatalogDetails(
+            views=frozenset(f"main.{n}" for n, kind in kinds if kind == "view"),
+            foreign_keys=tuple(keys), generated=frozenset(generated))
+
     def _table_meta(self, con, name: str, kind: str, ddl: str) -> TableMeta:
         q = _quote_ident(name)
-        info = con.execute(f"PRAGMA table_info({q})").fetchall()
+        # table_info leaves generated columns out (hidden 2 and 3); hidden 1
+        # is a virtual table's own, which SELECT * doesn't give either.
+        info = [r[:6] for r in con.execute(f"PRAGMA table_xinfo({q})")
+                if r[6] != 1]
         pk = tuple(r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5]))
         without_rowid = bool(re.search(r"\bWITHOUT\s+ROWID\b", ddl, re.IGNORECASE))
         rowid_alias = (len(pk) == 1 and kind == "table" and not without_rowid

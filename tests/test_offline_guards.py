@@ -35,6 +35,11 @@ BANNED_IMPORT_PREFIXES = (
     "google.cloud",
     "snowflake",
     "truequery.adapters",
+    "truequery.facts",
+    "truequery.factstool",
+    "truequery.measure",
+    "truequery.measurelinks",
+    "truequery.measuresql",
     "duckdb",
     "urllib.request",
     "http.client",
@@ -159,6 +164,44 @@ def test_call_guard_hooks_offline(tmp_path, monkeypatch, capsys, harness):
     capsys.readouterr()
 
 
+def test_hooks_never_load_the_facts_store(tmp_path, isolated_home):
+    """Facts about the project's own database are in the cache, the hook
+    checks a query on that database, and still never loads the store."""
+    import sqlite3
+    from truequery import facts
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "DATA.md").write_text(
+        "# DATA.md\n\n```tq-config\nconnections:\n"
+        "  shop: {kind: sqlite, path: shop.sqlite}\n```\n", encoding="utf-8")
+    con = sqlite3.connect(proj / "shop.sqlite")
+    con.execute("CREATE TABLE orders (id INTEGER, status TEXT)")
+    con.commit()
+    con.close()
+    (proj / "q.sql").write_text("SELECT status FROM orders WHERE id = 1\n",
+                                encoding="utf-8")
+    target = facts.resolve(str(proj), "shop",
+                           {"shop": {"kind": "sqlite", "path": "shop.sqlite"}})
+    facts.Store(target.id).set_meta(kind="sqlite", database="main", values=True)
+    for event, tool in (("SessionStart", {}), ("PostToolUse", {
+            "tool_name": "Write", "tool_input": {"file_path": str(proj / "q.sql")}}),
+            ("Stop", {})):
+        payload = {"hook_event_name": event, "cwd": str(proj),
+                   "session_id": "facts-guard", **tool}
+        code = f"""
+import sys
+sys.path.insert(0, {SRC!r})
+from truequery.cli import main
+main(["hook", "--harness", "claude"])
+print(sorted(m for m in sys.modules
+             if m in ("truequery.facts", "truequery.measure")), file=sys.stderr)
+"""
+        proc = subprocess.run([sys.executable, "-c", code], cwd=proj, timeout=60,
+                              input=json.dumps(payload), capture_output=True,
+                              text=True)
+        assert proc.stderr.strip().endswith("[]"), (event, proc.stderr)
+
+
 def test_call_guard_mcp_subprocess_all_tools(tmp_path):
     """Run every MCP tool over a real stdio subprocess with sockets blocked."""
     proj = tmp_path / "mcp_offline"
@@ -197,6 +240,9 @@ def test_call_guard_mcp_subprocess_all_tools(tmp_path):
          "params": {"name": "truequery_review", "arguments": {"paths": ["q.sql"]}}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
          "params": {"name": "truequery_rules", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+         "params": {"name": "truequery_facts",
+                    "arguments": {"question": "search", "text": "orders"}}},
     ]
     if duckdb_ready:
         requests.append({
@@ -225,8 +271,12 @@ sys.exit(main(["mcp", "--root", {str(proj)!r}]))
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     frames = [json.loads(line.decode("utf-8"))
               for line in proc.stdout.split(b"\n") if line]
-    expected_count = 6 if duckdb_ready else 5
+    expected_count = 7 if duckdb_ready else 6
     assert len(frames) == expected_count
+    # No facts here: an answer, not a crash (tests/test_facts_tool.py asks
+    # the questions with sockets and SQLite blocked).
+    facts = frames.pop(5)["result"]
+    assert facts["isError"] and "DATA.md declares none" in facts["content"][0]["text"]
     for frame in frames[1:]:
         assert frame["result"]["isError"] is False, frame
     if duckdb_ready:

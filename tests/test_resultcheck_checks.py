@@ -155,13 +155,19 @@ def test_right_full_quiet_duckdb(monkeypatch, shop, kind):
 @pytest.mark.parametrize("sql,reason", [
     ("SELECT u.id, COUNT(r.page) AS n FROM users u JOIN raw_clicks r "
      "ON r.user_id = u.id GROUP BY u.id", "no confirmed key for raw_clicks"),
-    ("SELECT o.id, SUM(o.amount) OVER (PARTITION BY o.user_id) AS s FROM orders o "
-     "JOIN order_items i ON i.order_id = o.id", "window functions"),
+    # A window over a whole partition is measured now
+    # (tests/test_fanout_widen.py); a running one isn't.
+    ("SELECT o.id, SUM(o.amount) OVER (PARTITION BY o.user_id ORDER BY o.id) "
+     "AS s FROM orders o JOIN order_items i ON i.order_id = o.id",
+     "a running or framed window aggregate"),
     ("SELECT COUNT(DISTINCT o.id) AS n FROM orders o JOIN order_items i "
      "ON i.order_id = o.id",
      "its only aggregates are DISTINCT ones, which repeated rows don't change"),
+    # Set-operation branches are checked now (tests/test_fanout_widen.py);
+    # here no branch has an aggregate.
     ("SELECT o.id FROM orders o JOIN order_items i ON i.order_id = o.id UNION "
-     "SELECT id FROM users", "set operations"),
+     "SELECT id FROM users", "no SELECT in it (set-operation branch, CTE or "
+     "derived table) has both a join and an aggregate"),
     ("SELECT u.id, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS n, "
      "SUM(i.qty) AS q FROM users u JOIN order_items i ON 1 = 1 GROUP BY u.id",
      "subquery in the SELECT list"),

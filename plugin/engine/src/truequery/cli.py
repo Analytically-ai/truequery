@@ -750,6 +750,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             except AE.AdapterError as exc:
                 print(f"truequery: the query couldn't run: {exc}",
                       file=sys.stderr)
+                if getattr(exc, "unknown", None):
+                    from truequery import factstool
+                    close = factstool.hint(root, name, connections, exc.unknown, sql)
+                    if close:
+                        print(f"truequery: {close}", file=sys.stderr)
                 return EXIT_UNVERIFIED
             # 5. The result checks.
             checks, extra = RC.run_checks(
@@ -903,8 +908,61 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return datasetup.run_setup(args, os.path.abspath("."))
 
 
+def cmd_facts(args: argparse.Namespace) -> int:
+    """`facts`: what is stored, the questions about it (`factstool.py`),
+    and how it goes away. Connects to nothing."""
+    from truequery import facts  # not loaded by hooks
+    root = os.path.abspath(".")
+    if args.facts_command in FACTS_QUESTIONS:
+        return _ask_facts(root, args)
+    only = args.connection
+    forget_all = getattr(args, "all", False)
+    if args.facts_command == "forget" and bool(only) == forget_all:
+        print("truequery: facts forget needs --connection NAME (one "
+              "connection's facts) or --all (every database's)", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        # --all needs no project: it removes what is stored on this machine.
+        config = {} if forget_all else (P.load_config(root) or {})
+        connections = config.get("connections") or {}
+        if args.facts_command == "status":
+            code, out, err = facts.run_status(root, connections, only)
+        else:
+            code, out, err = facts.run_forget(root, connections, only)
+    except facts.FactsError as exc:
+        code, out, err = EXIT_ERROR, [], [f"truequery: {exc}"]
+    for line in out:
+        print(line)
+    for line in err:
+        print(line, file=sys.stderr)
+    return code
+
+
+# `truequery facts <question>`: the names of its arguments.
+FACTS_QUESTIONS = {"search": ("words",), "table": ("table",),
+                   "path": ("table", "other"), "name": ("name",)}
+
+
+def _ask_facts(root: str, args: argparse.Namespace) -> int:
+    from truequery import factstool
+    asked = [" ".join(v) if isinstance(v, list) else v for v in
+             (getattr(args, a) for a in FACTS_QUESTIONS[args.facts_command])]
+    try:
+        config = P.load_config(root) or {}
+    except (P.ContextError, ValueError) as exc:
+        print(f"truequery: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    code, out, err = factstool.answer(root, config, args.facts_command, asked,
+                                      args.connection, args.page)
+    if out:
+        print(out)
+    if err:
+        print(err, file=sys.stderr)
+    return code
+
+
 def cmd_init_from_db(args: argparse.Namespace) -> int:
-    from truequery import fromdb  # not loaded by hooks
+    from truequery import facts, fromdb, measure  # not loaded by hooks
     root = os.path.abspath(args.path or ".")
     if args.from_paths or args.force:
         print("truequery: init --from-db can't be used with --from or "
@@ -915,6 +973,49 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
               "init` first, then declare the connection under `connections:`",
               file=sys.stderr)
         return EXIT_ERROR
+    target = None
+    if args.measure:
+        turned_off = False
+        keep = flag = True if args.values else False if args.no_values else None
+        try:
+            if flag:
+                facts.refuse_values()
+            connections = (P.load_config(root) or {}).get("connections") or {}
+            # Refuses a kind it can't measure before anything is opened.
+            target = facts.resolve(root, args.from_db, connections,
+                                   args.db_schema, must_exist=False)
+            facts.require_outside(root)
+            # First: nothing after this can leave a value behind.
+            off = S.facts_values_off()
+            if off:
+                print(f"truequery: no values stored: {off}", file=sys.stderr)
+            if args.no_values:
+                gone = facts.REMOVED if facts.turn_values_off(target) else ""
+                turned_off = True
+            else:
+                gone = facts.remove_values(target)
+            if gone:
+                print(f"truequery: {gone}", file=sys.stderr)
+            private = measure.private_columns(root, connections, target,
+                                              args.from_db)
+            store = facts.Store(target.id, root)
+            if store.files()[0]:     # before the database is even opened
+                with store.lock():
+                    keep, _marks = measure.prepare(
+                        store, target, flag, private,
+                        lambda line: print(f"truequery: {line}", file=sys.stderr))
+                # Not --no-values: that would be remembered for the database.
+                keep = flag if off else keep
+            facts.resolve(root, args.from_db, connections, args.db_schema)
+        except (P.ContextError, ValueError, facts.FactsError) as exc:
+            print("truequery: init --from-db --measure: "
+                  f"{facts.shown(exc)}", file=sys.stderr)
+            if args.no_values and not turned_off:
+                print("truequery: --no-values couldn't reach the facts stored "
+                      "before, so any values in them are still there. "
+                      "truequery facts status says what is stored; truequery "
+                      "facts forget removes it", file=sys.stderr)
+            return EXIT_ERROR
     adapter, code = _open_connection(root, args.from_db)
     if adapter is None:
         return code
@@ -936,20 +1037,59 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         missing = [t for t in tables if t.lower() not in found]
         if missing:
             print(f"truequery: init --from-db: not in the database (or this "
-                  f"role can't read it): {', '.join(missing)}", file=sys.stderr)
+                  f"role can't read it): {facts.shown(', '.join(missing))}",
+                  file=sys.stderr)
             return EXIT_ERROR
-    try:
-        result = fromdb.plan(root, args.from_db, metas)
-        written = fromdb.write(root, result)
-    except safewrite.UnsafePathError as exc:
-        print(f"truequery: init: nothing written: {exc}", file=sys.stderr)
+    built = None
+    if target and not any(m.relation.startswith(f"{target.database}.")
+                          for m in metas):
+        print(f"truequery: init --from-db --measure: no table to measure in "
+              f"{facts.shown(target.database)} (or this role can't read it)",
+              file=sys.stderr)
         return EXIT_ERROR
-    except (P.ContextError, ValueError) as exc:
-        print(f"truequery: init --from-db: {exc}", file=sys.stderr)
+    if target:
+        for meta in metas:
+            why = meta.relation.startswith(f"{target.database}.") and \
+                fromdb.no_draft(meta)
+            if why:
+                print(facts.shown(f"truequery: {meta.relation} gets no draft "
+                                  f"contract: {why}. It is measured"),
+                      file=sys.stderr)
+        away = [m for m in metas
+                if not m.relation.startswith(f"{target.database}.")]
+        if away:
+            print(facts.shown(
+                f"truequery: measuring the tables of {target.database} only. "
+                f"{facts._plural(len(away), 'table')} of other databases "
+                "this user can read get draft contracts without counts "
+                "(--schema NAME measures another, and drafts only its tables)"),
+                file=sys.stderr)
+        built, code = _measure(root, args, target, tables, private, keep)
+        if built is None:
+            return code
+    try:
+        result = fromdb.plan(root, args.from_db, metas, {
+            name: {"rows": t["measured"]["rows"], "keys": t["measured"]["keys"]}
+            for name, t in built.doc["tables"].items() if "measured" in t
+        } if built else None)
+        written = fromdb.write(root, result)
+    except (safewrite.UnsafePathError, P.ContextError, ValueError, OSError) as exc:
+        unsafe = isinstance(exc, safewrite.UnsafePathError)
+        head = "init: nothing written" if unsafe else "init --from-db"
+        if isinstance(exc, OSError) and exc.filename and not unsafe:
+            exc = facts.shown(f"{os.path.relpath(exc.filename, root)} can't be read or "
+                              f"written: {exc.strerror}")
+        print(f"truequery: {head}: {exc}", file=sys.stderr)
+        if built:      # hours of work: say that the facts are stored
+            print(json.dumps({"facts": measure.summary(built)}, indent=2,
+                             sort_keys=True) if args.json else
+                  "\n".join(measure.summary_lines(args.from_db, built)))
         return EXIT_ERROR
     if args.json:
         out = fromdb.public(result, written)
         out["write_role"] = bool(getattr(adapter, "allow_write_role", False))
+        if built:
+            out["facts"] = measure.summary(built)
         print(json.dumps(out, indent=2, sort_keys=True))
     else:
         if getattr(adapter, "allow_write_role", False):
@@ -957,14 +1097,59 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
                   "that can write; reads only, in a read-only transaction")
         for line in fromdb.render_text(result, written):
             print(line)
+        if built:
+            if away:
+                print(facts.shown(
+                    f"Only {target.database} was measured "
+                    f"({facts._plural(len(metas) - len(away), 'table')}), not the "
+                    f"{facts._plural(len(away), 'table')} of other databases "
+                    "(--schema NAME measures another)"))
+            for line in measure.summary_lines(args.from_db, built):
+                print(line)
     return EXIT_CLEAN
 
 
+def _measure(root: str, args, target, tables: list[str] | None, private: dict,
+             values: bool | None):
+    """`--measure`: (the result, None) or (None, exit code) after saying
+    why. Progress on stderr, names and counts only."""
+    from truequery import adapters, facts, measure
+    connections = P.load_config(root)["connections"]
+    go_on = ("The tables finished so far are kept: run the same command "
+             + ("without --fresh " if args.fresh else "") + "to go on. "
+             "truequery facts status says what is stored")
+
+    def say(line: str) -> None:
+        print(f"truequery: {facts.shown(line)}", file=sys.stderr, flush=True)
+
+    try:
+        built = measure.build(
+            target, lambda: adapters.connect(root, args.from_db, connections,
+                                             timeout_ms=measure.TIMEOUT_MS),
+            wanted=tables, values=values, fresh=args.fresh,
+            private=private, say=say)
+    except KeyboardInterrupt:
+        say(f"stopped. {go_on}")
+        return None, 130
+    except facts.FactsError as exc:
+        say(f"init --from-db --measure: {exc}")
+        return None, EXIT_ERROR
+    except (measure.Stopped, adapters.AdapterError) as exc:
+        say(f"connection {args.from_db}: {exc}. {go_on}")
+        return None, EXIT_ERROR
+    return built, None
+
+
 def cmd_init(args: argparse.Namespace) -> int:
+    if not args.measure and (args.values or args.no_values or args.fresh):
+        print("truequery: init: --values, --no-values and --fresh go with "
+              "--from-db NAME --measure", file=sys.stderr)
+        return EXIT_ERROR
     if args.from_db:
         return cmd_init_from_db(args)
-    if args.db_schema or args.tables:
-        print("truequery: init: --schema and --tables go with --from-db",
+    if args.db_schema or args.tables or args.measure:
+        print("truequery: init: --schema, --tables and --measure go with "
+              "--from-db",
               file=sys.stderr)
         return EXIT_ERROR
     root = os.path.abspath(args.path or ".")
@@ -1171,6 +1356,10 @@ def cmd_context(args: argparse.Namespace) -> int:
             "--query <file.sql> (or --sql \"...\")")
         directives.append(_context_catalog(root, conn_name, conns,
                                            tables if args.target else None))
+    if conns:
+        with contextlib.suppress(Exception):   # context must never fail on this
+            from truequery import factstool
+            directives += factstool.context_lines(root, config)
     if data["readable"]:
         names = data["readable"]
         if len(names) <= CONTEXT_DATA_LIMIT:
@@ -2024,9 +2213,67 @@ def build_parser() -> argparse.ArgumentParser:
                         help="with --from-db: only this schema")
     p_init.add_argument("--tables", default=None, metavar="T1,T2",
                         help="with --from-db: only these tables")
+    p_init.add_argument("--measure", action="store_true",
+                        help="with --from-db: also read the tables and keep "
+                             "facts about them outside the project (rows, "
+                             "NULLs, unique columns, links, near-copies; "
+                             "see `truequery facts`). SQLite and MySQL; can "
+                             "take hours on a large database, and goes on "
+                             "where it stopped")
+    p_vals = p_init.add_mutually_exclusive_group()
+    p_vals.add_argument("--no-values", action="store_true",
+                        help="with --measure: keep no value from the data, "
+                             "and remove the ones kept before; remembered "
+                             "for this database")
+    p_vals.add_argument("--values", action="store_true",
+                        help="with --measure: keep short value lists and "
+                             "first and last dates again (the default until "
+                             "--no-values; never for columns that look "
+                             "personal)")
+    p_init.add_argument("--fresh", action="store_true",
+                        help="with --measure: measure every table again")
     p_init.add_argument("--json", action="store_true")
     p_init.add_argument("--sarif", action="store_true")
     p_init.set_defaults(func=cmd_init)
+
+    p_facts = sub.add_parser(
+        "facts", help="the facts `truequery init --from-db NAME --measure` "
+                      "keeps about a database, outside the project: find a "
+                      "table, its links and how to join two, see what is "
+                      "stored, remove it (never connects)")
+    p_facts_sub = p_facts.add_subparsers(dest="facts_command", required=True)
+    p_fstat = p_facts_sub.add_parser(
+        "status", help="what is stored, from when, with or without values, "
+                       "its size and where")
+    p_fstat.add_argument("--connection", default=None, metavar="NAME",
+                         help="only this connection (default: every "
+                              "connection in DATA.md)")
+    p_forget = p_facts_sub.add_parser(
+        "forget", help="remove stored facts; only files TrueQuery wrote")
+    p_forget.add_argument("--connection", default=None, metavar="NAME",
+                          help="this connection's facts")
+    p_forget.add_argument("--all", action="store_true",
+                          help="every database's facts on this machine")
+    for question, about, what in (
+            ("search", "tables, columns and stored values that match some words",
+             {"words": "what to look for"}),
+            ("table", "one table: keys, look-alikes, links, then its columns",
+             {"table": "a table, or TABLE.COLUMN for all that is known of one "
+                       "column"}),
+            ("path", "how to join two tables, and which rows that repeats",
+             {"table": "one table", "other": "the other table"}),
+            ("name", "the closest real names for a table or column that "
+                     "doesn't exist", {"name": "the name that doesn't exist"})):
+        p_ask = p_facts_sub.add_parser(question, help=about)
+        for arg, text in what.items():
+            p_ask.add_argument(arg, metavar=arg.upper(), help=text,
+                               **({"nargs": "+"} if arg == "words" else {}))
+        p_ask.add_argument("--connection", default=None, metavar="NAME",
+                           help="the connection in DATA.md (default: "
+                                "default_connection, or the only one)")
+        p_ask.add_argument("--page", type=int, default=1, metavar="N",
+                           help="a later page of a long answer")
+    p_facts.set_defaults(func=cmd_facts)
 
     p_scaffold = sub.add_parser(
         "scaffold", help="generate a pipeline's boundaries in plain pandas "
@@ -2163,8 +2410,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _never_fail_to_print() -> None:
+    """A letter the terminal's encoding doesn't have is printed as its
+    number (``\\u8868``). Windows often pipes text in an older encoding: a
+    table name or a value outside it ended the command with a traceback and
+    exit 1, the code for findings."""
+    for stream in (sys.stdout, sys.stderr):
+        if getattr(stream, "errors", None) == "strict" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
 @analyzer.quiet_sqlglot()
 def main(argv: list[str] | None = None) -> int:
+    _never_fail_to_print()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:
@@ -2179,6 +2437,9 @@ def main(argv: list[str] | None = None) -> int:
         # defaults silently.
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("truequery: stopped", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

@@ -266,6 +266,8 @@ def load_config(root: str) -> dict | None:
             raise ValueError("hook_result_checks must be true or false")
         if "mysql_functions" in data:
             raise ValueError(mysql_functions_refusal("mysql_functions"))
+        if "facts_values" in data:
+            raise ValueError(facts_values_refusal("facts_values"))
         if "connections" in data or "default_connection" in data:
             data["connections"], data["default_connection"] = (
                 validate_connections(data.get("connections"),
@@ -388,6 +390,15 @@ def mysql_functions_refusal(where: str) -> str:
             f"trust in your own config, {settings.user_config_label()}")
 
 
+def facts_values_refusal(where: str) -> str:
+    """Why DATA.md can't say whether values are kept on this machine."""
+    from truequery import settings
+    return (f"{where} can't be set in DATA.md, which the whole project shares: "
+            "whether values from a database are kept on your machine is your "
+            f"own choice. Set it in your own config, {settings.user_config_label()}, "
+            "or use --no-values for one database")
+
+
 def validate_connections(block, default=None) -> tuple[dict, str | None]:
     """`connections:` and `default_connection:` in tq-config.
 
@@ -425,6 +436,8 @@ def validate_connections(block, default=None) -> tuple[dict, str | None]:
                              f"{', '.join(CONNECTION_KINDS)}")
         if "mysql_functions" in spec:
             raise ValueError(mysql_functions_refusal(f"{where}.mysql_functions"))
+        if "facts_values" in spec:
+            raise ValueError(facts_values_refusal(f"{where}.facts_values"))
         unknown = sorted(_key_label(k) for k in spec
                          if k not in _CONNECTION_KEYS[kind])
         if unknown:
@@ -557,6 +570,8 @@ def _load_contract(path: str) -> dict:
             from None
     except (OSError, UnicodeDecodeError) as exc:
         raise ContractError(f"{path}: cannot read file: {exc}") from None
+    except ValueError as exc:                       # a date such as 2024-02-30
+        raise ContractError(f"{path}: not valid YAML: {exc}") from None
     if not isinstance(raw, dict):
         raise ContractError(f"{path}: top level must be a mapping")
     version = raw.get("version")

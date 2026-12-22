@@ -95,7 +95,7 @@ def test_handshake_supported_versions_subprocess(version):
     assert init_res["serverInfo"] == {"name": "truequery", "version": __version__}
     assert frames[1]["result"] == {}
     tools = frames[2]["result"]["tools"]
-    assert len(tools) == 8
+    assert len(tools) == 9
     for tool in tools:
         if version in mcp_server.ANNOTATIONS_VERSIONS:
             # a database is outside the project: open world
@@ -163,7 +163,7 @@ def test_stateless_2026_07_28_discover_and_call_without_initialize():
         "name": "truequery",
         "version": __version__,
     }
-    assert len(frames[1]["result"]["tools"]) == 8
+    assert len(frames[1]["result"]["tools"]) == 9
     call_res = frames[2]["result"]
     assert call_res["isError"] is False
     assert "sql/not-in-nullable-subquery" in call_res["content"][0]["text"]
@@ -197,6 +197,7 @@ def test_tools_list_schemas_and_descriptions():
         "truequery_verify_query",
         "truequery_verify_schema",
         "truequery_verify_reconcile",
+        "truequery_facts",
     }
     assert "allow_result" not in tools["truequery_verify_query"]["inputSchema"][
         "properties"]
