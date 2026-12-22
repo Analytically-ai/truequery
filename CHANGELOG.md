@@ -1,6 +1,43 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-21)
+
+Facts about a database, measured, for an agent to ask before it writes
+SQL, and a double-counting check that looks inside the query.
+`truequery init --from-db NAME --measure` (SQLite and MySQL) reads the
+tables and works out what the database doesn't declare: keys, links
+between tables with how many rows each side has per value, near-copies
+and look-alike tables. `truequery facts` and one new MCP tool,
+`truequery_facts`, answer from those facts without connecting to the
+database. `result/join-fanout` now checks window totals and the totals in
+CTEs, derived tables and set-operation branches. Also fixed: a crash on
+Windows when the output held a letter its encoding lacks.
+
+**What changed for you:**
+1. **`result/join-fanout` checks more queries,** so a query that passed
+   before can now have a finding (exit 1): one with a window function, a
+   CTE, a derived table or a `UNION`, `INTERSECT` or `EXCEPT` was skipped,
+   or only its main `SELECT` was checked. What it still can't check is
+   named under "Not checked".
+2. **`sql/accidental-cross-join` is quiet on one-row totals put side by
+   side** (`FROM m, i` where both are a CTE with `COUNT(*)` and no
+   `GROUP BY`). It still fires when a total adds up the repeated value.
+3. **`verify --schema` on SQLite sees generated columns.** A contract that
+   matched its table before can now fail with "column … is in the table but
+   not in the contract". Add the column to the contract.
+4. **Ctrl-C on a running SQLite or MySQL query** prints "stopped" and exits
+   130. On SQLite it was reported as a failed query.
+5. **On Windows, a letter the output's encoding lacks** is printed as its
+   number (`\u8868`), and the exit code is the real one. It ended the
+   command with a traceback and exit 1, the code for findings.
+6. **Measured facts are kept only when you run `--measure`,** in
+   `~/.cache/truequery/facts/`, readable only by you. Short value lists and
+   the first and last date of date columns are values from your data and are
+   stored by default (never for columns that look personal or are marked
+   `pii`). `--no-values`, or `facts_values: false` in your own config, keeps
+   none. `truequery facts forget` removes them.
+7. **The MCP server has nine tools.** A config printed by an earlier
+   `--print-config` keeps working; print it again to pin `truequery==0.5.0`.
 
 - **No more crash on letters the terminal's encoding doesn't have.** On
   Windows, where piped output often uses an older encoding, a table name or

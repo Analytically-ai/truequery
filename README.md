@@ -27,6 +27,17 @@ agent.
 [Read the docs →](https://analytically.ai/truequery/docs)
 
 **New:**
+- **0.5: facts about your database, measured, for the agent to ask.**
+  `truequery init --from-db NAME --measure` (SQLite and MySQL) works out
+  the keys, links and look-alike tables a database doesn't declare, and
+  keeps them in your own cache, not the project. `truequery facts` and the
+  MCP tool `truequery_facts` answer from them before the agent writes SQL:
+  which tables fit a question, how to join two and whose rows that
+  repeats, the real name behind a wrong one.
+  [Measured facts →](docs/databases.md#measured-facts-sqlite-and-mysql)
+- **0.5: the double-counting check looks inside the query.** A join that
+  repeats rows is now found in window totals and in totals inside CTEs,
+  derived tables and `UNION` branches, not only in the main `SELECT`.
 - **0.4: read-only MySQL.** `pip install "truequery[mysql]"`. MySQL 8.0 and
   later works everywhere Postgres does, from drafting contracts to checking
   what a query returns. [Databases →](docs/databases.md#mysql-read-only)
@@ -422,12 +433,12 @@ That installs `truequery` and the short alias `tq`.
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.4.0
+    rev: v0.5.0
     hooks:
       - id: truequery
 ```
 
-**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.4.0` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
+**GitHub Actions:** run `uses: Analytically-ai/truequery@v0.5.0` to check pull requests and write the receipt to the job summary. Full options and SARIF setup: [`docs/ci-and-pre-commit.md`](docs/ci-and-pre-commit.md).
 
 ### Try it on the demo shop
 
