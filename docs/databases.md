@@ -569,8 +569,6 @@ a query written to show them.
 
 ## Measured facts (SQLite and MySQL)
 
-**Not released yet:** this section describes the `next` branch.
-
 Many databases declare few keys and no links between tables. This command
 reads the tables and works them out:
 
