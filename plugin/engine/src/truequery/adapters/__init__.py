@@ -5,6 +5,7 @@ inside the function that needs it: the checker, the hooks and the MCP
 server never load it (`tests/test_offline_guards.py`).
 
 - `base`: the frozen interface (`DatabaseAdapter`, `QueryResult`, …);
+- `catalog`: foreign keys and views, for measuring (SQLite, MySQL);
 - `sql_gate`: only one read-only statement gets through;
 - `errors`: driver errors with no data in them;
 - `sqlite`, `duckdb`: local adapters over `verify`'s read-only openers;
@@ -112,6 +113,13 @@ def write_role_spec(project_root: str, name: str, spec: dict) -> dict:
     return out
 
 
+def no_such_connection(connections: dict | None) -> str:
+    """Why a name isn't a connection, with the ones there are."""
+    return "no such connection in DATA.md " + (
+        f"(it has: {', '.join(sorted(map(str, connections)))})" if connections
+        else "(declare it under `connections:`)")
+
+
 def connect(project_root: str, name: str, connections: dict, *,
             timeout_ms: int | None = None) -> DatabaseAdapter:
     """Open the connection `name` from `DATA.md`'s validated `connections:`
@@ -120,8 +128,7 @@ def connect(project_root: str, name: str, connections: dict, *,
     (local files ignore it)."""
     spec = (connections or {}).get(name)
     if not isinstance(spec, dict):
-        raise AdapterError(
-            "no such connection in DATA.md (declare it under `connections:`)")
+        raise AdapterError(no_such_connection(connections))
     kind = spec.get("kind")
     spec = write_role_spec(project_root, name, spec)
     if kind == "postgres":

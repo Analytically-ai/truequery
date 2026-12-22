@@ -118,6 +118,41 @@
   out of it for every database, and hides the ones stored before. `DATA.md`
   can't set it, and the receipt names a change to it during an agent
   session.
+- **`truequery init --from-db NAME --measure` finds what the database
+  doesn't declare (SQLite and MySQL).** It reads the tables, read-only and
+  one query at a time, and keeps facts in the folder above: rows, NULLs and
+  different values per column, short value lists, unique columns and pairs,
+  links between tables with how many rows each side has per value, groups
+  of columns that hold the same values, near-copies of tables, and tables
+  with most of their columns in a larger one. A number
+  column that may be a link but can't be settled is listed as such. Each
+  fact says whether it's declared or measured.
+  Draft contracts get the measured key as a question; no value goes into a
+  contract. It can take hours on a large database, goes on where it was
+  stopped, by you or by a limit, and lists what it didn't reach.
+  The short lists, and the first and last date of date columns, are values
+  from your data, stored by default; no other value is. The command says how many
+  columns that is, how many it left out, where the file is and how to keep
+  none: `--no-values` for one database (remembered), or the config above.
+  Columns that look personal, hold long text, or that a contract marks
+  `pii` never get one. Without `--measure`, `init --from-db` reads no
+  rows, as before.
+  [Databases →](docs/databases.md#measured-facts-sqlite-and-mysql)
+- **Ctrl-C stops a running SQLite or MySQL query** (on MySQL, on the server
+  too) with "stopped" and exit 130. On SQLite it was reported as a failed
+  query.
+- **`init --from-db` drafts no second contract** for a table that another
+  contract file already describes. It looked only at the file's name and at
+  valid contracts with the same connection, so it could write
+  `contracts/people.yaml` beside a `contracts/crm_people.yaml` for `people`,
+  which `contract validate` then reports as a duplicate.
+- **`init --from-db` says when `contracts/` can't be read** (exit 2) instead
+  of ending in a traceback.
+- **SQLite's generated columns** are listed by `context` and
+  `init --from-db`. They were left out. `verify --schema` sees them too, so
+  a contract that matched its table before can now fail: "column total is in
+  the table but not in the contract", exit 1 instead of 0. Add the column to
+  the contract.
 
 ## 0.4.0 (2026-12-16)
 

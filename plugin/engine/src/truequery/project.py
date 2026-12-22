@@ -395,7 +395,8 @@ def facts_values_refusal(where: str) -> str:
     from truequery import settings
     return (f"{where} can't be set in DATA.md, which the whole project shares: "
             "whether values from a database are kept on your machine is your "
-            f"own choice. Set it in your own config, {settings.user_config_label()}")
+            f"own choice. Set it in your own config, {settings.user_config_label()}, "
+            "or use --no-values for one database")
 
 
 def validate_connections(block, default=None) -> tuple[dict, str | None]:
@@ -569,6 +570,8 @@ def _load_contract(path: str) -> dict:
             from None
     except (OSError, UnicodeDecodeError) as exc:
         raise ContractError(f"{path}: cannot read file: {exc}") from None
+    except ValueError as exc:                       # a date such as 2024-02-30
+        raise ContractError(f"{path}: not valid YAML: {exc}") from None
     if not isinstance(raw, dict):
         raise ContractError(f"{path}: top level must be a mapping")
     version = raw.get("version")
