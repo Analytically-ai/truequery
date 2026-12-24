@@ -119,9 +119,13 @@ def test_count_of_one_picked_entity_is_a_pass(monkeypatch, root, conn, sql,
     "AS pct FROM people p JOIN genders g ON g.id = p.gender_id "
     "LEFT JOIN colours c ON c.id = p.colour_id WHERE g.name = 'F'",
 ])
-def test_counts_of_the_many_side_are_not_findings(monkeypatch, root, conn, sql):
-    _, found = fanout(sql, monkeypatch, root, conn)
-    assert all(f["status"] != "fail" for f in found), found
+def test_counts_of_joined_rows_are_not_applicable(monkeypatch, root, conn, sql):
+    """COUNT(*) and COUNT(CASE ...) read no table's column, so the fan-out
+    check doesn't apply: it says so, rather than passing or failing. (The
+    share query's exit code comes from a static rule, not from this check.)"""
+    _, (f,) = fanout(sql, monkeypatch, root, conn)
+    assert f["status"] == "not_applicable", f
+    assert f["why"] == "no SUM, AVG or COUNT over a table's column", f
 
 
 def test_name_that_picks_two_rows_keeps_the_finding(tmp_path, monkeypatch, conn):
