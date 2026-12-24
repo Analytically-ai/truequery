@@ -258,7 +258,10 @@ def test_check_fails_when_a_launcher_loses_its_exec_bit(tmp_path):
 def test_check_accepts_crlf_from_a_windows_checkout(tmp_path):
     root = _copy_repo(tmp_path)
     skill = root / "packages" / "cortex" / "skills" / "truequery" / "flow.md"
-    skill.write_bytes(skill.read_bytes().replace(b"\n", b"\r\n"))
+    # A Windows runner may have checked the file out with CRLF already: go
+    # through LF first, so the file ends up with CRLF exactly once.
+    lf = skill.read_bytes().replace(b"\r\n", b"\n")
+    skill.write_bytes(lf.replace(b"\n", b"\r\n"))
     proc = _run(root, "--check", *_targets("cortex"))
     assert proc.returncode == 0, proc.stdout
 
