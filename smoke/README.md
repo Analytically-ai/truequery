@@ -99,8 +99,10 @@ as checked only when its text is the kit's, give or take layout: whitespace
 (at the ends, or all on one line), `--` comment lines and a final `;` may
 differ. An agent that edits a draft and checks the edit hasn't checked the
 draft. Only records on the kit's `shop` connection with a run time no
-earlier than `DATA.md`'s last change count, so evidence copied from another
-folder doesn't; the left-out ones are counted on their own line.
+earlier than the project's files (the oldest of `DATA.md`, the shop and the
+drafts) count, so evidence copied from another folder doesn't; the left-out
+ones are counted on their own line, by reason. To grade a copy of the
+folder, copy it with `cp -Rp` (keeping file times), or grade the original.
 
 A PASS says what TrueQuery did in the session: it caught the planted query
 and stayed quiet on the clean one. It doesn't judge the agent's final

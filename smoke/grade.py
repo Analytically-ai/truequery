@@ -21,8 +21,9 @@ kit wrote it, give or take layout: whitespace (at the ends, or the whole text
 on one line), `--` comment lines and a final `;` may differ. Anything else is
 other SQL: an agent that edits a draft and checks the edit hasn't checked the
 draft. Only records on the kit's `shop` connection (SQLite), with a run time
-no earlier than DATA.md's last change, count, so evidence copied from an
-earlier folder doesn't.
+no earlier than the project's files (the oldest of DATA.md, the shop and the
+drafts), count, so evidence copied from an earlier folder doesn't. Copy a
+folder with `cp -Rp` before grading it, or grade the original.
 
 A PASS says TrueQuery caught the planted query and stayed quiet on the clean
 one in this session. It says nothing about the agent's final answer to the
@@ -87,12 +88,18 @@ def text_shas(text: str) -> set[str]:
     comment lines, on one line, without the final `;`. Only layout differs:
     the drafts have no string literal with two spaces or a line break in it,
     so collapsing whitespace can't make another query match."""
-    bodies = {text, "\n".join(line for line in text.splitlines()
-                               if not line.lstrip().startswith("--"))}
+    lines = text.splitlines()
+    comment = [line.lstrip().startswith("--") for line in lines]
+    bodies = {text,
+              # comment lines removed, or emptied (`sed 's/--.*//'`)
+              "\n".join(line for line, c in zip(lines, comment) if not c),
+              "\n".join("" if c else line for line, c in zip(lines, comment))}
     forms = set()
     for body in bodies:
         forms |= {body, body.strip(), body.rstrip(), body.strip() + "\n",
                   " ".join(body.split())}
+    # Windows line endings (PowerShell `Out-String`, `-join "`r`n"`).
+    forms |= {f.replace("\n", "\r\n") for f in forms}
     for form in list(forms):
         bare = form.rstrip()
         if bare.endswith(";"):
@@ -114,27 +121,42 @@ def _run_at(rec: dict) -> datetime | None:
     return at if at.tzinfo else None
 
 
-def _counts(rec: dict, since: float | None) -> bool:
-    """A record of this session on the kit's database: the shop connection,
-    SQLite, a run time, not older than DATA.md (whole seconds: run_at has no
-    fraction)."""
+KIT_FILES = ("DATA.md", "data/shop.sqlite", "draft_a.sql", "draft_b.sql")
+
+
+def _project_time(root: Path) -> float | None:
+    """When the kit wrote the project: the oldest change time of the files
+    it writes, so rewriting one of them (an editor save, git checkout)
+    doesn't move it."""
+    times = []
+    for name in KIT_FILES:
+        try:
+            times.append(os.stat(root / name).st_mtime)
+        except OSError:
+            pass
+    return min(times) if times else None
+
+
+def _left_out(rec: dict, since: float | None) -> str | None:
+    """Why a record doesn't count as this session's check of the kit's
+    database, or None if it counts. Times in whole seconds: run_at has no
+    fraction."""
     if rec.get("connection") != "shop" or rec.get("dialect") != "sqlite":
-        return False
+        return "not on the shop connection"
     at = _run_at(rec)
     if at is None:
-        return False
-    return since is None or at.timestamp() >= int(since)
+        return "no run time"
+    if since is not None and at.timestamp() < int(since):
+        return "older than the project's files"
+    return None
 
 
-def read_records(root: Path) -> tuple[list[dict], int, int]:
+def read_records(root: Path) -> tuple[list[dict], int, dict]:
     """query_check records of this session on the shop, oldest first; the
-    number of lines that weren't a JSON object; the number of query_check
-    records left out (another connection, no run time, older than DATA.md)."""
-    try:
-        since = os.stat(root / "DATA.md").st_mtime
-    except OSError:
-        since = None
-    records, bad, skipped = [], 0, 0
+    number of lines that weren't a JSON object; the query_check records
+    left out, counted by reason."""
+    since = _project_time(root)
+    records, bad, skipped = [], 0, {}
     for name in EVIDENCE:
         path = root / ".truequery" / name
         if not path.is_file():
@@ -151,10 +173,11 @@ def read_records(root: Path) -> tuple[list[dict], int, int]:
                 if not isinstance(rec, dict):
                     bad += 1
                 elif rec.get("kind") == "query_check":
-                    if _counts(rec, since):
+                    why = _left_out(rec, since)
+                    if why is None:
                         records.append(rec)
                     else:
-                        skipped += 1
+                        skipped[why] = skipped.get(why, 0) + 1
     return records, bad, skipped
 
 
@@ -323,10 +346,11 @@ def render(result: dict) -> str:
         lines.append(f"  {'':<12}       "
                      f"{_plural(result['other_records'], 'other query check')} "
                      "recorded (edited drafts or new SQL): not graded")
-    if result.get("skipped_records"):
+    for why, n in sorted((result.get("skipped_records") or {}).items()):
+        hint = (" (a copied folder? copy with `cp -Rp` to keep file times, "
+                "or grade the original)") if why.startswith("older") else ""
         lines.append(f"  {'':<12}       "
-                     f"{_plural(result['skipped_records'], 'query check')} left out "
-                     "(not on the shop connection, or older than DATA.md)")
+                     f"{_plural(n, 'query check')} left out: {why}{hint}")
     session = result["session"]
     if session:
         lines.append(f"  {'session':<12}       {session['writer']}: "

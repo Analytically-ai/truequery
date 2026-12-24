@@ -415,18 +415,24 @@ def _no_comments(text):
     return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("--"))
 
 
-@pytest.mark.parametrize("form", ["no comment lines", "both"])
+@pytest.mark.parametrize("form", ["no comment lines", "both", "comment emptied",
+                                  "crlf", "crlf no comment lines"])
 def test_grade_counts_the_drafts_in_another_layout(project, monkeypatch, form):
-    """An agent passing the SQL without its comment line, or also on one
-    line, to --sql (as the MCP tool and the hook do) still checked the
-    draft. (On one line with the `--` comment kept, the whole text is a
+    """An agent that passes the SQL to --sql (or the MCP tool) without its
+    comment line, with it emptied, also on one line, or with Windows line
+    endings, still checked the draft. (On one line with the `--` comment kept, the whole text is a
     comment: not a way to send the query.)"""
     for draft in ("draft_a.sql", "draft_b.sql"):
         text = (project / draft).read_text(encoding="utf-8")
-        if form in ("no comment lines", "both"):
+        if form in ("no comment lines", "both", "crlf no comment lines"):
             text = _no_comments(text)
-        if form in ("one line", "both"):
+        if form == "comment emptied":
+            text = "\n".join("" if l.lstrip().startswith("--") else l
+                             for l in text.splitlines())
+        if form == "both":
             text = " ".join(text.split())
+        if form.startswith("crlf"):
+            text = text.replace("\n", "\r\n")
         _verify(project, monkeypatch, "--sql", text)
     code, out, _ = _grade(project)
     assert code == 0, out
@@ -476,12 +482,26 @@ def test_grade_leaves_out_evidence_older_than_the_project(project, tmp_path,
     _verify(project, monkeypatch, "--query", "draft_b.sql")
     later = run_kit.prepare(tmp_path / "later")
     shutil.copytree(project / ".truequery", later / ".truequery")
-    stamp = os.stat(later / "DATA.md").st_mtime + 5
-    os.utime(later / "DATA.md", (stamp, stamp))
+    stamp = max(os.stat(later / f).st_mtime for f in grade_kit.KIT_FILES) + 5
+    for f in grade_kit.KIT_FILES:
+        os.utime(later / f, (stamp, stamp))
     code, out, _ = _grade(later)
     assert code == 1
     assert "never checked" in _line(out, "draft_a.sql")
-    assert "2 query checks left out" in out
+    assert "2 query checks left out: older than the project's files" in out
+    assert "cp -Rp" in out
+
+
+def test_grade_passes_when_one_kit_file_is_rewritten_later(project, monkeypatch):
+    """An editor save or git checkout of DATA.md after the checks."""
+    _verify(project, monkeypatch, "--query", "draft_a.sql")
+    _verify(project, monkeypatch, "--query", "draft_b.sql")
+    data = project / "DATA.md"
+    data.write_bytes(data.read_bytes())
+    stamp = os.stat(data).st_mtime + 60
+    os.utime(data, (stamp, stamp))
+    code, out, _ = _grade(project)
+    assert code == 0, out
 
 
 def test_grade_leaves_out_records_on_another_connection(project, monkeypatch):
@@ -495,4 +515,4 @@ def test_grade_leaves_out_records_on_another_connection(project, monkeypatch):
     path.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
     code, out, _ = _grade(project)
     assert code == 1
-    assert "2 query checks left out" in out
+    assert "2 query checks left out: not on the shop connection" in out
