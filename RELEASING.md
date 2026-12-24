@@ -12,7 +12,7 @@ release PR into `next`, then `next` into `main`.
 1. **Pick the version** ([semver](https://semver.org/)): patch for fixes,
    minor for new checks or commands, major for anything that changes rule
    IDs, output formats or exit codes. A beta uses the PEP 440 form
-   (`0.3.0b1`) in all three places; `pip` and `uvx` skip it unless it's
+   (`0.3.0b1`) in both places (step 2); `pip` and `uvx` skip it unless it's
    pinned, so its notes pin it.
 2. **Bump it in two places** (`tests/test_plugin.py` fails if they and
    `plugin.json` disagree):
