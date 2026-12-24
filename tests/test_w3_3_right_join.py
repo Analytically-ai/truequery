@@ -256,3 +256,19 @@ RIGHT JOIN orders o USING (id)
 GROUP BY o.status;
 """
     assert _check(tmp_path, sql, ["customers"]) == []
+
+
+def test_fix_names_the_outer_join_that_is_not_a_lookup(tmp_path):
+    """Two LEFT JOINs, the first a lookup on its declared key: the fix names
+    the second, the one whose rows can be missing (it used to name the
+    lookup). The finding itself is the same as before."""
+    sql = """\
+SELECT o.id, COUNT(*) AS n
+FROM orders o
+LEFT JOIN customers c ON c.id = o.customer_id
+LEFT JOIN refunds f ON f.order_id = o.id
+GROUP BY o.id;
+"""
+    found = _check(tmp_path, sql, ["customers"])
+    assert len(found) == 1
+    assert "COUNT(f.<key>)" in found[0]["fix"]

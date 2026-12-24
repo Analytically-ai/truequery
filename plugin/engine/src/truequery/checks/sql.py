@@ -1330,17 +1330,12 @@ def _cte_source(stmt, name):
     return None
 
 
-def _rhs_base_table(join, stmt):
-    """Base table name behind a join's right side, lowercased. A table
-    resolves by its own name (never its alias: `customers c` is
-    customers), schema-qualified when written so; a name that is a CTE
-    resolves to the CTE's source table. A derived table resolves through
-    its alias only when that names a CTE."""
-    return _item_base_table(join.this, stmt)
-
-
 def _item_base_table(rhs, stmt):
-    """_rhs_base_table for any one FROM item (a RIGHT JOIN's left side)."""
+    """Base table name behind one FROM item (either side of a join),
+    lowercased. A table resolves by its own name (never its alias:
+    `customers c` is customers), schema-qualified when written so; a name
+    that is a CTE resolves to the CTE's source table. A derived table
+    resolves through its alias only when that names a CTE."""
     if rhs is None:
         return ""
     if isinstance(rhs, exp.Table) and rhs.name:
@@ -1376,16 +1371,11 @@ def _on_columns_for(join, rhs_alias):
     return cols - {""}
 
 
-def _is_lookup_join(join, stmt, keys):
-    """The ON predicate covers one declared candidate key of the nullable
-    side, so the join matches at most one row and COUNT(*) stays correct."""
-    return _side_is_lookup(join, join.this, stmt, keys)
-
-
 def _side_is_lookup(join, rhs, stmt, keys):
     """The join's ON covers one declared candidate key of the FROM item
-    rhs (either side of the join), so each row of the other side meets
-    at most one row of it."""
+    rhs (its nullable side: the right-hand item of a LEFT JOIN, the left
+    one of a RIGHT JOIN), so each kept row meets at most one row of it
+    and COUNT(*) stays correct."""
     if rhs is None:
         return False
     alias = _alias_key(rhs).split(":", 1)[-1]

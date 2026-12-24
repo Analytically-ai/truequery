@@ -18,7 +18,8 @@
   for you:** a `RIGHT JOIN` or `FULL JOIN` query that passed can now have
   this finding (exit 1), and one whose NULL side is a lookup joined on its
   declared key no longer does. `LEFT JOIN` queries get the same findings
-  as before.
+  as before; when one of several outer joins is a lookup on its declared
+  key, the fix now names the other one.
 
 ## 0.5.0 (2026-12-21)
 
