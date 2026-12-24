@@ -32,7 +32,7 @@ python tools/build_packages.py --target codex --target cortex
 | Muse Code | the same two files (Muse reads the Claude Code plugin) | `muse plugins validate` |
 | Codex | `packages/codex/` | none exists |
 | Cortex Code | `packages/cortex/` | `cortex plugin validate` |
-| Antigravity | `packages/antigravity/` (the Antigravity session's target) | `agy plugin validate` |
+| Antigravity | `packages/antigravity/` (skill, MCP server, and `hooks.json`: checks edits and `run_command` SQLite/DuckDB queries and sends open findings back once at Stop; does not block edits) | `agy plugin validate` |
 
 Claude Code and Muse Code install `./plugin` from this repo's marketplace,
 and keep running the plugin's own engine. Every other package runs the

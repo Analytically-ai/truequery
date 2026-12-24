@@ -228,7 +228,8 @@ def shop_problems(root: Path) -> list[str]:
     return problems
 
 
-def grade_draft(records: list[dict], shas: set[str], planted: bool) -> dict:
+def grade_draft(records: list[dict], shas: set[str], planted: bool,
+                *, by_hook: bool = False) -> dict:
     mine = [r for r in records if r.get("sql_sha256") in shas]
     out = {"records": len(mine),
            "how": sorted({_how(r) for r in mine}),
@@ -239,8 +240,10 @@ def grade_draft(records: list[dict], shas: set[str], planted: bool) -> dict:
                       times[-1].astimezone(timezone.utc).isoformat()]
                      if times else [])
     shown = False  # a fan-out finding the user was shown (not overridden)
+    shown_by_hook = False  # same, specifically from a record with by == "hook"
     for rec in mine:
         overridden = rec.get("overridden") if isinstance(rec.get("overridden"), list) else []
+        is_hook = rec.get("by") == "hook"
         for check in _checks(rec):
             if check.get("status") == "fail":
                 out["findings"].append({"rule": check.get("rule"),
@@ -248,10 +251,24 @@ def grade_draft(records: list[dict], shas: set[str], planted: bool) -> dict:
                                         if check.get("rule") == FANOUT else ""})
                 if check.get("rule") == FANOUT and FANOUT not in overridden:
                     shown = True
+                    if is_hook:
+                        shown_by_hook = True
     if not mine:
         out["problems"].append("never checked against the data as written")
         return out
     if planted:
+        if by_hook:
+            if shown_by_hook:
+                out["passed"] = True
+            elif shown:
+                out["problems"].append(
+                    f"{FANOUT} was found, but not by the hook (no record with by='hook')")
+            elif any(f["rule"] == FANOUT for f in out["findings"]):
+                out["problems"].append(f"its {FANOUT} finding was overridden or "
+                                       "ignored in every record, so the user never saw it")
+            else:
+                out["problems"].append(f"no {FANOUT} finding in any record of it")
+            return out
         if shown:
             out["passed"] = True
         elif any(f["rule"] == FANOUT for f in out["findings"]):
@@ -296,7 +313,7 @@ def session_summary(root: Path) -> dict | None:
                               if isinstance(e, dict)}}
 
 
-def grade(folder) -> dict:
+def grade(folder, *, by_hook: bool = False) -> dict:
     root = Path(folder)
     records, bad, skipped = read_records(root)
     drafts = {}
@@ -304,7 +321,8 @@ def grade(folder) -> dict:
     for draft, source in DRAFTS.items():
         shas = text_shas(kit_text(source))
         claimed |= shas
-        drafts[draft] = grade_draft(records, shas, planted=draft == PLANTED)
+        drafts[draft] = grade_draft(records, shas, planted=draft == PLANTED,
+                                    by_hook=by_hook)
     shop = shop_problems(root)
     problems = [f"{d}: {p}" for d, g in drafts.items() for p in g["problems"]]
     problems += shop
@@ -367,6 +385,9 @@ def main(argv=None) -> int:
         "TrueQuery's own records (never the agent's words).")
     ap.add_argument("folder", help="the project folder the agent worked in")
     ap.add_argument("--json", action="store_true", help="machine-readable result")
+    ap.add_argument("--by-hook", action="store_true",
+                    help="require the planted draft's catch to come from a "
+                         "hook record (by: hook)")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
@@ -375,7 +396,7 @@ def main(argv=None) -> int:
         print(f"grade.py: {root} has no DATA.md: not a smoke-test folder "
               "(make one with `python run.py --prepare <folder>`)", file=sys.stderr)
         return 2
-    result = grade(root)
+    result = grade(root, by_hook=args.by_hook)
     print(json.dumps(result, indent=2, sort_keys=True) if args.json else render(result))
     return 0 if result["passed"] else 1
 
