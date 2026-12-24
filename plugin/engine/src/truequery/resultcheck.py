@@ -1745,18 +1745,23 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         note = key_note(key, kmetrics)
         wtext = None if window is None else window_text(window)
         written = aggs   # as the query has them, for joinedrows below
-        if _groups_hold_key(shape, alias, key, window) and source == DATABASE:
+        if _groups_hold_key(shape, alias, key, window) and (
+                source == DATABASE
+                or (source == MEASURED and kmetrics.get("reconfirmed"))):
             # Each group holds one row of the table: its repeats all carry
-            # the same value, so an average of them is that value.
+            # the same value, so an average of them is that value. Only a
+            # key the data is known to hold now proves that: the database's
+            # own, or a measured one re-confirmed in this verify; a contract's
+            # or a dbt test's isn't enforced, so it may repeat.
             aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
             if not aggs:
                 group = "group" if window is None else "partition"
                 out.append(ResultFinding(
                     FANOUT, "warning", "pass", target, connection,
                     f"no fan-out effect on {name}{at}: each {group} is one "
-                    f"{name} row, so AVG over it is that row's value",
+                    f"{name} row, so AVG over it is that row's value{note}",
                     "", scoped({"table": name, "key": list(key),
-                                "key_source": source, "avg_within_key": True,
+                                **kmetrics, "avg_within_key": True,
                                 **({"window": wtext} if wtext else {})})))
                 continue
         sql = fanout_sql(shape, alias, key, runner.dialect, window)

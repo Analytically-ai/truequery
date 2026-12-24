@@ -257,7 +257,8 @@ that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
 the table's rows; the grouped aggregates beside it are checked. `STDDEV`
 and `VARIANCE` are weighted by repeated rows as `AVG` is, and say so. `MIN`,
 `MAX` and `COUNT(*)` aren't measured, as a window or grouped. An `AVG`
-over a table whose key (from the database: a primary or unique key) is in
+over a table whose key (from the database: a primary or unique key; or a
+measured key, checked on the data again in the same verify) is in
 the `GROUP BY` or `PARTITION BY` passes: each group holds one of its rows,
 so the average is that row's value (not `STDDEV` or `VARIANCE`: the
 sample forms give NULL for one row and 0 for its repeats). A key from a

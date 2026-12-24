@@ -508,3 +508,37 @@ def test_count_star_over_a_right_join_is_never_settled(tmp_path, isolated_home):
 
 def test_cli_module_still_imports():
     assert callable(cli.main)
+
+
+# -- an average within one row of the table ------------------------------------------
+
+AVG_PER_ACCOUNT = ("SELECT a.account_id, AVG(a.credit) AS credit, COUNT(o.order_id) AS n\n"
+                   "FROM accounts a JOIN orders o ON o.account_id = a.account_id\n"
+                   "GROUP BY a.account_id\n")
+
+
+def test_a_reconfirmed_measured_key_settles_an_average_within_its_group(club):
+    """Grouped by the key, each group is one accounts row: AVG over its
+    repeats is that row's value. A measured key re-confirmed now proves it,
+    as the database's own key does."""
+    (club / "q" / "avg.sql").write_text(AVG_PER_ACCOUNT, encoding="utf-8")
+    code, doc = verify(club, "q/avg.sql")
+    acc = [c for c in fanout(doc) if c["metrics"].get("table") == "accounts"]
+    assert [c["status"] for c in acc] == ["pass"], acc
+    assert acc[0]["metrics"]["avg_within_key"] is True
+    assert acc[0]["metrics"]["key_source"] == "measured"
+    assert acc[0]["metrics"]["reconfirmed"] is True
+    assert "re-confirmed now over 60 rows" in acc[0]["why"]
+    assert code == 0
+
+
+def test_a_key_that_doesnt_hold_now_settles_no_average(club):
+    (club / "q" / "avg.sql").write_text(AVG_PER_ACCOUNT, encoding="utf-8")
+    change(club, "INSERT INTO accounts VALUES (1, 'north', 99)")
+    code, doc = verify(club, "q/avg.sql")
+    acc = [c for c in fanout(doc) if c["metrics"].get("table") == "accounts"]
+    assert [c["status"] for c in acc] == ["not_verified"], acc
+    # The second account 1 really repeats its orders, and orders' own key
+    # still holds: that one is a finding.
+    [orders] = [c for c in fanout(doc) if c["metrics"].get("table") == "orders"]
+    assert orders["status"] == "fail" and code == 1
