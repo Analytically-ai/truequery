@@ -113,7 +113,6 @@ run that same `uvx` line (`pk.write_launchers`).
 | `codex` | `packages/codex/` | B-install |
 | `cortex` | `packages/cortex/` | B-install |
 | `antigravity` | `packages/antigravity/` | the Antigravity session |
-| `gemini` | `packages/gemini/` (later) | the Antigravity session |
 
 `tools/build_packages.py` builds the plan's five (`claude`, `muse`,
 `codex`, `cortex`, `antigravity`) and then any other target folder it
