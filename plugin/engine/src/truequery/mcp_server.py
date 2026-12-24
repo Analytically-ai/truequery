@@ -1237,6 +1237,8 @@ def _jail(real_root: str):
     - ``.truequery/ignores.json``, the dbt YAML next to a model
       (``_yaml_unique_key``), the stack markers and project YAML
       (``detect_stack``, ``_read_yaml_file``) when they link out;
+    - a dbt ``manifest.json`` (``keylookup._manifest_at``) whose real
+      path is outside the root;
     - the upward lookups (``keylookup._nearest``) stop at the root.
     The CLI never enters this, so its behaviour is unchanged. Entering it
     while another thread holds it raises ``RuntimeError``."""
@@ -1269,6 +1271,7 @@ def _jail(real_root: str):
     orig_yaml_unique_key = PC._yaml_unique_key
     orig_detect_stack = P.detect_stack
     orig_read_yaml_file = P._read_yaml_file
+    orig_manifest_at = keylookup._manifest_at
 
     def lexically_inside(path: str) -> bool:
         try:
@@ -1385,6 +1388,16 @@ def _jail(real_root: str):
             return None
         return orig_read_yaml_file(path)
 
+    def jailed_manifest_at(path: str, max_bytes: Any = None,
+                           shown: str | None = None):
+        # A dbt manifest (or its target/ folder) linking out of the root
+        # gives no keys: the checks say "no confirmed key" instead.
+        if not inside(path):
+            from truequery import dbtmanifest
+            _record_outside(skipped, path, real_root)
+            raise dbtmanifest.ManifestError(f"{shown or path} {_OUTSIDE_MARK}")
+        return orig_manifest_at(path, max_bytes, shown)
+
     def counting_run(*args: Any, **kwargs: Any):
         results = orig_run(*args, **kwargs)
         stats["files"] = sum(1 for r in results if r.kind != "macro")
@@ -1411,6 +1424,7 @@ def _jail(real_root: str):
         patch(PC, "_yaml_unique_key", jailed_yaml_unique_key)
         patch(P, "detect_stack", jailed_detect_stack)
         patch(P, "_read_yaml_file", jailed_read_yaml_file)
+        patch(keylookup, "_manifest_at", jailed_manifest_at)
         yield skipped, stats
     finally:
         for mod, name, value in reversed(saved):

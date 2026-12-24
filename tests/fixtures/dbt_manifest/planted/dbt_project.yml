@@ -1,0 +1,6 @@
+name: planted
+version: "1.0"
+config-version: 2
+profile: planted
+model-paths: ["models"]
+seed-paths: ["seeds"]

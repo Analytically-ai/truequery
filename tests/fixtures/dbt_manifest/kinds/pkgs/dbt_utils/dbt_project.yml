@@ -1,0 +1,6 @@
+# A stand-in written for this fixture: only the one generic test the
+# manifest reader maps, so `dbt parse` needs no download.
+name: dbt_utils
+version: "0.0.1"
+config-version: 2
+macro-paths: ["macros"]

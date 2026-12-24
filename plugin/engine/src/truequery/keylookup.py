@@ -9,7 +9,15 @@ have several (a surrogate id and a natural key). Sources:
   candidate), and
 - dbt schema YAML under a ``models`` tree: each column with a
   ``unique`` test, and each model-level
-  ``unique_combination_of_columns`` test.
+  ``unique_combination_of_columns`` test, and
+- the dbt project's ``target/manifest.json`` (``dbtmanifest.py``): the
+  same two tests on models, seeds, snapshots and sources, under the
+  relation dbt resolves them to.
+
+The result checks (``verify --query`` and the hook) take keys from
+confirmed contracts first, then from the manifest (``result_keys``); keys
+from schema YAML alone don't reach them (without a manifest the YAML
+can't be tied to a relation).
 
 Deterministic, cached per project. Offline, file-level evidence only.
 A contract that fails validation, is a duplicate (a second file for the
@@ -21,6 +29,7 @@ import os
 
 import yaml
 
+from truequery import project as _project
 from truequery.project import (
     SKIP_DIRS,
     ContextError,
@@ -32,6 +41,11 @@ from truequery.project import (
 
 _CACHE: dict[tuple, dict[str, list[frozenset]]] = {}
 _CONTEXT_CACHE: dict[tuple, dict] = {}
+
+
+# The static checker runs in the hooks on every edit: a manifest larger
+# than this is left to `verify --query` and `truequery dbt facts`.
+STATIC_MAX_BYTES = 20_000_000
 
 
 def clear_cache() -> None:
@@ -156,6 +170,13 @@ def declared_keys_for(path, root=None):
             _from_contracts(cdir, index)
         for yml in _models_ymls(proj_root) if proj_root is not None else []:
             _from_dbt_yaml(yml, index)
+        if proj_root is not None:
+            found, _, _ = manifest_for(path if path and path != "<input>" else None,
+                                       proj_root, max_bytes=STATIC_MAX_BYTES,
+                                       stale_check=False)
+            for table, keys in (found.keys() if found else {}).items():
+                for key in keys:
+                    _add(index, table, key)
         _CACHE[cache_key] = index
     return _CACHE[cache_key]
 
@@ -211,3 +232,163 @@ def declared_context_for(path, root=None) -> dict:
             "bases": bases if isinstance(bases, dict) else {},
         }
     return _CONTEXT_CACHE[cache_key]
+
+
+# -- the dbt manifest ----------------------------------------------------------
+
+def _manifest_at(path: str, max_bytes: int | None = None, shown: str | None = None):
+    """Read one manifest. Every read goes through here, so `truequery mcp`'s
+    root jail can refuse a manifest whose real path is outside the root."""
+    from truequery import dbtmanifest
+    return dbtmanifest.load_cached(path, max_bytes, shown)
+
+
+def _inside(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.abspath(root), os.path.abspath(path)]) \
+            == os.path.abspath(root)
+    except ValueError:
+        return False
+
+
+def dbt_project_dir(path: str | None, root: str) -> str | None:
+    """The dbt project a file belongs to: the nearest folder with a
+    dbt_project.yml from the file up to the root (never above it), else the
+    root when it is one."""
+    if path:
+        directory = os.path.dirname(os.path.abspath(path))
+        while _inside(directory, root):
+            if os.path.isfile(os.path.join(directory, "dbt_project.yml")):
+                return directory
+            parent = os.path.dirname(directory)
+            if parent == directory or directory == os.path.abspath(root):
+                break
+            directory = parent
+    if os.path.isfile(os.path.join(root, "dbt_project.yml")):
+        return os.path.abspath(root)
+    return None
+
+
+def _shown(path: str, root: str) -> str:
+    return os.path.relpath(path, root) if _inside(path, root) else path
+
+
+def manifest_for(path: str | None = None, root: str | None = None,
+                 explicit: str | None = None, max_bytes: int | None = None,
+                 stale_check: bool = True):
+    """(manifest or None, notes, error) for a file of the project at root.
+
+    `explicit` (`--dbt-manifest PATH`, relative to the root) is used as
+    given; a problem with it is the `error`. Otherwise the manifest is the
+    dbt project's own `<target-path>/manifest.json`: one that is missing
+    says nothing, one that can't be used is a note. Notes also say when the
+    manifest is older than a project file, and when its version is newer
+    than TrueQuery was tested with."""
+    from truequery import dbtmanifest
+    root = os.path.abspath(root or ".")
+    notes: list[str] = []
+    if explicit:
+        mpath = os.path.join(root, explicit)
+        project = dbt_project_dir(mpath, root) or os.path.dirname(
+            os.path.dirname(os.path.abspath(mpath)))
+    else:
+        project = dbt_project_dir(path, root)
+        if project is None:
+            return None, notes, None
+        mpath = dbtmanifest.target_path(project, _project._read_yaml_file)
+        if not os.path.lexists(mpath):
+            return None, notes, None
+    shown = _shown(mpath, root)
+    try:
+        found = _manifest_at(mpath, max_bytes, shown)
+    except dbtmanifest.ManifestError as exc:
+        if explicit:
+            return None, notes, str(exc)
+        return None, [f"the dbt manifest isn't used: {exc}"], None
+    notes += found.warnings
+    if stale_check and os.path.isfile(os.path.join(project, "dbt_project.yml")):
+        newer = dbtmanifest.stale(mpath, project, _project._read_yaml_file)
+        if newer:
+            notes.append(f"the dbt manifest {shown} is older than {newer}: its "
+                         "tests are used as they were at the last `dbt parse`; "
+                         "run `dbt parse` to bring it up to date")
+    return found, notes, None
+
+
+def _near(root: str, rel: str | None) -> str | None:
+    if not rel or not isinstance(rel, str) or rel.startswith(("<", "inline")):
+        return None
+    return os.path.join(root, rel)
+
+
+def _manifest_result_keys(found, contract: dict, sql: str | None,
+                          dialect: str | None) -> dict[str, list[list[str]]]:
+    """The manifest's keys the result checks may use with this query.
+
+    A table a contract names (by any schema) takes none. The checks fall
+    back from `raw.orders` to a bare `orders`, so when the query names a
+    table by a schema the manifest doesn't know (`raw.orders` beside the
+    model `main.orders`), the bare name lends no key: that table isn't the
+    one the test is on."""
+    taken = {name.rpartition(".")[2] for name in contract}
+    mkeys = found.keys()
+    strangers = {name.rpartition(".")[2] for name in _tables(sql, dialect)
+                 if "." in name and name not in mkeys} if sql else set()
+    return {name: [list(k) for k in keys] for name, keys in mkeys.items()
+            if name.rpartition(".")[2] not in taken
+            and not ("." not in name and name in strangers)}
+
+
+def result_keys(root: str, rel: str | None, contracts: dict,
+                manifest: str | None = None, sql: str | None = None,
+                dialect: str | None = None) -> dict[str, list[list[str]]]:
+    """Keys for the result checks: confirmed contracts' keys first, then
+    the dbt manifest's (`_manifest_result_keys`). A manifest that can't be
+    used adds nothing."""
+    from truequery import resultcheck as RC
+    keys = RC.contract_keys(contracts)
+    found, _, _ = manifest_for(_near(root, rel), root, manifest, stale_check=False)
+    if found is not None:
+        keys.update(_manifest_result_keys(found, keys, sql, dialect))
+    return keys
+
+
+def manifest_lines(root: str, rel: str | None, sql: str, dialect: str,
+                   contracts: dict, manifest: str | None = None
+                   ) -> tuple[list[str], str | None]:
+    """For `verify --query`: (lines to print, error). The lines are the
+    manifest's notes, then which tables the query reads take their key
+    from it."""
+    found, notes, error = manifest_for(_near(root, rel), root, manifest)
+    if error or found is None:
+        return notes, error
+    from truequery import resultcheck as RC
+    mkeys = _manifest_result_keys(found, RC.contract_keys(contracts), sql, dialect)
+    used = []
+    for name in _tables(sql, dialect):
+        key = mkeys.get(name) or mkeys.get(name.rpartition(".")[2])
+        if key and (name, key[0]) not in used:
+            used.append((name, key[0]))
+    if used:
+        shown = _shown(found.path, root)
+        notes.append(f"keys declared by the dbt manifest {shown} (its unique "
+                     "tests; not enforced by the database): " + ", ".join(
+                         f"{n} ({', '.join(k)})" for n, k in used))
+    return notes, None
+
+
+def _tables(sql: str, dialect: str) -> list[str]:
+    """The tables a query names, lowercase, as written (`main.orders`)."""
+    try:
+        import sqlglot
+        from sqlglot import exp
+        tree = sqlglot.parse_one(sql, read=dialect or None)
+    except Exception:  # noqa: BLE001 - no names, no line
+        return []
+    ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    out: list[str] = []
+    for t in tree.find_all(exp.Table):
+        name = ".".join(p for p in (t.catalog, t.db, t.name) if p).lower()
+        if name and name not in ctes and name not in out:
+            out.append(name)
+    return out

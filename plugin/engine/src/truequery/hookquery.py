@@ -409,7 +409,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         from truequery import verify as V
         if not V.duckdb_status()["installed"]:
             return Outcome("not_run", reason="DuckDB isn't installed")
-    from truequery import adapters
+    from truequery import adapters, keylookup
     contracts, _ = P.load_contracts_reporting(root)
     auto = RC.auto_facts(root, sql, kind, rel, contracts)
     reconcile_plans = RC.declared_reconciles(root, sql, kind, rel, contracts)
@@ -427,7 +427,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="the query couldn't run")
         checks, extra = RC.run_checks(
             adapter, sql, result, target=rel or INLINE, connection=connection,
-            contract_keys=RC.contract_keys(contracts),
+            contract_keys=keylookup.result_keys(root, rel, contracts, None, sql, kind),
             grains=RC.plan_grains([(auto.grain["cols"], auto.grain["decl"])]
                                   if auto.grain else [], None),
             dataset=None, expect_rows=False, max_rows=max_rows,
