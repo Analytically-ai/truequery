@@ -28,7 +28,8 @@
   builds TrueQuery's package for each agent from `packaging/` (the
   manifest, the MCP server, the hooks) and the skill: the Claude Code and
   Muse Code plugin in `plugin/` (unchanged, byte for byte), and new
-  packages in `packages/codex/` and `packages/cortex/`, which run the
+  packages in `packages/codex/`, `packages/cortex/` and
+  `packages/antigravity/`, which run the
   engine from PyPI pinned to their version. They aren't installable from
   this repo yet; the install pages come with those agents' items. `--check`
   fails, listing the files, when a committed package differs from a fresh

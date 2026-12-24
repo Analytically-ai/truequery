@@ -17,13 +17,13 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "build_packages.py"
-# The targets B-install owns; antigravity comes from another session.
-OURS = ["claude", "muse", "codex", "cortex"]
 # Every planned target whose target.py is in the tree. Once antigravity is
 # combined in, the required CI jobs hold its package to a fresh build too.
 PLANNED = ["claude", "muse", "codex", "cortex", "antigravity"]
 PRESENT = [n for n in PLANNED
            if (ROOT / "packaging" / "targets" / n / "target.py").is_file()]
+# The packages that run the published engine (everything outside plugin/).
+PUBLISHED = ["codex", "cortex", "antigravity"]
 
 
 def _tool():
@@ -166,14 +166,14 @@ def test_two_targets_writing_one_file_differently_stop_the_build(pk, tmp_path):
 def test_a_failed_build_keeps_the_committed_package(tmp_path):
     root = _copy_repo(tmp_path)
     before = _tree(root / "packages")
+    folders = sorted(p.name for p in (root / "packages").iterdir())
     os.symlink(root / "packaging" / "README.md",
                root / "plugin" / "skills" / "truequery" / "linked.md")
     proc = _run(root, "--no-validate", *_targets("codex", "cortex"))
     assert proc.returncode == 1
     assert "a link in the skill folder" in proc.stdout
     assert _tree(root / "packages") == before
-    assert sorted(p.name for p in (root / "packages").iterdir()) == [
-        "codex", "cortex"]
+    assert sorted(p.name for p in (root / "packages").iterdir()) == folders
 
 
 @pytest.mark.skipif(os.name != "posix", reason="symlinks")
@@ -194,20 +194,18 @@ def test_the_build_never_writes_through_a_link(tmp_path):
 
 def test_two_builds_give_the_same_bytes(tmp_path):
     root = _copy_repo(tmp_path)
-    first = _run(root, "--no-validate", *_targets(*OURS))
+    first = _run(root, "--no-validate", *_targets(*PRESENT))
     assert first.returncode == 0, first.stdout + first.stderr
     before = _tree(root)
-    second = _run(root, "--no-validate", *_targets(*OURS))
+    second = _run(root, "--no-validate", *_targets(*PRESENT))
     assert second.returncode == 0
     assert _tree(root) == before
 
 
 def test_every_planned_target_is_present():
-    assert set(OURS) <= set(PRESENT)
-    if "antigravity" not in PRESENT:
-        pytest.skip("antigravity: no packaging/targets/antigravity/target.py "
-                    "yet (the Antigravity session's target, W1-4); once it "
-                    "is combined, the test below checks its package too")
+    # All five are in the tree, so the test below holds each one's
+    # committed package to a fresh build in the required CI jobs.
+    assert PRESENT == PLANNED
 
 
 def test_committed_packages_match_a_fresh_build():
@@ -221,7 +219,7 @@ def test_check_fails_on_a_hand_edited_package_file(tmp_path):
     skill = root / "packages" / "codex" / "skills" / "truequery" / "SKILL.md"
     skill.write_text(skill.read_text(encoding="utf-8") + "edited\n",
                      encoding="utf-8")
-    proc = _run(root, "--check", *_targets(*OURS))
+    proc = _run(root, "--check", *_targets(*PRESENT))
     assert proc.returncode == 1
     assert "codex: packages/codex/skills/truequery/SKILL.md: differs" \
         in proc.stdout
@@ -232,7 +230,7 @@ def test_check_fails_on_a_hand_edited_plugin_manifest(tmp_path):
     manifest = root / "plugin" / ".claude-plugin" / "plugin.json"
     manifest.write_text(manifest.read_text(encoding="utf-8").replace(
         '"license": "Apache-2.0"', '"license": "MIT"'), encoding="utf-8")
-    proc = _run(root, "--check", *_targets(*OURS))
+    proc = _run(root, "--check", *_targets(*PRESENT))
     assert proc.returncode == 1
     assert "claude: plugin/.claude-plugin/plugin.json: differs" in proc.stdout
 
@@ -241,7 +239,7 @@ def test_check_fails_on_a_stale_or_missing_file(tmp_path):
     root = _copy_repo(tmp_path)
     (root / "packages" / "cortex" / "extra.txt").write_text("x\n")
     (root / "packages" / "codex" / ".mcp.json").unlink()
-    proc = _run(root, "--check", *_targets(*OURS))
+    proc = _run(root, "--check", *_targets(*PRESENT))
     assert proc.returncode == 1
     assert "cortex: packages/cortex/extra.txt: not in a fresh build" \
         in proc.stdout
@@ -269,7 +267,7 @@ def test_check_does_not_write(tmp_path):
     root = _copy_repo(tmp_path)
     (root / "packages" / "codex" / ".mcp.json").write_text("{}\n")
     before = _tree(root)
-    _run(root, "--check", *_targets(*OURS))
+    _run(root, "--check", *_targets(*PRESENT))
     assert _tree(root) == before
 
 
@@ -292,12 +290,12 @@ def test_an_unexpected_error_in_a_target_leaves_no_build_folder(tmp_path):
     hooks.write_text(hooks.read_text(encoding="utf-8").replace(
         "    after_edit_tools: [apply_patch, Bash]\n", ""), encoding="utf-8")
     before = _tree(root / "packages")
+    folders = sorted(p.name for p in (root / "packages").iterdir())
     proc = _run(root, "--no-validate", *_targets("codex"))
     assert proc.returncode == 1
     assert "codex" in proc.stdout and "the target failed: KeyError" \
         in proc.stdout
-    assert sorted(p.name for p in (root / "packages").iterdir()) == [
-        "codex", "cortex"]
+    assert sorted(p.name for p in (root / "packages").iterdir()) == folders
     assert _tree(root / "packages") == before
 
 
@@ -416,7 +414,7 @@ def test_skill_version_comes_from_the_engine(tmp_path):
 # ------------------------------------------------------ package contents
 
 
-@pytest.mark.parametrize("name", ["codex", "cortex"])
+@pytest.mark.parametrize("name", PUBLISHED)
 def test_packages_run_the_published_engine_only(name, source):
     pkg = ROOT / "packages" / name
     text = "\n".join(p.read_text(encoding="utf-8")
@@ -427,7 +425,7 @@ def test_packages_run_the_published_engine_only(name, source):
         assert bad not in text, (name, bad)
 
 
-@pytest.mark.parametrize("name", ["codex", "cortex"])
+@pytest.mark.parametrize("name", PUBLISHED)
 def test_packages_carry_the_skill_unchanged(name, source):
     pkg = ROOT / "packages" / name / "skills" / "truequery"
     for rel in source.skill_files():
@@ -437,7 +435,7 @@ def test_packages_carry_the_skill_unchanged(name, source):
                   if p.is_file()) == source.skill_files()
 
 
-@pytest.mark.parametrize("name", ["codex", "cortex"])
+@pytest.mark.parametrize("name", PUBLISHED)
 def test_the_skill_fallback_launcher_exists(name, source):
     skill = (ROOT / "packages" / name / "skills" / "truequery" / "SKILL.md"
              ).read_text(encoding="utf-8")
@@ -506,7 +504,7 @@ def test_cortex_package_shape(source):
 
 def test_a_missing_validator_is_skipped_not_passed(pk, monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))
-    for name in OURS:
+    for name in PRESENT:
         target = pk.load_target(ROOT, name)
         result = target.validate(ROOT / target.output)
         assert result.status == "skipped", (name, result)
