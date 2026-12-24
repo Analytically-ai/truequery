@@ -136,6 +136,10 @@ class Manifest:
     unit_tests: list[str] = field(default_factory=list)
     relations: list[Relation] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # The root project's model, seed and snapshot files, as the manifest
+    # names them (relative to the project): one that is gone means the
+    # manifest is out of date.
+    files: list[str] = field(default_factory=list)
 
     def mapped(self, kind: str | None = None) -> list[TestFact]:
         return [t for t in self.tests if t.mapped and (kind is None or t.fact == kind)]
@@ -153,6 +157,16 @@ class Manifest:
         for rel in self.relations:
             for form in rel.forms():
                 claimed.setdefault(form, set()).add(rel.unique_id)
+        out: dict[str, list[list[str]]] = {}
+        for rel, keys in self.relation_keys().items():
+            for form in rel.forms():
+                if claimed.get(form) == {rel.unique_id}:
+                    out[form] = keys
+        return out
+
+    def relation_keys(self) -> dict[Relation, list[list[str]]]:
+        """{relation: [key, ...]} for every relation a unique test is on,
+        one-column keys first."""
         by_rel: dict[str, list[list[str]]] = {}
         rels: dict[str, Relation] = {}
         for t in self.mapped(KEY):
@@ -161,13 +175,9 @@ class Manifest:
             if cols not in keys:
                 keys.append(cols)
             rels[t.relation.unique_id] = t.relation
-        out: dict[str, list[list[str]]] = {}
-        for uid, keys in sorted(by_rel.items()):
+        for keys in by_rel.values():
             keys.sort(key=lambda k: (len(k), [c.lower() for c in k]))
-            for form in rels[uid].forms():
-                if claimed.get(form) == {uid}:
-                    out[form] = keys
-        return out
+        return {rels[uid]: by_rel[uid] for uid in sorted(by_rel)}
 
     def counts(self) -> dict:
         reasons = {r: 0 for r in REASONS}
@@ -276,6 +286,7 @@ class _Index:
     """The enabled nodes and sources a test can be on or point at."""
 
     def __init__(self, doc: dict):
+        self.root_project = str(_dicts(doc.get("metadata")).get("project_name") or "")
         self.nodes = _dicts(doc.get("nodes"))
         self.sources = _dicts(doc.get("sources"))
         self.relations: dict[str, Relation] = {}
@@ -303,8 +314,13 @@ class _Index:
                           == str(self.nodes[u].get("latest_version"))]
                 found = latest or found
         if len(found) > 1:
-            own = [u for u in found if self.nodes[u].get("package_name") == package]
-            found = own or found
+            # As dbt looks a ref up: the root project first, then the
+            # package the calling node is in.
+            for first in (self.root_project, package):
+                own = [u for u in found if self.nodes[u].get("package_name") == first]
+                if own:
+                    found = own
+                    break
         return found[0] if len(found) == 1 else None
 
     def source(self, args: list[tuple[str | None, str]], package: str) -> str | None:
@@ -315,8 +331,11 @@ class _Index:
         found = [uid for uid, s in self.sources.items() if isinstance(s, dict)
                  and s.get("source_name") == src and s.get("name") == table]
         if len(found) > 1:
-            found = [u for u in found if self.sources[u].get("package_name") == package] \
-                or found
+            for first in (self.root_project, package):
+                own = [u for u in found if self.sources[u].get("package_name") == first]
+                if own:
+                    found = own
+                    break
         return found[0] if len(found) == 1 else None
 
     def call(self, text, package: str) -> str | None:
@@ -376,6 +395,10 @@ def _map(doc: dict, out: Manifest) -> None:
                 and entries[0].get("resource_type") == "test":
             out.tests.append(_one(uid, entries[0], index, disabled=True))
     out.unit_tests = sorted(_dicts(doc.get("unit_tests")))
+    out.files = sorted({str(n["original_file_path"]) for n in index.nodes.values()
+                        if isinstance(n, dict) and n.get("resource_type") in _RELATION_TYPES
+                        and n.get("package_name") == index.root_project
+                        and isinstance(n.get("original_file_path"), str)})
 
 
 def _one(uid: str, node: dict, index: _Index, disabled: bool) -> TestFact:
@@ -431,7 +454,7 @@ def _one(uid: str, node: dict, index: _Index, disabled: bool) -> TestFact:
         target = kwargs.get("field")
         if not _plain(target):
             return unused(EXPRESSION, "field")
-        to = index.call(kwargs.get("to"), package)
+        to = _link_target(node, on, index.call(kwargs.get("to"), package))
         if to is None or to not in index.relations:
             return unused(NO_TARGET)
         fact.to, fact.to_columns = index.relations[to], (target.strip(),)
@@ -450,6 +473,23 @@ def _one(uid: str, node: dict, index: _Index, disabled: bool) -> TestFact:
         return unused(DISABLED, "turned off in its config")
     fact.fact = kind
     return fact
+
+
+def _link_target(node: dict, on: str | None, named: str | None) -> str | None:
+    """The node a `relationships` test points at, as dbt resolved it: the
+    one in its `depends_on` that isn't the tested node (the tested node
+    itself for a link to its own table). `named` (the `to:` text read here)
+    only picks among them."""
+    deps = _dicts(node.get("depends_on")).get("nodes")
+    if not isinstance(deps, list):
+        return named
+    deps = [d for d in deps if isinstance(d, str)]
+    others = [d for d in deps if d != on]
+    if len(others) == 1:
+        return others[0]
+    if not others:
+        return on if named == on and on in deps else None
+    return named if named in others else None
 
 
 # -- where it is ------------------------------------------------------------------
@@ -473,43 +513,83 @@ MAX_FILES_LOOKED_AT = 20_000
 STALE_AFTER_S = 2.0
 
 
-def stale(manifest_path: str, project_dir: str, read_yaml) -> str | None:
-    """A project file changed since the manifest was written: its name,
-    relative to the project; else None."""
+def _within(path: str, top: str) -> bool:
+    try:
+        return os.path.commonpath([path, top]) == top
+    except ValueError:
+        return False
+
+
+def stale(manifest_path: str, project_dir: str, read_yaml,
+          manifest: Manifest | None = None) -> str | None:
+    """Why the manifest is out of date, as the end of a sentence about it
+    (`is older than models/orders.sql`), or None: a project
+    file or folder changed since it was written (a file added, edited,
+    renamed or removed changes its folder), or a model, seed or snapshot
+    file it lists is gone. Only the project's own files are looked at: a
+    path in dbt_project.yml whose real place is outside the project, or a
+    file listed with `..`, is skipped, so nothing outside is ever named."""
     try:
         made = os.stat(manifest_path).st_mtime
     except OSError:
         return None
+    top = os.path.realpath(project_dir)
     doc = read_yaml(os.path.join(project_dir, "dbt_project.yml")) or {}
     doc = doc if isinstance(doc, dict) else {}
     seen = 0
-    newest, newest_at = None, made + STALE_AFTER_S
+    after = made + STALE_AFTER_S
+    newest = {"file": (after, None), "folder": (after, None)}
     candidates = [os.path.join(project_dir, "dbt_project.yml")]
     for key, default in _SOURCE_PATHS:
         folders = doc.get(key, [default])
         for folder in folders if isinstance(folders, list) else [default]:
             if isinstance(folder, str) and "{" not in folder:
                 candidates.append(os.path.join(project_dir, folder))
-    for top in candidates:
-        if os.path.isfile(top):
-            walk = [(os.path.dirname(top), [], [os.path.basename(top)])]
-        else:
-            walk = os.walk(top)
+
+    def shown(p: str) -> str:
+        return os.path.relpath(p, project_dir).replace(os.sep, "/")
+
+    def found() -> str | None:
+        if newest["file"][1]:
+            return f"is older than {shown(newest['file'][1])}"
+        if newest["folder"][1]:
+            return (f"is older than the folder {shown(newest['folder'][1])} (a "
+                    "file in it was added, renamed or removed)")
+        return None
+
+    for first in candidates:
+        if not _within(os.path.realpath(first), top):
+            continue
+        single = os.path.isfile(first)
+        walk = ([(os.path.dirname(first), [], [os.path.basename(first)])]
+                if single else os.walk(first))   # never into a linked folder
         for dirpath, dirnames, filenames in walk:
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".")
                                  and d not in ("target", "dbt_packages"))
-            for f in sorted(filenames):
+            here = [] if single else [("folder", dirpath)]
+            for kind, p in here + [("file", os.path.join(dirpath, f))
+                                   for f in sorted(filenames)]:
                 seen += 1
                 if seen > MAX_FILES_LOOKED_AT:
-                    return newest and os.path.relpath(newest, project_dir)
-                p = os.path.join(dirpath, f)
+                    return found()
                 try:
-                    at = os.stat(p).st_mtime
+                    at = os.lstat(p).st_mtime   # a link's own time, not its target's
                 except OSError:
                     continue
-                if at > newest_at:
-                    newest, newest_at = p, at
-    return os.path.relpath(newest, project_dir) if newest else None
+                if at > newest[kind][0]:
+                    newest[kind] = (at, p)
+    if found():
+        return found()
+    for rel in (manifest.files if manifest is not None else [])[:MAX_FILES_LOOKED_AT]:
+        parts = rel.replace("\\", "/").split("/")
+        if os.path.isabs(rel) or ".." in parts:
+            continue
+        path = os.path.join(project_dir, *parts)
+        if not _within(os.path.realpath(os.path.dirname(path)), top):
+            continue
+        if not os.path.lexists(path):
+            return f"lists {'/'.join(parts)}, which is no longer in the project"
+    return None
 
 
 # -- `truequery dbt facts` ----------------------------------------------------------

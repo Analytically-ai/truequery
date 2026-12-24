@@ -15,9 +15,11 @@ have several (a surrogate id and a natural key). Sources:
   relation dbt resolves them to.
 
 The result checks (``verify --query`` and the hook) take keys from
-confirmed contracts first, then from the manifest (``result_keys``); keys
-from schema YAML alone don't reach them (without a manifest the YAML
-can't be tied to a relation).
+confirmed contracts first, then from the database's own primary and
+unique keys, then from the manifest (``result_keys``), each manifest key
+only for a name that resolves on the connection to the relation the test
+is on; keys from schema YAML alone don't reach them (without a manifest
+the YAML can't be tied to a relation).
 
 Deterministic, cached per project. Offline, file-level evidence only.
 A contract that fails validation, is a duplicate (a second file for the
@@ -306,12 +308,16 @@ def manifest_for(path: str | None = None, root: str | None = None,
             return None, notes, str(exc)
         return None, [f"the dbt manifest isn't used: {exc}"], None
     notes += found.warnings
-    if stale_check and os.path.isfile(os.path.join(project, "dbt_project.yml")):
-        newer = dbtmanifest.stale(mpath, project, _project._read_yaml_file)
-        if newer:
-            notes.append(f"the dbt manifest {shown} is older than {newer}: its "
-                         "tests are used as they were at the last `dbt parse`; "
-                         "run `dbt parse` to bring it up to date")
+    # Only a project inside the root is looked at for changes: the walk
+    # never names a file outside it (dbtmanifest.stale stays inside the
+    # project too).
+    if stale_check and os.path.isfile(os.path.join(project, "dbt_project.yml")) \
+            and _inside(os.path.realpath(project), os.path.realpath(root)):
+        why = dbtmanifest.stale(mpath, project, _project._read_yaml_file, found)
+        if why:
+            notes.append(f"the dbt manifest {shown} {why}: its tests are used "
+                         "as they were at the last `dbt parse`; run `dbt parse` "
+                         "to bring it up to date")
     return found, notes, None
 
 
@@ -321,74 +327,153 @@ def _near(root: str, rel: str | None) -> str | None:
     return os.path.join(root, rel)
 
 
-def _manifest_result_keys(found, contract: dict, sql: str | None,
-                          dialect: str | None) -> dict[str, list[list[str]]]:
-    """The manifest's keys the result checks may use with this query.
+def _resolve(adapter, node, seen: dict) -> tuple[str | None, str, str] | None:
+    """(database or None, schema, table) that a table as the query writes
+    it names on this connection, as the database resolves it; None when it
+    names no table there (or it can't be told). Catalog only."""
+    from truequery import resultcheck as RC
+    kind = getattr(adapter, "dialect", None)
+    try:
+        if kind in ("postgres", "mysql"):
+            # A bare name through Postgres's search_path, or in MySQL's
+            # current database.
+            found = adapter.resolve_relation(RC.relation_sql(node, kind))
+            if not found:
+                return None
+            schema, _, table = found.rpartition(".")
+            return None, schema, table
+        written = node.args.get("db")
+        schema = written.name if written is not None and written.name else "main"
+        if kind == "sqlite":
+            if schema.lower() != "main" or node.args.get("catalog") is not None:
+                return None   # an attached file: not this connection's
+            database = None
+        elif kind == "duckdb":
+            # A fresh connection: a bare name is in `main` of the open file.
+            if "database" not in seen:     # once per query
+                seen["database"] = adapter.execute_readonly(
+                    "SELECT current_database()", max_rows=1,
+                    timeout_ms=5_000).rows[0][0]
+            database = seen["database"]
+            catalog = node.args.get("catalog")
+            if catalog is not None and catalog.name.lower() != str(database).lower():
+                return None
+        else:
+            return None
+        for meta in adapter.introspect_schema(schema=schema, tables=[node.name]):
+            got_schema, _, got = meta.relation.rpartition(".")
+            if got_schema.lower() == schema.lower() and got.lower() == node.name.lower():
+                return database, got_schema, got
+    except Exception:  # noqa: BLE001 - not resolved: the manifest lends nothing
+        return None
+    return None
 
-    A table a contract names (by any schema) takes none. The checks fall
-    back from `raw.orders` to a bare `orders`, so when the query names a
-    table by a schema the manifest doesn't know (`raw.orders` beside the
-    model `main.orders`), the bare name lends no key: that table isn't the
-    one the test is on."""
+
+def _same(a: str | None, b: str | None, exact: bool) -> bool:
+    if a is None or b is None:
+        return True    # one side doesn't say: only the other parts decide
+    return a == b if exact else a.lower() == b.lower()
+
+
+def _manifest_result_keys(found, contract: dict, sql: str | None,
+                          dialect: str | None, adapter=None) -> dict[str, list[list[str]]]:
+    """The manifest's keys the result checks may use with this query, by
+    the name the query writes (lowercase, as the checks look it up).
+
+    A table lends a relation's key only when the name the query writes
+    resolves, on this connection, to the relation the test is on: the same
+    schema and table (and database, where the connection says which). So
+    `orders` that the database resolves to `main.orders` takes no key from
+    a model built as `analytics.orders`. On Postgres the names must match
+    exactly, as dbt quotes them (`"Big_Orders"` isn't `big_orders`). A
+    table a contract names (by any schema) takes none. Without a
+    connection, nothing resolves and nothing is lent."""
+    from truequery import resultcheck as RC
+    if adapter is None or not sql:
+        return {}
     taken = {name.rpartition(".")[2] for name in contract}
-    mkeys = found.keys()
-    strangers = {name.rpartition(".")[2] for name in _tables(sql, dialect)
-                 if "." in name and name not in mkeys} if sql else set()
-    return {name: [list(k) for k in keys] for name, keys in mkeys.items()
-            if name.rpartition(".")[2] not in taken
-            and not ("." not in name and name in strangers)}
+    by_relation = found.relation_keys()
+    exact = getattr(adapter, "dialect", None) == "postgres"
+    resolved: dict[str, set] = {}
+    seen: dict = {}
+    for node in _table_nodes(sql, dialect):
+        label = RC.table_label(node).lower()
+        if label.rpartition(".")[2] in taken:
+            continue
+        where = _resolve(adapter, node, seen)
+        matches = set() if where is None else {
+            rel.unique_id for rel in by_relation
+            if _same(rel.name, where[2], exact) and rel.schema is not None
+            and _same(rel.schema, where[1], exact)
+            and _same(rel.database, where[0], exact)}
+        resolved.setdefault(label, set()).add(
+            next(iter(matches)) if len(matches) == 1 else None)
+    keys = {rel.unique_id: k for rel, k in by_relation.items()}
+    return {label: [list(k) for k in keys[uid]]
+            for label, uids in resolved.items()
+            if len(uids) == 1 and (uid := next(iter(uids))) is not None}
 
 
 def result_keys(root: str, rel: str | None, contracts: dict,
                 manifest: str | None = None, sql: str | None = None,
-                dialect: str | None = None) -> dict[str, list[list[str]]]:
-    """Keys for the result checks: confirmed contracts' keys first, then
-    the dbt manifest's (`_manifest_result_keys`). A manifest that can't be
-    used adds nothing."""
+                dialect: str | None = None, adapter=None):
+    """Keys for the result checks (a `resultcheck.KeyIndex`): confirmed
+    contracts' keys first; after the database's own keys, the dbt
+    manifest's (`_manifest_result_keys`). A manifest that can't be used
+    adds nothing."""
     from truequery import resultcheck as RC
-    keys = RC.contract_keys(contracts)
+    keys = RC.KeyIndex(RC.contract_keys(contracts))
     found, _, _ = manifest_for(_near(root, rel), root, manifest, stale_check=False)
     if found is not None:
-        keys.update(_manifest_result_keys(found, keys, sql, dialect))
+        keys.later.append((RC.DBT, _manifest_result_keys(
+            found, keys, sql, dialect, adapter)))
     return keys
 
 
 def manifest_lines(root: str, rel: str | None, sql: str, dialect: str,
                    contracts: dict, manifest: str | None = None
                    ) -> tuple[list[str], str | None]:
-    """For `verify --query`: (lines to print, error). The lines are the
-    manifest's notes, then which tables the query reads take their key
-    from it."""
+    """For `verify --query`, before the run: (the manifest's notes, error).
+    Which keys it gave is said after the checks (`key_lines`)."""
     found, notes, error = manifest_for(_near(root, rel), root, manifest)
     if error or found is None:
         return notes, error
-    from truequery import resultcheck as RC
-    mkeys = _manifest_result_keys(found, RC.contract_keys(contracts), sql, dialect)
-    used = []
-    for name in _tables(sql, dialect):
-        key = mkeys.get(name) or mkeys.get(name.rpartition(".")[2])
-        if key and (name, key[0]) not in used:
-            used.append((name, key[0]))
-    if used:
-        shown = _shown(found.path, root)
-        notes.append(f"keys declared by the dbt manifest {shown} (its unique "
-                     "tests; not enforced by the database): " + ", ".join(
-                         f"{n} ({', '.join(k)})" for n, k in used))
     return notes, None
 
 
-def _tables(sql: str, dialect: str) -> list[str]:
-    """The tables a query names, lowercase, as written (`main.orders`)."""
+def key_lines(root: str, rel: str | None, checks, manifest: str | None = None,
+              stale: bool = False) -> list[str]:
+    """After the checks: one line naming the tables whose key came from the
+    dbt manifest, and (with `stale`) the manifest's own notes, such as its
+    being older than the project's files. Nothing when no check used a
+    manifest key."""
+    from truequery import resultcheck as RC
+    used: list[str] = []
+    for c in checks:
+        m = c.metrics or {}
+        if m.get("key_source") == RC.DBT and m.get("table") and m.get("key"):
+            text = f"{m['table']} ({', '.join(m['key'])})"
+            if text not in used:
+                used.append(text)
+    if not used:
+        return []
+    found, notes, _ = manifest_for(_near(root, rel), root, manifest,
+                                   stale_check=stale)
+    if found is None:
+        return []
+    return (notes if stale else []) + [
+        f"keys declared by the dbt manifest {_shown(found.path, root)} (its "
+        "unique tests; not enforced by the database): " + ", ".join(used)]
+
+
+def _table_nodes(sql: str, dialect: str | None) -> list:
+    """The tables a query reads (not its CTEs), as parsed."""
     try:
         import sqlglot
         from sqlglot import exp
         tree = sqlglot.parse_one(sql, read=dialect or None)
-    except Exception:  # noqa: BLE001 - no names, no line
+    except Exception:  # noqa: BLE001 - no names, no keys
         return []
     ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
-    out: list[str] = []
-    for t in tree.find_all(exp.Table):
-        name = ".".join(p for p in (t.catalog, t.db, t.name) if p).lower()
-        if name and name not in ctes and name not in out:
-            out.append(name)
-    return out
+    return [t for t in tree.find_all(exp.Table)
+            if t.name and not (t.args.get("db") is None and t.name.lower() in ctes)]

@@ -8,6 +8,7 @@ The manifests under tests/fixtures/dbt_manifest/ were made by a real
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import io
 import json
@@ -322,6 +323,18 @@ def planted(tmp_path, manifest=True) -> Path:
     return root
 
 
+@contextlib.contextmanager
+def shop(root: Path):
+    """The planted project's own DuckDB connection, as the checks open it."""
+    from truequery import adapters, project as P
+    cfg = P.load_config(str(root))
+    adapter = adapters.connect(str(root), "shop", cfg["connections"])
+    try:
+        yield adapter
+    finally:
+        adapter.close()
+
+
 def fanout(doc) -> list[dict]:
     return [c for c in doc["result_checks"] if c["rule"] == "result/join-fanout"]
 
@@ -396,18 +409,23 @@ def test_a_contract_comes_before_the_manifest(tmp_path):
     root = planted(tmp_path)
     (root / "contracts").mkdir()
     (root / "contracts" / "orders.yaml").write_text(
-        "version: 2\ndataset: orders\nlocation: {relation: main.orders}\n"
+        "version: 2\ndataset: orders\ngrain: one row per order and status\n"
+        "location: {relation: main.orders}\n"
         "keys: [[order_id, status]]\ncolumns:\n  order_id: {type: integer}\n"
         "  status: {type: string}\n", encoding="utf-8")
     contracts = {"orders": {"version": 2, "keys": [["order_id", "status"]],
                             "dataset": "orders"}}
-    keys = keylookup.result_keys(str(root), "models/customer_revenue.sql", contracts)
+    sql = (root / "models" / "customer_revenue.sql").read_text()
+    with shop(root) as adapter:
+        keys = keylookup.result_keys(str(root), "models/customer_revenue.sql",
+                                     contracts, sql=sql, dialect="duckdb",
+                                     adapter=adapter)
     assert keys["orders"] == [["order_id", "status"]]
-    assert "main.orders" not in keys and keys["main.order_items"] == [["item_id"]]
-    lines, error = keylookup.manifest_lines(
-        str(root), "models/customer_revenue.sql",
-        (root / "models" / "customer_revenue.sql").read_text(), "duckdb", contracts)
-    assert error is None and lines[-1].endswith(": main.order_items (item_id)")
+    [(source, manifest)] = keys.later
+    assert source == "dbt" and manifest == {"main.order_items": [["item_id"]]}
+    code, out, err = run(root, "verify", "--query", "models/customer_revenue.sql",
+                         "--json")
+    assert err.splitlines()[-1].endswith(": main.order_items (item_id)")
 
 
 def test_the_hook_takes_the_manifest_key_too(tmp_path):
@@ -439,8 +457,11 @@ def test_the_checkers_key_index_skips_a_manifest_over_its_size(tmp_path, monkeyp
     monkeypatch.setattr(keylookup, "STATIC_MAX_BYTES", 100)
     keys = keylookup.declared_keys_for(str(root / "models" / "customer_revenue.sql"))
     assert "orders" not in keys
-    assert keylookup.result_keys(str(root), "models/customer_revenue.sql", {})[
-        "orders"] == [["order_id"]]
+    with shop(root) as adapter:
+        keys = keylookup.result_keys(
+            str(root), "models/customer_revenue.sql", {},
+            sql="select * from orders", dialect="duckdb", adapter=adapter)
+    assert keys.later == [("dbt", {"orders": [["order_id"]]})]
 
 
 # -- MCP: the manifest is read inside the root only -----------------------------

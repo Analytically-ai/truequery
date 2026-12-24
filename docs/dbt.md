@@ -17,7 +17,7 @@ writes nothing.
 | `unique` on a column | a key |
 | `dbt_utils.unique_combination_of_columns` | a key of those columns |
 | `not_null` | the column is never empty |
-| `relationships` | a link from the column to the target's field |
+| `relationships` | a link from the column to the target's field (the target as dbt resolved it) |
 | `accepted_values` | the values the column may hold |
 
 Tests on models, seeds, snapshots and sources all count. Each fact is on
@@ -28,7 +28,7 @@ or snapshot, `database.schema.identifier` for a source.
 
 Every other test is listed as unused, with the first reason that applies:
 
-- **disabled**: dbt turned it off (`enabled: false`, or what it tests is off);
+- **disabled**: dbt turned it off (`enabled: false`);
 - **singular test**: a hand-written SQL test: TrueQuery can't tell what it
   declares;
 - **no fact for this test**: a generic test TrueQuery has no fact for, such
@@ -43,8 +43,8 @@ Every other test is listed as unused, with the first reason that applies:
 - **values not plain text**: `accepted_values` with `quote: false`;
 - **target not found**: a `relationships` test whose target isn't an
   enabled model, seed, snapshot or source;
-- **tested node not found**: what it tests isn't enabled, or isn't built as
-  a table (an ephemeral model).
+- **tested node not found**: what it tests isn't enabled (a test on a
+  disabled model), or isn't built as a table (an ephemeral model).
 
 Unit tests (`unit_tests:`) give no fact: they check a model's logic on rows
 written in YAML, not the data. They are counted apart.
@@ -63,24 +63,33 @@ It lists every test in the manifest, each with its fact or its reason.
 ## Where TrueQuery uses them
 
 - **`truequery verify --query`** and the hook's own result checks take a
-  table's key from a confirmed contract first, then from the manifest. So
-  `result/join-fanout` can tell that `orders` rows repeat after a join to
-  its items when the only thing that says `orders.order_id` is unique is a
-  dbt `unique` test. `verify --query` prints a line naming the keys it took
-  from the manifest for the tables the query reads.
-  A table that a contract names takes no key from the manifest, and
-  neither does a table named with a schema the manifest doesn't know
-  (`raw.orders` next to the model `main.orders`): it isn't the table the
-  test is on. So when the manifest was parsed for another target (a dev
-  schema) than the one the query reads, name the tables without a schema,
-  or parse for that target.
+  table's key from a confirmed contract first, then from the database's own
+  primary or unique key, then from the manifest. So `result/join-fanout`
+  can tell that `orders` rows repeat after a join to its items when the
+  only thing that says `orders.order_id` is unique is a dbt `unique` test.
+  `verify --query` prints a line naming the keys it took from the manifest,
+  and the hook adds the same line to a finding that rests on one (with a
+  line when the manifest is out of date). In `--json` and the evidence,
+  `key_source` says where each key came from: `contract`, `database` or
+  `dbt`.
+  A table takes a key from the manifest only when the name the query
+  writes resolves, on the connection the query runs on, to the relation
+  the test is on: the same schema and table (and, on DuckDB, the same
+  database file). So `orders` that the database finds as `main.orders`
+  takes no key from a model built as `analytics.orders`, and neither does
+  `raw.orders`. When the manifest was parsed for another target (a dev
+  schema) than the one the query reads, parse it for that target. On
+  Postgres the names must match exactly, as dbt quotes them: a model
+  `"Big_Orders"` gives no key to an unquoted `big_orders`. A table that a
+  contract names takes no key from the manifest.
 - **The checker** (`truequery detect`, `review`, the per-edit hook) adds the
   manifest's keys to the keys it already reads from contracts and from
   `unique` tests in schema YAML.
 - **`truequery facts table NAME`** shows the manifest's keys, links, not-null
   columns and allowed values next to the measured facts, each marked as
-  declared by a dbt test. `facts path` and `facts search` don't use them
-  yet.
+  declared by a dbt test, on the table with the same schema and name. It
+  reads the manifest of a dbt project at the project root only (not one in
+  a subfolder). `facts path` and `facts search` don't use them yet.
 - **`truequery mcp`** reads a manifest only inside the project root: a
   `target/` or `manifest.json` that links out of it is not read.
 
@@ -109,10 +118,19 @@ A larger manifest is still read by `verify --query` and `dbt facts`.
 ## Keep it fresh
 
 The manifest is as old as the last `dbt parse`, `dbt compile`, `dbt run` or
-`dbt build`. When a file under the project's model, seed, snapshot, test or
-macro folders, or `dbt_project.yml`, is newer than the manifest, TrueQuery
-still uses the manifest and says so in one line. Run `dbt parse` to bring it
-up to date: it reads the project without connecting to the warehouse.
+`dbt build`. TrueQuery still uses an out-of-date manifest and says so in one
+line when:
+
+- a file under the project's model, seed, snapshot, test or macro folders,
+  or `dbt_project.yml`, is newer than the manifest;
+- one of those folders is newer: a file in it was added, renamed or
+  removed;
+- a model, seed or snapshot file the manifest lists is no longer there.
+
+Only the project's own folders are looked at: a folder in `dbt_project.yml`
+that is outside the project, or links out of it, is skipped. Run `dbt parse`
+to bring the manifest up to date: it reads the project without connecting
+to the warehouse.
 
 ## Versions
 

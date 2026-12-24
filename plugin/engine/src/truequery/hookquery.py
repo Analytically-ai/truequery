@@ -427,7 +427,8 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="the query couldn't run")
         checks, extra = RC.run_checks(
             adapter, sql, result, target=rel or INLINE, connection=connection,
-            contract_keys=keylookup.result_keys(root, rel, contracts, None, sql, kind),
+            contract_keys=keylookup.result_keys(root, rel, contracts, None, sql,
+                                                kind, adapter),
             grains=RC.plan_grains([(auto.grain["cols"], auto.grain["decl"])]
                                   if auto.grain else [], None),
             dataset=None, expect_rows=False, max_rows=max_rows,
@@ -494,9 +495,14 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         return Outcome(status, entry=entry, reason=(
             "a cap stopped a check" if capped else
             "a declared reconcile undecided" if status == "not_run" else ""))
-    return Outcome("finding", lines=_finding_lines(
-        failing, open_slugs, rel, connection, entry, waived),
-        open_slugs=open_slugs, entry=entry)
+    # A finding resting on a key from the dbt manifest says so, and says
+    # when the manifest is older than the project's files.
+    keyed = [f"[TrueQuery] {line}" for line in keylookup.key_lines(
+        root, rel, [c for c in failing if c.rule in open_slugs], stale=True)]
+    lines = _finding_lines(failing, open_slugs, rel, connection, entry, waived)
+    # Before the last line, which says what to do.
+    lines[-1:-1] = keyed
+    return Outcome("finding", lines=lines, open_slugs=open_slugs, entry=entry)
 
 
 def _computed_or_sorted(sql: str, dialect: str, columns: list[str]

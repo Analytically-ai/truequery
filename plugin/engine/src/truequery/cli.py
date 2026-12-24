@@ -727,8 +727,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     metrics_run = RC.plan_metrics(metric, auto.metrics)
     # The comparisons declared in reconciles_with (no flag turns them off).
     reconcile_plans = RC.declared_reconciles(root, sql, dialect, rel, contracts)
-    # The dbt manifest's keys (--dbt-manifest, else the project's own):
-    # its notes, and which tables of the query take their key from it.
+    # The dbt manifest (--dbt-manifest, else the project's own): a problem
+    # with it, and its notes (such as its being out of date).
     from truequery import keylookup
     lines, error = keylookup.manifest_lines(root, rel, sql, dialect, contracts,
                                             args.dbt_manifest)
@@ -770,7 +770,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             checks, extra = RC.run_checks(
                 adapter, sql, result, target=target, connection=name,
                 contract_keys=keylookup.result_keys(
-                    root, rel, contracts, args.dbt_manifest, sql, dialect), grains=grains,
+                    root, rel, contracts, args.dbt_manifest, sql, dialect,
+                    adapter), grains=grains,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
                 metrics=metrics_run, allow_empty=args.allow_empty,
@@ -780,6 +781,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                                   flag_metric=metric[0] if metric else None)
     finally:
         adapter.close()
+    # Which tables took their key from the dbt manifest (its notes were
+    # printed before the run).
+    for line in keylookup.key_lines(root, rel, checks, args.dbt_manifest):
+        print(f"truequery: {line}", file=sys.stderr)
     # Ignores hide our own guesses; a declared finding stays open unless
     # an exception in its contract or metric file covers it.
     changes = hook.declared_changes(root)
