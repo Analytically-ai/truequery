@@ -78,6 +78,9 @@
   finding and the receipt's new `Keys used` line say when the key was
   measured and over how many rows. Only the facts file is read, and no value
   from it; the hook reads it only for a table nothing else gives a key.
+  The catalog reads that tell which table a name is, for a dbt or measured
+  key, now count in the checks' budget of extra queries and are listed in
+  the evidence's `queries`.
 
   **What changed for you:** on SQLite and MySQL databases with measured
   facts, `verify --query` and the hook can now find a double count (exit 1)

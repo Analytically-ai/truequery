@@ -121,8 +121,9 @@ It runs:
   so they see the same snapshot; together they share the time cap
   (`verify_query: {timeout_ms}`, 15 s by default, at most 300000, five
   minutes) and the row cap, and the checks run at
-  most 40 counting queries of their own per verify (catalog lookups
-  for columns and keys aren't counted).
+  most 40 counting queries of their own per verify (the database's own
+  lookups of columns and keys aren't counted; the catalog reads that tell
+  which table a name is, for a key from a dbt test or measured facts, are).
 
 Every session sets `default_transaction_read_only=on`, a statement timeout
 (15 s per query), a 2 s lock timeout and an idle-in-transaction timeout,

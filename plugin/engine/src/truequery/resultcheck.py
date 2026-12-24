@@ -1304,11 +1304,40 @@ class Runner:
                              "duration_ms": res.duration_ms})
         return res, None
 
+    def adopt(self, reads) -> None:
+        """Count the key lookup's catalog reads (`keylookup.CatalogReads`):
+        those already sent, and from now on each as it is sent."""
+        if reads is None or reads.runner is self:
+            return
+        for rec in reads.before:
+            self.attempts += 1
+            if rec is not None:
+                self.queries.append(rec)
+                self.probe_s += rec["duration_ms"] / 1000
+        reads.before, reads.runner = [], self
+
+    def catalog_read(self, purpose: str, call):
+        """One catalog read for a key lookup, counted like an extra query;
+        not sent once the budget is used up (raises: the name lends no key)."""
+        if self.attempts >= self.max_probes:
+            raise RuntimeError("the result checks' query budget is used up")
+        self.attempts += 1
+        t0 = time.monotonic()
+        try:
+            result = call()
+        finally:
+            spent = time.monotonic() - t0
+            self.probe_s += spent
+        self.queries.append({"purpose": purpose, "bytes_scanned": None,
+                             "duration_ms": round(spent * 1000, 1)})
+        return result
+
     def summary(self) -> dict:
         """Counts and milliseconds only. `probes` counts every extra query
         sent to the database, including ones that failed or timed out;
-        the `queries` list holds only those that returned. Catalog lookups
-        (columns, keys) aren't counted: they read metadata, not rows."""
+        the `queries` list holds only those that returned. The reads that
+        tell which table a name is, for a dbt or measured key, count too
+        (`adopt`); the database's own key and column lookups don't."""
         return {"probes": self.attempts,
                 "probe_ms": round(self.probe_s * 1000, 1),
                 "probe_budget": self.max_probes,
@@ -2146,6 +2175,7 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     dialect = adapter.dialect
     shape = parse_shape(sql, dialect)
     runner = Runner(adapter, dialect, max_rows, timeout_ms, started)
+    runner.adopt(getattr(contract_keys, "catalog", None))
     pii_cache: dict = {}
 
     # A file that builds a dataset: what that dataset's contract marks, and
