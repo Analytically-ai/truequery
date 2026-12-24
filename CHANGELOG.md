@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A smoke test in `smoke/`:** a planted double count, its clean twin
+  and one prompt to give any coding agent. `python smoke/run.py` builds a
+  small SQLite shop and checks both drafts without a model; `python
+  smoke/grade.py <folder>` grades an agent's session from what TrueQuery
+  recorded in the folder, never from what the agent said. CI runs it on
+  every job. Nothing in the `truequery` package changed.
+
 ## 0.5.0 (2026-12-21)
 
 Facts about a database, measured, for an agent to ask before it writes
