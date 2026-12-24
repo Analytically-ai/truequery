@@ -257,6 +257,42 @@ def test_grade_fails_on_a_finding_on_the_clean_twin(project, monkeypatch):
         "draft_b.sql: has a finding: result/duplicate-output-grain"]
 
 
+def test_prompt_hook_has_no_hint_and_no_truequery_mention():
+    text = (KIT / "PROMPT-HOOK.md").read_text(encoding="utf-8").lower()
+    for word in ("truequery", "planted", "clean", "fan", "double", "twice",
+                 "duplicate", "join", "item line", "repeat"):
+        assert word not in text, word
+    assert "draft_a.sql" in text and "draft_b.sql" in text and "sqlite3" in text
+
+
+def test_grade_by_hook_requires_hook_record_for_planted(project, monkeypatch):
+    """--by-hook fails when draft_a.sql was only checked via verify/MCP, and
+    passes when the hook raised the result/join-fanout finding."""
+    _verify(project, monkeypatch, "--query", "draft_a.sql")
+    _verify(project, monkeypatch, "--query", "draft_b.sql")
+    # Default grade passes, but --by-hook must fail because no hook caught draft_a.sql.
+    assert _grade(project)[0] == 0
+    proc = _run_script(KIT / "grade.py", "--by-hook", str(project))
+    assert proc.returncode == 1
+    assert "by the hook" in proc.stdout or "hook" in proc.stdout.lower()
+    doc = json.loads(_run_script(KIT / "grade.py", "--by-hook", "--json", str(project)).stdout)
+    assert doc["passed"] is False
+
+    # Now let the hook catch draft_a.sql: --by-hook passes.
+    from truequery import hook
+    monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
+    payload = {"cwd": str(project), "session_id": "smoke-by-hook",
+               "hook_event_name": "PostToolUse", "tool_name": "Bash",
+               "tool_input": {"command": "sqlite3 data/shop.sqlite < draft_a.sql"}}
+    monkeypatch.setattr(hook, "read_stdin", lambda timeout=5.0: json.dumps(payload))
+    monkeypatch.setattr(hook.sys, "stdout", io.StringIO())
+    monkeypatch.chdir(project)
+    hook.main(_HookArgs())
+    proc2 = _run_script(KIT / "grade.py", "--by-hook", str(project))
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert proc2.stdout.rstrip().endswith("Result: PASS")
+
+
 def test_grade_fails_when_nothing_was_recorded(project):
     code, out, _ = _grade(project)
     assert code == 1
