@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- **dbt tests become declared facts.** TrueQuery reads a dbt project's
+  `target/manifest.json` (manifest v10 or later; never runs dbt). Its
+  `unique`, `not_null`, `relationships`, `accepted_values` and
+  `dbt_utils.unique_combination_of_columns` tests on models, seeds,
+  snapshots and sources become keys, not-null columns, links and allowed
+  values, marked as declared by the project. New command
+  `truequery dbt facts` lists every test with its fact or the reason it
+  gives none (disabled, warn only, a `where:` filter, a singular test, and
+  more). `truequery facts table NAME` shows them beside the measured facts.
+  See `docs/dbt.md`.
+
+  **What changed for you:** in a dbt project with a manifest,
+  `verify --query` and the hook's result checks take a table's key from
+  the manifest when no confirmed contract names that table, so
+  `result/join-fanout` can now find a double count (exit 1) where it said
+  "no confirmed key" before. `verify --query` prints a line naming the keys
+  it took from the manifest, and one when the manifest is older than the
+  project's files; `--dbt-manifest PATH` gives the file. The checker also
+  adds the manifest's keys to those it reads from schema YAML.
+
 ## 0.5.0 (2026-12-21)
 
 Facts about a database, measured, for an agent to ask before it writes

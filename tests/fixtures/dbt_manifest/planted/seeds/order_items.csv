@@ -1,0 +1,11 @@
+item_id,order_id,product,quantity
+1,1,mug,1
+2,1,tea,2
+3,1,spoon,1
+4,2,mug,1
+5,2,tea,1
+6,3,pot,1
+7,4,tea,3
+8,5,mug,2
+9,5,spoon,1
+10,6,pot,1

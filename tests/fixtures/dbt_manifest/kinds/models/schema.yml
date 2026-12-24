@@ -1,0 +1,118 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw_data
+    tables:
+      - name: orders
+        identifier: orders_v2
+        columns:
+          - name: order_id
+            data_tests: [unique, not_null]
+      - name: payments
+        columns:
+          - name: payment_id
+            data_tests:
+              - unique
+          - name: order_id
+            data_tests:
+              - relationships:
+                  arguments:
+                    to: source('raw', 'orders')
+                    field: order_id
+
+seeds:
+  - name: customers
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['active', 'closed']
+      - name: tier
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3]
+                quote: false
+      - name: email
+        data_tests:
+          - unique:
+              config:
+                where: "status = 'active'"
+  - name: fx_rates
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [currency, rate_date]
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["lower(currency)", rate_date]
+
+models:
+  - name: orders
+    data_tests:
+      - unique:
+          arguments:
+            column_name: "order_id || '-' || customer_id"
+    columns:
+      - name: order_id
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+          - relationships:
+              arguments:
+                to: ref('customers')
+                field: customer_id
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['placed', 'completed', 'returned']
+          - not_null:
+              config:
+                enabled: false
+      - name: amount
+        data_tests:
+          - is_positive
+          - not_null:
+              config:
+                error_if: ">10"
+  - name: payments
+    columns:
+      - name: payment_id
+        data_tests: [unique]
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('old_orders')
+                field: order_id
+  - name: old_orders
+    columns:
+      - name: order_id
+        data_tests: [unique]
+
+snapshots:
+  - name: orders_snapshot
+    columns:
+      - name: order_id
+        data_tests: [not_null]
+
+unit_tests:
+  - name: orders_keep_rows
+    model: orders
+    given:
+      - input: source('raw', 'orders')
+        rows:
+          - {order_id: 1}
+    expect:
+      rows:
+        - {order_id: 1}

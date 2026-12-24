@@ -1,0 +1,2 @@
+packages:
+  - local: pkgs/dbt_utils

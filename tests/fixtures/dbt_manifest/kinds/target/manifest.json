@@ -1,0 +1,3413 @@
+{
+ "disabled": {
+  "model.kinds.old_orders": [
+   {
+    "access": "protected",
+    "alias": "old_orders",
+    "build_path": null,
+    "checksum": {
+     "checksum": "207c47bbefc029eb1f04677d1f7c1fd26e4a5ec703918db932fae478cbd3ae81",
+     "name": "sha256"
+    },
+    "columns": {
+     "order_id": {
+      "config": {
+       "meta": {},
+       "tags": []
+      },
+      "constraints": [],
+      "data_type": null,
+      "description": "",
+      "dimension": null,
+      "doc_blocks": [],
+      "entity": null,
+      "granularity": null,
+      "meta": {},
+      "name": "order_id",
+      "quote": null,
+      "tags": []
+     }
+    },
+    "compiled_path": null,
+    "config": {
+     "access": "protected",
+     "alias": null,
+     "batch_size": null,
+     "begin": null,
+     "column_types": {},
+     "concurrent_batches": null,
+     "contract": {
+      "alias_types": true,
+      "enforced": false
+     },
+     "database": null,
+     "docs": {
+      "node_color": null,
+      "show": true
+     },
+     "enabled": false,
+     "event_time": null,
+     "freshness": null,
+     "full_refresh": null,
+     "grants": {},
+     "group": null,
+     "incremental_strategy": null,
+     "latest_version_pointer": {
+      "alias": null,
+      "enabled": null
+     },
+     "lookback": 1,
+     "materialized": "view",
+     "meta": {},
+     "on_configuration_change": "apply",
+     "on_error": null,
+     "on_schema_change": "ignore",
+     "packages": [],
+     "persist_docs": {},
+     "post-hook": [],
+     "pre-hook": [],
+     "quoting": {},
+     "schema": null,
+     "static_analysis": null,
+     "tags": [],
+     "unique_key": null
+    },
+    "constraints": [],
+    "contract": {
+     "alias_types": true,
+     "checksum": null,
+     "enforced": false
+    },
+    "created_at": 1798148414.079112,
+    "database": "kinds",
+    "depends_on": {
+     "macros": [],
+     "nodes": []
+    },
+    "deprecation_date": null,
+    "description": "",
+    "doc_blocks": [],
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "fqn": [
+     "kinds",
+     "old_orders"
+    ],
+    "functions": [],
+    "group": null,
+    "language": "sql",
+    "latest_version": null,
+    "meta": {},
+    "metrics": [],
+    "name": "old_orders",
+    "original_file_path": "models/old_orders.sql",
+    "package_name": "kinds",
+    "patch_path": "kinds://models/schema.yml",
+    "path": "old_orders.sql",
+    "primary_key": [],
+    "raw_code": "{{ config(enabled=false) }}\nselect * from {{ ref('orders') }}",
+    "refs": [
+     {
+      "name": "orders",
+      "package": null,
+      "version": null
+     }
+    ],
+    "relation_name": "\"kinds\".\"main\".\"old_orders\"",
+    "resource_type": "model",
+    "schema": "main",
+    "sources": [],
+    "tags": [],
+    "time_spine": null,
+    "unique_id": "model.kinds.old_orders",
+    "unrendered_config": {
+     "enabled": false
+    },
+    "version": null
+   }
+  ],
+  "test.kinds.not_null_orders_status.8a27272c0a": [
+   {
+    "alias": "not_null_orders_status",
+    "attached_node": "model.kinds.orders",
+    "build_path": null,
+    "checksum": {
+     "checksum": "",
+     "name": "none"
+    },
+    "column_name": "status",
+    "columns": {},
+    "compiled_path": null,
+    "config": {
+     "alias": null,
+     "database": null,
+     "enabled": false,
+     "error_if": "!= 0",
+     "fail_calc": "count(*)",
+     "group": null,
+     "limit": null,
+     "materialized": "test",
+     "meta": {},
+     "schema": "dbt_test__audit",
+     "severity": "ERROR",
+     "sql_header": null,
+     "static_analysis": null,
+     "store_failures": null,
+     "store_failures_as": null,
+     "tags": [],
+     "warn_if": "!= 0",
+     "where": null
+    },
+    "contract": {
+     "alias_types": true,
+     "checksum": null,
+     "enforced": false
+    },
+    "created_at": 1798148414.134708,
+    "database": "kinds",
+    "depends_on": {
+     "macros": [
+      "macro.dbt.test_not_null"
+     ],
+     "nodes": []
+    },
+    "description": "",
+    "doc_blocks": [],
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "file_key_name": "models.orders",
+    "fqn": [
+     "kinds",
+     "not_null_orders_status"
+    ],
+    "functions": [],
+    "group": null,
+    "language": "sql",
+    "meta": {},
+    "metrics": [],
+    "name": "not_null_orders_status",
+    "original_file_path": "models/schema.yml",
+    "package_name": "kinds",
+    "patch_path": null,
+    "path": "not_null_orders_status.sql",
+    "raw_code": "{{ test_not_null(**_dbt_generic_test_kwargs) }}{{ config(enabled=False) }}",
+    "refs": [
+     {
+      "name": "orders",
+      "package": null,
+      "version": null
+     }
+    ],
+    "relation_name": null,
+    "resource_type": "test",
+    "schema": "main_dbt_test__audit",
+    "sources": [],
+    "tags": [],
+    "test_metadata": {
+     "kwargs": {
+      "column_name": "status",
+      "model": "{{ get_where_subquery(ref('orders')) }}"
+     },
+     "name": "not_null",
+     "namespace": null
+    },
+    "unique_id": "test.kinds.not_null_orders_status.8a27272c0a",
+    "unrendered_config": {
+     "enabled": false
+    }
+   }
+  ]
+ },
+ "metadata": {
+  "adapter_type": "duckdb",
+  "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+  "dbt_version": "1.12.8",
+  "env": {},
+  "project_name": "kinds",
+  "quoting": {
+   "column": null,
+   "database": true,
+   "identifier": true,
+   "schema": true
+  },
+  "send_anonymous_usage_stats": false,
+  "user_id": null
+ },
+ "nodes": {
+  "model.kinds.orders": {
+   "access": "protected",
+   "alias": "orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "1e556b06492544bb58eac084746d62f6cdf87823bb2f2a2980ef948f3ff76a36",
+    "name": "sha256"
+   },
+   "columns": {
+    "amount": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "amount",
+     "quote": null,
+     "tags": []
+    },
+    "customer_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "customer_id",
+     "quote": null,
+     "tags": []
+    },
+    "order_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "order_id",
+     "quote": null,
+     "tags": []
+    },
+    "status": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "status",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "compiled_path": null,
+   "config": {
+    "access": "protected",
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "freshness": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "latest_version_pointer": {
+     "alias": null,
+     "enabled": null
+    },
+    "lookback": 1,
+    "materialized": "view",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_error": null,
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quoting": {},
+    "schema": null,
+    "static_analysis": null,
+    "tags": [],
+    "unique_key": null
+   },
+   "constraints": [],
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.07825,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "source.kinds.raw.orders"
+    ]
+   },
+   "deprecation_date": null,
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "fqn": [
+    "kinds",
+    "orders"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "latest_version": null,
+   "meta": {},
+   "metrics": [],
+   "name": "orders",
+   "original_file_path": "models/orders.sql",
+   "package_name": "kinds",
+   "patch_path": "kinds://models/schema.yml",
+   "path": "orders.sql",
+   "primary_key": [
+    "order_id"
+   ],
+   "raw_code": "select * from {{ source('raw', 'orders') }}",
+   "refs": [],
+   "relation_name": "\"kinds\".\"main\".\"orders\"",
+   "resource_type": "model",
+   "schema": "main",
+   "sources": [
+    [
+     "raw",
+     "orders"
+    ]
+   ],
+   "tags": [],
+   "time_spine": null,
+   "unique_id": "model.kinds.orders",
+   "unrendered_config": {},
+   "version": null
+  },
+  "model.kinds.payments": {
+   "access": "protected",
+   "alias": "payment_lines",
+   "build_path": null,
+   "checksum": {
+    "checksum": "5d544df8e6255d37ce9c38260990b453ba5805b1bdeace3bfcb6415d12f80287",
+    "name": "sha256"
+   },
+   "columns": {
+    "order_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "order_id",
+     "quote": null,
+     "tags": []
+    },
+    "payment_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "payment_id",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "compiled_path": null,
+   "config": {
+    "access": "protected",
+    "alias": "payment_lines",
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "freshness": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "latest_version_pointer": {
+     "alias": null,
+     "enabled": null
+    },
+    "lookback": 1,
+    "materialized": "view",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_error": null,
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quoting": {},
+    "schema": "finance",
+    "static_analysis": null,
+    "tags": [],
+    "unique_key": null
+   },
+   "constraints": [],
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.0788538,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "source.kinds.raw.payments"
+    ]
+   },
+   "deprecation_date": null,
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "fqn": [
+    "kinds",
+    "payments"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "latest_version": null,
+   "meta": {},
+   "metrics": [],
+   "name": "payments",
+   "original_file_path": "models/payments.sql",
+   "package_name": "kinds",
+   "patch_path": "kinds://models/schema.yml",
+   "path": "payments.sql",
+   "primary_key": [
+    "payment_id"
+   ],
+   "raw_code": "{{ config(alias='payment_lines', schema='finance') }}\nselect * from {{ source('raw', 'payments') }}",
+   "refs": [],
+   "relation_name": "\"kinds\".\"main_finance\".\"payment_lines\"",
+   "resource_type": "model",
+   "schema": "main_finance",
+   "sources": [
+    [
+     "raw",
+     "payments"
+    ]
+   ],
+   "tags": [],
+   "time_spine": null,
+   "unique_id": "model.kinds.payments",
+   "unrendered_config": {
+    "alias": "payment_lines",
+    "schema": "finance"
+   },
+   "version": null
+  },
+  "seed.kinds.customers": {
+   "alias": "customers",
+   "build_path": null,
+   "checksum": {
+    "checksum": "752c04a3b021526289117491f46f017a609dcc4c1b26c4a2cb5adea4f6c87d7d",
+    "name": "sha256"
+   },
+   "columns": {
+    "customer_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "customer_id",
+     "quote": null,
+     "tags": []
+    },
+    "email": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "email",
+     "quote": null,
+     "tags": []
+    },
+    "status": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "status",
+     "quote": null,
+     "tags": []
+    },
+    "tier": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "tier",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "config": {
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "delimiter": ",",
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "lookback": 1,
+    "materialized": "seed",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quote_columns": null,
+    "quoting": {},
+    "schema": null,
+    "static_analysis": null,
+    "tags": [],
+    "unique_key": null
+   },
+   "created_at": 1798148414.1606662,
+   "database": "kinds",
+   "depends_on": {
+    "macros": []
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "fqn": [
+    "kinds",
+    "customers"
+   ],
+   "group": null,
+   "meta": {},
+   "name": "customers",
+   "original_file_path": "seeds/customers.csv",
+   "package_name": "kinds",
+   "patch_path": "kinds://models/schema.yml",
+   "path": "customers.csv",
+   "raw_code": "",
+   "relation_name": "\"kinds\".\"main\".\"customers\"",
+   "resource_type": "seed",
+   "root_path": "<project>",
+   "schema": "main",
+   "tags": [],
+   "unique_id": "seed.kinds.customers",
+   "unrendered_config": {}
+  },
+  "seed.kinds.fx_rates": {
+   "alias": "fx_rates",
+   "build_path": null,
+   "checksum": {
+    "checksum": "14a2b30ce80005bde6cc73bfea0cfc4bb343684e2c5ab1e512e289279cea60f2",
+    "name": "sha256"
+   },
+   "columns": {},
+   "config": {
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "delimiter": ",",
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "lookback": 1,
+    "materialized": "seed",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quote_columns": null,
+    "quoting": {},
+    "schema": null,
+    "static_analysis": null,
+    "tags": [],
+    "unique_key": null
+   },
+   "created_at": 1798148414.160977,
+   "database": "kinds",
+   "depends_on": {
+    "macros": []
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "fqn": [
+    "kinds",
+    "fx_rates"
+   ],
+   "group": null,
+   "meta": {},
+   "name": "fx_rates",
+   "original_file_path": "seeds/fx_rates.csv",
+   "package_name": "kinds",
+   "patch_path": "kinds://models/schema.yml",
+   "path": "fx_rates.csv",
+   "raw_code": "",
+   "relation_name": "\"kinds\".\"main\".\"fx_rates\"",
+   "resource_type": "seed",
+   "root_path": "<project>",
+   "schema": "main",
+   "tags": [],
+   "unique_id": "seed.kinds.fx_rates",
+   "unrendered_config": {}
+  },
+  "snapshot.kinds.orders_snapshot": {
+   "alias": "orders_snapshot",
+   "build_path": null,
+   "checksum": {
+    "checksum": "b39bc24c9b97ca7d7ef8b33895984479b5935effda7aadea8eb8e20a13e454a6",
+    "name": "sha256"
+   },
+   "columns": {
+    "order_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "order_id",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "check_cols": "all",
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "dbt_valid_to_current": null,
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "lookback": 1,
+    "materialized": "snapshot",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quoting": {},
+    "schema": null,
+    "snapshot_meta_column_names": {
+     "dbt_is_deleted": null,
+     "dbt_scd_id": null,
+     "dbt_updated_at": null,
+     "dbt_valid_from": null,
+     "dbt_valid_to": null
+    },
+    "static_analysis": null,
+    "strategy": "check",
+    "tags": [],
+    "target_database": null,
+    "target_schema": "snapshots",
+    "unique_key": "order_id",
+    "updated_at": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.21288,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "fqn": [
+    "kinds",
+    "orders_snapshot",
+    "orders_snapshot"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "orders_snapshot",
+   "original_file_path": "snapshots/orders_snapshot.sql",
+   "package_name": "kinds",
+   "patch_path": "kinds://models/schema.yml",
+   "path": "orders_snapshot.sql",
+   "raw_code": "\n{{ config(target_schema='snapshots', unique_key='order_id', strategy='check', check_cols='all') }}\nselect * from {{ ref('orders') }}\n",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": "\"kinds\".\"snapshots\".\"orders_snapshot\"",
+   "resource_type": "snapshot",
+   "schema": "snapshots",
+   "sources": [],
+   "tags": [],
+   "unique_id": "snapshot.kinds.orders_snapshot",
+   "unrendered_config": {
+    "check_cols": "all",
+    "strategy": "check",
+    "target_schema": "snapshots",
+    "unique_key": "order_id"
+   }
+  },
+  "test.kinds.accepted_values_customers_status__active__closed.c3895aa211": {
+   "alias": "accepted_values_customers_status__active__closed",
+   "attached_node": "seed.kinds.customers",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "status",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.162815,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_accepted_values",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "seed.kinds.customers"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "seeds.customers",
+   "fqn": [
+    "kinds",
+    "accepted_values_customers_status__active__closed"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "accepted_values_customers_status__active__closed",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "accepted_values_customers_status__active__closed.sql",
+   "raw_code": "{{ test_accepted_values(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "customers",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "status",
+     "model": "{{ get_where_subquery(ref('customers')) }}",
+     "values": [
+      "active",
+      "closed"
+     ]
+    },
+    "name": "accepted_values",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.accepted_values_customers_status__active__closed.c3895aa211",
+   "unrendered_config": {}
+  },
+  "test.kinds.accepted_values_customers_tier__False__1__2__3.c7fd69f7a3": {
+   "alias": "accepted_values_customers_tier__False__1__2__3",
+   "attached_node": "seed.kinds.customers",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "tier",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.165504,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_accepted_values",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "seed.kinds.customers"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "seeds.customers",
+   "fqn": [
+    "kinds",
+    "accepted_values_customers_tier__False__1__2__3"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "accepted_values_customers_tier__False__1__2__3",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "accepted_values_customers_tier__False__1__2__3.sql",
+   "raw_code": "{{ test_accepted_values(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "customers",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "tier",
+     "model": "{{ get_where_subquery(ref('customers')) }}",
+     "quote": false,
+     "values": [
+      1,
+      2,
+      3
+     ]
+    },
+    "name": "accepted_values",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.accepted_values_customers_tier__False__1__2__3.c7fd69f7a3",
+   "unrendered_config": {}
+  },
+  "test.kinds.accepted_values_orders_status__placed__completed__returned.3a2be3d441": {
+   "alias": "accepted_values_orders_status__placed__completed__returned",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "status",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.130929,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_accepted_values",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "accepted_values_orders_status__placed__completed__returned"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "accepted_values_orders_status__placed__completed__returned",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "accepted_values_orders_status__placed__completed__returned.sql",
+   "raw_code": "{{ test_accepted_values(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "status",
+     "model": "{{ get_where_subquery(ref('orders')) }}",
+     "values": [
+      "placed",
+      "completed",
+      "returned"
+     ]
+    },
+    "name": "accepted_values",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.accepted_values_orders_status__placed__completed__returned.3a2be3d441",
+   "unrendered_config": {}
+  },
+  "test.kinds.assert_amount_positive": {
+   "alias": "assert_amount_positive",
+   "build_path": null,
+   "checksum": {
+    "checksum": "b3b6f4b238a6033e8a210fc7c63f0eb4f49853e69ba841cafbf8f91963bc07dd",
+    "name": "sha256"
+   },
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148413.9107862,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "fqn": [
+    "kinds",
+    "assert_amount_positive"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "assert_amount_positive",
+   "original_file_path": "tests/assert_amount_positive.sql",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "assert_amount_positive.sql",
+   "raw_code": "select * from {{ ref('orders') }} where amount < 0",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "unique_id": "test.kinds.assert_amount_positive",
+   "unrendered_config": {}
+  },
+  "test.kinds.dbt_utils_unique_combination_of_columns_fx_rates_currency__rate_date.6d4ec00b0c": {
+   "alias": "dbt_utils_unique_combination_o_f34ea7bac882e027654f3a16aeb4e99d",
+   "attached_node": "seed.kinds.fx_rates",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": null,
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": "dbt_utils_unique_combination_o_f34ea7bac882e027654f3a16aeb4e99d",
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.207556,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt_utils.test_unique_combination_of_columns",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "seed.kinds.fx_rates"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "seeds.fx_rates",
+   "fqn": [
+    "kinds",
+    "dbt_utils_unique_combination_of_columns_fx_rates_currency__rate_date"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "dbt_utils_unique_combination_of_columns_fx_rates_currency__rate_date",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "dbt_utils_unique_combination_o_f34ea7bac882e027654f3a16aeb4e99d.sql",
+   "raw_code": "{{ dbt_utils.test_unique_combination_of_columns(**_dbt_generic_test_kwargs) }}{{ config(alias=\"dbt_utils_unique_combination_o_f34ea7bac882e027654f3a16aeb4e99d\") }}",
+   "refs": [
+    {
+     "name": "fx_rates",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "combination_of_columns": [
+      "currency",
+      "rate_date"
+     ],
+     "model": "{{ get_where_subquery(ref('fx_rates')) }}"
+    },
+    "name": "unique_combination_of_columns",
+    "namespace": "dbt_utils"
+   },
+   "unique_id": "test.kinds.dbt_utils_unique_combination_of_columns_fx_rates_currency__rate_date.6d4ec00b0c",
+   "unrendered_config": {
+    "alias": "dbt_utils_unique_combination_o_f34ea7bac882e027654f3a16aeb4e99d"
+   }
+  },
+  "test.kinds.dbt_utils_unique_combination_of_columns_fx_rates_lower_currency___rate_date.c70a121f22": {
+   "alias": "dbt_utils_unique_combination_o_ee67fefc476c7097394fa0fcbc589c7a",
+   "attached_node": "seed.kinds.fx_rates",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": null,
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": "dbt_utils_unique_combination_o_ee67fefc476c7097394fa0fcbc589c7a",
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.210782,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt_utils.test_unique_combination_of_columns",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "seed.kinds.fx_rates"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "seeds.fx_rates",
+   "fqn": [
+    "kinds",
+    "dbt_utils_unique_combination_of_columns_fx_rates_lower_currency___rate_date"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "dbt_utils_unique_combination_of_columns_fx_rates_lower_currency___rate_date",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "dbt_utils_unique_combination_o_ee67fefc476c7097394fa0fcbc589c7a.sql",
+   "raw_code": "{{ dbt_utils.test_unique_combination_of_columns(**_dbt_generic_test_kwargs) }}{{ config(alias=\"dbt_utils_unique_combination_o_ee67fefc476c7097394fa0fcbc589c7a\") }}",
+   "refs": [
+    {
+     "name": "fx_rates",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "combination_of_columns": [
+      "lower(currency)",
+      "rate_date"
+     ],
+     "model": "{{ get_where_subquery(ref('fx_rates')) }}"
+    },
+    "name": "unique_combination_of_columns",
+    "namespace": "dbt_utils"
+   },
+   "unique_id": "test.kinds.dbt_utils_unique_combination_of_columns_fx_rates_lower_currency___rate_date.c70a121f22",
+   "unrendered_config": {
+    "alias": "dbt_utils_unique_combination_o_ee67fefc476c7097394fa0fcbc589c7a"
+   }
+  },
+  "test.kinds.is_positive_orders_amount.be4089b5e0": {
+   "alias": "is_positive_orders_amount",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "amount",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1355,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.kinds.test_is_positive",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "is_positive_orders_amount"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "is_positive_orders_amount",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "is_positive_orders_amount.sql",
+   "raw_code": "{{ test_is_positive(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "amount",
+     "model": "{{ get_where_subquery(ref('orders')) }}"
+    },
+    "name": "is_positive",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.is_positive_orders_amount.be4089b5e0",
+   "unrendered_config": {}
+  },
+  "test.kinds.not_null_customers_customer_id.5c9bf9911d": {
+   "alias": "not_null_customers_customer_id",
+   "attached_node": "seed.kinds.customers",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "customer_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1621408,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_not_null"
+    ],
+    "nodes": [
+     "seed.kinds.customers"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "seeds.customers",
+   "fqn": [
+    "kinds",
+    "not_null_customers_customer_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "not_null_customers_customer_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "not_null_customers_customer_id.sql",
+   "raw_code": "{{ test_not_null(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "customers",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "customer_id",
+     "model": "{{ get_where_subquery(ref('customers')) }}"
+    },
+    "name": "not_null",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.not_null_customers_customer_id.5c9bf9911d",
+   "unrendered_config": {}
+  },
+  "test.kinds.not_null_orders_amount.106140f9fd": {
+   "alias": "not_null_orders_amount",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "amount",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": ">10",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1376572,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_not_null"
+    ],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "not_null_orders_amount"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "not_null_orders_amount",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "not_null_orders_amount.sql",
+   "raw_code": "{{ test_not_null(**_dbt_generic_test_kwargs) }}{{ config(error_if=\">10\") }}",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "amount",
+     "model": "{{ get_where_subquery(ref('orders')) }}"
+    },
+    "name": "not_null",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.not_null_orders_amount.106140f9fd",
+   "unrendered_config": {
+    "error_if": ">10"
+   }
+  },
+  "test.kinds.not_null_orders_customer_id.c5f02694af": {
+   "alias": "not_null_orders_customer_id",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "customer_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "warn",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1219158,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_not_null"
+    ],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "not_null_orders_customer_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "not_null_orders_customer_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "not_null_orders_customer_id.sql",
+   "raw_code": "{{ test_not_null(**_dbt_generic_test_kwargs) }}{{ config(severity=\"warn\") }}",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "customer_id",
+     "model": "{{ get_where_subquery(ref('orders')) }}"
+    },
+    "name": "not_null",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.not_null_orders_customer_id.c5f02694af",
+   "unrendered_config": {
+    "severity": "warn"
+   }
+  },
+  "test.kinds.not_null_orders_order_id.cf6c17daed": {
+   "alias": "not_null_orders_order_id",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1209369,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_not_null"
+    ],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "not_null_orders_order_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "not_null_orders_order_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "not_null_orders_order_id.sql",
+   "raw_code": "{{ test_not_null(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "model": "{{ get_where_subquery(ref('orders')) }}"
+    },
+    "name": "not_null",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.not_null_orders_order_id.cf6c17daed",
+   "unrendered_config": {}
+  },
+  "test.kinds.not_null_orders_snapshot_order_id.d065130303": {
+   "alias": "not_null_orders_snapshot_order_id",
+   "attached_node": "snapshot.kinds.orders_snapshot",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.21326,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_not_null"
+    ],
+    "nodes": [
+     "snapshot.kinds.orders_snapshot"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "snapshots.orders_snapshot",
+   "fqn": [
+    "kinds",
+    "not_null_orders_snapshot_order_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "not_null_orders_snapshot_order_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "not_null_orders_snapshot_order_id.sql",
+   "raw_code": "{{ test_not_null(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "orders_snapshot",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "model": "{{ get_where_subquery(ref('orders_snapshot')) }}"
+    },
+    "name": "not_null",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.not_null_orders_snapshot_order_id.d065130303",
+   "unrendered_config": {}
+  },
+  "test.kinds.relationships_orders_customer_id__customer_id__ref_customers_.c6ec7f58f2": {
+   "alias": "relationships_orders_customer_id__customer_id__ref_customers_",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "customer_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1226418,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_relationships",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "seed.kinds.customers",
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "relationships_orders_customer_id__customer_id__ref_customers_"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "relationships_orders_customer_id__customer_id__ref_customers_",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "relationships_orders_customer_id__customer_id__ref_customers_.sql",
+   "raw_code": "{{ test_relationships(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "customers",
+     "package": null,
+     "version": null
+    },
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "customer_id",
+     "field": "customer_id",
+     "model": "{{ get_where_subquery(ref('orders')) }}",
+     "to": "ref('customers')"
+    },
+    "name": "relationships",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.relationships_orders_customer_id__customer_id__ref_customers_.c6ec7f58f2",
+   "unrendered_config": {}
+  },
+  "test.kinds.relationships_payments_order_id__order_id__ref_old_orders_.83c387217d": {
+   "alias": "relationships_payments_order_id__order_id__ref_old_orders_",
+   "attached_node": "model.kinds.payments",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": false,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.139821,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_relationships",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "model.kinds.payments"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.payments",
+   "fqn": [
+    "kinds",
+    "relationships_payments_order_id__order_id__ref_old_orders_"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "relationships_payments_order_id__order_id__ref_old_orders_",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "relationships_payments_order_id__order_id__ref_old_orders_.sql",
+   "raw_code": "{{ test_relationships(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "old_orders",
+     "package": null,
+     "version": null
+    },
+    {
+     "name": "payments",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "field": "order_id",
+     "model": "{{ get_where_subquery(ref('payments')) }}",
+     "to": "ref('old_orders')"
+    },
+    "name": "relationships",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.relationships_payments_order_id__order_id__ref_old_orders_.83c387217d",
+   "unrendered_config": {}
+  },
+  "test.kinds.source_not_null_raw_orders_order_id.03a065a98f": {
+   "alias": "source_not_null_raw_orders_order_id",
+   "attached_node": null,
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.273159,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_not_null"
+    ],
+    "nodes": [
+     "source.kinds.raw.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "sources.raw",
+   "fqn": [
+    "kinds",
+    "source_not_null_raw_orders_order_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "source_not_null_raw_orders_order_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "source_not_null_raw_orders_order_id.sql",
+   "raw_code": "{{ test_not_null(**_dbt_generic_test_kwargs) }}",
+   "refs": [],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [
+    [
+     "raw",
+     "orders"
+    ]
+   ],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "model": "{{ get_where_subquery(source('raw', 'orders')) }}"
+    },
+    "name": "not_null",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.source_not_null_raw_orders_order_id.03a065a98f",
+   "unrendered_config": {}
+  },
+  "test.kinds.source_relationships_raw_payments_order_id__order_id__source_raw_orders_.617676fd5a": {
+   "alias": "source_relationships_raw_payme_908c1de4a5e672fd023b9e3ebad51292",
+   "attached_node": null,
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": "source_relationships_raw_payme_908c1de4a5e672fd023b9e3ebad51292",
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.287022,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_relationships",
+     "macro.dbt.get_where_subquery"
+    ],
+    "nodes": [
+     "source.kinds.raw.orders",
+     "source.kinds.raw.payments"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "sources.raw",
+   "fqn": [
+    "kinds",
+    "source_relationships_raw_payments_order_id__order_id__source_raw_orders_"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "source_relationships_raw_payments_order_id__order_id__source_raw_orders_",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "source_relationships_raw_payme_908c1de4a5e672fd023b9e3ebad51292.sql",
+   "raw_code": "{{ test_relationships(**_dbt_generic_test_kwargs) }}{{ config(alias=\"source_relationships_raw_payme_908c1de4a5e672fd023b9e3ebad51292\") }}",
+   "refs": [],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [
+    [
+     "raw",
+     "orders"
+    ],
+    [
+     "raw",
+     "payments"
+    ]
+   ],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "field": "order_id",
+     "model": "{{ get_where_subquery(source('raw', 'payments')) }}",
+     "to": "source('raw', 'orders')"
+    },
+    "name": "relationships",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.source_relationships_raw_payments_order_id__order_id__source_raw_orders_.617676fd5a",
+   "unrendered_config": {
+    "alias": "source_relationships_raw_payme_908c1de4a5e672fd023b9e3ebad51292"
+   }
+  },
+  "test.kinds.source_unique_raw_orders_order_id.2e0765462f": {
+   "alias": "source_unique_raw_orders_order_id",
+   "attached_node": null,
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.272371,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": [
+     "source.kinds.raw.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "sources.raw",
+   "fqn": [
+    "kinds",
+    "source_unique_raw_orders_order_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "source_unique_raw_orders_order_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "source_unique_raw_orders_order_id.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}",
+   "refs": [],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [
+    [
+     "raw",
+     "orders"
+    ]
+   ],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "model": "{{ get_where_subquery(source('raw', 'orders')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.source_unique_raw_orders_order_id.2e0765462f",
+   "unrendered_config": {}
+  },
+  "test.kinds.source_unique_raw_payments_payment_id.ad2e113533": {
+   "alias": "source_unique_raw_payments_payment_id",
+   "attached_node": null,
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "payment_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.286272,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": [
+     "source.kinds.raw.payments"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "sources.raw",
+   "fqn": [
+    "kinds",
+    "source_unique_raw_payments_payment_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "source_unique_raw_payments_payment_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "source_unique_raw_payments_payment_id.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}",
+   "refs": [],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [
+    [
+     "raw",
+     "payments"
+    ]
+   ],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "payment_id",
+     "model": "{{ get_where_subquery(source('raw', 'payments')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.source_unique_raw_payments_payment_id.ad2e113533",
+   "unrendered_config": {}
+  },
+  "test.kinds.unique_customers_customer_id.c5af1ff4b1": {
+   "alias": "unique_customers_customer_id",
+   "attached_node": "seed.kinds.customers",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "customer_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1614022,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": [
+     "seed.kinds.customers"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "seeds.customers",
+   "fqn": [
+    "kinds",
+    "unique_customers_customer_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "unique_customers_customer_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "unique_customers_customer_id.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "customers",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "customer_id",
+     "model": "{{ get_where_subquery(ref('customers')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.unique_customers_customer_id.c5af1ff4b1",
+   "unrendered_config": {}
+  },
+  "test.kinds.unique_customers_email.e77c92eb54": {
+   "alias": "unique_customers_email",
+   "attached_node": "seed.kinds.customers",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "email",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": "status = 'active'"
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.167349,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": [
+     "seed.kinds.customers"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "seeds.customers",
+   "fqn": [
+    "kinds",
+    "unique_customers_email"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "unique_customers_email",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "unique_customers_email.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}{{ config(where=\"status = 'active'\") }}",
+   "refs": [
+    {
+     "name": "customers",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "email",
+     "model": "{{ get_where_subquery(ref('customers')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.unique_customers_email.e77c92eb54",
+   "unrendered_config": {
+    "where": "status = 'active'"
+   }
+  },
+  "test.kinds.unique_old_orders_order_id.cdc4c1799a": {
+   "alias": "unique_old_orders_order_id",
+   "attached_node": "model.kinds.old_orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": false,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.141814,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": []
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.old_orders",
+   "fqn": [
+    "kinds",
+    "unique_old_orders_order_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "unique_old_orders_order_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "unique_old_orders_order_id.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "old_orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "model": "{{ get_where_subquery(ref('old_orders')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.unique_old_orders_order_id.cdc4c1799a",
+   "unrendered_config": {}
+  },
+  "test.kinds.unique_orders_order_id.fed79b3a6e": {
+   "alias": "unique_orders_order_id",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "order_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.1199732,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "unique_orders_order_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "unique_orders_order_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "unique_orders_order_id.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id",
+     "model": "{{ get_where_subquery(ref('orders')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.unique_orders_order_id.fed79b3a6e",
+   "unrendered_config": {}
+  },
+  "test.kinds.unique_orders_order_id_customer_id.e7eeb73081": {
+   "alias": "unique_orders_order_id_customer_id",
+   "attached_node": "model.kinds.orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": null,
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.138356,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.orders",
+   "fqn": [
+    "kinds",
+    "unique_orders_order_id_customer_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "unique_orders_order_id_customer_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "unique_orders_order_id_customer_id.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "order_id || '-' || customer_id",
+     "model": "{{ get_where_subquery(ref('orders')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.unique_orders_order_id_customer_id.e7eeb73081",
+   "unrendered_config": {}
+  },
+  "test.kinds.unique_payments_payment_id.a01e74ab12": {
+   "alias": "unique_payments_payment_id",
+   "attached_node": "model.kinds.payments",
+   "build_path": null,
+   "checksum": {
+    "checksum": "",
+    "name": "none"
+   },
+   "column_name": "payment_id",
+   "columns": {},
+   "compiled_path": null,
+   "config": {
+    "alias": null,
+    "database": null,
+    "enabled": true,
+    "error_if": "!= 0",
+    "fail_calc": "count(*)",
+    "group": null,
+    "limit": null,
+    "materialized": "test",
+    "meta": {},
+    "schema": "dbt_test__audit",
+    "severity": "ERROR",
+    "sql_header": null,
+    "static_analysis": null,
+    "store_failures": null,
+    "store_failures_as": null,
+    "tags": [],
+    "warn_if": "!= 0",
+    "where": null
+   },
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1798148414.139135,
+   "database": "kinds",
+   "depends_on": {
+    "macros": [
+     "macro.dbt.test_unique"
+    ],
+    "nodes": [
+     "model.kinds.payments"
+    ]
+   },
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "file_key_name": "models.payments",
+   "fqn": [
+    "kinds",
+    "unique_payments_payment_id"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "meta": {},
+   "metrics": [],
+   "name": "unique_payments_payment_id",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "unique_payments_payment_id.sql",
+   "raw_code": "{{ test_unique(**_dbt_generic_test_kwargs) }}",
+   "refs": [
+    {
+     "name": "payments",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": null,
+   "resource_type": "test",
+   "schema": "main_dbt_test__audit",
+   "sources": [],
+   "tags": [],
+   "test_metadata": {
+    "kwargs": {
+     "column_name": "payment_id",
+     "model": "{{ get_where_subquery(ref('payments')) }}"
+    },
+    "name": "unique",
+    "namespace": null
+   },
+   "unique_id": "test.kinds.unique_payments_payment_id.a01e74ab12",
+   "unrendered_config": {}
+  }
+ },
+ "sources": {
+  "source.kinds.raw.orders": {
+   "columns": {
+    "order_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "order_id",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "config": {
+    "enabled": true,
+    "event_time": null,
+    "freshness": {
+     "error_after": {
+      "count": null,
+      "period": null
+     },
+     "filter": null,
+     "warn_after": {
+      "count": null,
+      "period": null
+     }
+    },
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "static_analysis": null,
+    "tags": []
+   },
+   "created_at": 1798148414.2834969,
+   "database": "kinds",
+   "description": "",
+   "doc_blocks": [],
+   "external": null,
+   "fqn": [
+    "kinds",
+    "raw",
+    "orders"
+   ],
+   "freshness": {
+    "error_after": {
+     "count": null,
+     "period": null
+    },
+    "filter": null,
+    "warn_after": {
+     "count": null,
+     "period": null
+    }
+   },
+   "identifier": "orders_v2",
+   "loaded_at_field": null,
+   "loaded_at_query": null,
+   "loader": "",
+   "meta": {},
+   "name": "orders",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "models/schema.yml",
+   "quoting": {
+    "column": null,
+    "database": null,
+    "identifier": null,
+    "schema": null
+   },
+   "relation_name": "\"kinds\".\"raw_data\".\"orders_v2\"",
+   "resource_type": "source",
+   "schema": "raw_data",
+   "source_description": "",
+   "source_meta": {},
+   "source_name": "raw",
+   "tags": [],
+   "unique_id": "source.kinds.raw.orders",
+   "unrendered_config": {
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "tags": []
+   },
+   "unrendered_database": null,
+   "unrendered_schema": "raw_data"
+  },
+  "source.kinds.raw.payments": {
+   "columns": {
+    "order_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "order_id",
+     "quote": null,
+     "tags": []
+    },
+    "payment_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "payment_id",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "config": {
+    "enabled": true,
+    "event_time": null,
+    "freshness": {
+     "error_after": {
+      "count": null,
+      "period": null
+     },
+     "filter": null,
+     "warn_after": {
+      "count": null,
+      "period": null
+     }
+    },
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "static_analysis": null,
+    "tags": []
+   },
+   "created_at": 1798148414.2893171,
+   "database": "kinds",
+   "description": "",
+   "doc_blocks": [],
+   "external": null,
+   "fqn": [
+    "kinds",
+    "raw",
+    "payments"
+   ],
+   "freshness": {
+    "error_after": {
+     "count": null,
+     "period": null
+    },
+    "filter": null,
+    "warn_after": {
+     "count": null,
+     "period": null
+    }
+   },
+   "identifier": "payments",
+   "loaded_at_field": null,
+   "loaded_at_query": null,
+   "loader": "",
+   "meta": {},
+   "name": "payments",
+   "original_file_path": "models/schema.yml",
+   "package_name": "kinds",
+   "patch_path": null,
+   "path": "models/schema.yml",
+   "quoting": {
+    "column": null,
+    "database": null,
+    "identifier": null,
+    "schema": null
+   },
+   "relation_name": "\"kinds\".\"raw_data\".\"payments\"",
+   "resource_type": "source",
+   "schema": "raw_data",
+   "source_description": "",
+   "source_meta": {},
+   "source_name": "raw",
+   "tags": [],
+   "unique_id": "source.kinds.raw.payments",
+   "unrendered_config": {
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "tags": []
+   },
+   "unrendered_database": null,
+   "unrendered_schema": "raw_data"
+  }
+ },
+ "unit_tests": {
+  "unit_test.kinds.orders.orders_keep_rows": {
+   "checksum": "96fec60604c8b06db809518e3fb205c0eff41437a9daa9fed430b9368af7362a",
+   "config": {
+    "enabled": true,
+    "meta": {},
+    "static_analysis": null,
+    "tags": []
+   },
+   "created_at": 1798148414.27013,
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "model.kinds.orders"
+    ]
+   },
+   "description": "",
+   "expect": {
+    "fixture": null,
+    "format": "dict",
+    "rows": [
+     {
+      "order_id": 1
+     }
+    ]
+   },
+   "fqn": [
+    "kinds",
+    "orders",
+    "orders_keep_rows"
+   ],
+   "given": [
+    {
+     "fixture": null,
+     "format": "dict",
+     "input": "source('raw', 'orders')",
+     "rows": [
+      {
+       "order_id": 1
+      }
+     ]
+    }
+   ],
+   "model": "orders",
+   "name": "orders_keep_rows",
+   "original_file_path": "models/schema.yml",
+   "overrides": null,
+   "package_name": "kinds",
+   "path": "schema.yml",
+   "resource_type": "unit_test",
+   "schema": "main",
+   "unique_id": "unit_test.kinds.orders.orders_keep_rows",
+   "version": null,
+   "versions": null
+  }
+ }
+}

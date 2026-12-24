@@ -1,0 +1,9 @@
+name: kinds
+version: "1.0"
+config-version: 2
+profile: kinds
+model-paths: ["models"]
+seed-paths: ["seeds"]
+snapshot-paths: ["snapshots"]
+test-paths: ["tests"]
+macro-paths: ["macros"]

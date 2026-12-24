@@ -1,0 +1,7 @@
+order_id,customer_id,status,amount
+1,1,completed,100
+2,1,completed,50
+3,2,returned,80
+4,2,completed,20
+5,3,placed,60
+6,3,completed,40

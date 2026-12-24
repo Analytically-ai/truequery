@@ -727,6 +727,16 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     metrics_run = RC.plan_metrics(metric, auto.metrics)
     # The comparisons declared in reconciles_with (no flag turns them off).
     reconcile_plans = RC.declared_reconciles(root, sql, dialect, rel, contracts)
+    # The dbt manifest's keys (--dbt-manifest, else the project's own):
+    # its notes, and which tables of the query take their key from it.
+    from truequery import keylookup
+    lines, error = keylookup.manifest_lines(root, rel, sql, dialect, contracts,
+                                            args.dbt_manifest)
+    if error:
+        print(f"truequery: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    for line in lines:
+        print(f"truequery: {line}", file=sys.stderr)
     # 4. One capped read-only run.
     # On Postgres and MySQL, connecting runs the role check first: a role
     # that can write is refused (exit 2) unless the person's own config
@@ -759,7 +769,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             # 5. The result checks.
             checks, extra = RC.run_checks(
                 adapter, sql, result, target=target, connection=name,
-                contract_keys=RC.contract_keys(contracts), grains=grains,
+                contract_keys=keylookup.result_keys(
+                    root, rel, contracts, args.dbt_manifest, sql, dialect), grains=grains,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
                 metrics=metrics_run, allow_empty=args.allow_empty,
@@ -959,6 +970,44 @@ def _ask_facts(root: str, args: argparse.Namespace) -> int:
     if err:
         print(err, file=sys.stderr)
     return code
+
+
+def cmd_dbt(args: argparse.Namespace) -> int:
+    """`dbt facts`: the manifest's tests as declared facts. Reads one
+    file; writes nothing."""
+    from truequery import dbtmanifest, keylookup
+    root = os.path.abspath(".")
+    given = args.manifest
+    if given and os.path.isdir(given):
+        if not os.path.isfile(os.path.join(given, "dbt_project.yml")):
+            print(f"truequery: {given} has no dbt_project.yml: give the "
+                  "manifest.json itself", file=sys.stderr)
+            return EXIT_ERROR
+        given = os.path.relpath(dbtmanifest.target_path(
+            os.path.abspath(given), P._read_yaml_file), root)
+    elif not given:
+        if keylookup.dbt_project_dir(None, root) is None:
+            print("truequery: no dbt_project.yml here: run this in a dbt "
+                  "project, or give the path of a manifest.json",
+                  file=sys.stderr)
+            return EXIT_ERROR
+        given = os.path.relpath(dbtmanifest.target_path(root, P._read_yaml_file),
+                                root)
+    found, notes, error = keylookup.manifest_for(None, root, explicit=given)
+    if error:
+        hint = (" (run `dbt parse` to write it)"
+                if error.endswith("no such file") else "")
+        print(f"truequery: {error}{hint}", file=sys.stderr)
+        return EXIT_ERROR
+    shown = keylookup._shown(found.path, root)
+    if args.json:
+        print(json.dumps(dbtmanifest.as_json(found, shown, notes), indent=2))
+    else:
+        for line in notes:
+            print(f"truequery: {line}", file=sys.stderr)
+        for line in dbtmanifest.lines(found, shown):
+            print(line)
+    return 0
 
 
 def cmd_init_from_db(args: argparse.Namespace) -> int:
@@ -2168,6 +2217,10 @@ def build_parser() -> argparse.ArgumentParser:
                           help="with --reconcile: equal (same rows, keys and "
                                "totals), subset (every left key is on the "
                                "right), none (default: a summary only)")
+    p_verify.add_argument("--dbt-manifest", default=None, metavar="PATH",
+                          help="with --query: the dbt manifest whose unique "
+                               "tests give keys (default: the dbt project's "
+                               "target/manifest.json, when there is one)")
     p_verify.add_argument("--rows", action="store_true",
                           help="with --query and --json: add the first 20 "
                                "result rows (pii columns as <pii>)")
@@ -2274,6 +2327,21 @@ def build_parser() -> argparse.ArgumentParser:
         p_ask.add_argument("--page", type=int, default=1, metavar="N",
                            help="a later page of a long answer")
     p_facts.set_defaults(func=cmd_facts)
+
+    p_dbt = sub.add_parser(
+        "dbt", help="what a dbt project's tests declare, read from its "
+                    "manifest (never runs dbt, never connects)")
+    p_dbt_sub = p_dbt.add_subparsers(dest="dbt_command", required=True)
+    p_dbtf = p_dbt_sub.add_parser(
+        "facts", help="every test in the manifest: the declared fact it gives "
+                      "(key, not null, link, allowed values) or why it gives "
+                      "none")
+    p_dbtf.add_argument("manifest", nargs="?", default=None, metavar="PATH",
+                        help="a manifest.json, or a dbt project folder "
+                             "(default: this folder's target/manifest.json)")
+    p_dbtf.add_argument("--json", action="store_true",
+                        help="machine-readable list")
+    p_dbt.set_defaults(func=cmd_dbt)
 
     p_scaffold = sub.add_parser(
         "scaffold", help="generate a pipeline's boundaries in plain pandas "
