@@ -1,0 +1,26 @@
+# TrueQuery's package metadata, the one source every agent's package is
+# built from (python tools/build_packages.py). No version here: the build
+# reads it from plugin/engine/src/truequery/__init__.py.
+name: truequery
+display_name: TrueQuery
+# One line, for agents that show a short and a long text.
+short_description: >-
+  One standard for data work, checked offline as your AI coding agent
+  works.
+# The long text. Claude Code and Muse Code show this one (plugin.json).
+description: >-
+  TrueQuery: one standard for data work, built into your AI coding agent.
+  A skill that teaches the agent the procedure, and an offline checker
+  that verifies the work as it's written.
+author:
+  name: Analytically.ai
+  url: https://analytically.ai
+homepage: https://analytically.ai/truequery
+repository: https://github.com/Analytically-ai/truequery
+license: Apache-2.0
+keywords:
+  - data
+  - sql
+  - dbt
+  - analytics-engineering
+  - data-quality

@@ -1,0 +1,17 @@
+# TrueQuery's MCP server, agent-neutral. Each target writes it in its
+# agent's own format. `{version}` is the engine version the build reads,
+# so a package always runs the engine it was built with, from PyPI.
+servers:
+  truequery:
+    description: >-
+      TrueQuery's read-only MCP server: project context, the checker, and
+      checks of a query's result on the project's own databases.
+    command: uvx
+    args: ["--from", "truequery=={version}", "truequery", "mcp"]
+    # Environment variables the user may need, by name only. A value is
+    # never written into a package. The server reads a Postgres or MySQL
+    # connection string from the variable that the project's DATA.md
+    # names with `dsn_env`; that name is the user's own choice, so no
+    # package can list it. Each agent's install page says how to pass one
+    # through (docs/mcp.md). Each entry: {name: ..., why: ...}.
+    env: []
