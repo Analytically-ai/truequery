@@ -25,6 +25,10 @@
   says where each key came from. `--dbt-manifest PATH` gives the file. The checker also
   adds the manifest's keys to those it reads from schema YAML.
 
+  Also: the double-counting fix text now quotes a key column whose name
+  isn't plain lower case (`o."OrderID"`, `b."Order ID"`), with or
+  without dbt; the database's own primary key is used before a dbt test's.
+
 ## 0.5.0 (2026-12-21)
 
 Facts about a database, measured, for an agent to ask before it writes
