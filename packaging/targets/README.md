@@ -43,8 +43,11 @@ def validate(out_dir: Path) -> pk.Result: ...
     engine, the shim and the launcher). Only the files `build()` returns are
     compared, and nothing else there is touched.
 - **`build(source, out_dir)`** writes the package into `out_dir` and returns
-  every path it wrote. `out_dir` is `<repo>/<OUTPUT>` for a build, and the
-  same path under a temporary folder for `--check`, so:
+  every path it wrote. `out_dir` is never assumed to be `<repo>/<OUTPUT>`:
+  a `"tree"` target gets a fresh, empty folder beside its package (the
+  build swaps it in only when `build()` succeeds, so a failed build leaves
+  the committed package as it was), and `--check` builds under a temporary
+  folder. So:
   - write only under `out_dir`, and only with the helpers below;
   - read the repo only through `source` (`source.root` for a file outside
     the source, such as `.claude-plugin/marketplace.json`), never by a path
@@ -81,10 +84,11 @@ def validate(out_dir: Path) -> pk.Result: ...
 
 | Helper | What it does |
 |---|---|
-| `write_text(out_dir, rel, text, executable=False)` | Writes UTF-8 with LF endings (CRLF for `.cmd`), mode 644 or 755; refuses absolute paths and `..` |
+| `write_text(out_dir, rel, text, executable=False)` | Writes UTF-8 with LF endings (CRLF for `.cmd`), mode 644 or 755; refuses absolute paths, `..` and writing through a link |
 | `write_json(out_dir, rel, obj, sort_keys=True)` | 2-space indent, one final newline, keys sorted (pass `sort_keys=False` only to keep a released file's key order) |
 | `json_text(obj, sort_keys=True)` | The same text, without writing |
-| `copy_skill(source, out_dir, rel="skills/truequery")` | Copies the skill folder unchanged |
+| `copy_skill(source, out_dir, rel="skills/truequery")` | Copies the skill folder unchanged (a link in it is an error) |
+| `write_launchers(source, out_dir, agent)` | `bin/truequery`, `bin/truequery.cmd` (run `uvx --from truequery==<version> truequery`) and a `.gitattributes` that pins their line endings |
 | `run_validator(command, cwd=None, timeout=120, fails_on=None)` | Runs a validator if on PATH; returns a `Result` |
 | `Result(status, detail, command=(), output="")` | `status` is `passed`, `failed` or `skipped` |
 | `BuildError` | Raise it for a source this target can't build |
@@ -98,7 +102,7 @@ version it was built with: `uvx --from truequery==<version> truequery …`
 this repo. The skill's fallback ("run the plugin's own launcher,
 `../../bin/truequery` from this skill's base directory") must work there
 too: such a package ships `bin/truequery` (and `bin/truequery.cmd`) that
-run that same `uvx` line.
+run that same `uvx` line (`pk.write_launchers`).
 
 ## The targets
 
