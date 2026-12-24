@@ -637,9 +637,52 @@ def _declared(finding) -> str:
     return f" ({decl})"
 
 
+def _unconfirmed(finding) -> bool:
+    """A measured key that wasn't re-confirmed: a warning of its own."""
+    m = getattr(finding, "metrics", None) or {}
+    return finding.status == "not_verified" and m.get("key_source") == "measured" \
+        and m.get("reconfirmed") is False
+
+
 def result_not_checked_lines(findings) -> list[str]:
     return [f"{'Not checked':<13}{f.rule} on {_subject(f)}: {f.why}"
-            for f in findings if f.status in ("not_applicable", "not_verified")]
+            for f in findings if f.status in ("not_applicable", "not_verified")
+            and not _unconfirmed(f)]
+
+
+def result_not_verified_lines(findings) -> list[str]:
+    """A measured key that doesn't hold now, or couldn't be checked again:
+    not a finding, not a pass."""
+    return [f"{'Not verified':<13}{f.rule} on {_subject(f)}: {f.why} (fix: {f.fix})"
+            for f in findings if _unconfirmed(f)]
+
+
+_SOURCE_WORDS = {"contract": "a confirmed contract",
+                 "dbt": "a dbt test (not enforced by the database)"}
+
+
+def keys_used_line(findings) -> str | None:
+    """`Keys used` with each table whose key a check rested on and didn't
+    come from the database itself: a contract, a dbt test, or measured
+    facts (when, over how many rows, re-confirmed). None when every key
+    was the database's own."""
+    seen: list[str] = []
+    for f in findings:
+        m = getattr(f, "metrics", None) or {}
+        source, table, key = m.get("key_source"), m.get("table"), m.get("key")
+        if f.status not in ("pass", "fail") or not table or not key \
+                or source not in ("contract", "dbt", "measured"):
+            continue
+        if source == "measured":
+            words = (f"measured on {m.get('measured_at')} over "
+                     f"{_plural(m.get('measured_rows') or 0, 'row')}, re-confirmed "
+                     f"now over {_plural(m.get('rows_now') or 0, 'row')}")
+        else:
+            words = _SOURCE_WORDS[source]
+        text = f"{table} ({', '.join(key)}): {words}"
+        if text not in seen:
+            seen.append(text)
+    return f"{'Keys used':<13}" + "; ".join(seen) if seen else None
 
 
 def result_override_lines(overrides) -> list[str]:
@@ -862,6 +905,10 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     found = result_found_line(checks)
     lines.append(found or f"{'Found':<13}no result findings by the checks "
                  "that ran")
+    keys_line = keys_used_line(checks)
+    if keys_line:
+        lines.append(keys_line)
+    lines.extend(result_not_verified_lines(checks))
     lines.extend(result_not_checked_lines(checks))
     lines.extend(f"{'Not checked':<13}{text}" for text in invalid)
     lines.extend(result_override_lines(list(overrides)))

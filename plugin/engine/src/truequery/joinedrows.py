@@ -89,7 +89,8 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
                     f"rows for {case.distinct:,} distinct {case.name} "
                     f"({', '.join(case.key)})"
                     f"{_per(case)}) and "
-                    f"{_counted(case)}, one per {source} row ({how})",
+                    f"{_counted(case)}, one per {source} row ({how})"
+                    + RC.key_note(case.key, found.metrics),
                 metrics={**found.metrics, "counts_joined_rows": kind})
         elif ratio:
             findings[case.index] = replace(found, fix=(
@@ -203,9 +204,10 @@ def _row_source(case: Case, data) -> str | None:
     if name is None:
         return None
     if len(others) > 1:
-        key = RC._key_for(name, node, data.contract_keys,
-                          data.runner.adapter, data.runner.dialect)
-        if not key or data.counts(RC.fanout_sql(
+        # A measured key is re-confirmed first; one that isn't settles nothing.
+        key, _, _, unsure = RC.usable_key(name, node, data.contract_keys,
+                                          data.runner)
+        if not key or unsure or data.counts(RC.fanout_sql(
                 case.shape, joined[0], key, data.runner.dialect,
                 case.partition), case.name) != (case.joined, case.joined):
             return None

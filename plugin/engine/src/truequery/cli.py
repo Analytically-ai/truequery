@@ -771,16 +771,22 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 adapter, sql, result, target=target, connection=name,
                 contract_keys=keylookup.result_keys(
                     root, rel, contracts, args.dbt_manifest, sql, dialect,
-                    adapter), grains=grains,
+                    adapter, name, connections), grains=grains,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
                 metrics=metrics_run, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts,
-                reconcile=reconcile_plans)
+                reconcile=reconcile_plans,
+                count_star=any(f.rule == RC.COUNT_STAR for f in static))
             checks = RC.note_auto(checks, auto,
                                   flag_metric=metric[0] if metric else None)
     finally:
         adapter.close()
+    # With the data in hand: a COUNT(*) over LEFT JOINs that each match at
+    # most one row (on a key the run found) counts right. Its static finding
+    # is replaced by the pass line saying so; `detect` still flags it.
+    if any(c.rule == RC.COUNT_STAR and c.status == "pass" for c in checks):
+        static = [f for f in static if f.rule != RC.COUNT_STAR]
     # Which tables took their key from the dbt manifest (its notes were
     # printed before the run).
     for line in keylookup.key_lines(root, rel, checks, args.dbt_manifest):

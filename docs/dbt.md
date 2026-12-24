@@ -64,16 +64,17 @@ It lists every test in the manifest, each with its fact or its reason.
 
 - **`truequery verify --query`** and the hook's own result checks take a
   table's key from a confirmed contract first, then from the database's own
-  primary or unique key, then from the manifest. Of a table's several
-  `unique` tests, it takes the column the query counts or groups by, not
-  the first by name. So `result/join-fanout`
+  primary or unique key, then from the manifest, then from measured facts
+  (see [databases.md](databases.md#measured-facts-sqlite-and-mysql)). Of a
+  table's several `unique` tests, it takes the column the query counts or
+  groups by, not the first by name. So `result/join-fanout`
   can tell that `orders` rows repeat after a join to its items when the
   only thing that says `orders.order_id` is unique is a dbt `unique` test.
   `verify --query` prints a line naming the keys it took from the manifest,
   and the hook adds the same line to a finding that rests on one (with a
   line when the manifest is out of date). In `--json` and the evidence,
-  `key_source` says where each key came from: `contract`, `database` or
-  `dbt`.
+  `key_source` says where each key came from: `contract`, `database`,
+  `dbt` or `measured`.
   A table takes a key from the manifest only when the name the query
   writes resolves, on the connection the query runs on, to the relation
   the test is on: the same schema and table (and, on DuckDB, the same

@@ -175,6 +175,13 @@ contract a `.sql` file builds, by `built_by:` or by its name, declares
 `reconciles_with`; see
 [Databases](databases.md#5-the-commands)).
 
+With the data at hand, one static finding is looked at again: when
+`sql/count-star-after-left-join` flags a `COUNT(*)` and every `LEFT JOIN` it
+names is on a key of the joined table (from a contract, the database, a dbt
+test, or measured and checked again), each preserved row comes out once, so
+`verify --query` replaces the finding with a pass line naming the key.
+`detect` and `review`, which don't read the data, still flag it.
+
 An agent that runs a query is almost always answering a question, so zero
 rows is a finding by default. A total without GROUP BY (`SELECT COUNT(*)
 …`) always returns one row: there, the check fires when the total covers
@@ -193,11 +200,14 @@ top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE el
 `result/join-fanout` fails when a join repeats a table's rows and the query
 adds up, averages or counts that table's columns. It needs the table's key,
 taken in this order: a confirmed contract, the database's own primary or
-unique key, then a `unique` test in the project's dbt manifest
-([dbt.md](dbt.md)); `key_source` in `--json` and the evidence says which.
-When that source gives the table several keys, the check takes the one the
-query's `COUNT` counts, else one its `GROUP BY` holds, else the first, and
-names it. A `COUNT` of the table's
+unique key, a `unique` test in the project's dbt manifest
+([dbt.md](dbt.md)), then a key measured by `truequery init --from-db
+--measure`, which is checked on the data again before each use
+([databases.md](databases.md#measured-facts-sqlite-and-mysql));
+`key_source` in `--json` and the evidence says which. When that source
+gives the table several keys, the check takes the one the query's `COUNT`
+counts, else one its `GROUP BY` holds, else the first, and names it. A
+`COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when
 the query gives a sign and the data confirms it:
 

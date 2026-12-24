@@ -18,8 +18,9 @@ The result checks (``verify --query`` and the hook) take keys from
 confirmed contracts first, then from the database's own primary and
 unique keys, then from the manifest (``result_keys``), each manifest key
 only for a name that resolves on the connection to the relation the test
-is on; keys from schema YAML alone don't reach them (without a manifest
-the YAML can't be tied to a relation).
+is on, then from measured facts (``MeasuredKeys``: re-confirmed on the data
+before any verdict rests on one); keys from schema YAML alone don't reach
+them (without a manifest the YAML can't be tied to a relation).
 
 Deterministic, cached per project. Offline, file-level evidence only.
 A contract that fails validation, is a duplicate (a second file for the
@@ -417,18 +418,107 @@ def _manifest_result_keys(found, contract: dict, sql: str | None,
 
 def result_keys(root: str, rel: str | None, contracts: dict,
                 manifest: str | None = None, sql: str | None = None,
-                dialect: str | None = None, adapter=None):
+                dialect: str | None = None, adapter=None,
+                connection: str | None = None, connections: dict | None = None):
     """Keys for the result checks (a `resultcheck.KeyIndex`): confirmed
     contracts' keys first; after the database's own keys, the dbt
-    manifest's (`_manifest_result_keys`). A manifest that can't be used
-    adds nothing."""
+    manifest's (`_manifest_result_keys`), then the keys measured by
+    `truequery init --from-db --measure` (`MeasuredKeys`, read only when
+    a table has no other key). A manifest that can't be used adds nothing,
+    and so do facts that can't be read."""
     from truequery import resultcheck as RC
     keys = RC.KeyIndex(RC.contract_keys(contracts))
     found, _, _ = manifest_for(_near(root, rel), root, manifest, stale_check=False)
     if found is not None:
         keys.later.append((RC.DBT, _manifest_result_keys(
             found, keys, sql, dialect, adapter)))
+    if adapter is not None and sql and connection and connections:
+        keys.later.append((RC.MEASURED, MeasuredKeys(
+            root, connection, connections, sql, dialect, adapter, keys)))
     return keys
+
+
+class MeasuredKeys:
+    """The keys measured for the tables a query reads, by the name the
+    query writes (lowercase), as a mapping the result checks look names up
+    in. The facts file is read the first time a name is asked for: only
+    for a table no contract, the database or the dbt manifest gives a key.
+
+    Read only: the facts file (`facts.json`) of the store of the database
+    the connection resolves to, and in it only each table's measured keys,
+    when they were measured and the row count then. Never a value field,
+    never a build's progress, never a write. A name is looked up the way
+    the connection resolves it (`_resolve`), so a same-named table in
+    another schema, or another file, never lends its measured key. A table
+    a contract names takes none. Each `info` holds `at` (when), `rows` (the
+    row count then) and `all_rows`."""
+
+    def __init__(self, root, connection, connections, sql, dialect, adapter,
+                 contract):
+        self._args = (root, connection, connections, sql, dialect, adapter,
+                      {name.rpartition(".")[2] for name in contract})
+        self._keys: dict | None = None
+        self.info: dict[str, dict] = {}
+
+    def get(self, name: str, default=None):
+        if self._keys is None:
+            try:
+                self._keys = self._load(*self._args)
+            except Exception:  # noqa: BLE001 - facts that can't be read add nothing
+                self._keys = {}
+        return self._keys.get(name, default)
+
+    def _load(self, root, connection, connections, sql, dialect, adapter, taken):
+        from truequery import facts as F
+        from truequery import resultcheck as RC
+        kind = getattr(adapter, "dialect", None)
+        if kind not in ("sqlite", "mysql"):
+            return {}     # measuring covers SQLite and MySQL only
+        docs: dict[str, dict] = {}
+        found: dict[str, set] = {}
+        seen: dict = {}
+        for node in _table_nodes(sql, dialect):
+            label = RC.table_label(node).lower()
+            if label.rpartition(".")[2] in taken:
+                continue
+            where = _resolve(adapter, node, seen)
+            entry, relation = None, None
+            if where is not None:
+                _, schema, table = where
+                try:
+                    target = F.resolve(root, connection, connections,
+                                       schema=None if kind == "sqlite" else schema,
+                                       must_exist=False)
+                    if target.id not in docs:
+                        docs[target.id] = F.Store(target.id, root).facts()
+                except F.FactsError:
+                    docs.setdefault("", {})
+                    target = None
+                tables = (docs.get(target.id) if target else None) or {}
+                tables = tables.get("tables") or {}
+                relation = f"{schema}.{table}"
+                entry = tables.get(relation) or next(
+                    (e for r, e in sorted(tables.items())
+                     if r.lower() == relation.lower()), None)
+            measured = entry.get("measured") if isinstance(entry, dict) else None
+            keys = (measured or {}).get("keys") or []
+            ok = (isinstance(measured, dict) and isinstance(measured.get("at"), str)
+                  and isinstance(measured.get("rows"), int) and keys
+                  and not entry.get("not_measured"))
+            found.setdefault(label, set()).add(relation if ok else None)
+            if ok:
+                self.info.setdefault(label, {
+                    "at": measured["at"], "rows": measured["rows"],
+                    "all_rows": measured.get("all_rows") is not False,
+                    "keys": [list(k) for k in keys if isinstance(k, list) and k]})
+        # A name that resolves to two tables, or has no facts, lends nothing.
+        out = {}
+        for label, relations in found.items():
+            if len(relations) == 1 and None not in relations and label in self.info:
+                out[label] = self.info[label]["keys"]
+            else:
+                self.info.pop(label, None)
+        return out
 
 
 def manifest_lines(root: str, rel: str | None, sql: str, dialect: str,

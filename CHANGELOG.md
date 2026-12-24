@@ -69,6 +69,23 @@
   When a contract, the database or the manifest gives a table several keys,
   the double-counting check takes the one the query's `COUNT` counts (else
   one its `GROUP BY` holds), not the first by name, and names it.
+- **Measured keys count in the double-counting check.** After `truequery
+  init --from-db --measure`, `result/join-fanout` can use a table's measured
+  key when no contract, the database or a dbt test gives it one. Before each
+  use, one counting query checks that the key still holds; when it doesn't,
+  or that query can't run within the checks' query budget, the check is a
+  warning saying the key wasn't re-confirmed (exit code unchanged). The
+  finding and the receipt's new `Keys used` line say when the key was
+  measured and over how many rows. Only the facts file is read, and no value
+  from it; the hook reads it only for a table nothing else gives a key.
+
+  **What changed for you:** on SQLite and MySQL databases with measured
+  facts, `verify --query` and the hook can now find a double count (exit 1)
+  where they said "no confirmed key". `verify --query` no longer reports
+  `sql/count-star-after-left-join` when every `LEFT JOIN` it flags is on a
+  key of the joined table (the database's, a contract's, a dbt test's, or a
+  measured one checked again): a pass line names the key instead. `detect`
+  and `review` still flag it.
 
 ## 0.5.0 (2026-12-21)
 

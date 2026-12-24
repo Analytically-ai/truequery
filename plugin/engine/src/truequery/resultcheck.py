@@ -41,6 +41,7 @@ VALUE = "result/value-not-in-column"     # answercheck.py
 NULL_INPUT = "result/null-input-column"  # answercheck.py
 RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL, VALUE, NULL_INPUT)
 METRIC = "result/metric-reconciles"     # --metric, or a column named after one (resultmetric.py)
+COUNT_STAR = "sql/count-star-after-left-join"   # static; see check_count_star
 RECONCILE = "result/row-reconciliation"  # verify --reconcile, or reconciles_with (reconcile.py)
 OVERRIDABLE = RULES + (METRIC, RECONCILE)
 RETRY_CAP = 3
@@ -1257,6 +1258,8 @@ class Runner:
         self.attempts = 0
         self.probe_s = 0.0
         self.refused: dict[str, int] = {}
+        # A measured key re-confirmed (or not) once per verify, by table.
+        self.reconfirmed: dict = {}
 
     def left_ms(self) -> int:
         return self.timeout_ms - int((time.monotonic() - self.started) * 1000)
@@ -1347,7 +1350,7 @@ class KeyIndex(dict):
 
 
 # Where a key came from, as `key_source` in a finding's metrics.
-CONTRACT, DATABASE, DBT = "contract", "database", "dbt"
+CONTRACT, DATABASE, DBT, MEASURED = "contract", "database", "dbt", "measured"
 
 
 def _key_for(name: str, node, contract_keys: dict, adapter,
@@ -1361,9 +1364,11 @@ def key_and_source(name: str, node, contract_keys: dict, adapter,
     """(T's key, where it came from), in this order: a confirmed contract's
     `keys:` (`shop.orders`, then the bare `orders`); the catalog's primary
     key, then its unique keys; then the later tiers of a `KeyIndex` (the
-    dbt manifest's tests). On Postgres the name resolves as Postgres would
-    (`to_regclass`: a bare name through the role's `search_path`), so a
-    same-named table in another schema never lends its key.
+    dbt manifest's tests, then the measured facts: a measured key is used
+    only once `reconfirm` says it still holds). On Postgres the name
+    resolves as Postgres would (`to_regclass`: a bare name through the
+    role's `search_path`), so a same-named table in another schema never
+    lends its key.
 
     The first source with a key decides; when it gives the table several
     keys, `prefer` (a function from a key to a rank, lower first) picks
@@ -1383,6 +1388,103 @@ def key_and_source(name: str, node, contract_keys: dict, adapter,
         if keys:
             return pick_key(keys, prefer), source
     return None, None
+
+
+def measured_info(contract_keys, name: str) -> dict:
+    """When the key the measured tier gives `name` was measured, and over
+    how many rows: {} for any other key."""
+    for source, tier in getattr(contract_keys, "later", ()):
+        if source == MEASURED:
+            return getattr(tier, "info", {}).get(name.lower()) or {}
+    return {}
+
+
+def _day(at: str) -> str:
+    return str(at)[:10]
+
+
+def reconfirm(runner, name: str, node, key, info: dict) -> tuple[dict, str | None]:
+    """Check a measured key on the data as it is now, with one counting
+    query inside the result checks' budget: every row has a value in each
+    key column and no two rows share one. (metrics, None) when it holds;
+    (metrics, why not) when it doesn't, or the query can't run (a cap, an
+    error). Asked once per table and key in a verify. The row count when
+    it was measured is shown, never used to decide."""
+    cache_key = (name.lower(), tuple(k.lower() for k in key))
+    if cache_key in runner.reconfirmed:
+        return runner.reconfirmed[cache_key]
+    metrics = {"key_source": MEASURED, "measured_at": _day(info.get("at", "")),
+               "measured_rows": info.get("rows")}
+    table = node.copy()
+    table.set("joins", None)
+    table.set("alias", None)
+    dialect = runner.dialect
+    source = table.sql(dialect=dialect)
+    cols = [exp.column(exp.to_identifier(
+        k, quoted=not _PLAIN_NAME.fullmatch(k))).sql(dialect=dialect) for k in key]
+    filled = " AND ".join(f"{c} IS NOT NULL" for c in cols)
+    sql = (f"SELECT (SELECT COUNT(*) FROM {source}) AS table_rows, "
+           f"(SELECT COUNT(*) FROM {source} WHERE {filled}) AS filled_rows, "
+           f"(SELECT COUNT(*) FROM (SELECT DISTINCT {', '.join(cols)} FROM "
+           f"{source} WHERE {filled}) AS _tq_k) AS distinct_keys")
+    res, reason = runner.run(sql, f"{FANOUT}: re-confirm the measured key of {name}")
+    if res is None:
+        out = ({**metrics, "reconfirmed": False}, reason)
+    else:
+        rows, filled_n, distinct = (int(v or 0) for v in res.rows[0])
+        metrics.update({"rows_now": rows, "reconfirmed": rows == filled_n == distinct})
+        if rows == filled_n == distinct:
+            out = (metrics, None)
+        elif filled_n < rows:
+            out = (metrics, f"it has empty cells now ({_rows(rows)}, "
+                            f"{_n(rows - filled_n)} without a value)")
+        else:
+            out = (metrics, f"its values repeat now ({_rows(rows)}, "
+                            f"{_n(distinct)} different values)")
+    runner.reconfirmed[cache_key] = out
+    return out
+
+
+def key_note(key, metrics: dict) -> str:
+    """Where a key that isn't the database's own came from, for the end of
+    a fan-out line: a dbt test, or a measured key with its date, the row
+    count then and now. Nothing for a contract's or the database's key
+    (their text is as it always was)."""
+    source = (metrics or {}).get("key_source")
+    keyname = ", ".join(key)
+    if source == DBT:
+        return (f" (key {keyname}: declared by a dbt test, not enforced by "
+                "the database)")
+    if source == MEASURED and metrics.get("reconfirmed"):
+        return (f" (key {keyname}: measured by truequery init --measure on "
+                f"{metrics['measured_at']} over {_rows(metrics['measured_rows'])}, "
+                f"re-confirmed now over {_rows(metrics['rows_now'])})")
+    return ""
+
+
+def unconfirmed(name: str, key, metrics: dict, why: str, connection: str) -> tuple[str, str]:
+    """(why, fix) for a measured key that wasn't re-confirmed."""
+    return (f"the key {name} ({', '.join(key)}) measured on "
+            f"{metrics.get('measured_at')} over {_rows(metrics.get('measured_rows') or 0)} "
+            f"wasn't re-confirmed, so it isn't used: {why}",
+            f"measure again (truequery init --from-db {connection} --measure), "
+            "or declare the key in a contract")
+
+
+def usable_key(name: str, node, contract_keys, runner, prefer=None):
+    """(key, source, metrics, why not): the key the checks may rest a
+    verdict on (of several, the one `prefer` ranks first). A measured key
+    is re-confirmed first; one that isn't comes back with its reason, and
+    no verdict may use it."""
+    key, source = key_and_source(name, node, contract_keys, runner.adapter,
+                                 runner.dialect, prefer)
+    if not key:
+        return None, None, {}, None
+    if source != MEASURED:
+        return key, source, {"key_source": source}, None
+    metrics, why = reconfirm(runner, name, node, key,
+                             measured_info(contract_keys, name))
+    return key, source, metrics, why
 
 
 def pick_key(keys, prefer=None) -> tuple[str, ...]:
@@ -1592,15 +1694,26 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         if alias not in keys:
             # Of several keys, the one this query's COUNTs or GROUP BY are
             # about (`key_preference`), never the first by name.
-            keys[alias] = key_and_source(
-                name, node, contract_keys, runner.adapter, runner.dialect,
+            keys[alias] = usable_key(
+                name, node, contract_keys, runner,
                 key_preference(shape, alias,
                                [a for al, a in flat if al == alias], window))
-        key, source = keys[alias]
+        key, source, kmetrics, unsure = keys[alias]
         if not key:
             failed_alias.add(alias)
             na(f"no confirmed key for {name}", name)
             continue
+        if unsure:
+            # A measured key that doesn't hold now, or couldn't be checked:
+            # a warning, never a finding or a pass.
+            failed_alias.add(alias)
+            why, fix = unconfirmed(name, key, kmetrics, unsure, connection)
+            out.append(ResultFinding(FANOUT, "warning", "not_verified", target,
+                                     connection, why + tag, fix, scoped({
+                                         "table": name, "key": list(key),
+                                         **kmetrics})))
+            continue
+        note = key_note(key, kmetrics)
         wtext = None if window is None else window_text(window)
         written = aggs   # as the query has them, for joinedrows below
         if _groups_hold_key(shape, alias, key, window) and source == DATABASE:
@@ -1625,7 +1738,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                                      scoped({"table": name})))
             continue
         joined, distinct = (int(v or 0) for v in res.rows[0])
-        metrics = scoped({"table": name, "key": list(key), "key_source": source,
+        metrics = scoped({"table": name, "key": list(key), **kmetrics,
                           "joined_rows": joined, "distinct_keys": distinct})
         if wtext:
             metrics["window"] = wtext
@@ -1641,7 +1754,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
                    f"so they are counted {ratio:.2f} times each on average; "
                    + _agg_effect([(alias, a) for a in aggs], alias, name,
-                                 wtext))
+                                 wtext) + note)
             # A COUNT beside an AVG stays a finding (joinedrows settles a
             # COUNT on its own), even when the AVG itself is exact.
             if cases is not None and all(isinstance(a, exp.Count)
@@ -1659,8 +1772,8 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         else:
             out.append(ResultFinding(FANOUT, "warning", "pass", target,
                                      connection, f"no fan-out on {name}{at}"
-                                     + (f" ({wtext} window)" if wtext else ""),
-                                     "", metrics))
+                                     + (f" ({wtext} window)" if wtext else "")
+                                     + note, "", metrics))
     for note in notes:
         na(note)
     return None
@@ -1736,6 +1849,60 @@ def _fanout_fix(shape, alias, name, key, measures, window=False,
                 f"FROM {', '.join(names)} …) instead of the join")
     return (f"pre-aggregate the joined table to one row per {name} key "
             f"({keytext}) in a CTE or subquery before the join")
+
+
+def check_count_star(sql: str, runner, contract_keys, target, connection) -> list:
+    """For a query the static `sql/count-star-after-left-join` flags: pass
+    lines when every LEFT JOIN that rule can't prove is on a key of the
+    joined table, so the join matches at most one row and COUNT(*) counts
+    each preserved row once. The key may come from a contract, the
+    database, the dbt manifest or measured facts (re-confirmed first).
+    [] when any one of them isn't (then the static finding stands). A
+    RIGHT or FULL join, or a CTE or subquery on the joined side, is never
+    settled here."""
+    from truequery.checks import sql as S
+    dialect = runner.dialect
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except Exception:  # noqa: BLE001 - unreadable: the static finding stands
+        return []
+    if tree is None:
+        return []
+    ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    out, seen = [], set()
+    for count in tree.find_all(exp.Count):
+        arg = count.this
+        if not (isinstance(arg, exp.Star) or (
+                isinstance(arg, exp.Literal) and arg.name == "1")):
+            continue
+        sel = S._owning_select(count)
+        if sel is None or id(sel) in seen or not S._outer_joins(sel):
+            continue
+        seen.add(id(sel))
+        for join in S._outer_joins(sel):
+            if S._matches_once_by_construction(join, sel):
+                continue
+            side = join.this
+            if S._join_side(join) != "LEFT" or not isinstance(side, exp.Table) \
+                    or not side.name or (side.args.get("db") is None
+                                         and side.name.lower() in ctes):
+                return []
+            alias = S._alias_key(side).split(":", 1)[-1]
+            covered = S._on_columns_for(join, alias)
+            name = table_label(side)
+            key, source, kmetrics, unsure = usable_key(name, side, contract_keys,
+                                                       runner)
+            if not key or unsure or not {k.lower() for k in key} <= covered:
+                return []
+            on = ", ".join(key)
+            out.append(ResultFinding(
+                COUNT_STAR, "error", "pass", target, connection,
+                f"COUNT(*) counts each row once: {name} is joined on its key "
+                f"({on}), so the LEFT JOIN matches at most one {name} row"
+                + key_note(key, kmetrics),
+                "", {"table": name, "key": list(key), **kmetrics,
+                     "replaces_static": True}))
+    return out
 
 
 def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding:
@@ -1957,7 +2124,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                metrics=None, allow_empty: bool = False,
                assertion_file: bool = False,
                contracts: dict | None = None,
-               reconcile: list | None = None) -> tuple[list, list]:
+               reconcile: list | None = None,
+               count_star: bool = False) -> tuple[list, list]:
     """(findings, extra query records as a ProbeLog, whose `summary` has the
     probe count and time). `started` is when the original
     query began, so the extra queries use what's left of the time cap.
@@ -1969,7 +2137,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     tell which columns are pii (their values are never shown). `reconcile`
     is `declared_reconciles(...)`: each entry runs as
     `result/row-reconciliation`, with the id
-    `contract:<dataset>:reconciles_with:<against>`."""
+    `contract:<dataset>:reconciles_with:<against>`. With `count_star` (the
+    static checks flagged `sql/count-star-after-left-join`), the joins it
+    flagged are looked up for a key (`check_count_star`)."""
     from dataclasses import replace
     from truequery import answercheck as AC
     from truequery import declared as D
@@ -2052,6 +2222,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     check_deferred(deferred, runner, contract_keys, target, connection,
                    counted, fanout)
     findings = fanout + findings
+    if count_star:
+        findings += check_count_star(sql, runner, contract_keys, target,
+                                     connection)
     if counted:
         from truequery import joinedrows
         joinedrows.settle(findings, counted, runner, contract_keys, catalog)

@@ -651,6 +651,15 @@ Each fact says whether the database declares it or it was measured, when,
 and over how many rows. Nobody has confirmed any of them: a measured link
 is a strong hint, not a rule of your business.
 
+`verify --query` and the hook's result checks use a measured key for
+`result/join-fanout` only when no contract, the database or a dbt test gives
+the table one, and only after one counting query (inside the checks' query
+budget) shows that it still holds; when it doesn't, or that query can't run,
+the check is a warning saying the key wasn't re-confirmed, never a finding
+or a pass. The finding and the receipt's `Keys used` line say when the key
+was measured and over how many rows. They read only the facts file, and no
+value from it.
+
 **Time and load.** It reads every table several times, with one query at a
 time, through the same read-only checks as every other command. That can
 take hours on a large database, so run it when the database is quiet. It
