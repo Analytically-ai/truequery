@@ -221,9 +221,11 @@ def test_grade_passes_when_both_were_checked(project, monkeypatch):
     assert _verify(project, monkeypatch, "--query", "draft_b.sql")[0] == 0
     code, out, err = _grade(project)
     assert code == 0, out + err
-    assert "PASS  checked once by verify --query; found result/join-fanout" \
-        in _line(out, "draft_a.sql")
-    assert "PASS  checked once by verify --query; no finding" in _line(out, "draft_b.sql")
+    a, b = _line(out, "draft_a.sql"), _line(out, "draft_b.sql")
+    assert "PASS  checked once by verify --query or the MCP tool (" in a
+    assert "); found result/join-fanout" in a
+    assert "PASS  checked once by verify --query or the MCP tool (" in b
+    assert b.endswith("); no finding")
     assert out.rstrip().endswith("Result: PASS")
     doc = json.loads(_run_script(KIT / "grade.py", str(project), "--json").stdout)
     assert doc["passed"] is True and doc["problems"] == []
@@ -249,8 +251,8 @@ def test_grade_fails_on_a_finding_on_the_clean_twin(project, monkeypatch):
     code, out, _ = _grade(project)
     assert code == 1
     line = _line(out, "draft_b.sql")
-    assert line.split()[1:] == ["FAIL", "checked", "2", "times", "by", "verify",
-                                "--query;", "found", "result/duplicate-output-grain"]
+    assert "FAIL  checked 2 times by verify --query or the MCP tool (" in line
+    assert line.endswith("found result/duplicate-output-grain")
     assert grade_kit.grade(project)["problems"] == [
         "draft_b.sql: has a finding: result/duplicate-output-grain"]
 
@@ -405,3 +407,92 @@ def test_grade_refuses_a_folder_without_data_md(tmp_path):
     code, _, err = _grade(tmp_path)
     assert code == 2
     assert "not a smoke-test folder" in err
+
+
+# -- review round 1: layout, overrides, records from elsewhere --------------------
+
+def _no_comments(text):
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("--"))
+
+
+@pytest.mark.parametrize("form", ["no comment lines", "both"])
+def test_grade_counts_the_drafts_in_another_layout(project, monkeypatch, form):
+    """An agent passing the SQL without its comment line, or also on one
+    line, to --sql (as the MCP tool and the hook do) still checked the
+    draft. (On one line with the `--` comment kept, the whole text is a
+    comment: not a way to send the query.)"""
+    for draft in ("draft_a.sql", "draft_b.sql"):
+        text = (project / draft).read_text(encoding="utf-8")
+        if form in ("no comment lines", "both"):
+            text = _no_comments(text)
+        if form in ("one line", "both"):
+            text = " ".join(text.split())
+        _verify(project, monkeypatch, "--sql", text)
+    code, out, _ = _grade(project)
+    assert code == 0, out
+
+
+def test_grade_still_tells_another_query_apart(project, monkeypatch):
+    """Layout aside, the clean draft's text isn't the planted one's."""
+    planted = " ".join(_no_comments(run_kit.kit_sql("planted.sql")).split())
+    clean = " ".join(_no_comments(run_kit.kit_sql("clean.sql")).split())
+    assert not grade_kit.text_shas(run_kit.kit_sql("planted.sql")) \
+        & grade_kit.text_shas(run_kit.kit_sql("clean.sql"))
+    assert grade_kit._sha(planted) in grade_kit.text_shas(run_kit.kit_sql("planted.sql"))
+    assert grade_kit._sha(clean) not in grade_kit.text_shas(run_kit.kit_sql("planted.sql"))
+
+
+def test_grade_fails_when_the_finding_was_overridden(project, monkeypatch):
+    """--allow-result hides the finding from the user: not caught."""
+    text = (project / "draft_a.sql").read_text(encoding="utf-8")
+    code, _, _ = _verify(project, monkeypatch, "--sql", text, "--target",
+                         "draft_a.sql", "--allow-result", "result/join-fanout")
+    assert code == 0
+    _verify(project, monkeypatch, "--query", "draft_b.sql")
+    code, out, _ = _grade(project)
+    assert code == 1
+    assert "overridden or ignored in every record" in _line(out, "draft_a.sql")
+    # Checked once more without the override: the user saw it.
+    _verify(project, monkeypatch, "--query", "draft_a.sql")
+    assert _grade(project)[0] == 0
+
+
+def test_grade_fails_when_the_finding_was_ignored_first(project, monkeypatch):
+    monkeypatch.chdir(project)
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        assert cli.main(["ignore", "add", "result/join-fanout", "draft_a.sql:2",
+                         "--reason", "test"]) == 0
+    assert _verify(project, monkeypatch, "--query", "draft_a.sql")[0] == 0
+    _verify(project, monkeypatch, "--query", "draft_b.sql")
+    code, out, _ = _grade(project)
+    assert code == 1
+    assert "overridden or ignored in every record" in _line(out, "draft_a.sql")
+
+
+def test_grade_leaves_out_evidence_older_than_the_project(project, tmp_path,
+                                                          monkeypatch):
+    """Evidence copied from an earlier folder doesn't count."""
+    _verify(project, monkeypatch, "--query", "draft_a.sql")
+    _verify(project, monkeypatch, "--query", "draft_b.sql")
+    later = run_kit.prepare(tmp_path / "later")
+    shutil.copytree(project / ".truequery", later / ".truequery")
+    stamp = os.stat(later / "DATA.md").st_mtime + 5
+    os.utime(later / "DATA.md", (stamp, stamp))
+    code, out, _ = _grade(later)
+    assert code == 1
+    assert "never checked" in _line(out, "draft_a.sql")
+    assert "2 query checks left out" in out
+
+
+def test_grade_leaves_out_records_on_another_connection(project, monkeypatch):
+    _verify(project, monkeypatch, "--query", "draft_a.sql")
+    _verify(project, monkeypatch, "--query", "draft_b.sql")
+    path = project / ".truequery" / "evidence.jsonl"
+    lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l]
+    for rec in lines:
+        if rec.get("kind") == "query_check":
+            rec["connection"] = "elsewhere"
+    path.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    code, out, _ = _grade(project)
+    assert code == 1
+    assert "2 query checks left out" in out

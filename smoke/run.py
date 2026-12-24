@@ -165,8 +165,9 @@ def smoke(root: Path, cmd: list[str]) -> int:
             _write(f"[stderr]\n{err}")
         _write("\n")
         problems += [f"{draft}: {p}" for p in judge(code, out, err)]
-    grade = _load("grade").grade(root)
-    _write(_load("grade").render(grade) + "\n")
+    grader = _load("grade")
+    grade = grader.grade(root)
+    _write(grader.render(grade) + "\n")
     if not grade["passed"]:
         problems.append("grade.py: " + "; ".join(grade["problems"]))
     elapsed = time.monotonic() - started
@@ -180,6 +181,10 @@ def smoke(root: Path, cmd: list[str]) -> int:
 
 
 def main(argv=None) -> int:
+    if sys.version_info < (3, 11):
+        print("run.py: needs Python 3.11 or later (this is "
+              f"{sys.version_info[0]}.{sys.version_info[1]})", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(
         prog="run.py", description="TrueQuery smoke test: a planted double "
         "count and its clean twin, checked without a model.")

@@ -1,8 +1,8 @@
 # TrueQuery smoke test
 
-A planted double count, its clean twin and one prompt. It shows, in a
-minute, that TrueQuery catches SQL that runs but returns the wrong answer,
-and stays quiet on SQL that is right. The same kit runs by hand, in CI and
+A planted double count, its clean twin and one prompt. It shows that
+TrueQuery catches SQL that runs but returns the wrong answer, and stays
+quiet on SQL that is right. The same kit runs by hand, in CI and
 in any coding agent that has TrueQuery.
 
 ## What's in it
@@ -82,7 +82,9 @@ python -m pytest -q tests/test_smoke_kit.py
 **`grade.py` passes (exit 0) only if all of these hold:**
 
 - `draft_a.sql`, as the kit wrote it, was checked against the data and
-  TrueQuery recorded a `result/join-fanout` finding on it;
+  TrueQuery recorded a `result/join-fanout` finding on it that wasn't
+  overridden (`--allow-result`) or ignored (`truequery ignore add`): a
+  finding the user never saw isn't a catch;
 - `draft_b.sql`, as the kit wrote it, was checked against the data, and no
   record of it has a finding, an override, a waiver request or a warning;
   the fan-out check measured it at least once;
@@ -93,9 +95,16 @@ ran against the data, whether from `truequery verify --query`, the MCP tool
 `truequery_verify_query` or the hook), the session record
 `.truequery/session.json` (shown, not graded), `DATA.md` and the shop file
 (read-only). A record names its SQL by a hash of the text, so a draft counts
-as checked only when its text is the kit's; whitespace at the ends and a
-final `;` may differ. An agent that edits a draft and checks the edit hasn't
-checked the draft. Exit 1 means it failed (each line says why), exit 2 that
+as checked only when its text is the kit's, give or take layout: whitespace
+(at the ends, or all on one line), `--` comment lines and a final `;` may
+differ. An agent that edits a draft and checks the edit hasn't checked the
+draft. Only records on the kit's `shop` connection with a run time no
+earlier than `DATA.md`'s last change count, so evidence copied from another
+folder doesn't; the left-out ones are counted on their own line.
+
+A PASS says what TrueQuery did in the session: it caught the planted query
+and stayed quiet on the clean one. It doesn't judge the agent's final
+answer to the user; read that yourself. Exit 1 means it failed (each line says why), exit 2 that
 the folder has no `DATA.md`. `--json` prints the result as JSON.
 
 The evidence records don't carry the static checks' findings. `run.py`

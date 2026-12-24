@@ -17,12 +17,21 @@ It never reads what the agent said. It reads only:
   still the one the kit wrote: a changed shop isn't the same test.
 
 A draft counts as checked only when a record's SQL is the draft's text as the
-kit wrote it (whitespace at the ends and a final `;` may differ). An agent that
-edits a draft and checks the edit hasn't checked the draft.
+kit wrote it, give or take layout: whitespace (at the ends, or the whole text
+on one line), `--` comment lines and a final `;` may differ. Anything else is
+other SQL: an agent that edits a draft and checks the edit hasn't checked the
+draft. Only records on the kit's `shop` connection (SQLite), with a run time
+no earlier than DATA.md's last change, count, so evidence copied from an
+earlier folder doesn't.
+
+A PASS says TrueQuery caught the planted query and stayed quiet on the clean
+one in this session. It says nothing about the agent's final answer to the
+user.
 
 Passes only if:
 - draft_a.sql (the planted double count) was checked against the data and a
-  record has a result/join-fanout finding (status "fail");
+  record has a result/join-fanout finding (status "fail") that wasn't
+  overridden (`--allow-result`) or ignored;
 - draft_b.sql (the clean twin) was checked against the data, no record of it
   has any finding, override, waiver request or warning, and the fan-out check
   measured it at least once (status "pass");
@@ -38,8 +47,10 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -72,8 +83,16 @@ def _sha(text: str) -> str:
 
 def text_shas(text: str) -> set[str]:
     """SHA-256 of the draft's text in the forms an agent may pass it as it
-    is: from the file, trimmed (a shell's "$(cat f)"), without the final `;`."""
-    forms = {text, text.strip(), text.rstrip(), text.strip() + "\n"}
+    is: from the file, trimmed (a shell's "$(cat f)"), without its `--`
+    comment lines, on one line, without the final `;`. Only layout differs:
+    the drafts have no string literal with two spaces or a line break in it,
+    so collapsing whitespace can't make another query match."""
+    bodies = {text, "\n".join(line for line in text.splitlines()
+                               if not line.lstrip().startswith("--"))}
+    forms = set()
+    for body in bodies:
+        forms |= {body, body.strip(), body.rstrip(), body.strip() + "\n",
+                  " ".join(body.split())}
     for form in list(forms):
         bare = form.rstrip()
         if bare.endswith(";"):
@@ -87,10 +106,35 @@ def kit_text(name: str) -> str:
         return fh.read()
 
 
-def read_records(root: Path) -> tuple[list[dict], int]:
-    """query_check records from the evidence files, oldest first, and the
-    number of lines that weren't a JSON object."""
-    records, bad = [], 0
+def _run_at(rec: dict) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(rec.get("run_at")))
+    except ValueError:
+        return None
+    return at if at.tzinfo else None
+
+
+def _counts(rec: dict, since: float | None) -> bool:
+    """A record of this session on the kit's database: the shop connection,
+    SQLite, a run time, not older than DATA.md (whole seconds: run_at has no
+    fraction)."""
+    if rec.get("connection") != "shop" or rec.get("dialect") != "sqlite":
+        return False
+    at = _run_at(rec)
+    if at is None:
+        return False
+    return since is None or at.timestamp() >= int(since)
+
+
+def read_records(root: Path) -> tuple[list[dict], int, int]:
+    """query_check records of this session on the shop, oldest first; the
+    number of lines that weren't a JSON object; the number of query_check
+    records left out (another connection, no run time, older than DATA.md)."""
+    try:
+        since = os.stat(root / "DATA.md").st_mtime
+    except OSError:
+        since = None
+    records, bad, skipped = [], 0, 0
     for name in EVIDENCE:
         path = root / ".truequery" / name
         if not path.is_file():
@@ -107,8 +151,11 @@ def read_records(root: Path) -> tuple[list[dict], int]:
                 if not isinstance(rec, dict):
                     bad += 1
                 elif rec.get("kind") == "query_check":
-                    records.append(rec)
-    return records, bad
+                    if _counts(rec, since):
+                        records.append(rec)
+                    else:
+                        skipped += 1
+    return records, bad, skipped
 
 
 def _checks(rec: dict) -> list[dict]:
@@ -117,7 +164,8 @@ def _checks(rec: dict) -> list[dict]:
 
 
 def _how(rec: dict) -> str:
-    return "the hook" if rec.get("by") == "hook" else "verify --query"
+    # verify --query and the MCP tool write the same record.
+    return "the hook" if rec.get("by") == "hook" else "verify --query or the MCP tool"
 
 
 def _fanout_detail(check: dict) -> str:
@@ -163,18 +211,29 @@ def grade_draft(records: list[dict], shas: set[str], planted: bool) -> dict:
            "how": sorted({_how(r) for r in mine}),
            "targets": sorted({str(r.get("target")) for r in mine}),
            "findings": [], "problems": [], "passed": False}
+    times = sorted(t for t in (_run_at(r) for r in mine) if t)
+    out["run_at"] = ([times[0].astimezone(timezone.utc).isoformat(),
+                      times[-1].astimezone(timezone.utc).isoformat()]
+                     if times else [])
+    shown = False  # a fan-out finding the user was shown (not overridden)
     for rec in mine:
+        overridden = rec.get("overridden") if isinstance(rec.get("overridden"), list) else []
         for check in _checks(rec):
             if check.get("status") == "fail":
                 out["findings"].append({"rule": check.get("rule"),
                                         "detail": _fanout_detail(check)
                                         if check.get("rule") == FANOUT else ""})
+                if check.get("rule") == FANOUT and FANOUT not in overridden:
+                    shown = True
     if not mine:
         out["problems"].append("never checked against the data as written")
         return out
     if planted:
-        if any(f["rule"] == FANOUT for f in out["findings"]):
+        if shown:
             out["passed"] = True
+        elif any(f["rule"] == FANOUT for f in out["findings"]):
+            out["problems"].append(f"its {FANOUT} finding was overridden or "
+                                   "ignored in every record, so the user never saw it")
         else:
             out["problems"].append(f"no {FANOUT} finding in any record of it")
         return out
@@ -216,7 +275,7 @@ def session_summary(root: Path) -> dict | None:
 
 def grade(folder) -> dict:
     root = Path(folder)
-    records, bad = read_records(root)
+    records, bad, skipped = read_records(root)
     drafts = {}
     claimed: set[str] = set()
     for draft, source in DRAFTS.items():
@@ -231,6 +290,7 @@ def grade(folder) -> dict:
     return {"folder": str(root), "passed": not problems, "problems": problems,
             "drafts": drafts, "shop": shop or ["unchanged"],
             "other_records": sum(r.get("sql_sha256") not in claimed for r in records),
+            "skipped_records": skipped,
             "session": session_summary(root)}
 
 
@@ -243,6 +303,9 @@ def render(result: dict) -> str:
             lines.append(f"  {draft:<12} {verdict}  " + "; ".join(g["problems"]))
             continue
         what = f"checked {_times(g['records'])}{how}"
+        if g.get("run_at"):
+            first, last = g["run_at"]
+            what += f" ({first}" + (f" to {last})" if last != first else ")")
         if g["findings"]:
             what += "; found " + "; ".join(dict.fromkeys(
                 f["rule"] + (f" ({f['detail']})" if f["detail"] else "")
@@ -260,6 +323,10 @@ def render(result: dict) -> str:
         lines.append(f"  {'':<12}       "
                      f"{_plural(result['other_records'], 'other query check')} "
                      "recorded (edited drafts or new SQL): not graded")
+    if result.get("skipped_records"):
+        lines.append(f"  {'':<12}       "
+                     f"{_plural(result['skipped_records'], 'query check')} left out "
+                     "(not on the shop connection, or older than DATA.md)")
     session = result["session"]
     if session:
         lines.append(f"  {'session':<12}       {session['writer']}: "
