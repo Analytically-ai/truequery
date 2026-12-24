@@ -42,8 +42,14 @@ engine from PyPI, pinned to the version it was built with.
 
 - Text, links or keywords: edit `source/manifest.yaml`, run the build,
   commit what changed.
-- A release: bump the version in the engine (see `RELEASING.md`), then run
-  the build: every package picks the new version up.
+- A release, in this order:
+  1. bump the version in `plugin/engine/src/truequery/__init__.py` and
+     `plugin/engine/pyproject.toml` (not `plugin.json`: the build writes it);
+  2. `python tools/generate_registry.py && python tools/generate_skill.py`
+     (the skill's "ships with" line takes the engine's version);
+  3. `python tools/build_packages.py`: `plugin.json` and every package take
+     the new version and the stamped skill;
+  4. `python tools/build_packages.py --check` and the tests: no diff.
 - The skill: edit `plugin/skills/truequery/SKILL.md` (or the standard),
   run `tools/generate_skill.py`, then the build.
 

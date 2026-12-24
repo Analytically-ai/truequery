@@ -49,6 +49,11 @@ EXPECTED_TARGETS = ("claude", "muse", "codex", "cortex", "antigravity")
 MANAGES = ("files", "tree")
 
 _VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
+# The version goes into shell commands (hooks, launchers), so it must be a
+# plain PEP 440 release, pre-release, post- or dev-release: nothing else.
+_PEP440 = re.compile(r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$")
+# A target name: a folder under packaging/targets/, nothing else.
+_TARGET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
 class BuildError(Exception):
@@ -115,7 +120,11 @@ def read_version(root: Path) -> str:
     found = _VERSION_RE.search(init.read_text(encoding="utf-8"))
     if not found:
         raise BuildError(f"{init}: no __version__ line")
-    return found.group(1)
+    version = found.group(1)
+    if not _PEP440.match(version):
+        raise BuildError(f"{init}: __version__ {version!r} is not a plain "
+                         "version such as 0.5.0 or 0.6.0b1")
+    return version
 
 
 def _fill(value, version: str):
@@ -352,6 +361,10 @@ def targets_dir(root: Path) -> Path:
 
 
 def load_target(root: Path | str, name: str) -> Target:
+    if not isinstance(name, str) or not _TARGET_NAME.match(name):
+        raise BuildError(f"{name!r} is not a target name (lowercase "
+                         "letters, digits and -, a folder under "
+                         "packaging/targets/)")
     path = targets_dir(Path(root)) / name / "target.py"
     if not path.is_file():
         raise BuildError(f"target missing: {name} "
@@ -396,7 +409,23 @@ class Outcome:
 
 
 def _rel(root: Path, path: Path) -> str:
-    return Path(path).resolve().relative_to(root.resolve()).as_posix()
+    """path relative to root, POSIX form, without following links."""
+    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
+    if rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel):
+        raise BuildError(f"{path}: outside {root}")
+    return Path(rel).as_posix()
+
+
+def _linked_part(root: Path, rel: str) -> str | None:
+    """The first part of root/rel (below root, rel itself included) that
+    is a link, as a relative path; None when there is none."""
+    here = root
+    parts = Path(rel).parts
+    for i, part in enumerate(parts):
+        here = here / part
+        if here.is_symlink():
+            return Path(*parts[:i + 1]).as_posix()
+    return None
 
 
 def build_into(source: Source, out_root: Path, names: Iterable[str]
@@ -417,6 +446,11 @@ def build_into(source: Source, out_root: Path, names: Iterable[str]
             continue
         outcome.output = target.output
         out_dir = out_root / target.output
+        linked = _linked_part(out_root, target.output)
+        if linked:
+            outcome.error = (f"{linked} is a link; the build never writes "
+                             "through one")
+            continue
         stage = None
         if target.manages == "tree":
             if out_dir.is_symlink() or (out_dir.exists()
@@ -430,32 +464,38 @@ def build_into(source: Source, out_root: Path, names: Iterable[str]
                                           dir=out_dir.parent))
             os.chmod(stage, 0o755)
         try:
-            written = target.build(source, stage or out_dir)
-        except BuildError as exc:
-            outcome.error = str(exc)
+            try:
+                written = target.build(source, stage or out_dir)
+            except BuildError as exc:
+                outcome.error = str(exc)
+                continue
+            except Exception as exc:  # a bug in a target: say which
+                outcome.error = (f"the target failed: "
+                                 f"{type(exc).__name__}: {exc}")
+                continue
+            base = stage or out_dir
+            found = []
+            for path in sorted(set(written)):
+                inner = _rel(base, path)
+                rel = (Path(target.output) / inner).as_posix()
+                data = Path(path).read_bytes()
+                prior = owners.get(rel)
+                if prior and prior[1] != data:
+                    raise BuildError(f"{rel}: written by {prior[0]} and "
+                                     f"{name} with different contents")
+                owners.setdefault(rel, (name, data))
+                found.append(rel)
+                outcome.bytes += len(data)
+            outcome.files = found
             if stage is not None:
+                if out_dir.exists():
+                    shutil.rmtree(out_dir)
+                os.replace(stage, out_dir)
+                stage = None
+        finally:
+            # Whatever went wrong, no build folder is left behind.
+            if stage is not None and stage.exists():
                 shutil.rmtree(stage)
-            continue
-        base = stage or out_dir
-        found = []
-        for path in sorted(set(written)):
-            inner = _rel(base, path)
-            rel = (Path(target.output) / inner).as_posix()
-            data = Path(path).read_bytes()
-            prior = owners.get(rel)
-            if prior and prior[1] != data:
-                if stage is not None:
-                    shutil.rmtree(stage)
-                raise BuildError(f"{rel}: written by {prior[0]} and {name} "
-                                 "with different contents")
-            owners.setdefault(rel, (name, data))
-            found.append(rel)
-            outcome.bytes += len(data)
-        outcome.files = found
-        if stage is not None:
-            if out_dir.exists():
-                shutil.rmtree(out_dir)
-            os.replace(stage, out_dir)
     return outcomes
 
 
@@ -480,6 +520,25 @@ def _same(fresh: Path, committed: Path) -> bool:
     return True
 
 
+def _committed_entries(root: Path, output: str) -> list[tuple[str, str]]:
+    """Every entry of a committed package, (relative path, "file" or
+    "link"), sorted, never following a link. Nothing is ignored: a
+    .DS_Store or a .pyc committed into a package is a difference too."""
+    top = root / output
+    if top.is_symlink():
+        return [(output, "link")]
+    entries = []
+    for here, dirs, files in os.walk(top, followlinks=False):
+        for name in dirs + files:
+            path = Path(here) / name
+            rel = _rel(root, path)
+            if path.is_symlink():
+                entries.append((rel, "link"))
+            elif name in files:
+                entries.append((rel, "file"))
+    return sorted(entries)
+
+
 def check(source: Source, names: Iterable[str]) -> tuple[list[Outcome],
                                                          list[str]]:
     """Build into a temporary folder and compare with what is committed
@@ -494,25 +553,35 @@ def check(source: Source, names: Iterable[str]) -> tuple[list[Outcome],
             if outcome.error:
                 problems.append(f"{outcome.name}: {outcome.error}")
                 continue
+            target = load_target(source.root, outcome.name)
+            linked = _linked_part(source.root, target.output)
+            if linked:
+                problems.append(f"{outcome.name}: {linked}: a link; a "
+                                "committed package is a plain folder")
+                continue
             for rel in outcome.files:
                 if rel in seen:
                     continue   # shared with an earlier target: said once
                 seen.add(rel)
-                if not _same(tmp_root / rel, source.root / rel):
-                    state = ("missing" if not (source.root / rel).exists()
+                committed = source.root / rel
+                if not _same(tmp_root / rel, committed):
+                    state = ("a link, not in a fresh build"
+                             if committed.is_symlink()
+                             else "missing" if not committed.exists()
                              else "differs")
                     problems.append(f"{outcome.name}: {rel}: {state}")
-            target = load_target(source.root, outcome.name)
             if target.manages == "tree":
-                committed = source.root / target.output
                 fresh = set(outcome.files)
-                if committed.is_dir():
-                    for path in sorted(committed.rglob("*")):
-                        if path.is_file() and not _ignored(path):
-                            rel = _rel(source.root, path)
-                            if rel not in fresh:
-                                problems.append(f"{outcome.name}: {rel}: "
-                                                "not in a fresh build")
+                for rel, kind in _committed_entries(source.root,
+                                                    target.output):
+                    if kind == "link" and rel in fresh:
+                        continue   # already said above
+                    if kind == "link":
+                        problems.append(f"{outcome.name}: {rel}: a link, "
+                                        "not in a fresh build")
+                    elif rel not in fresh:
+                        problems.append(f"{outcome.name}: {rel}: "
+                                        "not in a fresh build")
     return outcomes, problems
 
 

@@ -12,7 +12,7 @@
     "developerName": "Analytically.ai",
     "displayName": "TrueQuery",
     "longDescription": "TrueQuery: one standard for data work, built into your AI coding agent. A skill that teaches the agent the procedure, and an offline checker that verifies the work as it's written.",
-    "shortDescription": "One standard for data work, checked offline as your AI coding agent works.",
+    "shortDescription": "Checks your agent's data work",
     "websiteURL": "https://analytically.ai/truequery"
   },
   "keywords": [

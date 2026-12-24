@@ -19,6 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "build_packages.py"
 # The targets B-install owns; antigravity comes from another session.
 OURS = ["claude", "muse", "codex", "cortex"]
+# Every planned target whose target.py is in the tree. Once antigravity is
+# combined in, the required CI jobs hold its package to a fresh build too.
+PLANNED = ["claude", "muse", "codex", "cortex", "antigravity"]
+PRESENT = [n for n in PLANNED
+           if (ROOT / "packaging" / "targets" / n / "target.py").is_file()]
 
 
 def _tool():
@@ -197,8 +202,16 @@ def test_two_builds_give_the_same_bytes(tmp_path):
     assert _tree(root) == before
 
 
+def test_every_planned_target_is_present():
+    assert set(OURS) <= set(PRESENT)
+    if "antigravity" not in PRESENT:
+        pytest.skip("antigravity: no packaging/targets/antigravity/target.py "
+                    "yet (the Antigravity session's target, W1-4); once it "
+                    "is combined, the test below checks its package too")
+
+
 def test_committed_packages_match_a_fresh_build():
-    proc = _run(ROOT, "--check", *_targets(*OURS))
+    proc = _run(ROOT, "--check", *_targets(*PRESENT))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Committed packages match a fresh build." in proc.stdout
 
@@ -271,6 +284,126 @@ def test_a_missing_target_fails_the_check(tmp_path):
 def test_all_targets_include_the_planned_five(pk):
     names = pk.target_names(ROOT)
     assert names[:5] == ["claude", "muse", "codex", "cortex", "antigravity"]
+
+
+def test_an_unexpected_error_in_a_target_leaves_no_build_folder(tmp_path):
+    root = _copy_repo(tmp_path)
+    hooks = root / "packaging" / "source" / "hooks.yaml"
+    hooks.write_text(hooks.read_text(encoding="utf-8").replace(
+        "    after_edit_tools: [apply_patch, Bash]\n", ""), encoding="utf-8")
+    before = _tree(root / "packages")
+    proc = _run(root, "--no-validate", *_targets("codex"))
+    assert proc.returncode == 1
+    assert "codex" in proc.stdout and "the target failed: KeyError" \
+        in proc.stdout
+    assert sorted(p.name for p in (root / "packages").iterdir()) == [
+        "codex", "cortex"]
+    assert _tree(root / "packages") == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+@pytest.mark.parametrize("link", ["folder", "outside-file", "sibling"])
+def test_check_reports_a_committed_link(tmp_path, link):
+    root = _copy_repo(tmp_path)
+    pkg = root / "packages" / "codex"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x\n")
+    if link == "folder":
+        os.symlink(tmp_path, pkg / "linkdir")
+        rel = "packages/codex/linkdir"
+    elif link == "outside-file":
+        os.symlink(outside, pkg / "linked.txt")
+        rel = "packages/codex/linked.txt"
+    else:
+        (pkg / ".mcp.json").unlink()
+        os.symlink(root / "packages" / "cortex" / ".mcp.json",
+                   pkg / ".mcp.json")
+        rel = "packages/codex/.mcp.json"
+    proc = _run(root, "--check", *_targets("codex"))
+    assert proc.returncode == 1, proc.stdout
+    assert "Traceback" not in proc.stderr
+    assert f"codex: {rel}: a link, not in a fresh build" in proc.stdout
+    assert proc.stdout.count(rel + ":") == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+@pytest.mark.parametrize("which", ["packages", "plugin"])
+def test_a_linked_packages_or_plugin_folder_is_refused(tmp_path, which):
+    root = _copy_repo(tmp_path)
+    real = tmp_path / "elsewhere"
+    shutil.move(str(root / which), str(real))
+    os.symlink(real, root / which)
+    before = _tree(real)
+    target = "codex" if which == "packages" else "claude"
+    proc = _run(root, "--no-validate", *_targets(target))
+    assert proc.returncode == 1
+    assert f"{which} is a link; the build never writes through one" \
+        in proc.stdout
+    assert _tree(real) == before
+    proc = _run(root, "--check", *_targets(target))
+    assert proc.returncode == 1
+    assert f"{which}: a link; a committed package is a plain folder" \
+        in proc.stdout
+
+
+def test_check_reports_junk_committed_into_a_package(tmp_path):
+    root = _copy_repo(tmp_path)
+    pkg = root / "packages" / "cortex"
+    (pkg / ".DS_Store").write_bytes(b"\0")
+    (pkg / "__pycache__").mkdir()
+    (pkg / "__pycache__" / "x.cpython-312.pyc").write_bytes(b"\0")
+    proc = _run(root, "--check", *_targets("cortex"))
+    assert proc.returncode == 1
+    assert "packages/cortex/.DS_Store: not in a fresh build" in proc.stdout
+    assert ("packages/cortex/__pycache__/x.cpython-312.pyc: not in a fresh "
+            "build") in proc.stdout
+
+
+@pytest.mark.parametrize("version", ["0.5.0; rm -rf x", "0.5.0 x", "$(id)",
+                                     "0.5", "v0.5.0", ""])
+def test_a_version_that_isnt_plain_is_refused(tmp_path, version):
+    root = _copy_repo(tmp_path)
+    init = root / "plugin" / "engine" / "src" / "truequery" / "__init__.py"
+    init.write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    proc = _run(root, "--no-validate", *_targets("codex"))
+    if version == "0.5":
+        assert proc.returncode == 0  # a plain PEP 440 version
+        return
+    assert proc.returncode == 2
+    assert "is not a plain version" in proc.stderr or (
+        "no __version__ line" in proc.stderr)
+
+
+@pytest.mark.parametrize("version", ["0.6.0", "0.6.0b1", "1.0.0rc2",
+                                     "0.6.0.post1", "0.7.0.dev3"])
+def test_plain_versions_are_accepted(pk, version):
+    assert pk._PEP440.match(version)
+
+
+@pytest.mark.parametrize("name", ["../../etc", "Codex", "codex/..", "",
+                                  "-x", "a b"])
+def test_target_names_are_folders_under_targets_only(tmp_path, name):
+    root = _copy_repo(tmp_path)
+    evil = tmp_path / "etc"
+    evil.mkdir(exist_ok=True)
+    (evil / "target.py").write_text("raise SystemExit('ran')\n")
+    proc = _run(root, "--no-validate", f"--target={name}")
+    assert "ran" not in proc.stdout + proc.stderr
+    assert "is not a target name" in proc.stdout
+    assert proc.returncode == 1
+
+
+def test_codex_subtitle_fits_its_limit(source):
+    manifest = json.loads((ROOT / "packages" / "codex" / ".codex-plugin" /
+                           "plugin.json").read_text())
+    assert len(manifest["interface"]["shortDescription"]) <= 30
+
+
+def test_skill_version_comes_from_the_engine(tmp_path):
+    """generate_skill.py stamps the engine's version, so a release is:
+    bump the engine, generate, build (no second build)."""
+    text = (ROOT / "tools" / "generate_skill.py").read_text(encoding="utf-8")
+    assert "__init__.py" in text and "PLUGIN_JSON" not in text
 
 
 # ------------------------------------------------------ package contents

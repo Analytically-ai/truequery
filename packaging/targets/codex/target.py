@@ -29,8 +29,17 @@ MANAGES = "tree"
 CATEGORY = "Developer Tools"
 
 
+# Codex shows `interface.shortDescription` as the subtitle beside the
+# name: "required, at most 30 characters" (SOURCES.md, submission docs).
+SHORT_MAX = 30
+
+
 def plugin_json(source: pk.Source) -> dict:
     m = source.manifest
+    if len(m["short_description"]) > SHORT_MAX:
+        raise pk.BuildError(f"manifest.yaml: short_description is "
+                            f"{len(m['short_description'])} characters; "
+                            f"Codex allows {SHORT_MAX}")
     return {
         "name": m["name"],
         "version": source.version,

@@ -3,10 +3,9 @@
 # reads it from plugin/engine/src/truequery/__init__.py.
 name: truequery
 display_name: TrueQuery
-# One line, for agents that show a short and a long text.
-short_description: >-
-  One standard for data work, checked offline as your AI coding agent
-  works.
+# One line, for agents that show a short and a long text. At most 30
+# characters: Codex's limit for the subtitle shown with the name.
+short_description: Checks your agent's data work
 # The long text. Claude Code and Muse Code show this one (plugin.json).
 description: >-
   TrueQuery: one standard for data work, built into your AI coding agent.
