@@ -360,7 +360,8 @@ def test_check_reports_junk_committed_into_a_package(tmp_path):
 
 
 @pytest.mark.parametrize("version", ["0.5.0; rm -rf x", "0.5.0 x", "$(id)",
-                                     "0.5", "v0.5.0", ""])
+                                     "0.5", "v0.5.0", "",
+                                     "\u0660.\u0665.\u0660", "\uff10.5.0"])
 def test_a_version_that_isnt_plain_is_refused(tmp_path, version):
     root = _copy_repo(tmp_path)
     init = root / "plugin" / "engine" / "src" / "truequery" / "__init__.py"
@@ -377,11 +378,17 @@ def test_a_version_that_isnt_plain_is_refused(tmp_path, version):
 @pytest.mark.parametrize("version", ["0.6.0", "0.6.0b1", "1.0.0rc2",
                                      "0.6.0.post1", "0.7.0.dev3"])
 def test_plain_versions_are_accepted(pk, version):
-    assert pk._PEP440.match(version)
+    assert pk._PEP440.fullmatch(version)
+
+
+@pytest.mark.parametrize("version", ["0.5.0\n", "0.5.0\n truequery x",
+                                     "\u0660.5.0", "0.5.0+local"])
+def test_versions_with_newlines_or_other_digits_are_refused(pk, version):
+    assert not pk._PEP440.fullmatch(version)
 
 
 @pytest.mark.parametrize("name", ["../../etc", "Codex", "codex/..", "",
-                                  "-x", "a b"])
+                                  "-x", "a b", "codex\n"])
 def test_target_names_are_folders_under_targets_only(tmp_path, name):
     root = _copy_repo(tmp_path)
     evil = tmp_path / "etc"

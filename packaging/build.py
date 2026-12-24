@@ -51,9 +51,9 @@ MANAGES = ("files", "tree")
 _VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 # The version goes into shell commands (hooks, launchers), so it must be a
 # plain PEP 440 release, pre-release, post- or dev-release: nothing else.
-_PEP440 = re.compile(r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$")
+_PEP440 = re.compile(r"[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?")
 # A target name: a folder under packaging/targets/, nothing else.
-_TARGET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_TARGET_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 
 class BuildError(Exception):
@@ -121,7 +121,7 @@ def read_version(root: Path) -> str:
     if not found:
         raise BuildError(f"{init}: no __version__ line")
     version = found.group(1)
-    if not _PEP440.match(version):
+    if not _PEP440.fullmatch(version):
         raise BuildError(f"{init}: __version__ {version!r} is not a plain "
                          "version such as 0.5.0 or 0.6.0b1")
     return version
@@ -361,7 +361,7 @@ def targets_dir(root: Path) -> Path:
 
 
 def load_target(root: Path | str, name: str) -> Target:
-    if not isinstance(name, str) or not _TARGET_NAME.match(name):
+    if not isinstance(name, str) or not _TARGET_NAME.fullmatch(name):
         raise BuildError(f"{name!r} is not a target name (lowercase "
                          "letters, digits and -, a folder under "
                          "packaging/targets/)")
