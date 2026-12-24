@@ -2407,6 +2407,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="print copy-paste MCP config for a client without writing files "
              "(claude, cursor, vscode, codex, antigravity; alias: gemini)")
     p_mcp.set_defaults(func=cmd_mcp)
+
+    p_demo = sub.add_parser(
+        "demo",
+        help="run an offline SQLite demo showing a planted double count "
+             "and its receipt")
+    p_demo.add_argument(
+        "--keep", nargs="?", const="", default=None, metavar="DIR",
+        help="keep the demo folder after the run (default: remove it); "
+             "optionally name an empty or new folder")
+
+    def _run_demo(args):
+        from truequery.demo import cmd_demo
+        return cmd_demo(args)
+
+    p_demo.set_defaults(func=_run_demo)
     return parser
 
 
