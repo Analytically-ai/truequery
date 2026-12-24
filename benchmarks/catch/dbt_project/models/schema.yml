@@ -1,0 +1,20 @@
+version: 2
+
+models:
+  - name: stg_accounts
+    description: One row per account.
+    columns:
+      - name: account_id
+        tests: [unique, not_null]
+  - name: stg_invoices
+    description: One row per invoice.
+    columns:
+      - name: invoice_id
+        tests: [unique, not_null]
+      - name: account_id
+        tests: [not_null]
+  - name: stg_payments
+    description: One row per payment attempt.
+    columns:
+      - name: payment_id
+        tests: [unique, not_null]
