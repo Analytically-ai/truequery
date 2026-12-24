@@ -93,16 +93,62 @@ def _hook_command(harness: str) -> str:
     return f"truequery hook --harness {harness}"
 
 
+def _tool_name(payload: dict) -> str:
+    """Tool name from Antigravity's `toolCall.name` or flat `tool_name`."""
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+        return tc["name"]
+    name = payload.get("tool_name", payload.get("toolName", ""))
+    return name if isinstance(name, str) else ""
+
+
+def _tool_args(payload: dict) -> dict:
+    """Tool args dict from Antigravity's `toolCall.args` or `tool_input`."""
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+        return tc["args"]
+    tool_input = payload.get("tool_input", payload.get("toolArgs", {}))
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except ValueError:
+            return {}
+    return tool_input if isinstance(tool_input, dict) else {}
+
+
+def _project_root(payload: dict) -> str:
+    """Project directory: payload `cwd`, else `workspacePaths[0]`, else cwd.
+    Antigravity runs plugin hooks with the plugin folder as working directory,
+    so `cwd` / `workspacePaths[0]` keeps `.truequery/` in the user's project."""
+    claimed = payload.get("cwd")
+    if isinstance(claimed, str) and os.path.isdir(claimed):
+        return claimed
+    workspaces = payload.get("workspacePaths")
+    if isinstance(workspaces, list):
+        for entry in workspaces:
+            if isinstance(entry, str) and os.path.isdir(entry):
+                return entry
+    return os.path.abspath(".")
+
+
 def detect_harness(payload: dict) -> str:
     """Muse sets MUSE_SESSION_ID for every hook it runs (its own tools are
-    edit_file/write_file/multi_edit/bash); apply_patch payloads are
-    Codex; anything else is Claude."""
+    edit_file/write_file/multi_edit/bash); Antigravity sends camelCase
+    protojson (`hookEventName`, `rootConversationId`, `conversationId`,
+    `toolCall`, `continuationActive`); apply_patch payloads are Codex;
+    anything else is Claude."""
     if os.environ.get("MUSE_SESSION_ID"):
         return "muse"
-    tool_name = payload.get("tool_name", payload.get("toolName", ""))
-    if isinstance(tool_name, str) and tool_name == "apply_patch":
+    if (isinstance(payload.get("hookEventName"), str)
+            or isinstance(payload.get("rootConversationId"), str)
+            or isinstance(payload.get("conversationId"), str)
+            or isinstance(payload.get("toolCall"), dict)
+            or "continuationActive" in payload):
+        return "antigravity"
+    tool_name = _tool_name(payload)
+    if tool_name == "apply_patch":
         return "codex"
-    if isinstance(tool_name, str) and tool_name in MUSE_TOOLS:
+    if tool_name in MUSE_TOOLS:
         return "muse"
     return "claude"
 
@@ -110,11 +156,19 @@ def detect_harness(payload: dict) -> str:
 def session_key(harness: str, payload: dict) -> str | None:
     """The id that ties a session's events together. Muse's helper agents
     (its reminder agent) fire hook events under their own session id, but
-    MUSE_SESSION_ID always names the user's session, so Muse uses that."""
+    MUSE_SESSION_ID always names the user's session, so Muse uses that.
+    Antigravity ties subagents to the root conversation with
+    `rootConversationId`, falling back to `conversationId`."""
     if harness == "muse":
         env_id = os.environ.get("MUSE_SESSION_ID")
         if env_id:
             return env_id
+    if harness == "antigravity":
+        for field in ("rootConversationId", "conversationId"):
+            val = payload.get(field)
+            if isinstance(val, str) and val:
+                return val
+        return None
     session_id = payload.get("session_id")
     return session_id if isinstance(session_id, str) else None
 
@@ -132,29 +186,19 @@ def detect_event(payload: dict) -> str:
 
 def extract_paths(payload: dict) -> list[str]:
     """Edited file paths from a PostToolUse-style payload."""
-    tool_input = payload.get("tool_input", payload.get("toolArgs", {}))
-    if isinstance(tool_input, str):
-        try:
-            tool_input = json.loads(tool_input)
-        except ValueError:
-            tool_input = {}
-    if not isinstance(tool_input, dict):
-        tool_input = {}
-    direct = tool_input.get("file_path", tool_input.get("filePath"))
-    if direct:
-        return [direct]
-    # Muse edit_file/write_file carry the path as `path`.
-    direct = tool_input.get("path")
-    if direct:
-        return [direct]
+    tool_input = _tool_args(payload)
+    for key in ("file_path", "filePath", "path", "Path", "TargetFile"):
+        direct = tool_input.get(key)
+        if isinstance(direct, str) and direct:
+            return [direct]
     files = tool_input.get("file_paths", tool_input.get("filePaths"))
     if isinstance(files, list) and all(isinstance(f, str) for f in files):
         return files
-    tool_name = payload.get("tool_name", payload.get("toolName", ""))
-    if tool_name in SHELL_TOOLS:
-        workdir = tool_input.get("workdir")
-        return _paths_from_shell(tool_input.get("command", ""),
-                                 workdir if isinstance(workdir, str) else None)
+    if _tool_name(payload) in SHELL_TOOLS:
+        shell = _shell_command(payload)
+        if shell is not None:
+            return _paths_from_shell(shell[0], shell[1])
+        return []
     for key in ("command", "patch", "input"):
         paths = _paths_from_command(tool_input.get(key, ""))
         if paths:
@@ -187,9 +231,9 @@ def _paths_from_command(command) -> list[str]:
     return paths
 
 
-# Shell tools whose command may write a file: Muse's `bash` and Claude
-# Code's `Bash` (the plugin's PostToolUse matcher fires on both).
-SHELL_TOOLS = frozenset({"bash", "Bash"})
+# Shell tools whose command may write or run SQL: Muse's `bash`, Claude
+# Code's `Bash`, and Antigravity's `run_command`.
+SHELL_TOOLS = frozenset({"bash", "Bash", "run_command"})
 
 # `> f`, `>> f`, `1> f`, `&> f` (not `2>`, `>&2` or `<`), and `tee [-a] f`.
 _REDIRECT = re.compile(
@@ -228,22 +272,19 @@ is_sql_path = P.is_sql_path
 
 def _shell_command(payload: dict) -> tuple[str, str | None] | None:
     """(command, workdir) of a shell tool's payload, else None."""
-    if payload.get("tool_name", payload.get("toolName", "")) not in SHELL_TOOLS:
+    if _tool_name(payload) not in SHELL_TOOLS:
         return None
-    tool_input = payload.get("tool_input", payload.get("toolArgs", {}))
-    if isinstance(tool_input, str):
-        try:
-            tool_input = json.loads(tool_input)
-        except ValueError:
-            return None
-    if not isinstance(tool_input, dict):
-        return None
+    tool_input = _tool_args(payload)
     command = tool_input.get("command")
+    if command is None:
+        command = tool_input.get("CommandLine")
     if isinstance(command, list):
         command = " ".join(str(part) for part in command)
     if not isinstance(command, str):
         return None
     workdir = tool_input.get("workdir")
+    if workdir is None:
+        workdir = tool_input.get("Cwd")
     return command, workdir if isinstance(workdir, str) else None
 
 
@@ -1186,11 +1227,26 @@ def stop_block(results, chain: int, fresh: list) -> str:
     return "\n".join(lines)
 
 
-def envelope(harness: str, event: str, text: str, block: bool = True) -> dict:
-    """PostToolUse: hookSpecificOutput.additionalContext on every harness
-    (Codex documents it for PostToolUse too). Codex and Muse Stop take
-    decision/block + reason; Claude Stop takes additionalContext, which
-    its hooks docs define as non-error feedback that continues the turn."""
+def envelope(harness: str, event: str, text: str, block: bool = True,
+             payload: dict | None = None) -> dict:
+    """PostToolUse: hookSpecificOutput.additionalContext on Claude/Codex/Muse;
+    Antigravity takes strict camelCase protojson:
+    - SessionStart: {"injectSteps": [{"systemMessage": {"systemMessage": ...}}]} or {}
+    - PostToolUse: {"overwriteResult": "<original result>\\n\\n<text>"} (never replaces)
+    - Stop: {"decision": "continue", "reason": text} or {}
+    Codex and Muse Stop take decision/block + reason; Claude Stop takes
+    additionalContext."""
+    if harness == "antigravity":
+        if not text:
+            return {}
+        if event == "session_start":
+            return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+        if event == "stop":
+            return {"decision": "continue", "reason": text}
+        orig = payload.get("result") if isinstance(payload, dict) else None
+        combined = (f"{orig}\n\n{text}"
+                    if isinstance(orig, str) and orig else text)
+        return {"overwriteResult": combined}
     name = "Stop" if event == "stop" else "PostToolUse"
     # A nudge (block=False) never blocks: on every harness it goes back
     # as context only.
@@ -1332,7 +1388,7 @@ def _stop_text(root, session, dialect, continued, settings,
     # doesn't repeat them. Codex relies on the Stop block, so it still
     # carries every new finding there.
     said = (set(_reported_keys(session))
-            if harness in ("claude", "muse") else set())
+            if harness in ("claude", "muse", "antigravity") else set())
     results, block = stop_pass(root, session, dialect, continued,
                                settings=settings, config=config)
     if not block:
@@ -1767,24 +1823,27 @@ def main(args) -> int:
     started = time.monotonic()
     harness = args.harness
     event = getattr(args, "event", "auto")
+    def _noop(h: str) -> int:
+        if h == "antigravity":
+            print("{}")
+        return 0
+
     raw = read_stdin()
     if not raw.strip():
-        return 0  # missing launcher/input = silent no-op
+        return _noop(harness)  # missing launcher/input = silent no-op
     try:
         payload = json.loads(raw)
     except ValueError:
-        return 0
+        return _noop(harness)
     if not isinstance(payload, dict):
-        return 0
+        return _noop(harness)
     if harness == "auto":
         harness = detect_harness(payload)
-    if harness not in ("claude", "codex", "muse"):
-        return 0  # only Claude Code, Codex and Muse are supported
+    if harness not in ("claude", "codex", "muse", "antigravity"):
+        return 0  # only Claude Code, Codex, Muse and Antigravity are supported
     if event == "auto":
         event = detect_event(payload)
-    claimed = payload.get("cwd")
-    root = (claimed if isinstance(claimed, str)
-            and os.path.isdir(claimed) else os.path.abspath("."))
+    root = _project_root(payload)
     paths = []
     contract_edits = []
     ignores_edits = []
@@ -1815,9 +1874,10 @@ def main(args) -> int:
             # all: a reminder, a skill load), and no SQL run through the shell
             # with hook_result_checks on: a silent no-op that never loads or
             # saves the session.
-            return 0
+            return _noop(harness)
     # A continued turn extends the chain (bounded); a new turn resets it.
-    continued = payload.get("stop_hook_active") is True
+    continued = (payload.get("stop_hook_active") is True
+                 or payload.get("continuationActive") is True)
     session = load_session(root, session_key(harness, payload))
     # The record was taken this session (the marker says so) and is gone:
     # never take it again in silence (it would hide what changed). One an
@@ -1853,7 +1913,13 @@ def main(args) -> int:
         # nothing (what SessionStart prints goes into the agent's context).
         if save_session(root, session) and need_marker:
             _write_marker_quietly(root, session)
-        return 0
+        return _noop(harness)
+    if harness == "antigravity" and event == "stop" and continued:
+        # Antigravity's Stop contract: when continuationActive is true, do not
+        # send the turn back again.
+        if save_session(root, session) and need_marker:
+            _write_marker_quietly(root, session)
+        return _noop(harness)
     notice = None
     updated = None  # rule-settings baseline result, see _settings_baseline
     block = False  # only result-check nudges alone stay non-blocking
@@ -1977,7 +2043,7 @@ def main(args) -> int:
             # Said once, never blocking: an update is not a settings change.
             text = updated if text is None else updated + "\n" + text
     except Exception:
-        return 0  # never break the session
+        return _noop(harness)  # never break the session
     finally:
         if save_session(root, session) and need_marker:
             _write_marker_quietly(root, session)
@@ -1991,7 +2057,7 @@ def main(args) -> int:
         except OSError:
             pass
     if not text:
-        return 0
+        return _noop(harness)
     block = block or notice is not None
-    print(json.dumps(envelope(harness, event, text, block)))
+    print(json.dumps(envelope(harness, event, text, block, payload=payload)))
     return 0
