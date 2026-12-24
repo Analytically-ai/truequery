@@ -35,6 +35,15 @@ agents:
       after_edit: PostToolUse
       end_of_turn: Stop
     after_edit_tools: [edit_file, write_file, multi_edit, apply_patch, bash]
+  codex:
+    harness: codex
+    events:
+      session_start: SessionStart
+      after_edit: PostToolUse
+      end_of_turn: Stop
+    # Codex reports file edits as `apply_patch` (with the patch text in
+    # tool_input.command) and shell commands as `Bash`.
+    after_edit_tools: [apply_patch, Bash]
   cortex:
     # Cortex Code has hooks (docs in packaging/targets/cortex/SOURCES.md),
     # but the engine has no Cortex harness yet (`truequery hook --harness`

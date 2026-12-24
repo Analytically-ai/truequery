@@ -93,10 +93,16 @@ class Source:
                 for arg in self.hooks["published_command"]]
 
     def skill_files(self) -> list[Path]:
-        """Every file of the skill folder, relative to it, sorted."""
-        return sorted(p.relative_to(self.skill_dir)
-                      for p in self.skill_dir.rglob("*")
-                      if p.is_file() and not _ignored(p))
+        """Every file of the skill folder, relative to it, sorted. A link
+        in it is an error: it could copy a file from outside the repo
+        into every package."""
+        files = []
+        for p in self.skill_dir.rglob("*"):
+            if p.is_symlink():
+                raise BuildError(f"{p}: a link in the skill folder")
+            if p.is_file() and not _ignored(p):
+                files.append(p.relative_to(self.skill_dir))
+        return sorted(files)
 
 
 def _ignored(path: Path) -> bool:
@@ -177,9 +183,18 @@ def json_text(obj, *, sort_keys: bool = True) -> str:
 
 
 def _safe_path(out_dir: Path, rel: str | Path) -> Path:
+    """out_dir/rel, refusing a path that could land outside out_dir: an
+    absolute path, `..`, or a link at out_dir or any folder under it."""
     rel = Path(rel)
-    if rel.is_absolute() or ".." in rel.parts:
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
         raise BuildError(f"{rel}: a package path is relative and has no ..")
+    here = out_dir
+    for part in (None, *rel.parts[:-1]):
+        if part is not None:
+            here = here / part
+        if here.is_symlink():
+            raise BuildError(f"{here}: a link; the build never writes "
+                             "through one")
     return out_dir / rel
 
 
@@ -216,6 +231,57 @@ def copy_skill(source: Source, out_dir: Path,
         text = (source.skill_dir / name).read_text(encoding="utf-8")
         written.append(write_text(out_dir, Path(rel) / name, text))
     return written
+
+
+_LAUNCHER_SH = """#!/bin/sh
+# `truequery` for the agent, in TrueQuery's package for {agent}. The skill
+# runs this launcher (`../../bin/truequery` from its folder) when another
+# `truequery` comes first on PATH. It runs the engine this package was
+# built with, from PyPI, through uv's `uvx`; nothing is installed into the
+# user's own Python.
+if command -v uvx >/dev/null 2>&1; then
+  exec uvx --from "truequery=={version}" truequery "$@"
+fi
+echo "truequery: this TrueQuery package runs its checker with uv's uvx, which isn't installed. Install uv from https://docs.astral.sh/uv/ and try again." >&2
+exit 127
+"""
+
+_LAUNCHER_CMD = """@echo off
+rem `truequery` for the agent on Windows, in TrueQuery's package for
+rem {agent}. It runs the engine this package was built with, from PyPI,
+rem through uv's uvx (the sh script beside this file does the same).
+where uvx >nul 2>nul
+if errorlevel 1 (
+  echo truequery: this TrueQuery package runs its checker with uv's uvx, which isn't installed. Install uv from https://docs.astral.sh/uv/ and try again. 1>&2
+  exit /b 127
+)
+uvx --from "truequery=={version}" truequery %*
+exit /b %ERRORLEVEL%
+"""
+
+
+_GITATTRIBUTES = """# Line endings for this package's launchers in any checkout.
+bin/truequery      text eol=lf
+bin/truequery.cmd  text eol=crlf
+"""
+
+
+def write_launchers(source: Source, out_dir: Path, agent: str) -> list[Path]:
+    """bin/truequery, bin/truequery.cmd and a .gitattributes that pins
+    their line endings, for a package that runs the
+    published engine (see packaging/targets/README.md). `agent` is the
+    agent's display name, for the comment only."""
+    fill = {"agent": agent, "version": source.version}
+    return [
+        # A Windows checkout with core.autocrlf would give the sh launcher
+        # CRLF endings, which sh can't run: pin them in the package itself,
+        # as the repo's own .gitattributes does for plugin/bin/.
+        write_text(out_dir, ".gitattributes", _GITATTRIBUTES),
+        write_text(out_dir, Path("bin") / "truequery",
+                   _LAUNCHER_SH.format(**fill), executable=True),
+        write_text(out_dir, Path("bin") / "truequery.cmd",
+                   _LAUNCHER_CMD.format(**fill)),
+    ]
 
 
 # --------------------------------------------------------------- results
@@ -351,26 +417,45 @@ def build_into(source: Source, out_root: Path, names: Iterable[str]
             continue
         outcome.output = target.output
         out_dir = out_root / target.output
-        if target.manages == "tree" and out_dir.exists():
-            if out_dir.is_symlink() or not out_dir.is_dir():
+        stage = None
+        if target.manages == "tree":
+            if out_dir.is_symlink() or (out_dir.exists()
+                                        and not out_dir.is_dir()):
                 outcome.error = f"{target.output} is not a plain folder"
                 continue
-            shutil.rmtree(out_dir)
+            # Build beside the package, then swap it in: a build that fails
+            # half-way leaves the committed package as it was.
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}-build-",
+                                          dir=out_dir.parent))
+            os.chmod(stage, 0o755)
         try:
-            written = target.build(source, out_dir)
+            written = target.build(source, stage or out_dir)
         except BuildError as exc:
             outcome.error = str(exc)
+            if stage is not None:
+                shutil.rmtree(stage)
             continue
+        base = stage or out_dir
+        found = []
         for path in sorted(set(written)):
-            rel = _rel(out_root, path)
+            inner = _rel(base, path)
+            rel = (Path(target.output) / inner).as_posix()
             data = Path(path).read_bytes()
             prior = owners.get(rel)
             if prior and prior[1] != data:
+                if stage is not None:
+                    shutil.rmtree(stage)
                 raise BuildError(f"{rel}: written by {prior[0]} and {name} "
                                  "with different contents")
             owners.setdefault(rel, (name, data))
-            outcome.files.append(rel)
+            found.append(rel)
             outcome.bytes += len(data)
+        outcome.files = found
+        if stage is not None:
+            if out_dir.exists():
+                shutil.rmtree(out_dir)
+            os.replace(stage, out_dir)
     return outcomes
 
 
@@ -401,6 +486,7 @@ def check(source: Source, names: Iterable[str]) -> tuple[list[Outcome],
     in source.root. Returns the outcomes and one line per difference;
     no lines means the committed packages are a fresh build."""
     problems: list[str] = []
+    seen: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="tq-packages-") as tmp:
         tmp_root = Path(tmp)
         outcomes = build_into(source, tmp_root, names)
@@ -409,6 +495,9 @@ def check(source: Source, names: Iterable[str]) -> tuple[list[Outcome],
                 problems.append(f"{outcome.name}: {outcome.error}")
                 continue
             for rel in outcome.files:
+                if rel in seen:
+                    continue   # shared with an earlier target: said once
+                seen.add(rel)
                 if not _same(tmp_root / rel, source.root / rel):
                     state = ("missing" if not (source.root / rel).exists()
                              else "differs")

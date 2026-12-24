@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "uvx --from truequery==0.5.0 truequery hook --harness codex",
+            "type": "command"
+          }
+        ],
+        "matcher": "^apply_patch$|^Bash$"
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "uvx --from truequery==0.5.0 truequery hook --harness codex",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "uvx --from truequery==0.5.0 truequery hook --harness codex",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
