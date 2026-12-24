@@ -227,3 +227,32 @@ def test_lookup_chain_without_a_declared_key_stays_flagged(tmp_path):
     tell a lookup from a child table. Declaring the key is the fix."""
     found = _check(tmp_path, LOOKUP_CHAIN)
     assert len(found) == 1
+
+
+# -- other spellings ----------------------------------------------------------
+
+def test_count_one_after_right_join_is_flagged(tmp_path):
+    found = _check(tmp_path, RJ.replace("COUNT(*)", "COUNT(1)"), ["customers"])
+    assert len(found) == 1
+
+
+def test_parenthesized_left_side_is_several_tables(tmp_path):
+    sql = """\
+SELECT c.id, COUNT(*) AS n
+FROM (orders o LEFT JOIN payments p ON p.order_id = o.id)
+RIGHT JOIN customers c ON o.customer_id = c.id
+GROUP BY c.id;
+"""
+    found = _check(tmp_path, sql, ["customers", "payments"])
+    assert len(found) == 1
+    assert "COUNT(o.<key>)" in found[0]["fix"]
+
+
+def test_right_join_using_the_nullable_side_key_is_quiet(tmp_path):
+    sql = """\
+SELECT o.status, COUNT(*) AS n
+FROM customers c
+RIGHT JOIN orders o USING (id)
+GROUP BY o.status;
+"""
+    assert _check(tmp_path, sql, ["customers"]) == []

@@ -8,6 +8,17 @@
   smoke/grade.py <folder>` grades an agent's session from what TrueQuery
   recorded in the folder, never from what the agent said. CI runs it on
   every job. Nothing in the `truequery` package changed.
+- **`sql/count-star-after-left-join` reads RIGHT and FULL joins the right
+  way round.** In `a RIGHT JOIN b`, `b` is the table kept whole and `a` the
+  one that can be NULL. The check used to treat `b` as the NULL side, so a
+  declared key on `b` hid a real miscount and the fix named the wrong
+  table. Now a `COUNT(*)` after a `RIGHT JOIN` is quiet only when `a` is one
+  table joined on its own declared key, and after a `FULL JOIN` only when
+  both sides are. The fix names the table that can be NULL. **What changed
+  for you:** a `RIGHT JOIN` or `FULL JOIN` query that passed can now have
+  this finding (exit 1), and one whose NULL side is a lookup joined on its
+  declared key no longer does. `LEFT JOIN` queries get the same findings
+  as before.
 
 ## 0.5.0 (2026-12-21)
 

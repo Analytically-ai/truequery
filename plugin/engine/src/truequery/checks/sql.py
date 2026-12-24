@@ -1255,6 +1255,61 @@ def _outer_joins(sel):
     return [join for join in sel.args.get("joins", []) if _join_side(join)]
 
 
+def _nullable_sides(sel):
+    """(join, the FROM item it can fill with NULLs) for each outer join of
+    this SELECT, in order. A LEFT JOIN's nullable side is its right-hand
+    item. A RIGHT JOIN's is everything to its left: one item when it is
+    the first join, else None (several tables, which one key can't show to
+    match once). A FULL JOIN gives both, so both must match once."""
+    joins = sel.args.get("joins") or []
+    out = []
+    for join in _outer_joins(sel):
+        side = _join_side(join)
+        if side in ("LEFT", "FULL"):
+            out.append((join, join.this))
+        if side in ("RIGHT", "FULL"):
+            out.append((join, _left_item(join, sel, joins)))
+    return out
+
+
+def _left_item(join, sel, joins):
+    """The FROM item to the left of the first join, or None for a later
+    join or a parenthesized join (`(a JOIN b) RIGHT JOIN c`): its left
+    side is several tables."""
+    if not joins or joins[0] is not join:
+        return None
+    from_ = sel.args.get("from_")
+    item = from_.this if from_ is not None else None
+    inner = item
+    while isinstance(inner, exp.Subquery):
+        inner = inner.this
+    if inner is not None and inner.args.get("joins"):
+        return None
+    return item
+
+
+def _left_side_display(join, sel):
+    """For the fix text when a RIGHT JOIN's left side is several tables:
+    the first of them that its ON names, else the first table."""
+    from_ = sel.args.get("from_")
+    items = [from_.this] if from_ is not None else []
+    for other in sel.args.get("joins") or []:
+        if other is join:
+            break
+        items.append(other.this)
+    named = {}
+    for item in items:
+        for node in (item, *item.find_all(exp.Table)):
+            if _alias_display(node) != "?":
+                named.setdefault(_alias_key(node), node)
+    on = join.args.get("on")
+    for col in on.find_all(exp.Column) if on is not None else []:
+        table = col.args.get("table")
+        if table is not None and _ident_key(table) in named:
+            return _alias_display(named[_ident_key(table)])
+    return _alias_display(next(iter(named.values()))) if named else "?"
+
+
 def _cte_source(stmt, name):
     """Base table of the CTE called name (lowercased) when the CTE keeps
     that table's grain (one FROM table, no joins, no GROUP BY), else None.
@@ -1281,7 +1336,11 @@ def _rhs_base_table(join, stmt):
     customers), schema-qualified when written so; a name that is a CTE
     resolves to the CTE's source table. A derived table resolves through
     its alias only when that names a CTE."""
-    rhs = join.this
+    return _item_base_table(join.this, stmt)
+
+
+def _item_base_table(rhs, stmt):
+    """_rhs_base_table for any one FROM item (a RIGHT JOIN's left side)."""
     if rhs is None:
         return ""
     if isinstance(rhs, exp.Table) and rhs.name:
@@ -1320,11 +1379,17 @@ def _on_columns_for(join, rhs_alias):
 def _is_lookup_join(join, stmt, keys):
     """The ON predicate covers one declared candidate key of the nullable
     side, so the join matches at most one row and COUNT(*) stays correct."""
-    rhs = join.this
+    return _side_is_lookup(join, join.this, stmt, keys)
+
+
+def _side_is_lookup(join, rhs, stmt, keys):
+    """The join's ON covers one declared candidate key of the FROM item
+    rhs (either side of the join), so each row of the other side meets
+    at most one row of it."""
     if rhs is None:
         return False
     alias = _alias_key(rhs).split(":", 1)[-1]
-    base = _rhs_base_table(join, stmt)
+    base = _item_base_table(rhs, stmt)
     if not base:
         return False
     # Plain and schema-qualified spellings share one entry: contracts
@@ -1343,7 +1408,7 @@ def _matches_once_by_construction(join, sel):
     must also read that side outside the ON clause: joining a unique side
     nothing reads changes no row, so COUNT(*) was meant to count it."""
     if _join_side(join) != "LEFT":
-        return False  # RIGHT / FULL: the left side is nullable too
+        return False  # RIGHT / FULL: the left side is nullable; not read here
     query, renames = _joined_query(join)
     if query is None:
         return False
@@ -1597,19 +1662,23 @@ def count_star_after_left_join(stmt, loc, ctx):
         if id(sel) in seen:
             continue
         seen.add(id(sel))
-        # Lookup suppression: when every outer join at this level
-        # matches at most one row (the SQL builds the nullable side that
-        # way, or ON covers a declared key of it), COUNT(*) counts
-        # preserved rows correctly.
-        unproved = [join for join in _outer_joins(sel)
-                    if not _matches_once_by_construction(join, sel)]
+        # Lookup suppression: when every nullable side at this level
+        # matches at most one row (the SQL builds it that way, or ON
+        # covers a declared key of it), COUNT(*) counts preserved rows
+        # correctly.
+        unproved = [(join, side) for join, side in _nullable_sides(sel)
+                    if not (side is join.this
+                            and _matches_once_by_construction(join, sel))]
         if not unproved:
             continue
-        if keys and all(_is_lookup_join(join, stmt, keys)
-                        for join in unproved):
+        open_ = [(join, side) for join, side in unproved
+                 if not (keys and _side_is_lookup(join, side, stmt, keys))]
+        if not open_:
             loc.suppressed.append("sql/count-star-after-left-join")
             continue
-        alias = _alias_display(unproved[0].this)
+        join, side = open_[0]
+        alias = (_alias_display(side) if side is not None
+                 else _left_side_display(join, sel))
         out.append((count,
                     "COUNT(*) over an outer join counts 1 for unmatched rows",
                     f"count the nullable-side key instead, e.g. "
