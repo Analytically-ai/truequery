@@ -133,7 +133,7 @@ def test_a_measured_key_finds_the_double_count(club):
     assert m["reconfirmed"] is True and m["measured_rows"] == 60 and m["rows_now"] == 60
     assert len(m["measured_at"]) == 10
     assert acc["why"].endswith(
-        f"(key account_id: measured by truequery init --measure on "
+        f"(key account_id: measured by truequery init --from-db --measure on "
         f"{m['measured_at']} over 60 rows, re-confirmed now over 60 rows)")
 
 
@@ -375,7 +375,7 @@ def _hook_check(root: Path, rel: str):
 def test_the_hook_finds_the_same_double_count(club):
     outcome = _hook_check(club, "q/wrong.sql")
     assert outcome.status == "finding" and RC.FANOUT in outcome.open_slugs
-    assert "(key account_id: measured by truequery init --measure on " in outcome.lines[0]
+    assert "(key account_id: measured by truequery init --from-db --measure on " in outcome.lines[0]
 
 
 def test_the_hook_takes_an_unconfirmed_key_as_not_a_clean_pass(club):
@@ -471,7 +471,7 @@ def test_verify_replaces_count_star_on_a_measured_key(tmp_path, isolated_home):
     [passed] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
     assert passed["metrics"]["key_source"] == "measured"
     assert passed["metrics"]["reconfirmed"] is True
-    assert "(key id: measured by truequery init --measure on " in passed["why"]
+    assert "(key id: measured by truequery init --from-db --measure on " in passed["why"]
 
 
 def test_count_star_stays_when_the_measured_key_repeats_now(tmp_path, isolated_home):

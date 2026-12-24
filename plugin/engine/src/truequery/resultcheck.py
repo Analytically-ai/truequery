@@ -1485,8 +1485,8 @@ def key_note(key, metrics: dict) -> str:
         return (f" (key {keyname}: declared by a dbt test, not enforced by "
                 "the database)")
     if source == MEASURED and metrics.get("reconfirmed"):
-        return (f" (key {keyname}: measured by truequery init --measure on "
-                f"{metrics['measured_at']} over {_rows(metrics['measured_rows'])}, "
+        return (f" (key {keyname}: measured by truequery init --from-db "
+                f"--measure on {metrics['measured_at']} over {_rows(metrics['measured_rows'])}, "
                 f"re-confirmed now over {_rows(metrics['rows_now'])})")
     return ""
 
