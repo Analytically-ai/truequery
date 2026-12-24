@@ -22,6 +22,7 @@ the hooks can import this module's constants and stay offline
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -1332,17 +1333,54 @@ def _rows(value: int) -> str:
 
 
 # -- the checks -----------------------------------------------------------------
+class KeyIndex(dict):
+    """The keys the result checks may use, by table name (lowercase):
+    confirmed contracts' keys as the dict itself, then, after the
+    database's own keys, `later`: (source, {name: [key, ...]}) tiers, such
+    as the dbt manifest's unique tests. A plain dict works too: contracts
+    only."""
+
+    def __init__(self, keys: dict | None = None,
+                 later: list | None = None) -> None:
+        super().__init__(keys or {})
+        self.later: list[tuple[str, dict]] = list(later or [])
+
+
+# Where a key came from, as `key_source` in a finding's metrics.
+CONTRACT, DATABASE, DBT = "contract", "database", "dbt"
+
+
 def _key_for(name: str, node, contract_keys: dict, adapter,
              dialect: str) -> tuple[str, ...] | None:
-    """T's key: a confirmed contract's `keys:` (`shop.orders`, then the bare
-    `orders`), else the catalog's primary key, else its first unique key.
-    On Postgres the name resolves as Postgres would (`to_regclass`: a bare
-    name through the role's `search_path`), so a same-named table in
-    another schema never lends its key."""
+    return key_and_source(name, node, contract_keys, adapter, dialect)[0]
+
+
+def key_and_source(name: str, node, contract_keys: dict, adapter,
+                   dialect: str) -> tuple[tuple[str, ...] | None, str | None]:
+    """(T's key, where it came from), in this order: a confirmed contract's
+    `keys:` (`shop.orders`, then the bare `orders`); the catalog's primary
+    key, else its first unique key; then the later tiers of a `KeyIndex`
+    (the dbt manifest's tests). On Postgres the name resolves as Postgres
+    would (`to_regclass`: a bare name through the role's `search_path`),
+    so a same-named table in another schema never lends its key."""
     bare = name.rpartition(".")[2]
     keys = contract_keys.get(name.lower()) or contract_keys.get(bare.lower())
     if keys:
-        return tuple(keys[0])
+        return tuple(keys[0]), CONTRACT
+    found = _catalog_key(name, node, bare, adapter, dialect)
+    if found:
+        return found, DATABASE
+    for source, tier in getattr(contract_keys, "later", ()):
+        # Only the name as the query writes it: the tier was built for this
+        # query, each name already resolved on this connection.
+        keys = tier.get(name.lower())
+        if keys:
+            return tuple(keys[0]), source
+    return None, None
+
+
+def _catalog_key(name: str, node, bare: str, adapter,
+                 dialect: str) -> tuple[str, ...] | None:
     relation = None
     try:
         resolve = getattr(adapter, "resolve_relation", None)
@@ -1507,17 +1545,16 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                alias)
             continue
         if alias not in keys:
-            keys[alias] = _key_for(name, node, contract_keys, runner.adapter,
-                                   runner.dialect)
-        key = keys[alias]
+            keys[alias] = key_and_source(name, node, contract_keys,
+                                         runner.adapter, runner.dialect)
+        key, source = keys[alias]
         if not key:
             failed_alias.add(alias)
             na(f"no confirmed key for {name}", name)
             continue
         wtext = None if window is None else window_text(window)
         written = aggs   # as the query has them, for joinedrows below
-        if _groups_hold_key(shape, alias, key, window) and not _declared_key(
-                name, contract_keys):
+        if _groups_hold_key(shape, alias, key, window) and source == DATABASE:
             # Each group holds one row of the table: its repeats all carry
             # the same value, so an average of them is that value.
             aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
@@ -1528,7 +1565,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                     f"no fan-out effect on {name}{at}: each {group} is one "
                     f"{name} row, so AVG over it is that row's value",
                     "", scoped({"table": name, "key": list(key),
-                                "avg_within_key": True,
+                                "key_source": source, "avg_within_key": True,
                                 **({"window": wtext} if wtext else {})})))
                 continue
         sql = fanout_sql(shape, alias, key, runner.dialect, window)
@@ -1539,7 +1576,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                                      scoped({"table": name})))
             continue
         joined, distinct = (int(v or 0) for v in res.rows[0])
-        metrics = scoped({"table": name, "key": list(key),
+        metrics = scoped({"table": name, "key": list(key), "key_source": source,
                           "joined_rows": joined, "distinct_keys": distinct})
         if wtext:
             metrics["window"] = wtext
@@ -1567,7 +1604,8 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
-                                                 flat, window is not None),
+                                                 flat, window is not None,
+                                                 runner.dialect),
                                      metrics))
         else:
             out.append(ResultFinding(FANOUT, "warning", "pass", target,
@@ -1577,14 +1615,6 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
     for note in notes:
         na(note)
     return None
-
-
-def _declared_key(name: str, contract_keys: dict) -> bool:
-    """The key comes from a contract, which the database doesn't enforce:
-    it may repeat in the data, so it proves no group is one row."""
-    bare = name.rpartition(".")[2]
-    return bool(contract_keys.get(name.lower())
-                or contract_keys.get(bare.lower()))
 
 
 def _groups_hold_key(shape, alias, key, window) -> bool:
@@ -1628,7 +1658,11 @@ def _agg_effect(measures, alias, name, window: str | None = None) -> str:
     return "; ".join(bits)
 
 
-def _fanout_fix(shape, alias, name, key, measures, window=False) -> str:
+_PLAIN_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+def _fanout_fix(shape, alias, name, key, measures, window=False,
+                dialect: str | None = None) -> str:
     others = [a for a in shape.sources if a != alias]
     used = set()
     select = shape.select
@@ -1640,7 +1674,11 @@ def _fanout_fix(shape, alias, name, key, measures, window=False) -> str:
     filtering = [a for a in others if a not in used]
     names = [shape.sources[a][0] or a for a in filtering]
     kinds = {type(a).__name__ for al, a in measures if al == alias}
-    keytext = ", ".join(f"{alias}.{k}" for k in key)
+    # A key column with a space or a capital is quoted as the database
+    # needs it (`b."Order ID"`).
+    keytext = ", ".join(exp.Column(
+        this=exp.to_identifier(k, quoted=not _PLAIN_NAME.fullmatch(k)),
+        table=exp.to_identifier(alias)).sql(dialect=dialect) for k in key)
     # Most databases have no COUNT(DISTINCT …) as a window.
     if kinds == {"Count"} and not window:
         return f"count each {name} row once: COUNT(DISTINCT {keytext})"

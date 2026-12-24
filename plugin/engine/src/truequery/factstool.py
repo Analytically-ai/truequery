@@ -365,17 +365,21 @@ def _dbt_overlay(root: str, out: Facts) -> None:
         return
     if found is None:
         return
+    # A table of the facts is the relation a test is on only when both
+    # name the same schema and table (`main.orders`): a bare name never
+    # matches, so `raw.orders` shows nothing from a model built as
+    # `analytics.orders`. Two relations with that schema and table lend
+    # nothing.
     claimed: dict[str, set] = {}
     for rel in found.relations:
-        for form in rel.forms():
-            claimed.setdefault(form, set()).add(rel.unique_id)
+        if rel.schema:
+            claimed.setdefault(f"{rel.schema}.{rel.name}".lower(), set()).add(
+                rel.unique_id)
     tables: dict[str, list[Table]] = {}
     for t in out.tables:
-        for form in (t.name.lower(), t.bare.lower()):
-            uid = claimed.get(form)
-            if uid and len(uid) == 1:
-                tables.setdefault(next(iter(uid)), []).append(t)
-                break
+        uid = claimed.get(t.name.lower()) if "." in t.name else None
+        if uid and len(uid) == 1:
+            tables.setdefault(next(iter(uid)), []).append(t)
     if not tables:
         return
     out.dbt = keylookup._shown(found.path, root)

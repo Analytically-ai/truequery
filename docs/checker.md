@@ -191,7 +191,10 @@ top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE el
 ```
 
 `result/join-fanout` fails when a join repeats a table's rows and the query
-adds up, averages or counts that table's columns. A `COUNT` of the table's
+adds up, averages or counts that table's columns. It needs the table's key,
+taken in this order: a confirmed contract, the database's own primary or
+unique key, then a `unique` test in the project's dbt manifest
+([dbt.md](dbt.md)); `key_source` in `--json` and the evidence says which. A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when
 the query gives a sign and the data confirms it:
 
@@ -245,8 +248,8 @@ over a table whose key (from the database: a primary or unique key) is in
 the `GROUP BY` or `PARTITION BY` passes: each group holds one of its rows,
 so the average is that row's value (not `STDDEV` or `VARIANCE`: the
 sample forms give NULL for one row and 0 for its repeats). A key from a
-contract alone isn't
-enough there: the database doesn't enforce it. A window
+contract or a dbt test alone isn't enough there: the database doesn't
+enforce it. A window
 beside a function TrueQuery doesn't know isn't measured: the function may
 be an aggregate.
 

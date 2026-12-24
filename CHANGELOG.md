@@ -15,11 +15,14 @@
 
   **What changed for you:** in a dbt project with a manifest,
   `verify --query` and the hook's result checks take a table's key from
-  the manifest when no confirmed contract names that table, so
-  `result/join-fanout` can now find a double count (exit 1) where it said
-  "no confirmed key" before. `verify --query` prints a line naming the keys
-  it took from the manifest, and one when the manifest is older than the
-  project's files; `--dbt-manifest PATH` gives the file. The checker also
+  the manifest when no confirmed contract names that table and the
+  database declares none, and only when the name the query writes resolves
+  on the connection to the table the test is on. So `result/join-fanout`
+  can now find a double count (exit 1) where it said "no confirmed key"
+  before. `verify --query` and a hook finding name the keys taken from the
+  manifest, and say when the manifest is out of date (a project file newer
+  than it, or one it lists gone); `key_source` in `--json` and the evidence
+  says where each key came from. `--dbt-manifest PATH` gives the file. The checker also
   adds the manifest's keys to those it reads from schema YAML.
 
 ## 0.5.0 (2026-12-21)
