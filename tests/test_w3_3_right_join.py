@@ -6,7 +6,7 @@ rule used to read the right-hand table as the nullable side for every outer
 join, so a declared key on b (the preserved side) hid the miscount, and the
 fix text named the wrong table.
 
-Generic shapes only: customers, orders, payments, regions, accounts.
+Generic shapes only: customers, orders, payments, regions, accounts, tiers.
 """
 import pytest
 
@@ -22,7 +22,7 @@ KEYS = {
     "regions": "[id]",
     "accounts": "[id]",
     "profiles": "[account_id]",
-    "colours": "[id]",
+    "tiers": "[id]",
 }
 
 
@@ -211,19 +211,19 @@ GROUP BY o.id;
 # -- Amendment 1: COUNT(*) over a JOIN b LEFT JOIN c, c a lookup by its key ---
 
 LOOKUP_CHAIN = """\
-SELECT 100.0 * COUNT(CASE WHEN c.name = 'blue' THEN 1 END) / COUNT(*) AS pct
-FROM people p
-JOIN teams t ON t.id = p.team_id
-LEFT JOIN colours c ON c.id = p.colour_id;
+SELECT 100.0 * COUNT(CASE WHEN s.tier = 'gold' THEN 1 END) / COUNT(*) AS share
+FROM accounts a
+JOIN branches b ON b.id = a.branch_id
+LEFT JOIN tiers s ON s.id = a.tier_id;
 """
 
 
 def test_lookup_chain_with_a_declared_key_is_quiet(tmp_path):
-    assert _check(tmp_path, LOOKUP_CHAIN, ["colours"]) == []
+    assert _check(tmp_path, LOOKUP_CHAIN, ["tiers"]) == []
 
 
 def test_lookup_chain_without_a_declared_key_stays_flagged(tmp_path):
-    """Nothing in the SQL says colours.id is unique, so the checker can't
+    """Nothing in the SQL says tiers.id is unique, so the checker can't
     tell a lookup from a child table. Declaring the key is the fix."""
     found = _check(tmp_path, LOOKUP_CHAIN)
     assert len(found) == 1
@@ -272,3 +272,89 @@ GROUP BY o.id;
     found = _check(tmp_path, sql, ["customers"])
     assert len(found) == 1
     assert "COUNT(f.<key>)" in found[0]["fix"]
+
+
+# -- review round 1: a side the SQL builds to match once ----------------------
+
+PER_CUSTOMER = "(SELECT customer_id, SUM(amount) AS spent FROM orders GROUP BY customer_id)"
+
+LEFT_BUILT_ONCE = f"""\
+SELECT c.region, COUNT(*) AS n_customers, SUM(t.spent) AS spent
+FROM {PER_CUSTOMER} t
+RIGHT JOIN customers c ON t.customer_id = c.id
+GROUP BY c.region;
+"""
+
+
+@pytest.mark.parametrize("tables", [(), ("customers",)], ids=["no-key", "key"])
+def test_right_join_left_side_built_to_match_once_is_quiet(tmp_path, tables):
+    """t has one row per customer, so each customer is one row and
+    COUNT(*) counts customers, as in the LEFT JOIN mirror."""
+    assert _check(tmp_path, LEFT_BUILT_ONCE, tables) == []
+
+
+def test_left_join_mirror_of_built_once_is_quiet(tmp_path):
+    sql = f"""\
+SELECT c.region, COUNT(*) AS n_customers, SUM(t.spent) AS spent
+FROM customers c
+LEFT JOIN {PER_CUSTOMER} t ON t.customer_id = c.id
+GROUP BY c.region;
+"""
+    assert _check(tmp_path, sql, ["customers"]) == []
+
+
+def test_right_join_left_cte_built_to_match_once_is_quiet(tmp_path):
+    sql = f"""\
+WITH t AS {PER_CUSTOMER}
+SELECT c.region, COUNT(*) AS n_customers, SUM(t.spent) AS spent
+FROM t
+RIGHT JOIN customers c ON t.customer_id = c.id
+GROUP BY c.region;
+"""
+    assert _check(tmp_path, sql, ["customers"]) == []
+
+
+def test_right_join_left_derived_not_unique_is_flagged(tmp_path):
+    sql = """\
+SELECT c.region, COUNT(*) AS n, SUM(t.amount) AS spent
+FROM (SELECT customer_id, amount FROM orders) t
+RIGHT JOIN customers c ON t.customer_id = c.id
+GROUP BY c.region;
+"""
+    found = _check(tmp_path, sql, ["customers"])
+    assert len(found) == 1
+    assert "COUNT(t.<key>)" in found[0]["fix"]
+
+
+def test_right_join_left_built_once_but_unread_is_flagged(tmp_path):
+    """Nothing outside the ON reads t, so the join was meant to add rows:
+    the same rule as for a LEFT JOIN."""
+    sql = f"""\
+SELECT c.region, COUNT(*) AS n
+FROM {PER_CUSTOMER} t
+RIGHT JOIN customers c ON t.customer_id = c.id
+GROUP BY c.region;
+"""
+    assert len(_check(tmp_path, sql, ["customers"])) == 1
+
+
+def test_full_join_of_two_grouped_sides_on_their_key_is_quiet(tmp_path):
+    """Each side has one row per key: every key is one row. (Flagged
+    before this change too.)"""
+    sql = """\
+SELECT COUNT(*) AS n, SUM(x.total) AS a, SUM(y.total) AS b
+FROM (SELECT k, SUM(v) AS total FROM ledger_a GROUP BY k) x
+FULL JOIN (SELECT k, SUM(v) AS total FROM ledger_b GROUP BY k) y ON x.k = y.k;
+"""
+    assert _check(tmp_path, sql) == []
+
+
+def test_full_join_with_one_side_grouped_is_flagged(tmp_path):
+    sql = """\
+SELECT COUNT(*) AS n, SUM(x.total) AS a, SUM(y.v) AS b
+FROM (SELECT k, SUM(v) AS total FROM ledger_a GROUP BY k) x
+FULL JOIN ledger_b y ON x.k = y.k;
+"""
+    found = _check(tmp_path, sql)
+    assert len(found) == 1
+    assert "COUNT(y.<key>)" in found[0]["fix"]  # y may repeat; x is proven

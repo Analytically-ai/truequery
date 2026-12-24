@@ -1392,30 +1392,31 @@ def _side_is_lookup(join, rhs, stmt, keys):
 # The same fact without a declared key: the SQL itself builds the nullable
 # side with at most one row per joined value (SELECT DISTINCT, GROUP BY,
 # LIMIT 1), so each preserved row comes out once.
-def _matches_once_by_construction(join, sel):
-    """A LEFT JOIN to a derived table or CTE that has at most one row, or
-    is unique on columns that the join condition all sets equal. The query
-    must also read that side outside the ON clause: joining a unique side
-    nothing reads changes no row, so COUNT(*) was meant to count it."""
-    if _join_side(join) != "LEFT":
-        return False  # RIGHT / FULL: the left side is nullable; not read here
-    query, renames = _joined_query(join)
+def _matches_once_by_construction(join, sel, item=None):
+    """The join's nullable side item (by default its right-hand one; for a
+    RIGHT or FULL JOIN also the one table on its left) is a derived table
+    or CTE that has at most one row, or is unique on columns that the join
+    condition all sets equal. The query must also read that side outside
+    the ON clause: joining a unique side nothing reads changes no row, so
+    COUNT(*) was meant to count it."""
+    item = join.this if item is None else item
+    query, renames = _joined_query(join, item)
     if query is None:
         return False
     names = _output_names(query, renames)
-    if not _reads_joined_side(join, sel, set(names or ())):
+    if not _reads_joined_side(join, sel, set(names or ()), item):
         return False
     if _limited_to_one(query):
         return True
     key = _distinct_key(query, names) if names is not None else None
-    return bool(key) and key <= _columns_set_equal(join, set(names))
+    return bool(key) and key <= _columns_set_equal(join, set(names), item)
 
 
-def _reads_joined_side(join, sel, names):
-    """A column of the joined side appears in this SELECT outside the
+def _reads_joined_side(join, sel, names, item):
+    """A column of the side item appears in this SELECT outside the
     join's own ON. An unqualified name that is also an output alias or a
     USING column may be something else, so it doesn't count."""
-    alias, on = _alias_key(join.this), join.args.get("on")
+    alias, on = _alias_key(item), join.args.get("on")
     own = {id(c) for c in on.find_all(exp.Column)} if on is not None else set()
     other = {p.alias.lower() for p in sel.expressions
              if isinstance(p, exp.Alias)}
@@ -1430,10 +1431,10 @@ def _reads_joined_side(join, sel, names):
     return False
 
 
-def _joined_query(join):
-    """(the query behind a join's right side, its column-alias lists), or
-    (None, []) for a plain table."""
-    item, renames = join.this, []
+def _joined_query(join, item):
+    """(the query behind one side item of a join, its column-alias lists),
+    or (None, []) for a plain table."""
+    renames = []
     alias = item.args.get("alias") if item is not None else None
     if isinstance(alias, exp.TableAlias):
         renames.append(alias.args.get("columns") or [])
@@ -1444,7 +1445,8 @@ def _joined_query(join):
         query = item.this
     elif isinstance(item, exp.Table) and item.name and not item.db \
             and not item.args.get("pivots"):
-        cte = _visible_cte(join, _ident_key(item.this))
+        cte = _visible_cte(join if item is join.this else item,
+                           _ident_key(item.this))
         if cte is not None:
             query = cte.this
             renames.insert(0, cte.args["alias"].args.get("columns") or [])
@@ -1597,12 +1599,12 @@ _SCALAR = (exp.Column, exp.Literal, exp.Null, exp.Boolean, exp.Paren, exp.Neg,
            exp.Coalesce, exp.Date, exp.DateTrunc, exp.TimestampTrunc)
 
 
-def _columns_set_equal(join, names):
+def _columns_set_equal(join, names, item):
     """The joined query's output columns the join condition sets equal to
     one value from outside it: the USING list, and top-level AND
     equalities."""
     out = {u.name.lower() for u in join.args.get("using") or []}
-    alias = _alias_key(join.this)
+    alias = _alias_key(item)
 
     def ours(col):
         table = col.args.get("table")
@@ -1657,8 +1659,8 @@ def count_star_after_left_join(stmt, loc, ctx):
         # covers a declared key of it), COUNT(*) counts preserved rows
         # correctly.
         unproved = [(join, side) for join, side in _nullable_sides(sel)
-                    if not (side is join.this
-                            and _matches_once_by_construction(join, sel))]
+                    if not (side is not None and _matches_once_by_construction(
+                        join, sel, side))]
         if not unproved:
             continue
         open_ = [(join, side) for join, side in unproved
