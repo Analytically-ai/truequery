@@ -150,7 +150,10 @@ differ in a few places today:
   access once to fill `uv`'s cache. On a cold cache the first hook call may hit
   Antigravity's default 30-second hook timeout while `uv` downloads the package
   and fail open, and if `uvx` is missing from `PATH`, hooks fail open without a
-  `[TrueQuery] the checker couldn't start` message.
+  `[TrueQuery] the checker couldn't start` message. If a hook message suggests
+  running `truequery verify --query ...` and `truequery` is not installed on
+  your `PATH`, run it with `uvx truequery verify --query ...` or the plugin's
+  `bin/truequery` launcher (`~/.gemini/config/plugins/truequery/bin/truequery`).
 - **Hooks require 0.6.0:** <!-- needs 0.6.0 --> Antigravity's native hooks
   (`SessionStart`, `PostToolUse`, `Stop`) ship with `0.6.0` (verified live with
   a local build; `0.5.0` on PyPI has MCP and the skill only). Hooks append
