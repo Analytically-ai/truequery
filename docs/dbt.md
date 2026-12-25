@@ -67,7 +67,9 @@ It lists every test in the manifest, each with its fact or its reason.
   primary or unique key, then from the manifest, then from measured facts
   (see [databases.md](databases.md#measured-facts-sqlite-and-mysql)). Of a
   table's several `unique` tests, it takes the column the query counts or
-  groups by, not the first by name. So `result/join-fanout`
+  groups by, not the first by name. A dbt test's key finds a double count
+  as declared; it clears one only after a counting query checks it on the
+  data ([checker.md](checker.md)). So `result/join-fanout`
   can tell that `orders` rows repeat after a join to its items when the
   only thing that says `orders.order_id` is unique is a dbt `unique` test.
   `verify --query` prints a line naming the keys it took from the manifest,

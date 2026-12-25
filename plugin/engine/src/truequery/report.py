@@ -638,10 +638,12 @@ def _declared(finding) -> str:
 
 
 def _unconfirmed(finding) -> bool:
-    """A measured key that wasn't re-confirmed: a warning of its own."""
+    """A key that wasn't re-confirmed on the data (a measured one, or a
+    declared one a verdict would clear a finding on): a warning of its
+    own."""
     m = getattr(finding, "metrics", None) or {}
-    return finding.status == "not_verified" and m.get("key_source") == "measured" \
-        and m.get("reconfirmed") is False
+    return finding.status == "not_verified" and m.get("reconfirmed") is False \
+        and m.get("key_source") in ("measured", "contract", "dbt")
 
 
 def result_not_checked_lines(findings) -> list[str]:
@@ -651,8 +653,8 @@ def result_not_checked_lines(findings) -> list[str]:
 
 
 def result_not_verified_lines(findings) -> list[str]:
-    """A measured key that doesn't hold now, or couldn't be checked again:
-    not a finding, not a pass."""
+    """A key that doesn't hold now, or couldn't be checked again: not a
+    finding, not a pass."""
     return [f"{'Not verified':<13}{f.rule} on {_subject(f)}: {f.why} (fix: {f.fix})"
             for f in findings if _unconfirmed(f)]
 
@@ -679,6 +681,9 @@ def keys_used_line(findings) -> str | None:
                      f"now over {_plural(m.get('rows_now') or 0, 'row')}")
         else:
             words = _SOURCE_WORDS[source]
+            if m.get("reconfirmed") is True:
+                words += (", re-confirmed on the data now over "
+                          f"{_plural(m.get('rows_now') or 0, 'row')}")
         text = f"{table} ({', '.join(key)}): {words}"
         if text not in seen:
             seen.append(text)

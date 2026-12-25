@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import sqlglot
@@ -1432,18 +1432,24 @@ def _day(at: str) -> str:
     return str(at)[:10]
 
 
-def reconfirm(runner, name: str, node, key, info: dict) -> tuple[dict, str | None]:
-    """Check a measured key on the data as it is now, with one counting
-    query inside the result checks' budget: every row has a value in each
-    key column and no two rows share one. (metrics, None) when it holds;
-    (metrics, why not) when it doesn't, or the query can't run (a cap, an
-    error). Asked once per table and key in a verify. The row count when
-    it was measured is shown, never used to decide."""
+def reconfirm(runner, name: str, node, key, info: dict,
+              source: str = MEASURED) -> tuple[dict, str | None]:
+    """Check a key on the data as it is now, with one counting query inside
+    the result checks' budget: every row has a value in each key column and
+    no two rows share one. (metrics, None) when it holds; (metrics, why
+    not) when it doesn't, or the query can't run (a cap, an error). Asked
+    once per table and key in a verify. A measured key is checked before
+    any use; a key a contract or a dbt test declares only before it clears
+    a finding (`confirm_clear`). The row count when it was measured is
+    shown, never used to decide."""
     cache_key = (name.lower(), tuple(k.lower() for k in key))
     if cache_key in runner.reconfirmed:
         return runner.reconfirmed[cache_key]
-    metrics = {"key_source": MEASURED, "measured_at": _day(info.get("at", "")),
-               "measured_rows": info.get("rows")}
+    measured = source == MEASURED
+    metrics = ({"key_source": MEASURED, "measured_at": _day(info.get("at", "")),
+                "measured_rows": info.get("rows")} if measured
+               else {"key_source": source})
+    now = " now" if measured else ""
     table = node.copy()
     table.set("joins", None)
     table.set("alias", None)
@@ -1456,7 +1462,8 @@ def reconfirm(runner, name: str, node, key, info: dict) -> tuple[dict, str | Non
            f"(SELECT COUNT(*) FROM {source} WHERE {filled}) AS filled_rows, "
            f"(SELECT COUNT(*) FROM (SELECT DISTINCT {', '.join(cols)} FROM "
            f"{source} WHERE {filled}) AS _tq_k) AS distinct_keys")
-    res, reason = runner.run(sql, f"{FANOUT}: re-confirm the measured key of {name}")
+    res, reason = runner.run(sql, f"{FANOUT}: re-confirm the "
+                                  f"{'measured' if measured else 'declared'} key of {name}")
     if res is None:
         out = ({**metrics, "reconfirmed": False}, reason)
     else:
@@ -1465,10 +1472,10 @@ def reconfirm(runner, name: str, node, key, info: dict) -> tuple[dict, str | Non
         if rows == filled_n == distinct:
             out = (metrics, None)
         elif filled_n < rows:
-            out = (metrics, f"it has empty cells now ({_rows(rows)}, "
+            out = (metrics, f"it has empty cells{now} ({_rows(rows)}, "
                             f"{_n(rows - filled_n)} without a value)")
         else:
-            out = (metrics, f"its values repeat now ({_rows(rows)}, "
+            out = (metrics, f"its values repeat{now} ({_rows(rows)}, "
                             f"{_n(distinct)} different values)")
     runner.reconfirmed[cache_key] = out
     return out
@@ -1477,13 +1484,19 @@ def reconfirm(runner, name: str, node, key, info: dict) -> tuple[dict, str | Non
 def key_note(key, metrics: dict) -> str:
     """Where a key that isn't the database's own came from, for the end of
     a fan-out line: a dbt test, or a measured key with its date, the row
-    count then and now. Nothing for a contract's or the database's key
-    (their text is as it always was)."""
+    count then and now; a declared key that cleared a finding says it was
+    checked on the data. Nothing for the database's key, nor for a
+    contract's on a line that didn't clear (that text is as it always
+    was)."""
     source = (metrics or {}).get("key_source")
     keyname = ", ".join(key)
+    checked = (f"; re-confirmed on the data now over {_rows(metrics['rows_now'])}"
+               if source in (CONTRACT, DBT) and metrics.get("reconfirmed") else "")
     if source == DBT:
         return (f" (key {keyname}: declared by a dbt test, not enforced by "
-                "the database)")
+                f"the database{checked})")
+    if source == CONTRACT and checked:
+        return f" (key {keyname}: declared in a contract{checked})"
     if source == MEASURED and metrics.get("reconfirmed"):
         return (f" (key {keyname}: measured by truequery init --from-db "
                 f"--measure on {metrics['measured_at']} over {_rows(metrics['measured_rows'])}, "
@@ -1498,6 +1511,58 @@ def unconfirmed(name: str, key, metrics: dict, why: str, connection: str) -> tup
             f"wasn't re-confirmed, so it isn't used: {why}",
             f"measure again (truequery init --from-db {connection} --measure), "
             "or declare the key in a contract")
+
+
+def declared_unconfirmed(name: str, key, source: str, why: str
+                         ) -> tuple[str, str]:
+    """(why, fix) for a key a contract or dbt test declares that a verdict
+    would clear a finding on, when the data didn't confirm it."""
+    where = "a dbt test" if source == DBT else "a contract"
+    return (f"the key {name} ({', '.join(key)}) declared by {where} wasn't "
+            f"re-confirmed on the data, so it settles nothing: {why}",
+            f"if its values repeat, the declaration is wrong: tell the user, "
+            f"who can fix {where} with its owner; if a limit stopped the "
+            "check, run truequery verify --query on this query alone")
+
+
+def confirm_clear(runner, name: str, node, key, source: str, metrics: dict
+                  ) -> tuple[dict, str | None]:
+    """Before a verdict clears a finding on a table's key (an average
+    within the key, a COUNT(*) over a LEFT JOIN on it, a COUNT that counts
+    joined rows): the database's own key needs no check; a measured one
+    was re-confirmed already (`usable_key`); a key a contract or dbt test
+    declares is checked on the data first, inside the budget. (metrics,
+    None) when it may clear; (metrics, why not) when it may not, and then
+    the verdict is a not_verified warning, never a pass."""
+    if source in (CONTRACT, DBT):
+        return reconfirm(runner, name, node, key, {}, source)
+    return metrics, None
+
+
+def clear_refused(finding, name: str, key, metrics: dict, why: str):
+    """A finding a declared key would have cleared, after `confirm_clear`
+    said no. The key doesn't hold on the data: the finding stays (a
+    declared key may raise one), saying so. The check couldn't run: a
+    not_verified warning that the key wasn't re-confirmed, never a pass,
+    and not a finding either."""
+    source = metrics.get("key_source")
+    merged = {**finding.metrics, **metrics}
+    if "rows_now" in metrics:
+        where = "a dbt test" if source == DBT else "a contract"
+        return replace(finding, why=f"{finding.why} (the key {', '.join(key)} "
+                       f"declared by {where} doesn't hold on the data: {why})",
+                       metrics=merged)
+    text, fix = declared_unconfirmed(name, key, source, why)
+    return replace(finding, status="not_verified", why=text, fix=fix,
+                   metrics=merged)
+
+
+def not_reconfirmed(finding) -> bool:
+    """A warning that a key a verdict needed (measured, or declared before
+    it clears a finding) wasn't re-confirmed on the data."""
+    m = getattr(finding, "metrics", None) or {}
+    return (finding.status == "not_verified" and m.get("reconfirmed") is False
+            and m.get("key_source") in (MEASURED, CONTRACT, DBT))
 
 
 def usable_key(name: str, node, contract_keys, runner, prefer=None):
@@ -1745,15 +1810,36 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         note = key_note(key, kmetrics)
         wtext = None if window is None else window_text(window)
         written = aggs   # as the query has them, for joinedrows below
-        if _groups_hold_key(shape, alias, key, window) and (
-                source == DATABASE
-                or (source == MEASURED and kmetrics.get("reconfirmed"))):
+        if _groups_hold_key(shape, alias, key, window) and any(
+                isinstance(a, exp.Avg) for a in aggs):
             # Each group holds one row of the table: its repeats all carry
             # the same value, so an average of them is that value. Only a
-            # key the data is known to hold now proves that: the database's
-            # own, or a measured one re-confirmed in this verify; a contract's
-            # or a dbt test's isn't enforced, so it may repeat.
-            aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
+            # key the data holds now proves that: the database's own, a
+            # measured one re-confirmed in this verify, or a declared one
+            # (a contract's, a dbt test's: not enforced) checked on the
+            # data first (`confirm_clear`).
+            cmetrics, cwhy = confirm_clear(runner, name, node, key, source,
+                                           kmetrics)
+            if cwhy and "rows_now" not in cmetrics:
+                # The check couldn't run (a limit, an error): a warning,
+                # never a pass, and not a finding either.
+                why, fix = declared_unconfirmed(name, key, source, cwhy)
+                out.append(ResultFinding(
+                    FANOUT, "warning", "not_verified", target, connection,
+                    why + tag, fix, scoped({"table": name, "key": list(key),
+                                            **cmetrics})))
+                continue
+            if cwhy:
+                # The key doesn't hold on the data: measured as before (a
+                # declared key may raise a finding), and the line says so.
+                where = "a dbt test" if source == DBT else "a contract"
+                kmetrics = cmetrics
+                note += (f" (the key {', '.join(key)} declared by {where} "
+                         f"doesn't hold on the data: {cwhy})")
+            else:
+                kmetrics = cmetrics
+                note = key_note(key, kmetrics)
+                aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
             if not aggs:
                 group = "group" if window is None else "partition"
                 out.append(ResultFinding(
@@ -1929,8 +2015,25 @@ def check_count_star(sql: str, runner, contract_keys, target, connection) -> lis
             key, source, kmetrics, unsure = usable_key(
                 name, side, contract_keys, runner,
                 lambda k, covered=covered: 0 if {c.lower() for c in k} <= covered else 1)
-            if not key or unsure or not {k.lower() for k in key} <= covered:
+            if not key or not {k.lower() for k in key} <= covered:
                 return []
+            status = "not_verified"
+            if not unsure:
+                kmetrics, unsure = confirm_clear(runner, name, side, key, source,
+                                                 kmetrics)
+                if unsure:
+                    why, fix = declared_unconfirmed(name, key, source, unsure)
+                    if "rows_now" in kmetrics:
+                        # It doesn't hold: nothing to verify, nothing settled.
+                        status = "not_applicable"
+            else:
+                why, fix = unconfirmed(name, key, kmetrics, unsure, connection)
+            if unsure:
+                # The key couldn't be confirmed: the static finding stands,
+                # with a line that says why it wasn't settled.
+                return [ResultFinding(
+                    COUNT_STAR, "error", status, target, connection,
+                    why, fix, {"table": name, "key": list(key), **kmetrics})]
             on = ", ".join(key)
             out.append(ResultFinding(
                 COUNT_STAR, "error", "pass", target, connection,

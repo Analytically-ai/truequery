@@ -92,6 +92,18 @@
   that. `detect` and `review` still flag it. At the end of a turn, a
   measured key that doesn't hold now gets its own message.
 
+  **What changed for you, contract and dbt keys:** a key a contract or a
+  dbt test declares still finds a double count as declared, but it clears
+  one only after one counting query checks it on the data, inside the
+  checks' query budget. That covers an `AVG` grouped by the key (a
+  contract's or dbt test's key now settles it, where before only the
+  database's own key did), a `COUNT` of joined rows grouped by the key or
+  with one row picked, and the `COUNT(*)` pass above. A key that doesn't
+  hold clears nothing and the line says so; a check that can't run is a
+  warning that the key wasn't re-confirmed (exit code unchanged). An `AVG`
+  grouped by a contract key that repeats in the data was a finding before;
+  it still is, now saying the key doesn't hold.
+
 ## 0.5.0 (2026-12-21)
 
 Facts about a database, measured, for an agent to ask before it writes

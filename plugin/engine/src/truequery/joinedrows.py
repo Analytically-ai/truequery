@@ -79,7 +79,25 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
         source = _row_source(case, data) if kind or ratio else None
         if source is None:
             continue
-        if kind and _confirmed(case, kind, data):
+        declared = kind is not None and getattr(found, "metrics", {}).get(
+            "key_source") in (RC.CONTRACT, RC.DBT)
+        if kind and (declared and kind == GROUPED
+                     or _confirmed(case, kind, data)):
+            if declared:
+                # A key a contract or dbt test declares clears this finding
+                # only once the data confirms it (one counting query inside
+                # the budget). For GROUPED that check is the whole
+                # confirmation. A key that doesn't hold leaves the finding
+                # (raised as declared) and says so; a check that can't run
+                # is a warning: never a pass.
+                metrics, why = RC.confirm_clear(
+                    data.runner, case.name, case.node, case.key,
+                    found.metrics["key_source"], found.metrics)
+                if why:
+                    findings[case.index] = RC.clear_refused(
+                        found, case.name, case.key, metrics, why)
+                    continue
+                found = replace(found, metrics={**found.metrics, **metrics})
             group = "group" if case.partition is None else "partition"
             how = (f"each {group} is one {case.name} row" if kind == GROUPED
                    else f"the WHERE picks one {case.name} row")

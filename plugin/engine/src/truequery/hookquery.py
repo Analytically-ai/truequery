@@ -468,10 +468,10 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     # clean pass either.
     undecided = any(c.rule == RC.RECONCILE and c.status == "not_verified"
                     for c in checks)
-    # Nor is a measured key that doesn't hold now (or couldn't be checked).
-    unconfirmed = any(c.status == "not_verified"
-                      and c.metrics.get("key_source") == RC.MEASURED
-                      for c in checks)
+    # Nor is a key a verdict needed that doesn't hold now, or couldn't be
+    # checked: a measured one, or a declared one before it clears a finding
+    # (that one only when its check can't run, which is a cap: said as one).
+    unconfirmed = any(RC.not_reconfirmed(c) for c in checks)
     sha = RC.sql_sha256(sql)
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     entry = None

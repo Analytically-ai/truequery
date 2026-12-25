@@ -208,8 +208,21 @@ unique key, a `unique` test in the project's dbt manifest
 ([databases.md](databases.md#measured-facts-sqlite-and-mysql));
 `key_source` in `--json` and the evidence says which. When that source
 gives the table several keys, the check takes the one the query's `COUNT`
-counts, else one its `GROUP BY` holds, else the first, and names it. A
-`COUNT` of the table's
+counts, else one its `GROUP BY` holds, else the first, and names it.
+
+**Declared keys raise, checked keys clear.** A key from a contract or a
+dbt test is used as declared to find a double count. It clears a finding
+only after one counting query checks it on the data (every row has a
+value, no two share one), inside the checks' budget of extra queries:
+the `AVG` within the key below, the `COUNT` of joined rows below, and the
+`COUNT(*)` over a `LEFT JOIN` on it. The pass line then says "re-confirmed
+on the data now over N rows". When the key doesn't hold, nothing is
+cleared: the finding stays and says so. When that query can't run (a
+limit), the check is a warning that the key wasn't re-confirmed, never a
+pass and not a finding. The database's own key needs no check; a measured
+key is checked before any use.
+
+A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when
 the query gives a sign and the data confirms it:
 
@@ -259,13 +272,10 @@ that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
 the table's rows; the grouped aggregates beside it are checked. `STDDEV`
 and `VARIANCE` are weighted by repeated rows as `AVG` is, and say so. `MIN`,
 `MAX` and `COUNT(*)` aren't measured, as a window or grouped. An `AVG`
-over a table whose key (from the database: a primary or unique key; or a
-measured key, checked on the data again in the same verify) is in
-the `GROUP BY` or `PARTITION BY` passes: each group holds one of its rows,
-so the average is that row's value (not `STDDEV` or `VARIANCE`: the
-sample forms give NULL for one row and 0 for its repeats). A key from a
-contract or a dbt test alone isn't enough there: the database doesn't
-enforce it. A window
+over a table whose key is in the `GROUP BY` or `PARTITION BY` passes: each
+group holds one of its rows, so the average is that row's value (not
+`STDDEV` or `VARIANCE`: the sample forms give NULL for one row and 0 for
+its repeats). A window
 beside a function TrueQuery doesn't know isn't measured: the function may
 be an aggregate.
 
