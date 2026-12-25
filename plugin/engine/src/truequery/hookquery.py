@@ -445,7 +445,8 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             # A COUNT(*) over LEFT JOINs that each match on a key of the
             # joined table: Stop then drops the static finding for this
             # text, as verify --query does (hook.py, `_count_star_settled`).
-            count_star=True)
+            # Files only: Stop never sees an inline query.
+            count_star=rel is not None)
         checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()
