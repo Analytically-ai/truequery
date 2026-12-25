@@ -14,8 +14,9 @@ moments:
     the agent allows it, send the turn back with what is still wrong.
 
 # The command a package that runs the published engine uses, as
-# arguments. `{harness}` is the engine's harness name (hook.py's
-# HARNESSES): it reads that agent's payload and answers in its format.
+# arguments. `{harness}` is the engine's hook harness name accepted by
+# `truequery hook --harness`: it reads that agent's payload and answers in
+# its format.
 published_command: ["uvx", "--from", "truequery=={version}", "truequery",
                     "hook", "--harness", "{harness}"]
 

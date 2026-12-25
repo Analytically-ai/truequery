@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`truequery hook --harness antigravity` and Antigravity plugin hooks:**
+  `truequery hook --harness antigravity` reads Antigravity's camelCase hook
+  events (`SessionStart`, `PostToolUse`, `Stop`) and answers in its format
+  (`overwriteResult` preserving tool output, `decision: "continue"` bounded by
+  the engine's chain limit); `packages/antigravity/hooks.json` uses it. The
+  package's hooks need the release that ships this option (`0.5.0` on PyPI does
+  not have `--harness antigravity`). Nothing changes for Claude Code, Codex or
+  Muse.
 - **A smoke test in `smoke/`:** a planted double count, its clean twin
   and one prompt to give any coding agent. `python smoke/run.py` builds a
   small SQLite shop and checks both drafts without a model; `python

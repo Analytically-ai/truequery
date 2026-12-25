@@ -29,10 +29,11 @@ and its official customization documentation.
   `antigravity` entry at `<plugin_root>/hooks.json`. `SessionStart` takes
   baselines; `PostToolUse` checks edited SQL/Python files statically and runs
   local SQLite/DuckDB result checks after `run_command`, appending findings to
-  the tool's `result` via `overwriteResult`; `Stop` sends the turn back once
-  (`decision: "continue"`) when findings remain open, and stays quiet when
-  `continuationActive` is true. Hooks do not block edits or alter tool
-  arguments (`PreToolUse` is not used).
+  the tool's `result` via `overwriteResult`; `Stop` sends the turn back
+  (`decision: "continue"`) when findings remain open, re-checking edits in a
+  continued turn (`continuationActive: true`) bounded by the engine's chain
+  limit (`MAX_CHAIN`). Hooks do not block edits or alter tool arguments
+  (`PreToolUse` is not used).
 - **`displayName` in `plugin.json`:** Included from `source/manifest.yaml`
   and verified with `agy plugin validate --strict`.
 - **Validator:** `agy plugin validate packages/antigravity --strict` is run

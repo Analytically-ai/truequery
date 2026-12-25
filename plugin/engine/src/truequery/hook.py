@@ -116,10 +116,8 @@ def _tool_args(payload: dict) -> dict:
     return tool_input if isinstance(tool_input, dict) else {}
 
 
-def _project_root(payload: dict) -> str:
-    """Project directory: payload `cwd`, else `workspacePaths[0]`, else cwd.
-    Antigravity runs plugin hooks with the plugin folder as working directory,
-    so `cwd` / `workspacePaths[0]` keeps `.truequery/` in the user's project."""
+def _payload_project_root(payload: dict) -> str | None:
+    """Usable project directory named by payload `cwd` or `workspacePaths[0]`."""
     claimed = payload.get("cwd")
     if isinstance(claimed, str) and os.path.isdir(claimed):
         return claimed
@@ -128,7 +126,14 @@ def _project_root(payload: dict) -> str:
         for entry in workspaces:
             if isinstance(entry, str) and os.path.isdir(entry):
                 return entry
-    return os.path.abspath(".")
+    return None
+
+
+def _project_root(payload: dict) -> str:
+    """Project directory: payload `cwd`, else `workspacePaths[0]`, else cwd.
+    Antigravity runs plugin hooks with the plugin folder as working directory,
+    so `cwd` / `workspacePaths[0]` keeps `.truequery/` in the user's project."""
+    return _payload_project_root(payload) or os.path.abspath(".")
 
 
 def detect_harness(payload: dict) -> str:
@@ -1242,6 +1247,10 @@ def envelope(harness: str, event: str, text: str, block: bool = True,
         if event == "session_start":
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
         if event == "stop":
+            # A nudge (block=False) must not force another turn (keeps
+            # continued Stop chains bounded by MAX_CHAIN and RETRY_CAP).
+            if not block:
+                return {}
             return {"decision": "continue", "reason": text}
         orig = payload.get("result") if isinstance(payload, dict) else None
         combined = (f"{orig}\n\n{text}"
@@ -1833,7 +1842,7 @@ def main(args) -> int:
         return _noop(harness)  # missing launcher/input = silent no-op
     try:
         payload = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return _noop(harness)
     if not isinstance(payload, dict):
         return _noop(harness)
@@ -1843,7 +1852,14 @@ def main(args) -> int:
         return 0  # only Claude Code, Codex, Muse and Antigravity are supported
     if event == "auto":
         event = detect_event(payload)
-    root = _project_root(payload)
+    if harness == "antigravity":
+        # Antigravity runs hooks with the plugin root as working directory,
+        # so never fall back to `.` (which would write `.truequery/` there).
+        root = _payload_project_root(payload)
+        if root is None:
+            return _noop(harness)
+    else:
+        root = _project_root(payload)
     paths = []
     contract_edits = []
     ignores_edits = []
@@ -1911,12 +1927,6 @@ def main(args) -> int:
     if event == "session_start":
         # Only the baselines, before the agent can change anything; says
         # nothing (what SessionStart prints goes into the agent's context).
-        if save_session(root, session) and need_marker:
-            _write_marker_quietly(root, session)
-        return _noop(harness)
-    if harness == "antigravity" and event == "stop" and continued:
-        # Antigravity's Stop contract: when continuationActive is true, do not
-        # send the turn back again.
         if save_session(root, session) and need_marker:
             _write_marker_quietly(root, session)
         return _noop(harness)
