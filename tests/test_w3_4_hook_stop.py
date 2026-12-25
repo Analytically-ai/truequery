@@ -93,5 +93,7 @@ def test_stop_says_a_measured_key_wasnt_re_confirmed(tmp_path, isolated_home):
             "check needed a key measured by `truequery init --from-db --measure` "
             "that doesn't hold now, or couldn't be checked again, so it didn't run: "
             "`truequery verify --query q/wrong.sql` shows which key and why; tell "
-            "the user, then measure again or declare the key in a contract.") in out
+            "the user (a key whose values repeat now can't be used; if the check "
+            "couldn't run, measure again).") in out
+    assert "declare the key in a contract" not in out
     assert "a time or query limit" not in out

@@ -203,8 +203,8 @@ def test_a_key_that_repeats_now_is_a_warning_not_a_finding(club):
         "the key accounts (account_id) measured on ")
     assert acc["why"].endswith("wasn't re-confirmed, so it isn't used: its values "
                                "repeat now (61 rows, 60 different values)")
-    assert acc["fix"] == ("measure again (truequery init --from-db club --measure), "
-                          "or declare the key in a contract")
+    assert acc["fix"] == ("tell the user: accounts has no one row per account_id "
+                          "now, so nothing may rest on it as a key")
 
 
 def test_the_same_row_count_with_a_repeated_key_is_a_warning(club):
