@@ -208,3 +208,40 @@ def test_right_join_built_unique_beside_a_left_join_on_a_key(tmp_path, isolated_
     code, static, lines = verify(shop(tmp_path / "s", keys="database"), RIGHT_BUILT)
     assert code == 1 and COUNT_STAR in static
     assert not any(x["status"] == "pass" for x in lines)
+
+
+# -- B2 with keys only from the dbt manifest -----------------------------------------
+
+def test_parent_to_child_with_manifest_keys_only(tmp_path, isolated_home):
+    """Every key from the manifest, none from a contract or the database:
+    the kept side's key (orders.order_id) is found in the manifest's tier,
+    so a parent-to-child COUNT(*) stays a finding (a measured run of the
+    pairs set caught this one: an empty contract index was read as none)."""
+    import copy
+
+    import duckdb
+    from test_dbt_manifest import manifest_doc, planted, write_manifest
+    root = planted(tmp_path)
+    con = duckdb.connect(str(root / "data" / "planted.duckdb"))
+    # One item per order at most, so order_items.order_id is unique by chance.
+    con.execute("DELETE FROM order_items WHERE item_id NOT IN "
+                "(SELECT MIN(item_id) FROM order_items GROUP BY order_id)")
+    con.close()
+    doc = manifest_doc()
+    [uid] = [k for k in doc["nodes"] if k.startswith("test.planted.unique_orders_order_id")]
+    test = copy.deepcopy(doc["nodes"][uid])
+    test["name"] = "unique_order_items_order_id"
+    test["test_metadata"]["kwargs"]["model"] = test["test_metadata"]["kwargs"]["model"].replace(
+        "orders", "order_items")
+    test["attached_node"] = test["attached_node"].replace("orders", "order_items")
+    test["depends_on"]["nodes"] = [n.replace("orders", "order_items")
+                                   for n in test["depends_on"]["nodes"]]
+    test["unique_id"] = "test.planted.unique_order_items_order_id.0000000000"
+    doc["nodes"][test["unique_id"]] = test
+    write_manifest(root / "target" / "manifest.json", doc)
+    code, out, err = run(root, "dbt", "facts")
+    assert "order_items: order_id" in out, out + err
+    parent = ("SELECT o.order_id, COUNT(*) AS n FROM main.orders o "
+              "LEFT JOIN main.order_items i ON i.order_id = o.order_id GROUP BY o.order_id\n")
+    code, static, lines = verify(root, parent)
+    assert flagged(code, static, lines), (code, static, lines)
