@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`truequery demo` (offline SQLite demo, no account):** run `uvx truequery demo`
+  from any folder to build a small SQLite shop in a temporary folder, see
+  `truequery verify --query` catch a planted join fan-out (`planted.sql`) and
+  check its fixed twin (`fixed.sql`) with a receipt, then clean up automatically
+  (or pass `--keep [DIR]` to keep the files). Nothing is written outside the
+  demo folder and no network or optional extras are used.
 - **A smoke test in `smoke/`:** a planted double count, its clean twin
   and one prompt to give any coding agent. `python smoke/run.py` builds a
   small SQLite shop and checks both drafts without a model; `python

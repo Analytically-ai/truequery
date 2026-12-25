@@ -1,6 +1,8 @@
 """Build the offline SQLite demo shop and its two SQL queries.
 
 Standard library only: no network, no account, no optional extras.
+Keep the shop schema and rows in step with `smoke/make_shop.py` (which lives
+outside the published wheel).
 """
 
 from __future__ import annotations

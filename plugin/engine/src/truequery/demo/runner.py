@@ -11,6 +11,7 @@ import contextlib
 import io
 import os
 import re
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -123,6 +124,15 @@ def _resolve_keep_dir(keep: str) -> Path:
     return target
 
 
+def _remove_temp_folder(tmp_root: Path) -> OSError | None:
+    """Remove `tmp_root` and return any OSError instead of raising."""
+    try:
+        shutil.rmtree(tmp_root)
+    except OSError as exc:
+        return exc
+    return None
+
+
 def run_demo(keep: str | None = None) -> int:
     """Build the shop, run verify --query on both queries, and print the demo.
 
@@ -134,17 +144,48 @@ def run_demo(keep: str | None = None) -> int:
     if keep is not None:
         try:
             project_root = _resolve_keep_dir(keep)
+            return _execute_in_folder(project_root, kept=True)
         except (OSError, ValueError) as exc:
             print(f"truequery demo: {exc}", file=sys.stderr)
             return 2
-        return _execute_in_folder(project_root, kept=True)
 
-    with tempfile.TemporaryDirectory(
-        prefix="truequery-demo-", ignore_cleanup_errors=True
-    ) as tmp:
-        project_root = Path(tmp).resolve() / "shop"
+    tmp_root: Path | None = None
+    try:
+        tmp_root = Path(tempfile.mkdtemp(prefix="truequery-demo-")).resolve()
+        project_root = tmp_root / "shop"
         project_root.mkdir()
-        return _execute_in_folder(project_root, kept=False)
+        code = _execute_in_folder(project_root, kept=False)
+    except OSError as exc:
+        if tmp_root is not None:
+            _remove_temp_folder(tmp_root)
+        print(f"truequery demo: {exc}", file=sys.stderr)
+        return 2
+    except BaseException:
+        if tmp_root is not None:
+            _remove_temp_folder(tmp_root)
+        raise
+
+    rm_err = _remove_temp_folder(tmp_root)
+    still_exists = tmp_root.exists()
+    if code == 130:
+        if rm_err is not None or still_exists:
+            print(
+                f"truequery demo: temporary folder left at {tmp_root}",
+                file=sys.stderr,
+            )
+        return 130
+
+    if rm_err is None and not still_exists:
+        print(
+            "\nTemporary folder removed. Run `truequery demo --keep` to keep the files."
+        )
+    else:
+        detail = f" ({rm_err})" if rm_err is not None else ""
+        print(
+            f"Could not remove temporary folder{detail}; left at: {tmp_root}",
+            file=sys.stderr,
+        )
+    return code
 
 
 def _execute_in_folder(project_root: Path, *, kept: bool) -> int:
@@ -159,15 +200,35 @@ def _execute_in_folder(project_root: Path, *, kept: bool) -> int:
     ) as xdg_tmp:
         with _isolated_env(Path(xdg_tmp).resolve()):
             p_code, p_out, p_err = _run_verify_query(project_root, PLANTED_NAME)
+            if p_code == 130:
+                if p_err.strip():
+                    print(p_err.rstrip(), file=sys.stderr)
+                return 130
             f_code, f_out, f_err = _run_verify_query(project_root, FIXED_NAME)
+            if f_code == 130:
+                if f_err.strip():
+                    print(f_err.rstrip(), file=sys.stderr)
+                return 130
+
+    # Sanity-check the expected outcomes before printing any summary claim.
+    problems: list[str] = []
+    if p_code != 1 or f"[{FANOUT_RULE}]" not in p_out:
+        problems.append(
+            f"expected {PLANTED_NAME} to exit 1 with [{FANOUT_RULE}] (got exit {p_code})"
+        )
+    if f_code != 0 or RECEIPT_HEADING not in f_out or CLEAN_FOUND not in f_out:
+        problems.append(
+            f"expected {FIXED_NAME} to exit 0 with a clean receipt (got exit {f_code})"
+        )
 
     planted_sql = read_query(PLANTED_NAME)
     fixed_sql = read_query(FIXED_NAME)
 
+    location_phrase = "a new folder" if kept else "a temporary folder"
     sections = [
         "TrueQuery demo (offline, SQLite, no account)",
         "============================================",
-        "A small shop in a temporary folder: 4 customers, 6 orders, 10 order_items.",
+        f"A small shop in {location_phrase}: 4 customers, 6 orders, 10 order_items.",
         "Three orders have multiple items, so joining orders to order_items repeats",
         "each order's amount once per item (true total revenue is 610, not 1120).",
         "",
@@ -199,33 +260,42 @@ def _execute_in_folder(project_root: Path, *, kept: bool) -> int:
     if f_err.strip():
         sections.extend(["", _wrap_verify_output(f_err.rstrip())])
 
-    summary_lines = [
-        "",
-        "Summary",
-        "-------",
-        "TrueQuery caught the join fan-out on planted.sql (revenue inflated from",
-        "610 to 1120) and verified fixed.sql with a receipt.",
-    ]
-    if kept:
-        summary_lines.append(f"Kept demo folder: {project_root}")
+    if not problems:
+        summary_lines = [
+            "",
+            "Summary",
+            "-------",
+            "TrueQuery caught the join fan-out on planted.sql (revenue inflated from",
+            "610 to 1120) and checked fixed.sql: no findings from the checks that ran.",
+            "",
+            "Next steps",
+            "----------",
+            "Try it on your own SQL:",
+            "  truequery detect <file.sql>",
+            "  truequery verify --query <file.sql>   (in a project with DATA.md)",
+            "Install the plugin in Claude Code:",
+            "  claude plugin marketplace add Analytically-ai/truequery",
+            "  claude plugin install truequery@analytically",
+            "Other agents (Muse Code, Cursor, Copilot, Codex, Antigravity):",
+            "  uvx truequery mcp --print-config <client>",
+            "  https://github.com/Analytically-ai/truequery#install",
+        ]
     else:
-        summary_lines.append(
-            "Temporary folder removed. Run `truequery demo --keep` to keep the files."
-        )
+        summary_lines = [
+            "",
+            "Summary",
+            "-------",
+            "Demo check did not match expected results:",
+        ]
+        for msg in problems:
+            summary_lines.append(_wrap_verify_output(f"- {msg}"))
+
+    if kept:
+        summary_lines.extend(["", f"Kept demo folder: {project_root}"])
     sections.extend(summary_lines)
 
     print("\n".join(sections))
 
-    # Sanity-check the expected outcomes so regressions fail loudly.
-    problems: list[str] = []
-    if p_code != 1 or f"[{FANOUT_RULE}]" not in p_out:
-        problems.append(
-            f"expected {PLANTED_NAME} to exit 1 with [{FANOUT_RULE}] (got exit {p_code})"
-        )
-    if f_code != 0 or RECEIPT_HEADING not in f_out or CLEAN_FOUND not in f_out:
-        problems.append(
-            f"expected {FIXED_NAME} to exit 0 with a clean receipt (got exit {f_code})"
-        )
     if problems:
         for msg in problems:
             print(f"truequery demo: {msg}", file=sys.stderr)

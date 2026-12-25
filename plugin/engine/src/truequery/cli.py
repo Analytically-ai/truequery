@@ -2411,7 +2411,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo = sub.add_parser(
         "demo",
         help="run an offline SQLite demo showing a planted double count "
-             "and its receipt")
+             "and its receipt",
+        description=(
+            "Build an offline SQLite shop in a temporary folder, run "
+            "`truequery verify --query` on a planted double count and its "
+            "fixed twin, and print the finding and receipt. No account, "
+            "key, or network needed."
+        ),
+    )
     p_demo.add_argument(
         "--keep", nargs="?", const="", default=None, metavar="DIR",
         help="keep the demo folder after the run (default: remove it); "
