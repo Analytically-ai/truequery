@@ -542,3 +542,22 @@ def test_a_key_that_doesnt_hold_now_settles_no_average(club):
     # still holds: that one is a finding.
     [orders] = [c for c in fanout(doc) if c["metrics"].get("table") == "orders"]
     assert orders["status"] == "fail" and code == 1
+
+
+def test_count_star_takes_the_key_its_on_columns_cover(tmp_path, isolated_home):
+    """A dbt tier gives colours two keys, (label) first by name: the LEFT
+    JOIN is on id alone, so the check uses (id), never just the first."""
+    import time as _time
+    from truequery import adapters
+    root = colour_project(tmp_path / "h", primary_key=False)
+    cfg = P.load_config(str(root))
+    adapter = adapters.connect(str(root), "club", cfg["connections"])
+    try:
+        runner = RC.Runner(adapter, "sqlite", 100, 5_000, _time.monotonic())
+        keys = RC.KeyIndex({}, [(RC.DBT, {"colours": [["label"], ["id"]]})])
+        [passed] = RC.check_count_star(COUNT_STAR, runner, keys, "share.sql", "club")
+    finally:
+        adapter.close()
+    assert passed.status == "pass"
+    assert passed.metrics["key"] == ["id"] and passed.metrics["key_source"] == "dbt"
+    assert "joined on its key (id)" in passed.why
