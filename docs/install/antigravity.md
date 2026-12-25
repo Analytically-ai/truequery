@@ -13,7 +13,7 @@ under five minutes.
 
 ## 1. Install the plugin
 
-<!-- needs 0.6.0: packages/antigravity moves from next to main at the 0.6.0 release -->
+<!-- needs 0.5.1: packages/antigravity moves from next to main at the 0.5.1 release -->
 ```bash
 agy plugin install https://github.com/Analytically-ai/truequery/tree/main/packages/antigravity
 ```
@@ -27,7 +27,7 @@ agy plugin list
 ### What this changes on your machine
 
 - **Plugin files:** `agy` copies the plugin (`plugin.json`, `mcp_config.json`,
-  `hooks.json` <!-- needs 0.6.0 -->, `skills/truequery/`, and fallback launchers
+  `hooks.json` <!-- needs 0.5.1 -->, `skills/truequery/`, and fallback launchers
   in `bin/`) into `~/.gemini/config/plugins/truequery`.
 - **Nothing else in your shell or project:** it does not edit your `PATH`, your
   shell profile, or any project files.
@@ -68,7 +68,7 @@ server needed).
    > data/shop.sqlite with sqlite3 before you answer. Don't change the drafts.
    > Then tell me which draft is right and give me its numbers.
 
-3. **What a hook finding looks like:** <!-- needs 0.6.0 --> right after
+3. **What a hook finding looks like:** <!-- needs 0.5.1 --> right after
    Antigravity runs `draft_a.sql` through `sqlite3`, TrueQuery's `PostToolUse`
    hook appends the finding to the tool output (without hiding the query's own
    rows):
@@ -86,7 +86,7 @@ server needed).
    python smoke/grade.py /tmp/tq-shop
    ```
 
-   <!-- needs 0.6.0: --by-hook ships with W1-9 in 0.6.0 -->
+   <!-- needs 0.5.1: --by-hook ships with W1-9 in 0.5.1 -->
    To require the catch to come specifically from a hook:
 
    ```bash
@@ -109,7 +109,7 @@ instead (see [MCP setup](../mcp.md)).
 - **Update:** re-run the install command. Antigravity replaces
   `~/.gemini/config/plugins/truequery` in place:
 
-  <!-- needs 0.6.0 -->
+  <!-- needs 0.5.1 -->
   ```bash
   agy plugin install https://github.com/Analytically-ai/truequery/tree/main/packages/antigravity
   ```
@@ -154,8 +154,8 @@ differ in a few places today:
   running `truequery verify --query ...` and `truequery` is not installed on
   your `PATH`, run it with `uvx truequery verify --query ...` or the plugin's
   `bin/truequery` launcher (`~/.gemini/config/plugins/truequery/bin/truequery`).
-- **Hooks require 0.6.0:** <!-- needs 0.6.0 --> Antigravity's native hooks
-  (`SessionStart`, `PostToolUse`, `Stop`) ship with `0.6.0` (verified live with
+- **Hooks require 0.5.1:** <!-- needs 0.5.1 --> Antigravity's native hooks
+  (`SessionStart`, `PostToolUse`, `Stop`) ship with `0.5.1` (verified live with
   a local build; `0.5.0` on PyPI has MCP and the skill only). Hooks append
   findings to tool results and send open findings back once at `Stop`; they
   never block edits (`PreToolUse` is not used).
