@@ -195,7 +195,7 @@ def test_verify_group_by_on_a_declared_code(tmp_path, isolated_home):
     code, doc = verify(root, "grouped.sql")
     [line] = cleared(doc, "sql/group-by-bare-column")
     assert line["status"] == "pass" and code == 0
-    assert "shades's key (code) is in the GROUP BY" in line["why"]
+    assert "the key of shades (code) is in the GROUP BY" in line["why"]
 
 
 def test_verify_group_by_on_a_declared_code_that_repeats(tmp_path, isolated_home):

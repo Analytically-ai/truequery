@@ -1389,17 +1389,71 @@ def _side_is_lookup(join, rhs, stmt, keys):
     return any(key <= covered for key in candidates)
 
 
-def _lookup_key(join, side, stmt, keys) -> dict:
+def join_pinning(join, side, sel):
+    """For the nullable FROM item `side` of an outer join of `sel`:
+    (pinned, kept). `pinned`: the columns of `side` the join condition
+    sets, bare, equal to one value from outside it (the USING list and
+    top-level AND equalities, as `_columns_set_equal`: not
+    `UPPER(r.code) = c.code`, not `r.code = r.code`). `kept`: for those
+    equalities, the other FROM items' columns they read, as [(FROM item or
+    None, column name)], None when the column's table can't be told.
+    A key of `side` inside `pinned` means each kept row meets at most one
+    `side` row; `kept` tells whether the join goes from a parent to its
+    children (the kept columns a key of their own table)."""
+    from_ = sel.args.get("from_")
+    items = ([from_.this] if from_ is not None and from_.this is not None
+             else []) + [j.this for j in sel.args.get("joins") or []
+                         if j.this is not None]
+    others = [i for i in items if i is not side]
+    by_alias = {_alias_key(i): i for i in others}
+    alias = _alias_key(side)
+    lone = others[0] if len(others) == 1 else None
+
+    def ours(col):
+        table = col.args.get("table")
+        return table is not None and _ident_key(table) == alias
+
+    pinned, kept = set(), []
+    for ident in join.args.get("using") or []:
+        name = ident.name.lower() if hasattr(ident, "name") else ""
+        if name:
+            pinned.add(name)
+            kept.append((lone, name))
+    for conj in _conjuncts(join.args.get("on")):
+        if not isinstance(conj, (exp.EQ, exp.NullSafeEQ)):
+            continue
+        for a, b in ((conj.left, conj.right), (conj.right, conj.left)):
+            a = _unparen(a)
+            if isinstance(a, exp.Column) and ours(a) \
+                    and _made_of(b, _SCALAR) \
+                    and not any(map(ours, b.find_all(exp.Column))):
+                pinned.add(a.name.lower())
+                for col in b.find_all(exp.Column):
+                    table = col.args.get("table")
+                    item = (by_alias.get(_ident_key(table)) if table is not None
+                            else lone)
+                    kept.append((item, col.name.lower()))
+    return pinned, kept
+
+
+def _lookup_key(join, side, sel, stmt, keys) -> dict:
     """The declared key `_side_is_lookup` matched for the nullable FROM
     item `side` (the right-hand item of a LEFT JOIN, the left one of a
-    RIGHT JOIN): {table, key, source, node, pinned}. `node` is the table
-    as written when it is one (else None); `pinned` says whether the ON
-    sets every key column to one value from outside the table
-    (`_columns_set_equal`), not only mentions it: verify --query passes
-    only a pinned key."""
+    RIGHT JOIN): {table, key, source, node, pinned, kept}. `node` is the
+    table as written when it is one (else None); `pinned` says whether the
+    ON sets every key column to one value from outside the table, not
+    only mentions it; `kept` is the other side's columns the ON reads
+    (`join_pinning`), each {table, node, column}, table None when it isn't
+    one base table. verify --query passes only a pinned key, and only in
+    the lookup direction."""
     alias = _alias_key(side).split(":", 1)[-1]
     base = _item_base_table(side, stmt)
     covered = _on_columns_for(join, alias)
+    pinned, kept = join_pinning(join, side, sel)
+    kept_out = [{"table": (_item_base_table(item, stmt) or None)
+                 if isinstance(item, exp.Table) else None,
+                 "node": item if isinstance(item, exp.Table) else None,
+                 "column": col} for item, col in kept]
     for name in (base, base.split(".")[-1]):
         for key in keys.get(name, []):
             if key <= covered:
@@ -1407,11 +1461,11 @@ def _lookup_key(join, side, stmt, keys) -> dict:
                           else "dbt")
                 node = side if isinstance(side, exp.Table) \
                     and side.name.lower() == base.split(".")[-1] else None
-                pinned = key <= _columns_set_equal(join, set(key), side)
                 return {"table": base, "key": sorted(key), "source": source,
-                        "node": node, "pinned": pinned}
+                        "node": node, "pinned": key <= pinned,
+                        "kept": kept_out, "join": _join_side(join)}
     return {"table": base, "key": [], "source": "dbt", "node": None,
-            "pinned": False}
+            "pinned": False, "kept": kept_out, "join": _join_side(join)}
 
 
 # The same fact without a declared key: the SQL itself builds the nullable
@@ -1702,7 +1756,7 @@ def count_star_after_left_join(stmt, loc, ctx):
             # Cleared only by declared keys: said offline, and checked on
             # the data by verify --query (`loc.cleared`).
             loc.cleared.append(("sql/count-star-after-left-join", *finding,
-                                [_lookup_key(join, side, stmt, keys)
+                                [_lookup_key(join, side, sel, stmt, keys)
                                  for join, side in unproved]))
             continue
         out.append(finding)

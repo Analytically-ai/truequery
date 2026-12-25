@@ -1999,16 +1999,23 @@ def check_count_star(sql: str, runner, contract_keys, target, connection) -> lis
         if sel is None or id(sel) in seen or not S._outer_joins(sel):
             continue
         seen.add(id(sel))
-        for join in S._outer_joins(sel):
-            if S._matches_once_by_construction(join, sel):
+        for join, side in S._nullable_sides(sel):
+            if side is not None and S._matches_once_by_construction(
+                    join, sel, side):
                 continue
-            side = join.this
-            if S._join_side(join) != "LEFT" or not isinstance(side, exp.Table) \
-                    or not side.name or (side.args.get("db") is None
-                                         and side.name.lower() in ctes):
+            # The nullable side (a LEFT JOIN's right item, a RIGHT JOIN's
+            # left one) must be one base table: several tables, a CTE or a
+            # subquery are never settled here.
+            if not isinstance(side, exp.Table) or not side.name \
+                    or (side.args.get("db") is None
+                        and side.name.lower() in ctes):
                 return []
-            alias = S._alias_key(side).split(":", 1)[-1]
-            covered = S._on_columns_for(join, alias)
+            # The ON must set each key column, bare, to one value from
+            # outside the table (B1), and the join must go the lookup way:
+            # the kept side's columns aren't a key of their own table (B2).
+            covered, kept = S.join_pinning(join, side, sel)
+            if lookup_direction(kept, runner, contract_keys) is not None:
+                return []
             name = table_label(side)
             # Of several keys, one the ON columns cover (never the first
             # by name).
@@ -2038,8 +2045,8 @@ def check_count_star(sql: str, runner, contract_keys, target, connection) -> lis
             out.append(ResultFinding(
                 COUNT_STAR, "error", "pass", target, connection,
                 f"COUNT(*) counts each row once: {name} is joined on its key "
-                f"({on}), so the LEFT JOIN matches at most one {name} row"
-                + key_note(key, kmetrics),
+                f"({on}), so the {S._join_side(join)} JOIN matches at most "
+                f"one {name} row" + key_note(key, kmetrics),
                 "", {"table": name, "key": list(key), **kmetrics,
                      "replaces_static": True}))
     return out
@@ -2048,14 +2055,64 @@ def check_count_star(sql: str, runner, contract_keys, target, connection) -> lis
 _CLEARED = {
     "sql/count-star-after-left-join": (
         "COUNT(*) counts each row once: {table} is joined on its key ({key}), "
-        "so the LEFT JOIN matches at most one {table} row"),
+        "so the {join} JOIN matches at most one {table} row"),
     "sql/group-by-bare-column": (
-        "the bare column is one value per group: {table}'s key ({key}) is in "
-        "the GROUP BY"),
+        "the bare column is one value per group: the key of {table} ({key}) "
+        "is in the GROUP BY"),
 }
 
 
-def check_declared_clears(clears: list, runner, target, connection) -> list:
+def table_keys(name: str, node, contract_keys, runner) -> list:
+    """Every key the checks know for a table, from every source (a
+    contract, the database, the dbt manifest, measured facts), measured
+    ones not re-confirmed: used only to refuse a pass, never to give one."""
+    bare = name.rpartition(".")[2]
+    keys = list(contract_keys.get(name.lower()) or contract_keys.get(bare.lower())
+                or [])
+    keys += _catalog_keys(name, node, bare, runner.adapter, runner.dialect)
+    for _, tier in getattr(contract_keys, "later", ()):
+        keys += list(tier.get(name.lower()) or [])
+    return [tuple(k) for k in keys if k]
+
+
+def lookup_direction(kept, runner, contract_keys):
+    """None when the join goes the lookup way (many kept rows to one joined
+    row), else why not: the kept side's ON columns are a key of their own
+    table, so the join goes from a parent to its children, and COUNT(*)
+    counts 1 for a parent with none, however the joined key holds (owner
+    and lead, 2026-12-25); or the kept side's table can't be told. `kept`
+    is `join_pinning`'s list, or a declared clear's (dicts)."""
+    by_table: dict = {}
+    for item in kept:
+        if isinstance(item, dict):
+            table, node, col = item.get("table"), item.get("node"), item["column"]
+            if table and node:
+                try:
+                    node = sqlglot.parse_one(node, read=runner.dialect,
+                                             into=exp.Table)
+                except Exception:  # noqa: BLE001 - the name is enough
+                    node = None
+            node = node if isinstance(node, exp.Table) else (
+                exp.to_table(table, dialect=runner.dialect) if table else None)
+        else:
+            node, col = item
+        if not isinstance(node, exp.Table) or not node.name:
+            return ("the other side of the join isn't one table, so which way "
+                    "the join goes can't be told")
+        name = table_label(node)
+        by_table.setdefault(name, (node, set()))[1].add(col.lower())
+    for name, (node, cols) in by_table.items():
+        for key in table_keys(name, node, contract_keys, runner):
+            if {k.lower() for k in key} <= cols:
+                return (f"{name} is joined on its own key ({', '.join(key)}), "
+                        f"so the join goes from each {name} row to its rows on "
+                        f"the other side, and a {name} row with none still "
+                        "counts 1")
+    return None
+
+
+def check_declared_clears(clears: list, runner, target, connection,
+                          contract_keys=None) -> list:
     """With the data at hand, a static finding that only a declared key (a
     contract's, a dbt test's, from schema YAML or the manifest) kept quiet
     is decided by the live check on that key, inside the budget (owner,
@@ -2066,6 +2123,40 @@ def check_declared_clears(clears: list, runner, target, connection) -> list:
     out = []
     for clear in clears:
         rule = clear["rule"]
+        base = {"table": clear["keys"][0]["table"] if clear["keys"] else None,
+                "declared_clear": True, "static_line": clear.get("line")}
+        if rule == COUNT_STAR:
+            # B1, B2: what the key can't settle, whether it holds or not.
+            # The ON doesn't pin the key: the static finding.
+            loose = next((k for k in clear["keys"]
+                          if not k.get("pinned", True)), None)
+            if loose is not None:
+                out.append(ResultFinding(
+                    rule, "error", "fail", target, connection,
+                    f"{clear['why']} (the ON doesn't set the key of "
+                    f"{loose['table']} ({', '.join(loose['key'])}) equal to one "
+                    "value, so the join can meet several of its rows)",
+                    clear["fix"], {**base, "key": list(loose["key"]),
+                                   "key_source": loose["source"]}))
+                continue
+            way = [why for k in clear["keys"] if "kept" in k
+                   for why in [lookup_direction(k["kept"], runner,
+                                                contract_keys or {})]
+                   if why]
+            if way:
+                status = ("not_verified" if way[0].startswith("the other side")
+                          else "fail")
+                text = (f"{clear['why']} ({way[0]})" if status == "fail" else
+                        f"the declared key settles COUNT(*) only when the join "
+                        f"goes from many rows to one: {way[0]}")
+                out.append(ResultFinding(
+                    rule, "error", status, target, connection, text,
+                    clear["fix"] if status == "fail" else
+                    "tell the user the COUNT(*) wasn't checked; or count "
+                    "the joined table's key instead of *",
+                    {**base, "key": list(clear["keys"][0]["key"]),
+                     "key_source": clear["keys"][0]["source"]}))
+                continue
         held, refused = [], None
         for k in clear["keys"]:
             table, key, source = k["table"], tuple(k["key"]), k["source"]
@@ -2086,12 +2177,11 @@ def check_declared_clears(clears: list, runner, target, connection) -> list:
                 refused = (table, key, source, metrics, why)
                 break
             held.append((table, key, metrics))
-        base = {"table": clear["keys"][0]["table"] if clear["keys"] else None,
-                "declared_clear": True, "static_line": clear.get("line")}
         if refused is None:
             table, key, metrics = held[0]
-            text = _CLEARED.get(rule, "{table}'s key ({key}) clears it").format(
-                table=table, key=", ".join(key))
+            text = _CLEARED.get(rule, "the key of {table} ({key}) clears it").format(
+                table=table, key=", ".join(key),
+                join=clear["keys"][0].get("join") or "LEFT")
             notes = "".join(key_note(k, m) for _, k, m in held)
             out.append(ResultFinding(
                 rule, "error", "pass", target, connection, text + notes, "",
@@ -2441,7 +2531,7 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                                      connection)
     if declared_clears:
         findings += check_declared_clears(declared_clears, runner, target,
-                                          connection)
+                                          connection, contract_keys)
     if counted:
         from truequery import joinedrows
         joinedrows.settle(findings, counted, runner, contract_keys, catalog)

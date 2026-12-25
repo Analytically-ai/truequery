@@ -997,6 +997,10 @@ class _Pass:
                                re.sub(r"\s+", " ", detail).strip())
 
     # -- the checks --
+    def _sql(self, node):
+        """A FROM item as SQL text, for a declared clear (None stays None)."""
+        return node.sql(dialect=self.ctx.dialect) if node is not None else None
+
     def _check(self, stmt, text, pos):
         origin = None if pos is None else (self.text, pos)
         loc = Locator(text, self.start_line, origin)
@@ -1019,9 +1023,13 @@ class _Pass:
                 "rule": slug, "line": line, "why": why, "fix": fix,
                 "keys": [{"table": k["table"], "key": k["key"],
                           "source": k["source"],
-                          "node": (k["node"].sql(dialect=self.ctx.dialect)
-                                   if k["node"] is not None
-                                   else None)} for k in keys]})
+                          "node": self._sql(k["node"]),
+                          **({"pinned": k["pinned"], "join": k["join"],
+                              "kept": [{"table": x["table"],
+                                        "node": self._sql(x["node"]),
+                                        "column": x["column"]}
+                                       for x in k["kept"]]}
+                             if "pinned" in k else {})} for k in keys]})
 
 
 @contextlib.contextmanager

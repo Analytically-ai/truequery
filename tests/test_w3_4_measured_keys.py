@@ -497,13 +497,18 @@ def test_count_star_stays_when_the_join_is_not_on_the_key(tmp_path, isolated_hom
     assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
 
 
-def test_count_star_over_a_right_join_is_never_settled(tmp_path, isolated_home):
+def test_count_star_over_a_right_join_reads_its_left_side(tmp_path, isolated_home):
+    """Since W3-3 a RIGHT JOIN's nullable side is its left item: here
+    colours, joined on its key, so heroes are counted once each (fix round
+    3; before the rebase this test said a RIGHT JOIN is never settled)."""
     root = colour_project(tmp_path / "h", primary_key=True)
     (root / "share.sql").write_text(
         "SELECT COUNT(*) AS n FROM colours c "
         "RIGHT JOIN heroes h ON c.id = h.colour_id\n", encoding="utf-8")
     code, doc = verify(root, "share.sql")
-    assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
+    [line] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
+    assert line["status"] == "pass" and "the RIGHT JOIN matches at most one colours row" in line["why"]
+    assert code == 0
 
 
 def test_cli_module_still_imports():
