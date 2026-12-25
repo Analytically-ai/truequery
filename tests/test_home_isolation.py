@@ -8,34 +8,42 @@ import os
 import subprocess
 import sys
 
-import pytest
-
+import conftest
 from truequery import settings
 
-if sys.platform == "win32":
-    REAL_HOME = None
-else:
-    import pwd
-    REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+
+def _real_places():
+    """The user's real home and cache, as they were before the session."""
+    before = getattr(conftest, "_SESSION", {}).get("before", {})
+    places = set()
+    for key in ("HOME", "USERPROFILE"):
+        if before.get(key):
+            places.add(os.path.realpath(before[key]))
+    if before.get("XDG_CACHE_HOME"):
+        places.add(os.path.realpath(before["XDG_CACHE_HOME"]))
+    if sys.platform != "win32":
+        import pwd
+        places.add(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))
+    return places
 
 
-def _not_real(path):
-    return REAL_HOME is None or not os.path.realpath(path).startswith(
-        os.path.realpath(REAL_HOME) + os.sep)
+def _is_real(path):
+    path = os.path.realpath(str(path))
+    return any(path == p or path.startswith(p + os.sep) for p in _real_places())
 
 
 def test_monkeypatch_undo_keeps_the_test_home(monkeypatch):
     monkeypatch.setenv("SOMETHING", "x")
     monkeypatch.undo()
-    assert _not_real(os.environ["HOME"])
-    assert _not_real(os.environ["XDG_CACHE_HOME"])
-    assert _not_real(str(settings.cache_base()))
+    assert not _is_real(os.environ["HOME"])
+    assert not _is_real(os.environ.get("XDG_CACHE_HOME", os.environ["HOME"]))
+    assert not _is_real(settings.cache_base())
 
 
-@pytest.mark.skipif(REAL_HOME is None, reason="POSIX home lookup")
-def test_a_child_with_the_inherited_environment_has_no_real_cache():
+def test_a_child_started_after_undo_has_no_real_cache(monkeypatch):
+    monkeypatch.undo()
     out = subprocess.run(
         [sys.executable, "-c",
          "from truequery import settings; print(settings.cache_base())"],
         capture_output=True, text=True, check=True).stdout.strip()
-    assert _not_real(out)
+    assert not _is_real(out)
