@@ -12,24 +12,30 @@ import conftest
 from truequery import settings
 
 
-def _real_places():
-    """The user's real home and cache, as they were before the session."""
+def _real_homes_and_caches():
+    """The user's real homes, and the real cache folders under them.
+
+    A temp folder may sit inside the real home (on Windows it is under
+    %USERPROFILE%), so "under the real home" isn't the test: the real home
+    itself and its real cache folders are.
+    """
     before = getattr(conftest, "_SESSION", {}).get("before", {})
-    places = set()
-    for key in ("HOME", "USERPROFILE"):
-        if before.get(key):
-            places.add(os.path.realpath(before[key]))
-    if before.get("XDG_CACHE_HOME"):
-        places.add(os.path.realpath(before["XDG_CACHE_HOME"]))
+    homes = {before[k] for k in ("HOME", "USERPROFILE") if before.get(k)}
     if sys.platform != "win32":
         import pwd
-        places.add(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))
-    return places
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir)
+    homes = {os.path.realpath(h) for h in homes}
+    caches = {os.path.join(h, ".cache") for h in homes}
+    if before.get("XDG_CACHE_HOME"):
+        caches.add(os.path.realpath(before["XDG_CACHE_HOME"]))
+    return homes, caches
 
 
 def _is_real(path):
     path = os.path.realpath(str(path))
-    return any(path == p or path.startswith(p + os.sep) for p in _real_places())
+    homes, caches = _real_homes_and_caches()
+    return path in homes or any(
+        path == c or path.startswith(c + os.sep) for c in caches)
 
 
 def test_monkeypatch_undo_keeps_the_test_home(monkeypatch):
