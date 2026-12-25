@@ -233,3 +233,29 @@ def test_the_hook_raises_the_finding_when_the_declared_key_repeats(tmp_path, iso
     outcome = _hook(root)
     assert outcome.status == "finding" and RC.COUNT_STAR in outcome.open_slugs
     assert any("doesn't hold on the data" in line for line in outcome.lines)
+
+
+def test_sql_inside_python_gets_the_line_at_its_python_line(tmp_path, isolated_home):
+    root = declared(tmp_path)
+    (root / "q.py").write_text(
+        "import sqlite3\ncon = sqlite3.connect('heroes.sqlite')\n"
+        "rows = con.execute(\"SELECT COUNT(*) AS n FROM heroes h LEFT JOIN colours c "
+        "ON c.id = h.colour_id\").fetchall()\n", encoding="utf-8")
+    code, out, _ = run(root, "detect", "q.py")
+    assert code == 0
+    assert ("Not checked  sql/count-star-after-left-join on q.py:3 (key colours (id) "
+            f"from a contract): {LINE}") in out
+    code, out, _ = run(root, "review", "q.py")
+    assert out.count(LINE) == 1
+
+
+def test_one_statement_cleared_one_flagged(tmp_path, isolated_home):
+    root = declared(tmp_path)
+    (root / "two.sql").write_text(
+        "SELECT COUNT(*) FROM heroes h LEFT JOIN colours c ON c.id = h.colour_id;\n"
+        "SELECT COUNT(*) FROM heroes h LEFT JOIN powers p ON p.id = h.power_id;\n",
+        encoding="utf-8")
+    code, out, _ = run(root, "detect", "two.sql")
+    assert code == 1 and "two.sql:2:" in out
+    assert ("sql/count-star-after-left-join on two.sql:1 (key colours (id) from a "
+            f"contract): {LINE}") in out

@@ -400,8 +400,11 @@ def _original_offset(sql: str, cleaned: str, offset: int) -> int:
 def check_python_source(text: str, path: str, dialect: str | None = None,
                         mode: str = "build", tiers=None, settings=None,
                         extraction=None, root: str | None = None,
-                        fallback: str | None = None):
+                        fallback: str | None = None,
+                        clears: list | None = None):
     """(findings, fragments, spans) for the SQL inside one .py file.
+    `clears` gets the static findings a declared key alone kept quiet
+    (as check_file_full's), at their Python line.
 
     Each static/templated fragment goes through the same SQL checks as a
     .sql file; one that doesn't parse becomes `unparsed` (listed, never
@@ -425,6 +428,10 @@ def check_python_source(text: str, path: str, dialect: str | None = None,
         prose = not res["diagnostics"] and _reads_as_prose(frag.sql, dialect)
         if prose:
             res["findings"] = []  # not SQL: nothing it says is a finding
+        if clears is not None and not prose:
+            for c in res.get("declared_clears", []):
+                clears.append(dict(c, file=path,
+                                   line=frag.at(c["line"], 1)[0]))
         if res["diagnostics"] or prose:
             # Not checked (in full). Findings from statements of it that
             # did parse are still real and still reported.
@@ -506,7 +513,8 @@ def check_pandas_source(text: str, path: str, mode: str = "build",
 
 def check_python_file(text: str, path: str, dialect: str | None = None,
                       mode: str = "build", tiers=None, settings=None,
-                      root: str | None = None, fallback: str | None = None):
+                      root: str | None = None, fallback: str | None = None,
+                      clears: list | None = None):
     """(findings, fragments, spans, pandas_ran) for one .py file: the SQL
     inside it and its pandas code. Spans are the SQL statements first,
     then the file's Python statements when it imports pandas; a pandas
@@ -514,7 +522,7 @@ def check_python_file(text: str, path: str, dialect: str | None = None,
     `ignore add` and git baselines use."""
     findings, fragments, spans = check_python_source(
         text, path, dialect, mode, tiers, settings, root=root,
-        fallback=fallback)
+        fallback=fallback, clears=clears)
     spans = spans + pandas_checks.statement_spans(text)
     ran, pandas = check_pandas_source(text, path, mode, tiers, settings,
                                       root=root)
@@ -710,10 +718,11 @@ def run(paths: list[str], root: str, dialect: str | None = None,
         rel = P._rel(path, root)
         file_mode = P.resolve_mode(rel, config, mode)
         findings, fragments, spans, pandas = [], [], [], False
+        clears: list = []
         if path.endswith(".py"):
             findings, fragments, spans, pandas = check_python_file(
                 text, path, explicit, file_mode, tiers, settings,
-                root=root, fallback=declared)
+                root=root, fallback=declared, clears=clears)
         unchecked = any(not f.checked for f in fragments)
         if project_checks.applies_to_file(path, text):
             # A DAG stays a project file (the project check really ran
@@ -732,9 +741,11 @@ def run(paths: list[str], root: str, dialect: str | None = None,
             kind = "embedded"
         else:
             continue  # other .py and YAML files apply to no check
+        for clear in clears:
+            clear["file"] = rel
         result = FileResult(path=path, rel=rel, mode=file_mode, kind=kind,
                             embedded_sql=unchecked, fragments=fragments,
-                            pandas=pandas)
+                            pandas=pandas, declared_clears=clears)
         # Python SQL matches ignores per statement; project findings
         # (outside any statement) on rule + file + line.
         _apply_ignores(result, findings, spans, ignores)
