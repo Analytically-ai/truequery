@@ -441,7 +441,11 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             dataset=None, expect_rows=False, max_rows=max_rows,
             timeout_ms=timeout_ms, started=started, metrics=auto.metrics,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
-            contracts=contracts, reconcile=reconcile_plans)
+            contracts=contracts, reconcile=reconcile_plans,
+            # A COUNT(*) over LEFT JOINs that each match on a key of the
+            # joined table: Stop then drops the static finding for this
+            # text, as verify --query does (hook.py, `_count_star_settled`).
+            count_star=True)
         checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()
@@ -483,6 +487,10 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         entry["by"] = "hook"
         if capped:
             entry["capped"] = True
+        if any(c.rule == RC.COUNT_STAR and c.status == "pass" for c in checks):
+            entry["count_star_settled"] = True
+        else:
+            entry.pop("count_star_settled", None)
         entries[rel] = entry
     queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
                 "duration_ms": result.duration_ms}] + list(extra)

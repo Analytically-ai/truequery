@@ -1924,8 +1924,11 @@ def check_count_star(sql: str, runner, contract_keys, target, connection) -> lis
             alias = S._alias_key(side).split(":", 1)[-1]
             covered = S._on_columns_for(join, alias)
             name = table_label(side)
-            key, source, kmetrics, unsure = usable_key(name, side, contract_keys,
-                                                       runner)
+            # Of several keys, one the ON columns cover (never the first
+            # by name).
+            key, source, kmetrics, unsure = usable_key(
+                name, side, contract_keys, runner,
+                lambda k, covered=covered: 0 if {c.lower() for c in k} <= covered else 1)
             if not key or unsure or not {k.lower() for k in key} <= covered:
                 return []
             on = ", ".join(key)

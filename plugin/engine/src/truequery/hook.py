@@ -1265,6 +1265,10 @@ def stop_pass(root: str, session: dict, dialect, continued: bool,
         session["chain"] = 0
     results = run([os.path.join(root, p) for p in touched], root,
                   dialect=dialect, settings=settings, config=config)
+    for result in results:
+        if _count_star_settled(session, root, result.rel):
+            result.findings = [f for f in result.findings
+                               if f.rule != COUNT_STAR_RULE]
     attribute_findings(root, results, dialect, P.connection_dialect(config))
     known = _reported_keys(session)
     for result in results:
@@ -1278,6 +1282,20 @@ def stop_pass(root: str, session: dict, dialect, continued: bool,
     # A touched file that did not parse is never a silent pass.
     block = block or any(not r.verified for r in results)
     return results, block
+
+
+COUNT_STAR_RULE = "sql/count-star-after-left-join"
+
+
+def _count_star_settled(session: dict, root: str, rel: str) -> bool:
+    """The hook's own result check of this exact text found every LEFT
+    JOIN the static rule flags matched on a key of the joined table, so
+    COUNT(*) counts each kept row once (resultcheck.check_count_star):
+    Stop drops that static finding, as `verify --query` does."""
+    entry = (session.get("result_checks") or {}).get(rel)
+    return (isinstance(entry, dict) and entry.get("count_star_settled") is True
+            and entry.get("sql_sha256") is not None
+            and entry.get("sql_sha256") == _file_sha(root, rel))
 
 
 def _settings_baseline(session, fp: str) -> str | None:
@@ -1426,6 +1444,15 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                         f"[TrueQuery] {rel} ran against the data, but "
                         f"{UNDECIDED_ADVICE}. `truequery verify --query {rel}` "
                         "shows which comparison and why; tell the user.")
+                elif stopped == HQ.SKIP_WORDS["a measured key not re-confirmed"]:
+                    nudges.append(
+                        f"[TrueQuery] {rel} ran against the data, but the "
+                        "double-counting check needed a key measured by "
+                        "`truequery init --from-db --measure` that doesn't hold "
+                        "now, or couldn't be checked again, so it didn't run: "
+                        f"`truequery verify --query {rel}` shows which key and "
+                        "why; tell the user, then measure again or declare the "
+                        "key in a contract.")
                 else:
                     nudges.append(
                         f"[TrueQuery] {rel} ran against the data, but a time "
@@ -1920,13 +1947,16 @@ def main(args) -> int:
             notice = c_msg if notice is None else notice + "\n" + c_msg
         hook_settings = eff.check_map()
         if event == "stop":
-            text = _stop_text(root, session, dialect, continued,
-                              hook_settings, cfg or {}, harness)
-            block = text is not None
+            # The result checks run first, so the static pass knows which
+            # COUNT(*) findings the data settled (`_count_star_settled`);
+            # the text keeps its order: static, then result.
             found = None
             if eff.hook_result_checks and cfg:
                 from truequery import hookquery  # only with the setting on
                 found = hookquery.stop_checks(root, cfg, session, continued)
+            text = _stop_text(root, session, dialect, continued,
+                              hook_settings, cfg or {}, harness)
+            block = text is not None
             r_text, r_block = result_stop_text(root, session, cfg, found)
             if r_text:
                 block = r_block or text is not None

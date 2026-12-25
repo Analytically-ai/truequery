@@ -180,7 +180,9 @@ With the data at hand, one static finding is looked at again: when
 names is on a key of the joined table (from a contract, the database, a dbt
 test, or measured and checked again), each preserved row comes out once, so
 `verify --query` replaces the finding with a pass line naming the key.
-`detect` and `review`, which don't read the data, still flag it.
+The end-of-turn hook drops it too when its own result check of the same
+text found the same. `detect` and `review`, which don't read the data,
+still flag it.
 
 An agent that runs a query is almost always answering a question, so zero
 rows is a finding by default. A total without GROUP BY (`SELECT COUNT(*)

@@ -87,8 +87,10 @@
   where they said "no confirmed key". `verify --query` no longer reports
   `sql/count-star-after-left-join` when every `LEFT JOIN` it flags is on a
   key of the joined table (the database's, a contract's, a dbt test's, or a
-  measured one checked again): a pass line names the key instead. `detect`
-  and `review` still flag it.
+  measured one checked again): a pass line names the key instead. The
+  end-of-turn hook drops it too once its own check of the same text found
+  that. `detect` and `review` still flag it. At the end of a turn, a
+  measured key that doesn't hold now gets its own message.
 
 ## 0.5.0 (2026-12-21)
 
