@@ -60,7 +60,7 @@ def test_shim_ignores_a_foreign_tq_and_never_fails(tmp_path):
     proc = subprocess.run(
         ["sh", os.path.join(PLUGIN, "scripts", "tq-hook.sh")],
         input="{}", capture_output=True, text=True, timeout=30,
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin",
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "HOME": str(tmp_path),
              "CLAUDE_PLUGIN_ROOT": PLUGIN})
     assert proc.returncode == 0
     assert "foreign" not in proc.stdout
@@ -94,7 +94,7 @@ def _shim(tmp_path, tools, event='{"hook_event_name": "Stop"}'):
     proc = subprocess.run(
         ["sh", os.path.join(PLUGIN, "scripts", "tq-hook.sh")],
         input=event, capture_output=True, text=True,
-        timeout=30, env={"PATH": f"{bindir}:/usr/bin:/bin",
+        timeout=30, env={"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(bindir.parent),
                          "CLAUDE_PLUGIN_ROOT": PLUGIN})
     assert proc.returncode == 0
     return proc.stdout
@@ -178,7 +178,7 @@ def _launcher(tmp_path, tools, *args):
     return subprocess.run(
         ["sh", os.path.join(PLUGIN, "bin", "truequery"), *args],
         capture_output=True, text=True, timeout=30,
-        env={"PATH": f"{bindir}:/usr/bin:/bin"})
+        env={"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(bindir.parent)})
 
 
 def test_launcher_runs_the_plugins_own_engine(tmp_path):
