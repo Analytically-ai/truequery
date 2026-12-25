@@ -2,6 +2,16 @@ name: catch-bench
 
 on:
   workflow_dispatch:
+  # A hand-started run works only once this file is on the default branch, so
+  # a pull request that changes the benchmark runs it too.
+  pull_request:
+    paths:
+      - "benchmarks/catch/**"
+      - ".github/workflows/catch-bench.yml"
+
+concurrency:
+  group: catch-bench-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
