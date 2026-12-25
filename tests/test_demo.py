@@ -27,7 +27,10 @@ def _block_sockets(monkeypatch) -> None:
             f"offline violation: attempted network call with args={args!r}"
         )
 
-    monkeypatch.setattr(socket, "socket", _deny)
+    # Patch methods rather than replacing the socket.socket class so stdlib ssl
+    # (imported by Path.as_uri() on Python 3.14) can still subclass socket.
+    monkeypatch.setattr(socket.socket, "connect", _deny)
+    monkeypatch.setattr(socket.socket, "connect_ex", _deny)
     monkeypatch.setattr(socket, "create_connection", _deny)
     monkeypatch.setattr(socket, "getaddrinfo", _deny)
 
@@ -68,12 +71,16 @@ def test_demo_shows_fanout_fixed_numbers_and_receipt(tmp_path, monkeypatch, caps
     ):
         assert re.search(row_pat, step2), f"missing fixed row {row_pat!r} in:\n{step2}"
 
-    # Next steps point to shipped commands only.
+    # Next steps point to shipped commands only (R2-B1: Muse Code is a plugin,
+    # never passed to `mcp --print-config`; MCP clients marked early access).
     assert "Next steps" in out
     assert "truequery detect <file.sql>" in out
     assert "truequery verify --query <file.sql>" in out
+    assert "Install the plugin (Claude Code or Muse Code):" in out
     assert "claude plugin install truequery@analytically" in out
-    assert "uvx truequery mcp --print-config <client>" in out
+    assert "MCP for Cursor, VS Code (Copilot), Codex, Antigravity (early access):" in out
+    assert "uvx truequery mcp --print-config cursor|vscode|codex|antigravity" in out
+    assert "Other agents (Muse Code" not in out
 
     assert "Temporary folder removed." in out
     assert list(empty_cwd.iterdir()) == []
@@ -304,8 +311,31 @@ def test_demo_plain_error_when_temp_dir_unwritable(monkeypatch, capsys):
     assert "Traceback" not in err
 
 
+def test_demo_ctrl_c_with_keep_reports_kept_folder(tmp_path, monkeypatch, capsys):
+    """Round 2 nit: Ctrl-C with `--keep` and no folder name prints where the
+    kept folder is so the user can find or remove it."""
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    def fake_verify(project_root: Path, query_file: str):
+        return 130, "", "truequery: stopped\n"
+
+    monkeypatch.setattr(runner, "_run_verify_query", fake_verify)
+
+    code = cli.main(["demo", "--keep"])
+    out, err = capsys.readouterr()
+
+    assert code == 130
+    assert "caught" not in out.lower()
+    assert "Kept demo folder:" in err
+    kept = list(fake_tmp.iterdir())
+    assert len(kept) == 1 and str(kept[0].resolve()) in err
+
+
 def test_demo_plain_error_when_cwd_deleted(tmp_path, monkeypatch, capsys):
-    """Item 9: no traceback if the working directory was removed."""
+    """Item 9 + Round 2 CI: no traceback and no temp folder left behind if the
+    working directory was removed."""
     fake_tmp = tmp_path / "tmp"
     fake_tmp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
@@ -321,6 +351,7 @@ def test_demo_plain_error_when_cwd_deleted(tmp_path, monkeypatch, capsys):
     assert code == 2
     assert out == ""
     assert "truequery demo:" in err
+    assert "current working folder" in err
     assert "Traceback" not in err
     assert list(fake_tmp.iterdir()) == []
 
@@ -372,13 +403,30 @@ def test_demo_ignores_broken_user_config_and_never_imports_optional_extras(tmp_p
 import socket, sys
 def _deny(*a, **kw):
     raise RuntimeError("offline violation")
-socket.socket = _deny
+socket.socket.connect = _deny
+socket.socket.connect_ex = _deny
 socket.create_connection = _deny
 socket.getaddrinfo = _deny
+# Verify the guard really triggers if anything attempts to open a socket.
+try:
+    socket.create_connection(("127.0.0.1", 80))
+    raise SystemExit("network guard failed to block create_connection")
+except RuntimeError as exc:
+    assert "offline violation" in str(exc)
+s = socket.socket()
+try:
+    try:
+        s.connect(("127.0.0.1", 80))
+        raise SystemExit("network guard failed to block socket.connect")
+    except RuntimeError as exc:
+        assert "offline violation" in str(exc)
+finally:
+    s.close()
+
 sys.path.insert(0, {SRC!r})
 from truequery.cli import main
 rc = main(["demo"])
-forbidden = ("duckdb", "psycopg", "psycopg2", "pymysql", "urllib.request", "http.client", "ssl")
+forbidden = ("duckdb", "psycopg", "psycopg2", "pymysql")
 hits = [m for m in sys.modules if any(m == f or m.startswith(f + ".") for f in forbidden)]
 assert not hits, f"forbidden modules loaded: {{hits}}"
 sys.exit(rc)
