@@ -342,7 +342,7 @@ def build_receipt(results, modes: list[str], contracts: dict,
             "embedded_sql_reasons": {
                 r.rel: E.unchecked_reasons(r) or ["not checked"]
                 for r in results if E.is_embedded(r)},
-            "declared_clears": declared_clear_items(results),
+            "declared_clears": declared_clear_items(results, result_checks),
             "invalid_contracts": list(invalid_contracts or []),
             "invalid_metrics": list(invalid_metrics or []),
             "metadata": "no adapter",
@@ -427,12 +427,20 @@ DECLARED_CLEAR = "cleared by a declared key, not checked against the data."
 _CLEAR_SOURCE = {"contract": "a contract", "dbt": "a dbt test"}
 
 
-def declared_clear_items(results) -> list[str]:
+def declared_clear_items(results, result_checks: dict | None = None) -> list[str]:
     """Each static finding a declared key alone kept quiet, as
-    "<rule> on <file>:<line> (key <table> (<cols>) from a contract)"."""
+    "<rule> on <file>:<line> (key <table> (<cols>) from a contract)".
+    Left out for a file whose current text a check on the data settled
+    (`result_checks`' checked entries with `declared_settled`): that one
+    was checked against the data."""
+    settled = {(item.get("file"), rule)
+               for item in (result_checks or {}).get("checked") or []
+               for rule in item.get("declared_settled") or []}
     out = []
     for r in results:
         for c in getattr(r, "declared_clears", None) or []:
+            if (c["file"], c["rule"]) in settled:
+                continue
             keys = "; ".join(
                 f"{k['table']} ({', '.join(k['key'])}) from "
                 f"{_CLEAR_SOURCE.get(k['source'], 'a dbt test')}"
@@ -700,12 +708,22 @@ def keys_used_line(findings) -> str | None:
     facts (when, over how many rows, re-confirmed). None when every key
     was the database's own."""
     seen: list[str] = []
+    entries = []
     for f in findings:
         m = getattr(f, "metrics", None) or {}
+        entries.append((f, m))
+        if m.get("group_key"):
+            # The other key the GROUP BY holds settled a COUNT (S10).
+            entries.append((f, {**(m.get("group_key_check") or {}),
+                                "table": m.get("table"), "key": m["group_key"],
+                                "key_source": m.get("group_key_source")}))
+    for f, m in entries:
         source, table, key = m.get("key_source"), m.get("table"), m.get("key")
         if f.status not in ("pass", "fail") or not table or not key \
                 or source not in ("contract", "dbt", "measured"):
             continue
+        if m.get("declared_clear") and f.status == "fail" and "rows_now" not in m:
+            continue   # the key settled nothing (the ON or the join's way)
         if source == "measured":
             words = (f"measured on {m.get('measured_at')} over "
                      f"{_plural(m.get('measured_rows') or 0, 'row')}, re-confirmed "
@@ -715,6 +733,9 @@ def keys_used_line(findings) -> str | None:
             if m.get("reconfirmed") is True:
                 words += (", re-confirmed on the data now over "
                           f"{_plural(m.get('rows_now') or 0, 'row')}")
+            elif m.get("reconfirmed") is False and "rows_now" in m:
+                # Checked, and it isn't a key on the data (review S8).
+                words += ", doesn't hold on the data"
         text = f"{table} ({', '.join(key)}): {words}"
         if text not in seen:
             seen.append(text)
@@ -928,6 +949,12 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     """The receipt for one `verify --query` run."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
+    # A static finding a declared key kept quiet offline, raised here after
+    # the key's check on the data, is one of the static checks' (S8).
+    static_counts = dict(static_counts)
+    for c in report.result_checks:
+        if c.status == "fail" and (c.metrics or {}).get("declared_clear"):
+            static_counts[c.severity] = static_counts.get(c.severity, 0) + 1
     static = " · ".join(_plural(n, sev) for sev, n in static_counts.items() if n)
     lines.append(f"{'Checked':<13}{report.target}: static checks "
                  f"({static or 'no findings'}), run read-only on "

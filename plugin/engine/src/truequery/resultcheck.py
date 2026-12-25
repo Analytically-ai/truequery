@@ -1268,6 +1268,11 @@ class Runner:
         self.refused[kind] = self.refused.get(kind, 0) + 1
         return None, reason
 
+    def budget_text(self) -> str:
+        n = self.max_probes
+        return (f"the result checks' budget of {n} extra "
+                f"quer{'y' if n == 1 else 'ies'} per verify was used up")
+
     def run(self, sql: str, purpose: str):
         """(result, None) or (None, reason): never raises, never a value."""
         from truequery.adapters import errors, sql_gate
@@ -1320,6 +1325,8 @@ class Runner:
         """One catalog read for a key lookup, counted like an extra query;
         not sent once the budget is used up (raises: the name lends no key)."""
         if self.attempts >= self.max_probes:
+            # Said where the key would have been used (review S3).
+            self.lookups_refused = getattr(self, "lookups_refused", 0) + 1
             raise RuntimeError("the result checks' query budget is used up")
         self.attempts += 1
         t0 = time.monotonic()
@@ -1505,12 +1512,17 @@ def key_note(key, metrics: dict) -> str:
 
 
 def unconfirmed(name: str, key, metrics: dict, why: str, connection: str) -> tuple[str, str]:
-    """(why, fix) for a measured key that wasn't re-confirmed."""
-    return (f"the key {name} ({', '.join(key)}) measured on "
+    """(why, fix) for a measured key that wasn't re-confirmed. When the
+    check ran and the key doesn't hold now (its values repeat, or it has
+    empty cells), the fix is to tell the user: declaring it would make a
+    false key (review S1). When the check couldn't run: measure again."""
+    text = (f"the key {name} ({', '.join(key)}) measured on "
             f"{metrics.get('measured_at')} over {_rows(metrics.get('measured_rows') or 0)} "
-            f"wasn't re-confirmed, so it isn't used: {why}",
-            f"measure again (truequery init --from-db {connection} --measure), "
-            "or declare the key in a contract")
+            f"wasn't re-confirmed, so it isn't used: {why}")
+    if "rows_now" in metrics:
+        return text, (f"tell the user: {name} has no one row per "
+                      f"{', '.join(key)} now, so nothing may rest on it as a key")
+    return text, f"measure again (truequery init --from-db {connection} --measure)"
 
 
 def declared_unconfirmed(name: str, key, source: str, why: str
@@ -1520,9 +1532,8 @@ def declared_unconfirmed(name: str, key, source: str, why: str
     where = "a dbt test" if source == DBT else "a contract"
     return (f"the key {name} ({', '.join(key)}) declared by {where} wasn't "
             f"re-confirmed on the data, so it settles nothing: {why}",
-            f"if its values repeat, the declaration is wrong: tell the user, "
-            f"who can fix {where} with its owner; if a limit stopped the "
-            "check, run truequery verify --query on this query alone")
+            "tell the user the key wasn't checked on the data, so nothing "
+            "here rests on it")
 
 
 def confirm_clear(runner, name: str, node, key, source: str, metrics: dict
@@ -1775,6 +1786,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         units.setdefault((alias, wkey), (window, []))[1].append(agg)
     flat = [(alias, agg) for alias, agg, _ in measures]
     failed_alias: set = set()
+    lookup_refused: set = set()
     keys: dict = {}
     for (alias, wkey), (window, aggs) in units.items():
         name, node = shape.sources.get(alias, (None, None))
@@ -1788,13 +1800,27 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         if alias not in keys:
             # Of several keys, the one this query's COUNTs or GROUP BY are
             # about (`key_preference`), never the first by name.
+            before = getattr(runner, "lookups_refused", 0)
             keys[alias] = usable_key(
                 name, node, contract_keys, runner,
                 key_preference(shape, alias,
                                [a for al, a in flat if al == alias], window))
+            if not keys[alias][0] and getattr(runner, "lookups_refused", 0) > before:
+                lookup_refused.add(alias)
         key, source, kmetrics, unsure = keys[alias]
         if not key:
             failed_alias.add(alias)
+            if alias in lookup_refused:
+                # The read that tells which table the name is (for a dbt or
+                # measured key) wasn't sent: not "no key".
+                out.append(ResultFinding(
+                    FANOUT, "warning", "not_verified", target, connection,
+                    f"no key of {name} was re-confirmed: "
+                    f"{runner.budget_text()} before the key could be looked "
+                    "up" + tag,
+                    "tell the user the double-counting check didn't run on "
+                    f"{name}", scoped({"table": name})))
+                continue
             na(f"no confirmed key for {name}", name)
             continue
         if unsure:
@@ -1834,8 +1860,12 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                 # declared key may raise a finding), and the line says so.
                 where = "a dbt test" if source == DBT else "a contract"
                 kmetrics = cmetrics
-                note += (f" (the key {', '.join(key)} declared by {where} "
-                         f"doesn't hold on the data: {cwhy})")
+                if note.endswith(")"):
+                    # One bracket, not two in a row (review S8).
+                    note = note[:-1] + f"; it doesn't hold on the data: {cwhy})"
+                else:
+                    note += (f" (the key {', '.join(key)} declared by {where} "
+                             f"doesn't hold on the data: {cwhy})")
             else:
                 kmetrics = cmetrics
                 note = key_note(key, kmetrics)
@@ -2101,6 +2131,7 @@ def lookup_direction(kept, runner, contract_keys):
                     "the join goes can't be told")
         name = table_label(node)
         by_table.setdefault(name, (node, set()))[1].add(col.lower())
+    before = getattr(runner, "lookups_refused", 0)
     for name, (node, cols) in by_table.items():
         for key in table_keys(name, node, contract_keys, runner):
             if {k.lower() for k in key} <= cols:
@@ -2108,6 +2139,11 @@ def lookup_direction(kept, runner, contract_keys):
                         f"so the join goes from each {name} row to its rows on "
                         f"the other side, and a {name} row with none still "
                         "counts 1")
+    if getattr(runner, "lookups_refused", 0) > before:
+        # A key of the other side couldn't be looked up: can't tell.
+        return ("the other side's keys couldn't be looked up "
+                f"({runner.budget_text()}), so which way the join goes "
+                "can't be told")
     return None
 
 
@@ -2144,7 +2180,7 @@ def check_declared_clears(clears: list, runner, target, connection,
                                                 contract_keys or {})]
                    if why]
             if way:
-                status = ("not_verified" if way[0].startswith("the other side")
+                status = ("not_verified" if way[0].endswith("can't be told")
                           else "fail")
                 text = (f"{clear['why']} ({way[0]})" if status == "fail" else
                         f"the declared key settles COUNT(*) only when the join "
@@ -2202,6 +2238,14 @@ def check_declared_clears(clears: list, runner, target, connection,
                 rule, "error", "not_verified", target, connection, text, fix,
                 {**base, "key": list(key), **metrics}))
     return out
+
+
+def declared_settled(checks) -> list:
+    """The static rules a declared key's check on the data settled in this
+    run (a pass from `check_declared_clears`), for the session entry: the
+    receipt then doesn't call them "not checked against the data"."""
+    return sorted({c.rule for c in checks if c.status == "pass"
+                   and (getattr(c, "metrics", None) or {}).get("declared_clear")})
 
 
 def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding:

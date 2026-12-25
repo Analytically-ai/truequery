@@ -225,8 +225,8 @@ key is checked before any use.
 The same goes for the static rules a declared key can quiet,
 `sql/count-star-after-left-join` (a `LEFT JOIN` on the key) and
 `sql/group-by-bare-column` (the key in the `GROUP BY`). Offline (`detect`,
-`review`, pre-commit, the per-edit hook) they trust the key, and say so in
-one line:
+`review`, pre-commit) they trust the key, and say so in one line (the
+per-edit hook trusts it too, and says nothing):
 
 ```
 Not checked  sql/count-star-after-left-join on share.sql:1 (key colours (id) from a contract): cleared by a declared key, not checked against the data.
@@ -235,7 +235,27 @@ Not checked  sql/count-star-after-left-join on share.sql:1 (key colours (id) fro
 `verify --query` and the hook's own result checks check that key on the
 data first: it holds, a pass line that says "re-confirmed on the data";
 it repeats, the static finding (exit 1); the check can't run, the warning
-that the key wasn't re-confirmed.
+that the key wasn't re-confirmed. `review` leaves the offline line out
+for a file whose current text such a check settled. In `verify --json`, a
+static finding raised this way is listed in `result_checks` under its own
+rule name (`sql/count-star-after-left-join`, `sql/group-by-bare-column`),
+with `metrics.declared_clear: true` and `metrics.static_line`;
+`static_findings` doesn't list it again.
+
+For `COUNT(*)` over an outer join, a key of the joined table settles the
+count in `verify --query` and the hook only when:
+
+- the `ON` sets each key column, as written, equal to one value from the
+  other side (`ON r.code = c.region_code`): `ON UPPER(r.code) = …` or
+  `ON r.code = r.code` can still meet several rows of it;
+- the join goes from many rows to one: the kept side's `ON` columns are
+  not a key of their own table. `customers LEFT JOIN orders ON
+  o.cust_code = c.cust_code` with `COUNT(*)` counts 1 for a customer with no
+  orders, however the order key holds, so it stays a finding.
+
+This holds for every key source, the database's own keys included. A
+`RIGHT JOIN` is read the other way round: its left side is the one that
+can be NULL.
 
 A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when

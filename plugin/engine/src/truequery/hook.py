@@ -903,6 +903,9 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
                                if isinstance(s, str)],
                 "cap_reached": bool(entry.get("cap_reached")),
                 "capped": bool(entry.get("capped")),
+                **({"declared_settled": [s for s in entry["declared_settled"]
+                                         if isinstance(s, str)]}
+                   if isinstance(entry.get("declared_settled"), list) else {}),
                 **{k: [i for i in entry[k] if isinstance(i, dict)]
                    for k in ("requested", "excepted")
                    if isinstance(entry.get(k), list) and entry[k]}}
@@ -1451,8 +1454,9 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                         "`truequery init --from-db --measure` that doesn't hold "
                         "now, or couldn't be checked again, so it didn't run: "
                         f"`truequery verify --query {rel}` shows which key and "
-                        "why; tell the user, then measure again or declare the "
-                        "key in a contract.")
+                        "why; tell the user (a key whose values repeat now "
+                        "can't be used; if the check couldn't run, measure "
+                        "again).")
                 else:
                     nudges.append(
                         f"[TrueQuery] {rel} ran against the data, but a time "

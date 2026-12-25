@@ -827,6 +827,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
     entry["overridden"] = hidden
     entry.update(waived.session_fields())
+    settled = RC.declared_settled(checks)
+    if settled:
+        entry["declared_settled"] = settled   # the receipt names them checked
+    else:
+        entry.pop("declared_settled", None)
     summary = getattr(extra, "summary", None) or {}
     if RC.stopped(summary):
         entry["capped"] = True  # some checks didn't run (the receipt says so)

@@ -510,6 +510,11 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             entry["count_star_settled"] = True
         else:
             entry.pop("count_star_settled", None)
+        settled = RC.declared_settled(checks)
+        if settled:
+            entry["declared_settled"] = settled
+        else:
+            entry.pop("declared_settled", None)
         entries[rel] = entry
     queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
                 "duration_ms": result.duration_ms}] + list(extra)

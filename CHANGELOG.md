@@ -109,6 +109,32 @@
   key first, so a contract or dbt key that repeats now gives the finding
   (exit 1) there. Offline, `detect` and `review` still trust the key and
   add one line: "cleared by a declared key, not checked against the data."
+  `review` leaves that line out for a file whose current text a check on
+  the data settled.
+
+  **What changed for you, a `COUNT` of joined rows with a contract or dbt
+  key:** when the checks' query budget runs out before that key's check,
+  the double-counting finding becomes a warning that the key wasn't
+  re-confirmed (exit 0), where before it stayed a finding (exit 1).
+
+  **What changed for you, `COUNT(*)` over an outer join:** in
+  `verify --query` and the hook's result checks, a key on the joined table
+  settles `sql/count-star-after-left-join` only when the `ON` sets each key
+  column, as written, equal to one value from the other side
+  (`ON r.code = c.region_code`; not `ON UPPER(r.code) = c.region_code` or
+  `ON r.code = r.code`), and only when the join goes from many rows to one:
+  not when the kept side's `ON` columns are a key of their own table (each
+  customer to its orders), whatever the key's source (the database, a
+  contract, a dbt test, measured facts). Such queries keep the finding
+  there (exit 1); with a contract or dbt key they were quiet before.
+  `detect` and `review` are unchanged. A `RIGHT JOIN` whose left side is joined on its key now
+  passes in `verify --query`, as a `LEFT JOIN` does.
+
+  Also: a `COUNT` of joined rows grouped by another key of the table than
+  the one it counts passes, as grouping by the counted key does. A
+  measured key whose values repeat now tells the agent to tell the user,
+  never to declare it in a contract. When the budget runs out before a
+  key can be looked up, the line says so instead of "no confirmed key".
 
 ## 0.5.0 (2026-12-21)
 

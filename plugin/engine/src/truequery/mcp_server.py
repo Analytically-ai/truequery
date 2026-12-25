@@ -891,6 +891,10 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     from truequery import resultcheck as RC
     not_checked = sum(1 for ln in out.splitlines()
                       if ln.startswith("Not checked  result/"))
+    # A key that wasn't re-confirmed, or a check a limit stopped: under
+    # "Not verified" (review S6).
+    not_verified = sum(1 for ln in out.splitlines()
+                       if ln.startswith("Not verified "))
     capped = "\nStopped      retry cap reached" in out
     # Every check that ran: the six, the metric check when it ran, and one
     # per reconciles_with comparison (each says it was declared, under
@@ -917,6 +921,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
                     "applied to it (see Not checked below)" + warn), False
         tail = ("; not everything checked: see Not checked below"
                 if not_checked else "")
+        if not_verified:
+            tail += ("; some checks couldn't be settled: see Not verified "
+                     "below")
         if "\nExcepted     " in out:
             tail += ("; an exception in a contract or metric file covers a "
                      "finding (see Excepted below)")
