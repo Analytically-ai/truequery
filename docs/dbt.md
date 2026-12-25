@@ -64,7 +64,9 @@ It lists every test in the manifest, each with its fact or its reason.
 
 - **`truequery verify --query`** and the hook's own result checks take a
   table's key from a confirmed contract first, then from the database's own
-  primary or unique key, then from the manifest. So `result/join-fanout`
+  primary or unique key, then from the manifest. Of a table's several
+  `unique` tests, it takes the column the query counts or groups by, not
+  the first by name. So `result/join-fanout`
   can tell that `orders` rows repeat after a join to its items when the
   only thing that says `orders.order_id` is unique is a dbt `unique` test.
   `verify --query` prints a line naming the keys it took from the manifest,

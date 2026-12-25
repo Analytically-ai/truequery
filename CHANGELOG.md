@@ -60,6 +60,9 @@
   Also: the double-counting fix text now quotes a key column whose name
   isn't plain lower case (`o."OrderID"`, `b."Order ID"`), with or
   without dbt; the database's own primary key is used before a dbt test's.
+  When a contract, the database or the manifest gives a table several keys,
+  the double-counting check takes the one the query's `COUNT` counts (else
+  one its `GROUP BY` holds), not the first by name, and names it.
 
 ## 0.5.0 (2026-12-21)
 

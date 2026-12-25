@@ -1356,44 +1356,88 @@ def _key_for(name: str, node, contract_keys: dict, adapter,
 
 
 def key_and_source(name: str, node, contract_keys: dict, adapter,
-                   dialect: str) -> tuple[tuple[str, ...] | None, str | None]:
+                   dialect: str, prefer=None
+                   ) -> tuple[tuple[str, ...] | None, str | None]:
     """(T's key, where it came from), in this order: a confirmed contract's
     `keys:` (`shop.orders`, then the bare `orders`); the catalog's primary
-    key, else its first unique key; then the later tiers of a `KeyIndex`
-    (the dbt manifest's tests). On Postgres the name resolves as Postgres
-    would (`to_regclass`: a bare name through the role's `search_path`),
-    so a same-named table in another schema never lends its key."""
+    key, then its unique keys; then the later tiers of a `KeyIndex` (the
+    dbt manifest's tests). On Postgres the name resolves as Postgres would
+    (`to_regclass`: a bare name through the role's `search_path`), so a
+    same-named table in another schema never lends its key.
+
+    The first source with a key decides; when it gives the table several
+    keys, `prefer` (a function from a key to a rank, lower first) picks
+    among them, so the choice never rests on how the keys are named or
+    ordered: `pick_key`."""
     bare = name.rpartition(".")[2]
     keys = contract_keys.get(name.lower()) or contract_keys.get(bare.lower())
     if keys:
-        return tuple(keys[0]), CONTRACT
-    found = _catalog_key(name, node, bare, adapter, dialect)
+        return pick_key(keys, prefer), CONTRACT
+    found = _catalog_keys(name, node, bare, adapter, dialect)
     if found:
-        return found, DATABASE
+        return pick_key(found, prefer), DATABASE
     for source, tier in getattr(contract_keys, "later", ()):
         # Only the name as the query writes it: the tier was built for this
         # query, each name already resolved on this connection.
         keys = tier.get(name.lower())
         if keys:
-            return tuple(keys[0]), source
+            return pick_key(keys, prefer), source
     return None, None
 
 
-def _catalog_key(name: str, node, bare: str, adapter,
-                 dialect: str) -> tuple[str, ...] | None:
+def pick_key(keys, prefer=None) -> tuple[str, ...]:
+    """One of a table's keys: the best ranked by `prefer`, ties (and no
+    `prefer`) going to the order the source gives them in (a contract's
+    order; the primary key before unique keys)."""
+    keys = [tuple(k) for k in keys if k]
+    if prefer is None or len(keys) < 2:
+        return keys[0]
+    return min(keys, key=lambda k: (prefer(k), keys.index(k)))
+
+
+def key_preference(shape, alias: str, aggs, window=None):
+    """How the fan-out check ranks a table's keys for this query: first a
+    key that the COUNTs over the table count (`COUNT(o.owner_id)` takes
+    `owner_id` over `email`), then one the GROUP BY (or the window's
+    PARTITION BY) holds, then the rest. Any of them is a key of the table,
+    so the measure is right with each; this picks the one the query's own
+    reading (W3-2's count of one picked entity, an average within a key)
+    is about."""
+    counted: set[str] = set()
+    for agg in aggs:
+        if isinstance(agg, exp.Count):
+            for col in agg.find_all(exp.Column):
+                if (col.table and col.table.lower() == alias) or (
+                        not col.table and len(shape.sources) == 1):
+                    counted.add(col.name.lower())
+
+    def rank(key) -> int:
+        cols = {k.lower() for k in key}
+        if counted and cols <= counted:
+            return 0
+        if _groups_hold_key(shape, alias, key, window):
+            return 1
+        return 2
+    return rank
+
+
+def _catalog_keys(name: str, node, bare: str, adapter,
+                  dialect: str) -> list[tuple[str, ...]]:
+    """The table's primary key, then its unique keys, as the catalog has
+    them ([] when it names none, or can't be read)."""
     relation = None
     try:
         resolve = getattr(adapter, "resolve_relation", None)
         if resolve is not None:
             relation = resolve(relation_sql(node, dialect))
             if relation is None:
-                return None
+                return []
             schema, _, table = relation.rpartition(".")
             metas = adapter.introspect_schema(schema=schema, tables=[table])
         else:
             metas = adapter.introspect_schema(tables=[bare])
     except Exception:  # noqa: BLE001 - no key is "not applicable", never a crash
-        return None
+        return []
     for meta in metas:
         if relation is not None:
             if meta.relation != relation:
@@ -1402,11 +1446,12 @@ def _catalog_key(name: str, node, bare: str, adapter,
             continue
         elif "." in name and meta.relation.lower() != name.lower():
             continue
-        if meta.primary_key:
-            return tuple(meta.primary_key)
-        if meta.unique_keys:
-            return tuple(meta.unique_keys[0])
-    return None
+        keys = [tuple(meta.primary_key)] if meta.primary_key else []
+        keys += [tuple(k) for k in meta.unique_keys or []
+                 if k and tuple(k) not in keys]
+        if keys:
+            return keys
+    return []
 
 
 def check_fanout(shape, runner, contract_keys, target, connection,
@@ -1545,8 +1590,12 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                alias)
             continue
         if alias not in keys:
-            keys[alias] = key_and_source(name, node, contract_keys,
-                                         runner.adapter, runner.dialect)
+            # Of several keys, the one this query's COUNTs or GROUP BY are
+            # about (`key_preference`), never the first by name.
+            keys[alias] = key_and_source(
+                name, node, contract_keys, runner.adapter, runner.dialect,
+                key_preference(shape, alias,
+                               [a for al, a in flat if al == alias], window))
         key, source = keys[alias]
         if not key:
             failed_alias.add(alias)

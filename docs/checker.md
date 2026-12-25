@@ -194,7 +194,10 @@ top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE el
 adds up, averages or counts that table's columns. It needs the table's key,
 taken in this order: a confirmed contract, the database's own primary or
 unique key, then a `unique` test in the project's dbt manifest
-([dbt.md](dbt.md)); `key_source` in `--json` and the evidence says which. A `COUNT` of the table's
+([dbt.md](dbt.md)); `key_source` in `--json` and the evidence says which.
+When that source gives the table several keys, the check takes the one the
+query's `COUNT` counts, else one its `GROUP BY` holds, else the first, and
+names it. A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when
 the query gives a sign and the data confirms it:
 
