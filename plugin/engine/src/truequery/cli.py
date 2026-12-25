@@ -2329,7 +2329,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook = sub.add_parser(
         "hook", help="agent-harness hook entrypoint (event JSON on stdin)")
     p_hook.add_argument("--harness", default="auto",
-                        choices=["auto", "claude", "codex", "muse"])
+                        choices=["auto", "claude", "codex", "muse",
+                                 "antigravity"])
     p_hook.add_argument("--event", default="auto",
                         choices=["auto", "post", "stop"],
                         help="override the payload event (tests)")

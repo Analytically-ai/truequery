@@ -1,9 +1,9 @@
 """Antigravity: packages/antigravity/, a native Antigravity plugin.
 
 Layout (SOURCES.md): `plugin.json` at the package root, the skill in
-`skills/truequery/`, the MCP server in `mcp_config.json`, and
-`bin/truequery` (+ `bin/truequery.cmd`, `.gitattributes`) for the skill's
-fallback launcher. Everything runs the published engine:
+`skills/truequery/`, the MCP server in `mcp_config.json`, native hooks in
+`hooks.json`, and `bin/truequery` (+ `bin/truequery.cmd`, `.gitattributes`)
+for the skill's fallback launcher. Everything runs the published engine:
 `uvx --from truequery==<version>`.
 
 Antigravity MCP servers inherit the agent's environment directly and
@@ -11,11 +11,9 @@ Antigravity MCP servers inherit the agent's environment directly and
 with `agy plugin validate --strict` on `agy` 1.6.4), so no `env` map is
 written.
 
-No `hooks.json` yet. Antigravity supports native plugin hooks at the
-plugin root (`hooks.json`, with camelCase protojson payloads for
-`SessionStart`, `PostToolUse` and `Stop`), but the engine has no
-`antigravity` harness yet (`truequery hook --harness` takes claude,
-codex or muse). Left for the lead to assign a harness in `hook.py`.
+Native hooks (`hooks.json`) invoke `truequery hook --harness antigravity` on
+`SessionStart`, `PostToolUse` (file edits and `run_command`), and `Stop`,
+reading and writing Antigravity's strict camelCase protojson contract.
 """
 
 from __future__ import annotations
@@ -32,6 +30,7 @@ def plugin_json(source: pk.Source) -> dict:
     m = source.manifest
     return {
         "name": m["name"],
+        "displayName": m["display_name"],
         "version": source.version,
         "description": m["description"],
         "author": {"name": m["author"]["name"], "url": m["author"]["url"]},
@@ -39,6 +38,25 @@ def plugin_json(source: pk.Source) -> dict:
         "repository": m["repository"],
         "license": m["license"],
         "keywords": list(m["keywords"]),
+    }
+
+
+def hooks_json(source: pk.Source) -> dict:
+    agent = source.hook_agent("antigravity")
+    if agent is None or not agent.get("harness"):
+        raise pk.BuildError("hooks.yaml: antigravity needs an entry with harness")
+    command = " ".join(source.hook_command(agent["harness"]))
+    handler = {"type": "command", "command": command}
+    matcher = "|".join(f"^{tool}$" for tool in agent["after_edit_tools"])
+    events = agent["events"]
+    return {
+        "truequery": {
+            events["session_start"]: [dict(handler)],
+            events["after_edit"]: [
+                {"matcher": matcher, "hooks": [dict(handler)]},
+            ],
+            events["end_of_turn"]: [dict(handler)],
+        }
     }
 
 
@@ -55,13 +73,10 @@ def mcp_config_json(source: pk.Source) -> dict:
 
 
 def build(source: pk.Source, out_dir: Path) -> list[Path]:
-    agent = source.hook_agent("antigravity")
-    if agent and agent.get("harness"):
-        raise pk.BuildError("hooks.yaml gives antigravity a harness, but this "
-                            "target doesn't write hooks yet")
     written = [
         pk.write_json(out_dir, "plugin.json", plugin_json(source)),
         pk.write_json(out_dir, "mcp_config.json", mcp_config_json(source)),
+        pk.write_json(out_dir, "hooks.json", hooks_json(source)),
     ]
     written += pk.copy_skill(source, out_dir)
     written += pk.write_launchers(source, out_dir, "Antigravity")

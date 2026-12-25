@@ -69,6 +69,7 @@ def test_antigravity_package_shape(source):
     assert manifest == {
         "author": {"name": "Analytically.ai", "url": "https://analytically.ai"},
         "description": source.manifest["description"],
+        "displayName": source.manifest["display_name"],
         "homepage": source.manifest["homepage"],
         "keywords": list(source.manifest["keywords"]),
         "license": source.manifest["license"],
@@ -87,7 +88,17 @@ def test_antigravity_package_shape(source):
         }
     }
     assert "env" not in mcp["mcpServers"]["truequery"]
-    assert not (pkg / "hooks.json").exists()
+    hooks = json.loads((pkg / "hooks.json").read_text(encoding="utf-8"))
+    expected_cmd = f"uvx --from truequery=={source.version} truequery hook --harness antigravity"
+    assert list(hooks.keys()) == ["truequery"]
+    spec = hooks["truequery"]
+    assert spec["SessionStart"] == [{"type": "command", "command": expected_cmd}]
+    assert spec["Stop"] == [{"type": "command", "command": expected_cmd}]
+    assert len(spec["PostToolUse"]) == 1
+    post = spec["PostToolUse"][0]
+    assert post["hooks"] == [{"type": "command", "command": expected_cmd}]
+    for tool in ("write_file", "edit_file", "run_command"):
+        assert tool in post["matcher"]
 
 
 def test_antigravity_runs_published_engine_only(source):
@@ -169,18 +180,17 @@ def test_antigravity_omits_env_even_when_mcp_yaml_lists_names(pk, tmp_path):
     assert "env" not in mcp["mcpServers"]["truequery"]
 
 
-def test_antigravity_refuses_hooks_until_harness_supported(pk, tmp_path):
+def test_antigravity_requires_hooks_harness_in_source(pk, tmp_path):
     root = _copy_repo(tmp_path)
     hooks_yaml = root / "packaging" / "source" / "hooks.yaml"
     hooks_yaml.write_text(
         hooks_yaml.read_text(encoding="utf-8").replace(
-            "\nplugin:\n",
-            "\n  antigravity:\n    harness: antigravity\n    events: {}\n\nplugin:\n",
+            "harness: antigravity", "harness: null"
         ),
         encoding="utf-8",
     )
     src = pk.load_source(root)
-    with pytest.raises(pk.BuildError, match="doesn't write hooks yet"):
+    with pytest.raises(pk.BuildError, match="antigravity needs an entry with harness"):
         pk.load_target(root, "antigravity").build(src, tmp_path / "out")
 
 

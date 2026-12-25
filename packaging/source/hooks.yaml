@@ -55,6 +55,19 @@ agents:
       after_edit: PostToolUse
       end_of_turn: Stop
     after_edit_tools: [edit, write, bash]
+  antigravity:
+    harness: antigravity
+    events:
+      session_start: SessionStart
+      after_edit: PostToolUse
+      end_of_turn: Stop
+    after_edit_tools:
+      - write_file
+      - edit_file
+      - write_to_file
+      - replace_file_content
+      - multi_replace_file_content
+      - run_command
 
 # plugin/ holds one hooks file that both Claude Code and Muse Code read
 # (both marketplaces install ./plugin). It runs the plugin's own engine
