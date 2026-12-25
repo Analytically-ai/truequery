@@ -4,13 +4,26 @@ on:
   workflow_dispatch:
   push:
     branches: [main, next]
+    paths:
+      - "plugin/engine/src/truequery/demo/**"
+      - "plugin/engine/src/truequery/cli.py"
+      - "plugin/engine/pyproject.toml"
+      - ".github/workflows/demo.yml"
   pull_request:
     paths:
-      - "plugin/engine/**"
+      - "plugin/engine/src/truequery/demo/**"
+      - "plugin/engine/src/truequery/cli.py"
+      - "plugin/engine/pyproject.toml"
       - ".github/workflows/demo.yml"
 
 permissions:
   contents: read
+
+# One run per commit at a time so push + PR runs do not compete for the
+# scarce macOS runners (matches ci.yml).
+concurrency:
+  group: demo-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
 
 jobs:
   fresh-machine:
@@ -25,12 +38,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build wheel (without installing TrueQuery)
+        shell: bash
         run: |
-          python -m pip install --disable-pip-version-check build
+          python -m pip install --disable-pip-version-check build==1.2.2.post1
           python -m build --wheel --outdir "${{ runner.temp }}/dist" plugin/engine
       - name: Install uv
-        run: python -m pip install --disable-pip-version-check uv
+        shell: bash
+        run: python -m pip install --disable-pip-version-check uv==0.9.2
       - name: Run uvx truequery demo from an empty folder with a cold cache
+        shell: bash
         env:
           WHEEL_DIR: ${{ runner.temp }}/dist
           COLD_ROOT: ${{ runner.temp }}/demo-cold
@@ -58,13 +74,16 @@ jobs:
           uv_cache = cold_root / "uv-cache"
           uv_tools = cold_root / "uv-tools"
           uv_bin = cold_root / "uv-bin"
-          for folder in (empty_dir, uv_cache, uv_tools, uv_bin):
+          uv_python = cold_root / "uv-python"
+          for folder in (empty_dir, uv_cache, uv_tools, uv_bin, uv_python):
               folder.mkdir(parents=True, exist_ok=True)
 
           env = dict(os.environ)
           env["UV_CACHE_DIR"] = str(uv_cache)
           env["UV_TOOL_DIR"] = str(uv_tools)
           env["UV_TOOL_BIN_DIR"] = str(uv_bin)
+          env["UV_PYTHON_PREFERENCE"] = "only-managed"
+          env["UV_PYTHON_INSTALL_DIR"] = str(uv_python)
 
           cmd = [uvx, "--from", str(wheel), "truequery", "demo"]
           started = time.monotonic()

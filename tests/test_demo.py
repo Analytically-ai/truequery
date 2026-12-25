@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+import yaml
+
 from truequery import cli
+from truequery.demo import runner
 
 REPO = Path(__file__).resolve().parent.parent
 SRC = str(REPO / "plugin" / "engine" / "src")
@@ -38,12 +43,38 @@ def test_demo_shows_fanout_fixed_numbers_and_receipt(tmp_path, monkeypatch, caps
 
     assert code == 0
     assert err == ""
+    assert "A small shop in a temporary folder:" in out
     assert "result/join-fanout" in out
     assert "TrueQuery receipt" in out
     assert "no result findings by the checks that ran" in out
-    # Planted inflated numbers and fixed numbers both appear.
-    assert "440" in out and "400" in out and "190" in out
-    assert "200" in out and "120" in out and "90" in out
+    assert "checked fixed.sql: no findings from the checks that ran." in out
+    assert "verified fixed.sql" not in out
+    assert "revenue inflated from\n610 to 1120" in out
+
+    # Match planted inflated rows and fixed rows in table context (not bare digits).
+    step1, step2 = out.split("Step 2: Fixed query (fixed.sql)", maxsplit=1)
+    for row_pat in (
+        r"1\s*\|\s*Avery\s*\|\s*440\s*\|\s*5",
+        r"2\s*\|\s*Blake\s*\|\s*400\s*\|\s*4",
+        r"3\s*\|\s*Casey\s*\|\s*190\s*\|\s*4",
+        r"4\s*\|\s*Devon\s*\|\s*90\s*\|\s*4",
+    ):
+        assert re.search(row_pat, step1), f"missing planted row {row_pat!r} in:\n{step1}"
+    for row_pat in (
+        r"1\s*\|\s*Avery\s*\|\s*200\s*\|\s*5",
+        r"2\s*\|\s*Blake\s*\|\s*200\s*\|\s*4",
+        r"3\s*\|\s*Casey\s*\|\s*120\s*\|\s*4",
+        r"4\s*\|\s*Devon\s*\|\s*90\s*\|\s*4",
+    ):
+        assert re.search(row_pat, step2), f"missing fixed row {row_pat!r} in:\n{step2}"
+
+    # Next steps point to shipped commands only.
+    assert "Next steps" in out
+    assert "truequery detect <file.sql>" in out
+    assert "truequery verify --query <file.sql>" in out
+    assert "claude plugin install truequery@analytically" in out
+    assert "uvx truequery mcp --print-config <client>" in out
+
     assert "Temporary folder removed." in out
     assert list(empty_cwd.iterdir()) == []
 
@@ -113,6 +144,8 @@ def test_demo_keep_creates_and_retains_temp_folder(tmp_path, monkeypatch, capsys
 
     assert code == 0
     assert err == ""
+    assert "A small shop in a new folder:" in out
+    assert "in a temporary folder" not in out
     match = re.search(r"^Kept demo folder: (.+)$", out, flags=re.MULTILINE)
     assert match, f"missing kept folder line in output:\n{out}"
     kept = Path(match.group(1).strip())
@@ -137,6 +170,8 @@ def test_demo_keep_explicit_folder_and_refuses_non_empty(
 
     assert code == 0
     assert err == ""
+    assert "A small shop in a new folder:" in out
+    assert "in a temporary folder" not in out
     assert f"Kept demo folder: {target.resolve()}" in out
     assert (target / "DATA.md").is_file()
     assert (target / "data" / "shop.sqlite").is_file()
@@ -149,6 +184,177 @@ def test_demo_keep_explicit_folder_and_refuses_non_empty(
     assert code2 == 2
     assert out2 == ""
     assert "not an empty folder" in err2
+
+
+def test_demo_ctrl_c_stops_immediately_and_cleans_up(tmp_path, monkeypatch, capsys):
+    """B2: if verify returns 130 (Ctrl-C), stop at once, return 130, and
+    never print the 'caught' summary or run step 2."""
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    calls: list[str] = []
+
+    def fake_verify(project_root: Path, query_file: str):
+        calls.append(query_file)
+        return 130, "", "truequery: stopped\n"
+
+    monkeypatch.setattr(runner, "_run_verify_query", fake_verify)
+
+    code = cli.main(["demo"])
+    out, err = capsys.readouterr()
+
+    assert code == 130
+    assert calls == ["planted.sql"]
+    assert "caught" not in out.lower()
+    assert "Temporary folder removed." not in out
+    assert "truequery: stopped" in err
+    assert list(fake_tmp.iterdir()) == []
+
+
+def test_demo_ctrl_c_on_step_two_stops_and_cleans_up(tmp_path, monkeypatch, capsys):
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    def fake_verify(project_root: Path, query_file: str):
+        if query_file == "planted.sql":
+            return 1, "[result/join-fanout]\n", ""
+        return 130, "", "truequery: stopped\n"
+
+    monkeypatch.setattr(runner, "_run_verify_query", fake_verify)
+
+    code = cli.main(["demo"])
+    out, err = capsys.readouterr()
+
+    assert code == 130
+    assert "caught" not in out.lower()
+    assert "truequery: stopped" in err
+    assert list(fake_tmp.iterdir()) == []
+
+
+def test_demo_regression_does_not_claim_catch(tmp_path, monkeypatch, capsys):
+    """B2: if planted.sql returns 0 with no finding, never claim a catch."""
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    def fake_verify(project_root: Path, query_file: str):
+        if query_file == "planted.sql":
+            return 0, "TrueQuery receipt\nFound no result findings by the checks that ran\n", ""
+        return 0, "TrueQuery receipt\nFound no result findings by the checks that ran\n", ""
+
+    monkeypatch.setattr(runner, "_run_verify_query", fake_verify)
+
+    code = cli.main(["demo"])
+    out, err = capsys.readouterr()
+
+    assert code == 1
+    assert "TrueQuery caught" not in out
+    assert "Demo check did not match expected results:" in out
+    assert "expected planted.sql to exit 1 with [result/join-fanout]" in err
+    assert list(fake_tmp.iterdir()) == []
+
+
+def test_demo_reports_folder_when_temp_removal_fails(tmp_path, monkeypatch, capsys):
+    """Item 3: print 'Temporary folder removed.' only when removal succeeded."""
+    _block_sockets(monkeypatch)
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    real_rmtree = shutil.rmtree
+    blocked_dirs: list[Path] = []
+
+    def fail_rmtree(path, *args, **kwargs):
+        if "truequery-demo-env-" in str(path):
+            return real_rmtree(path, *args, **kwargs)
+        blocked_dirs.append(Path(path))
+        raise PermissionError("simulated Windows file lock")
+
+    monkeypatch.setattr(runner.shutil, "rmtree", fail_rmtree)
+    try:
+        code = cli.main(["demo"])
+        out, err = capsys.readouterr()
+        assert code == 0
+        assert "Temporary folder removed." not in out
+        assert "Could not remove temporary folder" in err
+        assert blocked_dirs and str(blocked_dirs[0]) in err
+        assert blocked_dirs[0].exists()
+    finally:
+        for d in blocked_dirs:
+            if d.exists():
+                real_rmtree(d, ignore_errors=True)
+
+
+def test_demo_plain_error_when_temp_dir_unwritable(monkeypatch, capsys):
+    """Item 9: no traceback if no writable temporary directory exists."""
+
+    def fail_mkdtemp(*args, **kwargs):
+        raise FileNotFoundError("No usable temporary directory found")
+
+    monkeypatch.setattr(runner.tempfile, "mkdtemp", fail_mkdtemp)
+
+    code = cli.main(["demo"])
+    out, err = capsys.readouterr()
+
+    assert code == 2
+    assert out == ""
+    assert "truequery demo:" in err
+    assert "Traceback" not in err
+
+
+def test_demo_plain_error_when_cwd_deleted(tmp_path, monkeypatch, capsys):
+    """Item 9: no traceback if the working directory was removed."""
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    def fail_getcwd():
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(runner.os, "getcwd", fail_getcwd)
+
+    code = cli.main(["demo"])
+    out, err = capsys.readouterr()
+
+    assert code == 2
+    assert out == ""
+    assert "truequery demo:" in err
+    assert "Traceback" not in err
+    assert list(fake_tmp.iterdir()) == []
+
+
+def test_demo_help_has_description(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["demo", "--help"])
+    assert excinfo.value.code == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "offline SQLite shop" in out
+    assert "--keep" in out
+
+
+def test_demo_workflow_is_cross_platform_and_pinned():
+    """B1 + items 4 & 5: demo.yml sets shell: bash for heredoc, concurrency,
+    pins build/uv, and forces uv to download a managed Python on fresh runs."""
+    wf_path = REPO / ".github" / "workflows" / "demo.yml"
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+
+    assert "concurrency" in wf
+    assert "demo-" in wf["concurrency"]["group"]
+    steps = wf["jobs"]["fresh-machine"]["steps"]
+
+    build_step = next(s for s in steps if "Build wheel" in s.get("name", ""))
+    uv_step = next(s for s in steps if "Install uv" in s.get("name", ""))
+    run_step = next(s for s in steps if "cold cache" in s.get("name", ""))
+
+    assert "build==" in build_step["run"]
+    assert "uv==" in uv_step["run"]
+    assert run_step.get("shell") == "bash"
+    assert "UV_PYTHON_PREFERENCE" in run_step["run"]
+    assert "only-managed" in run_step["run"]
+    assert "UV_PYTHON_INSTALL_DIR" in run_step["run"]
 
 
 def test_demo_ignores_broken_user_config_and_never_imports_optional_extras(tmp_path):

@@ -2,7 +2,7 @@
 
 ## Quick start (one command, no clone)
 
-Run the offline demo from any empty folder with no account, no key, and no
+Run the offline demo from any folder with no account, no key, and no
 database setup:
 
 ```bash
