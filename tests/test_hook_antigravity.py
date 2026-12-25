@@ -270,11 +270,128 @@ def test_antigravity_stop_continues_once_and_respects_continuation_active(tmp_pa
     assert doc.get("decision") == "continue"
     assert "result/join-fanout" in doc.get("reason", "")
 
-    # Stop with continuationActive: true -> must NOT send the turn back again.
+    # Stop with continuationActive: true and unchanged file -> same finding is
+    # not sent twice (bounded by engine blocked signatures / MAX_CHAIN).
     p_stop_cont = {**p_stop, "continuationActive": True}
     r2 = _run_hook("antigravity", json.dumps(p_stop_cont), cwd=plugin_dir)
     assert r2.returncode == 0, r2.stderr
     assert json.loads(r2.stdout) == {}
+
+
+def test_antigravity_continued_stop_rechecks_still_wrong_fix_and_bounds_chain(tmp_path):
+    """S1: a continued turn with a still-wrong fix is re-checked and sent back
+    within MAX_CHAIN; a fixed file passes quietly; a 12-Stop chain ends."""
+    plugin_dir = tmp_path / "plugin_root"
+    plugin_dir.mkdir()
+    shop = _smoke_prepare(tmp_path / "shop")
+
+    # 1. Agent writes draft_a.sql, then hits Stop -> sent back with finding.
+    def write_ev(path, text, cid="s1-recheck"):
+        path.write_text(text, encoding="utf-8")
+        p = {
+            "hookEventName": "PostToolUse",
+            "rootConversationId": cid,
+            "conversationId": cid,
+            "cwd": str(shop),
+            "toolCall": {
+                "id": "call_w",
+                "name": "write_file",
+                "args": {"Path": str(path)},
+            },
+            "result": "Wrote file",
+        }
+        r = _run_hook("antigravity", json.dumps(p), cwd=plugin_dir)
+        assert r.returncode == 0, r.stderr
+
+    def stop_ev(continued, cid="s1-recheck"):
+        p = {
+            "hookEventName": "Stop",
+            "rootConversationId": cid,
+            "conversationId": cid,
+            "cwd": str(shop),
+            "continuationActive": continued,
+            "terminationReason": "NO_TOOL_CALL",
+        }
+        r = _run_hook("antigravity", json.dumps(p), cwd=plugin_dir)
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout)
+
+    draft_a = shop / "draft_a.sql"
+    orig_a = draft_a.read_text(encoding="utf-8")
+    fixed_b = (shop / "draft_b.sql").read_text(encoding="utf-8")
+
+    write_ev(draft_a, orig_a)
+    d1 = stop_ev(False)
+    assert d1.get("decision") == "continue"
+    assert "result/join-fanout" in d1.get("reason", "")
+
+    # 2. In the continued turn, agent edits draft_a.sql to a still-wrong query
+    # (different SQL hash so it's a new attempt, still fans out orders).
+    still_wrong = orig_a.replace("SUM(o.amount)", "SUM(o.amount * 1.0)")
+    write_ev(draft_a, still_wrong)
+    d2 = stop_ev(True)
+    assert d2.get("decision") == "continue", (
+        f"expected continued Stop to re-check still-wrong fix, got: {d2}"
+    )
+    assert "result/join-fanout" in d2.get("reason", "")
+
+    # 3. 12-Stop chain (even with edits) must stop sending back once MAX_CHAIN is hit.
+    continues = 2
+    for i in range(10):
+        mutated = orig_a.replace("SUM(o.amount)", f"SUM(o.amount + {i} - {i})")
+        write_ev(draft_a, mutated)
+        di = stop_ev(True)
+        if di.get("decision") == "continue":
+            continues += 1
+    assert continues == 2, f"expected chain bounded at MAX_CHAIN=2, got {continues}"
+
+    # 4. Separate session: continued turn fixes the file -> Stop returns {}.
+    write_ev(draft_a, orig_a, cid="s1-fixed")
+    df1 = stop_ev(False, cid="s1-fixed")
+    assert df1.get("decision") == "continue"
+    write_ev(draft_a, fixed_b, cid="s1-fixed")
+    df2 = stop_ev(True, cid="s1-fixed")
+    assert df2 == {}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "hookEventName": "SessionStart",
+            "rootConversationId": "nocwd-1",
+            "conversationId": "nocwd-1",
+        },
+        {
+            "hookEventName": "PostToolUse",
+            "rootConversationId": "nocwd-2",
+            "conversationId": "nocwd-2",
+            "toolCall": {
+                "id": "c1",
+                "name": "write_file",
+                "args": {"Path": "draft_a.sql"},
+            },
+            "result": "Wrote file",
+        },
+        {
+            "hookEventName": "Stop",
+            "rootConversationId": "nocwd-3",
+            "conversationId": "nocwd-3",
+            "continuationActive": False,
+        },
+    ],
+)
+def test_antigravity_without_cwd_or_workspace_writes_nothing_to_plugin_root(
+    tmp_path, payload
+):
+    """S2: with no usable cwd or workspacePaths, antigravity must print {}
+    and never write .truequery/ into the plugin root."""
+    plugin_dir = tmp_path / "plugin_root"
+    plugin_dir.mkdir()
+    r = _run_hook("antigravity", json.dumps(payload), cwd=plugin_dir)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == {}
+    assert not (plugin_dir / ".truequery").exists()
 
 
 def test_antigravity_post_tool_use_preserves_result_on_static_finding(tmp_path):
