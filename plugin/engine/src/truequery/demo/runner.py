@@ -141,13 +141,25 @@ def run_demo(keep: str | None = None) -> int:
       - "": run in a new temporary folder and keep it.
       - "<path>": run in <path> (new or empty) and keep it.
     """
+    try:
+        os.getcwd()
+    except OSError as exc:
+        print(
+            f"truequery demo: current working folder is gone or unreadable ({exc})",
+            file=sys.stderr,
+        )
+        return 2
+
     if keep is not None:
         try:
             project_root = _resolve_keep_dir(keep)
-            return _execute_in_folder(project_root, kept=True)
+            code = _execute_in_folder(project_root, kept=True)
         except (OSError, ValueError) as exc:
             print(f"truequery demo: {exc}", file=sys.stderr)
             return 2
+        if code == 130:
+            print(f"Kept demo folder: {project_root}", file=sys.stderr)
+        return code
 
     tmp_root: Path | None = None
     try:
@@ -273,12 +285,12 @@ def _execute_in_folder(project_root: Path, *, kept: bool) -> int:
             "Try it on your own SQL:",
             "  truequery detect <file.sql>",
             "  truequery verify --query <file.sql>   (in a project with DATA.md)",
-            "Install the plugin in Claude Code:",
+            "Install the plugin (Claude Code or Muse Code):",
             "  claude plugin marketplace add Analytically-ai/truequery",
             "  claude plugin install truequery@analytically",
-            "Other agents (Muse Code, Cursor, Copilot, Codex, Antigravity):",
-            "  uvx truequery mcp --print-config <client>",
-            "  https://github.com/Analytically-ai/truequery#install",
+            "  Muse Code: https://github.com/Analytically-ai/truequery#muse-code",
+            "MCP for Cursor, VS Code (Copilot), Codex, Antigravity (early access):",
+            "  uvx truequery mcp --print-config cursor|vscode|codex|antigravity",
         ]
     else:
         summary_lines = [

@@ -97,8 +97,8 @@ jobs:
           )
           elapsed = time.monotonic() - started
 
-          out = proc.stdout.decode("utf-8", errors="replace")
-          err = proc.stderr.decode("utf-8", errors="replace")
+          out = proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+          err = proc.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
           print(out)
           if err.strip():
               print("--- stderr ---", file=sys.stderr)
