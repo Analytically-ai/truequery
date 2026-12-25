@@ -2,8 +2,9 @@
 """Deterministic CLI runner for the TrueQuery public catch benchmark (W5-2).
 
 Runs TrueQuery's CLI (no LLM anywhere) against the frozen planted and clean SQL
-cases in `benchmarks/catch/` and prints a byte-for-byte reproducible table
-reporting catches, misses, false alarms, and not-checked cases.
+cases in `benchmarks/catch/` and prints a deterministic table reporting catches,
+other findings, misses, quiet controls, false alarms, TrueQuery not-checked
+notices, and CLI errors.
 
 Usage:
     python benchmarks/catch/run.py
@@ -18,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
+import platform
 import secrets
 import shutil
 import sqlite3
@@ -37,6 +40,15 @@ BENCH_DIR = Path(__file__).resolve().parent
 CASES_FILE = BENCH_DIR / "cases.yaml"
 SUMS_FILE = BENCH_DIR / "SHA256SUMS"
 
+POSTGRES_IMAGE = (
+    "postgres:16@sha256:"
+    "8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084"
+)
+MYSQL_IMAGE = (
+    "mysql:8.4@sha256:"
+    "40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea"
+)
+
 TARGETS = ("sqlite", "duckdb", "postgres", "mysql", "dbt")
 MISTAKE_CLASSES = (
     "join_fanout",
@@ -48,7 +60,7 @@ MISTAKE_CLASSES = (
     "integer_division_and_rounding",
     "wrong_business_slice",
     "aggregation_and_window_logic",
-    "sql_logic_and_dbt_hygiene",
+    "sql_logic_and_predicates",
 )
 
 
@@ -81,7 +93,7 @@ def verify_hashes(bench_dir: Path = BENCH_DIR) -> list[str]:
         if actual != expected:
             problems.append(f"hash mismatch: {rel}")
     # Also ensure no untracked files were added into frozen folders.
-    on_disk: set[str] = {"cases.yaml"}
+    on_disk: set[str] = {"cases.yaml", "RULES.md"}
     for sub in ("schemas", "dbt_project", "cases"):
         sub_dir = bench_dir / sub
         if sub_dir.is_dir():
@@ -91,6 +103,43 @@ def verify_hashes(bench_dir: Path = BENCH_DIR) -> list[str]:
     for extra in sorted(on_disk - recorded):
         problems.append(f"unhashed file in frozen area: {extra}")
     return problems
+
+
+def _pkg_version(name: str, fallback: str = "unknown") -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return fallback
+
+
+def _git_short_commit() -> str:
+    repo_root = BENCH_DIR.parent.parent
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def _collect_versions(server_versions: dict[str, str]) -> dict[str, str]:
+    return {
+        "truequery": _pkg_version("truequery"),
+        "commit": _git_short_commit(),
+        "python": platform.python_version(),
+        "sqlglot": _pkg_version("sqlglot"),
+        "duckdb": _pkg_version("duckdb", fallback="not installed"),
+        "postgres": server_versions.get("postgres", "not run"),
+        "mysql": server_versions.get("mysql", "not run"),
+    }
 
 
 def _truequery_cmd() -> list[str]:
@@ -108,7 +157,9 @@ def _truequery_cmd() -> list[str]:
     )
 
 
-def _isolated_env(xdg_root: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+def _isolated_env(
+    xdg_root: Path, extra: dict[str, str] | None = None
+) -> dict[str, str]:
     env = dict(os.environ)
     env["XDG_CONFIG_HOME"] = str(xdg_root / "config")
     env["XDG_CACHE_HOME"] = str(xdg_root / "cache")
@@ -165,6 +216,93 @@ def _extract_rules(target: str, payload: dict | None) -> list[str]:
     return sorted(set(rules))
 
 
+def _extract_not_checked(
+    target: str, payload: dict | None, expected_rules: list[str]
+) -> list[str]:
+    """Extract query-level 'Not checked' notices from TrueQuery's JSON output."""
+    if not isinstance(payload, dict):
+        return []
+    reasons: list[str] = []
+    if target == "dbt":
+        nc = (payload.get("receipt") or {}).get("not_checked") or {}
+        if isinstance(nc, dict):
+            file_keys = (
+                "unparsed_files",
+                "procedural_files",
+                "oversize_files",
+                "macro_files",
+                "embedded_sql_files",
+                "invalid_contracts",
+                "invalid_metrics",
+            )
+            for key in file_keys:
+                vals = nc.get(key) or []
+                if vals:
+                    reasons.append(f"{key}: {', '.join(str(v) for v in vals)}")
+            if "unparsed_files" not in nc and nc.get("unverified_files"):
+                vals = nc["unverified_files"]
+                reasons.append(
+                    f"unverified_files: {', '.join(str(v) for v in vals)}"
+                )
+            for limit in nc.get("recall_limits") or []:
+                reasons.append(str(limit))
+        return sorted(set(reasons))
+
+    expected_set = set(expected_rules)
+    for chk in payload.get("result_checks") or []:
+        if not isinstance(chk, dict):
+            continue
+        status = chk.get("status")
+        rule = str(chk.get("rule") or "unknown")
+        why = str(chk.get("why") or status or "")
+        if status == "not_verified":
+            reasons.append(f"{rule}: {why}")
+        elif status == "not_applicable" and rule in expected_set:
+            reasons.append(f"{rule}: {why}")
+        metrics = chk.get("metrics")
+        if isinstance(metrics, dict) and metrics.get("scopes_not_checked"):
+            scopes = metrics["scopes_not_checked"]
+            reasons.append(f"{rule}: scopes_not_checked={scopes}")
+    return sorted(set(reasons))
+
+
+def _score_case(
+    label: str,
+    exit_code: int,
+    rules: list[str],
+    expected_rules: list[str],
+) -> str:
+    """Score one executed case against its label and expected rule IDs."""
+    if exit_code not in (0, 1):
+        return "ERROR"
+    if label == "planted":
+        if exit_code == 1:
+            if expected_rules and (set(rules) & set(expected_rules)):
+                return "CAUGHT"
+            return "OTHER_FINDING"
+        return "MISSED"
+    if exit_code == 1:
+        return "FALSE_ALARM"
+    return "QUIET"
+
+
+def _not_run_row(case: dict) -> dict:
+    return {
+        "id": case["id"],
+        "target": case["target"],
+        "mistake_class": case["mistake_class"],
+        "label": case["label"],
+        "tricky_control": bool(case.get("tricky_control")),
+        "in_truequery_scope": bool(case.get("in_truequery_scope")),
+        "expected_rules": list(case.get("expected_rules") or []),
+        "exit_code": None,
+        "outcome": "NOT_RUN",
+        "rules": [],
+        "not_checked": [],
+        "stderr": "",
+    }
+
+
 def _docker_available() -> bool:
     if shutil.which("docker") is None:
         return False
@@ -193,8 +331,12 @@ class _PostgresFixture:
         self.db = f"tq_bench_{suffix}"
         self.ro_role = f"tqb_ro_{suffix}"
         self.ro_pw = secrets.token_hex(12)
+        self.server_version = "unknown"
 
         with psycopg.connect(admin_dsn, autocommit=True) as con:
+            row = con.execute("SHOW server_version").fetchone()
+            if row and row[0]:
+                self.server_version = str(row[0]).split()[0]
             con.execute(f'CREATE DATABASE "{self.db}"')
 
         db_admin = make_conninfo(admin_dsn, dbname=self.db)
@@ -243,10 +385,15 @@ class _MysqlFixture:
         self.db = f"tqbench{suffix}"
         self.ro_user = f"tqbro{suffix}"
         self.ro_pw = secrets.token_hex(12)
+        self.server_version = "unknown"
 
         con = pymysql.connect(**self._conn_kw)
         try:
             with con.cursor() as cur:
+                cur.execute("SELECT VERSION()")
+                row = cur.fetchone()
+                if row and row[0]:
+                    self.server_version = str(row[0]).strip()
                 cur.execute(f"CREATE DATABASE `{self.db}`")
                 cur.execute(f"USE `{self.db}`")
                 for stmt in _split_sql(schema_sql):
@@ -301,18 +448,23 @@ def _start_docker_postgres() -> tuple[str, str]:
             "docker", "run", "-d", "--rm", "--name", name,
             "-e", f"POSTGRES_PASSWORD={pw}",
             "-p", "127.0.0.1:15432:5432",
-            "postgres:16",
+            POSTGRES_IMAGE,
         ],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    ready = False
     for _ in range(60):
         probe = subprocess.run(
             ["docker", "exec", name, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if probe.returncode == 0:
+            ready = True
             break
         time.sleep(1)
+    if not ready:
+        _stop_docker(name)
+        raise RuntimeError("postgres Docker container did not become ready")
     return name, f"postgresql://postgres:{pw}@127.0.0.1:15432/postgres"
 
 
@@ -324,30 +476,44 @@ def _start_docker_mysql() -> tuple[str, str]:
             "docker", "run", "-d", "--rm", "--name", name,
             "-e", f"MYSQL_ROOT_PASSWORD={pw}",
             "-p", "127.0.0.1:13307:3306",
-            "mysql:8.4",
+            MYSQL_IMAGE,
         ],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    ready = False
     for _ in range(90):
         probe = subprocess.run(
             ["docker", "exec", name, "mysql", "-h", "127.0.0.1", "-uroot", f"-p{pw}", "-e", "SELECT 1"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if probe.returncode == 0:
+            ready = True
             break
         time.sleep(1)
+    if not ready:
+        _stop_docker(name)
+        raise RuntimeError("mysql Docker container did not become ready")
     return name, f"mysql://root:{pw}@127.0.0.1:13307/mysql"
 
 
 def _stop_docker(name: str | None) -> None:
     if name:
-        subprocess.run(
-            ["docker", "rm", "-f", name],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
-def _write_data_md(proj: Path, kind: str, *, path: str | None = None, dsn_env: str | None = None) -> None:
+def _write_data_md(
+    proj: Path,
+    kind: str,
+    *,
+    path: str | None = None,
+    dsn_env: str | None = None,
+) -> None:
     if path is not None:
         conn_line = f"  bench: {{kind: {kind}, path: {path}}}"
     else:
@@ -372,21 +538,25 @@ def _run_db_cases(
     xdg_root: Path,
     *,
     allow_docker: bool,
-) -> tuple[str, list[dict]]:
-    """Run all cases for one database target. Returns (status, case_results)."""
+) -> tuple[str, list[dict], str]:
+    """Run all cases for one database target.
+
+    Returns (status, case_results, server_version).
+    """
     if not cases:
-        return "not run", []
+        return "not run", [], "not run"
 
     schema_rel = cases[0]["schema"]
     schema_sql = (BENCH_DIR / schema_rel).read_text(encoding="utf-8")
 
     if target == "duckdb" and importlib.util.find_spec("duckdb") is None:
-        return "not run", []
+        return "not run", [], "not run"
 
     docker_container: str | None = None
     pg_fixture: _PostgresFixture | None = None
     my_fixture: _MysqlFixture | None = None
     extra_env: dict[str, str] = {}
+    server_version = "not run"
 
     with tempfile.TemporaryDirectory(prefix=f"tq-bench-{target}-") as tmp:
         proj = Path(tmp).resolve() / "proj"
@@ -401,6 +571,7 @@ def _run_db_cases(
                     con.commit()
                 finally:
                     con.close()
+                server_version = sqlite3.sqlite_version
                 _write_data_md(proj, "sqlite", path="data/bench.sqlite")
             elif target == "duckdb":
                 import duckdb
@@ -412,29 +583,38 @@ def _run_db_cases(
                     con.execute(schema_sql)
                 finally:
                     con.close()
+                server_version = _pkg_version("duckdb")
                 _write_data_md(proj, "duckdb", path="data/bench.duckdb")
             elif target == "postgres":
                 if importlib.util.find_spec("psycopg") is None:
-                    return "not run", []
+                    return "not run", [], "not run"
                 admin_dsn = os.environ.get("TRUEQUERY_BENCH_PG_DSN")
-                if not admin_dsn:
-                    if allow_docker and _docker_available():
-                        docker_container, admin_dsn = _start_docker_postgres()
-                    else:
-                        return "not run", []
-                pg_fixture = _PostgresFixture(admin_dsn, schema_sql)
+                try:
+                    if not admin_dsn:
+                        if allow_docker and _docker_available():
+                            docker_container, admin_dsn = _start_docker_postgres()
+                        else:
+                            return "not run", [], "not run"
+                    pg_fixture = _PostgresFixture(admin_dsn, schema_sql)
+                except Exception:
+                    return "not run", [], "not run"
+                server_version = pg_fixture.server_version
                 extra_env["TQ_BENCH_PG_DSN"] = pg_fixture.ro_dsn
                 _write_data_md(proj, "postgres", dsn_env="TQ_BENCH_PG_DSN")
             elif target == "mysql":
                 if importlib.util.find_spec("pymysql") is None:
-                    return "not run", []
+                    return "not run", [], "not run"
                 admin_dsn = os.environ.get("TRUEQUERY_BENCH_MYSQL_DSN")
-                if not admin_dsn:
-                    if allow_docker and _docker_available():
-                        docker_container, admin_dsn = _start_docker_mysql()
-                    else:
-                        return "not run", []
-                my_fixture = _MysqlFixture(admin_dsn, schema_sql)
+                try:
+                    if not admin_dsn:
+                        if allow_docker and _docker_available():
+                            docker_container, admin_dsn = _start_docker_mysql()
+                        else:
+                            return "not run", [], "not run"
+                    my_fixture = _MysqlFixture(admin_dsn, schema_sql)
+                except Exception:
+                    return "not run", [], "not run"
+                server_version = my_fixture.server_version
                 extra_env["TQ_BENCH_MYSQL_DSN"] = my_fixture.ro_dsn
                 _write_data_md(proj, "mysql", dsn_env="TQ_BENCH_MYSQL_DSN")
             else:
@@ -444,11 +624,11 @@ def _run_db_cases(
             results: list[dict] = []
             for case in cases:
                 # Fresh query file & fresh .truequery state per case so retry
-                # counters or session state never leak across cases.
+                # counters, session state, or filenames never leak across cases.
                 state_dir = proj / ".truequery"
                 if state_dir.exists():
                     shutil.rmtree(state_dir)
-                qpath = proj / f"{case['id']}.sql"
+                qpath = proj / "query.sql"
                 qpath.write_text(
                     (BENCH_DIR / case["sql_file"]).read_text(encoding="utf-8"),
                     encoding="utf-8",
@@ -458,13 +638,14 @@ def _run_db_cases(
                 if case.get("grain"):
                     argv.extend(["--grain", str(case["grain"])])
                 code, payload, stderr = _run_truequery(cmd, argv, proj, env)
+                expected_rules = list(case.get("expected_rules") or [])
                 rules = _extract_rules(target, payload)
-                if code == 1:
-                    verdict = "flagged"
-                elif code == 0:
-                    verdict = "clean"
-                else:
-                    verdict = "not_checked"
+                not_checked = _extract_not_checked(
+                    target, payload, expected_rules
+                )
+                outcome = _score_case(
+                    case["label"], code, rules, expected_rules
+                )
                 results.append(
                     {
                         "id": case["id"],
@@ -472,20 +653,30 @@ def _run_db_cases(
                         "mistake_class": case["mistake_class"],
                         "label": case["label"],
                         "tricky_control": bool(case.get("tricky_control")),
-                        "in_truequery_scope": bool(case.get("in_truequery_scope")),
+                        "in_truequery_scope": bool(
+                            case.get("in_truequery_scope")
+                        ),
+                        "expected_rules": expected_rules,
                         "exit_code": code,
-                        "verdict": verdict,
+                        "outcome": outcome,
                         "rules": rules,
-                        "stderr": stderr if verdict == "not_checked" else "",
+                        "not_checked": not_checked,
+                        "stderr": stderr if outcome == "ERROR" else "",
                     }
                 )
                 qpath.unlink(missing_ok=True)
-            return "run", results
+            return "run", results, server_version
         finally:
             if pg_fixture is not None:
-                pg_fixture.close()
+                try:
+                    pg_fixture.close()
+                except Exception:
+                    pass
             if my_fixture is not None:
-                my_fixture.close()
+                try:
+                    my_fixture.close()
+                except Exception:
+                    pass
             _stop_docker(docker_container)
 
 
@@ -503,13 +694,10 @@ def _run_dbt_cases(
             rel_in_dbt = Path(case["sql_file"]).relative_to("dbt_project").as_posix()
             argv = ["detect", rel_in_dbt, "--fail-on", "warning", "--json"]
             code, payload, stderr = _run_truequery(cmd, argv, proj, env)
+            expected_rules = list(case.get("expected_rules") or [])
             rules = _extract_rules("dbt", payload)
-            if code == 1:
-                verdict = "flagged"
-            elif code == 0:
-                verdict = "clean"
-            else:
-                verdict = "not_checked"
+            not_checked = _extract_not_checked("dbt", payload, expected_rules)
+            outcome = _score_case(case["label"], code, rules, expected_rules)
             results.append(
                 {
                     "id": case["id"],
@@ -518,10 +706,12 @@ def _run_dbt_cases(
                     "label": case["label"],
                     "tricky_control": bool(case.get("tricky_control")),
                     "in_truequery_scope": bool(case.get("in_truequery_scope")),
+                    "expected_rules": expected_rules,
                     "exit_code": code,
-                    "verdict": verdict,
+                    "outcome": outcome,
                     "rules": rules,
-                    "stderr": stderr if verdict == "not_checked" else "",
+                    "not_checked": not_checked,
+                    "stderr": stderr if outcome == "ERROR" else "",
                 }
             )
         return "run", results
@@ -544,6 +734,7 @@ def run_benchmark(
 
     cmd = _truequery_cmd()
     target_status: dict[str, str] = {}
+    server_versions: dict[str, str] = {}
     all_results: list[dict] = []
 
     with tempfile.TemporaryDirectory(prefix="tq-bench-xdg-") as xdg_tmp:
@@ -556,22 +747,35 @@ def run_benchmark(
             if target == "dbt":
                 status, res = _run_dbt_cases(t_cases, cmd, xdg_root)
             else:
-                status, res = _run_db_cases(
+                status, res, srv_ver = _run_db_cases(
                     target, t_cases, cmd, xdg_root, allow_docker=allow_docker
                 )
+                server_versions[target] = srv_ver
             target_status[target] = status
-            all_results.extend(res)
+            if status == "run":
+                all_results.extend(res)
+            else:
+                all_results.extend(_not_run_row(c) for c in t_cases)
 
     return {
-        "total_frozen_planted": sum(1 for c in selected if c["label"] == "planted"),
-        "total_frozen_clean": sum(1 for c in selected if c["label"] == "clean"),
+        "versions": _collect_versions(server_versions),
+        "total_frozen_planted": sum(
+            1 for c in selected if c["label"] == "planted"
+        ),
+        "total_frozen_clean": sum(
+            1 for c in selected if c["label"] == "clean"
+        ),
         "target_counts": {
             t: {
                 "planted": sum(
-                    1 for c in selected if c["target"] == t and c["label"] == "planted"
+                    1
+                    for c in selected
+                    if c["target"] == t and c["label"] == "planted"
                 ),
                 "clean": sum(
-                    1 for c in selected if c["target"] == t and c["label"] == "clean"
+                    1
+                    for c in selected
+                    if c["target"] == t and c["label"] == "clean"
                 ),
             }
             for t in TARGETS
@@ -582,32 +786,62 @@ def run_benchmark(
 
 
 def _tally(rows: list[dict]) -> dict[str, int]:
-    planted = [r for r in rows if r["label"] == "planted"]
-    clean = [r for r in rows if r["label"] == "clean"]
+    executed = [r for r in rows if r["outcome"] != "NOT_RUN"]
+    planted = [r for r in executed if r["label"] == "planted"]
+    clean = [r for r in executed if r["label"] == "clean"]
     return {
         "planted": len(planted),
-        "caught": sum(1 for r in planted if r["verdict"] == "flagged"),
-        "missed": sum(1 for r in planted if r["verdict"] == "clean"),
+        "caught": sum(1 for r in planted if r["outcome"] == "CAUGHT"),
+        "other": sum(1 for r in planted if r["outcome"] == "OTHER_FINDING"),
+        "missed": sum(1 for r in planted if r["outcome"] == "MISSED"),
         "clean": len(clean),
-        "false_alarm": sum(1 for r in clean if r["verdict"] == "flagged"),
-        "not_checked": sum(1 for r in rows if r["verdict"] == "not_checked"),
+        "quiet": sum(1 for r in clean if r["outcome"] == "QUIET"),
+        "false_alarm": sum(1 for r in clean if r["outcome"] == "FALSE_ALARM"),
+        "not_checked": sum(1 for r in executed if r.get("not_checked")),
+        "errors": sum(1 for r in executed if r["outcome"] == "ERROR"),
     }
+
+
+def _fmt_counts(t: dict[str, int]) -> str:
+    return (
+        f"{t['planted']:>7}  {t['caught']:>6}  {t['other']:>5}  {t['missed']:>6}  "
+        f"{t['clean']:>5}  {t['quiet']:>5}  {t['false_alarm']:>10}  "
+        f"{t['not_checked']:>10}  {t['errors']:>6}"
+    )
 
 
 def render_table(report: dict, *, details: bool = False) -> str:
     """Render deterministic plain-ASCII benchmark tables."""
     results = report["results"]
+    executed = [r for r in results if r["outcome"] != "NOT_RUN"]
     status_map = report["target_status"]
     counts_map = report["target_counts"]
+    vers = report.get("versions") or {}
+
+    header_cols = (
+        "Planted  Caught  Other  Missed  Clean  Quiet  FalseAlarm  NotChecked  Errors"
+    )
+    sep_cols = (
+        "-------  ------  -----  ------  -----  -----  ----------  ----------  ------"
+    )
 
     lines: list[str] = [
         f"TrueQuery Catch Benchmark "
         f"(cases: {report['total_frozen_planted']} planted, "
         f"{report['total_frozen_clean']} clean)",
+        (
+            f"Versions: truequery={vers.get('truequery', 'unknown')} "
+            f"({vers.get('commit', 'unknown')}), "
+            f"python={vers.get('python', 'unknown')}, "
+            f"sqlglot={vers.get('sqlglot', 'unknown')}, "
+            f"duckdb={vers.get('duckdb', 'unknown')}, "
+            f"postgres={vers.get('postgres', 'not run')}, "
+            f"mysql={vers.get('mysql', 'not run')}"
+        ),
         "",
         "By target",
-        "Target    Planted  Caught  Missed  Clean  FalseAlarm  NotChecked  Status",
-        "--------  -------  ------  ------  -----  ----------  ----------  -------",
+        f"Target    {header_cols}  Status",
+        f"--------  {sep_cols}  -------",
     ]
 
     run_targets = 0
@@ -617,73 +851,68 @@ def render_table(report: dict, *, details: bool = False) -> str:
         c_clean = counts_map[target]["clean"]
         if st == "run":
             run_targets += 1
-            t = _tally([r for r in results if r["target"] == target])
-            lines.append(
-                f"{target:<8}  {t['planted']:>7}  {t['caught']:>6}  {t['missed']:>6}  "
-                f"{t['clean']:>5}  {t['false_alarm']:>10}  {t['not_checked']:>10}  {st}"
-            )
+            t = _tally([r for r in executed if r["target"] == target])
+            lines.append(f"{target:<8}  {_fmt_counts(t)}  {st}")
         else:
             lines.append(
-                f"{target:<8}  {c_planted:>7}  {'-':>6}  {'-':>6}  "
-                f"{c_clean:>5}  {'-':>10}  {'-':>10}  not run"
+                f"{target:<8}  {c_planted:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
+                f"{c_clean:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
             )
 
-    tot = _tally(results)
+    tot = _tally(executed)
     lines.extend(
         [
-            "--------  -------  ------  ------  -----  ----------  ----------  -------",
-            f"{'TOTAL':<8}  {tot['planted']:>7}  {tot['caught']:>6}  {tot['missed']:>6}  "
-            f"{tot['clean']:>5}  {tot['false_alarm']:>10}  {tot['not_checked']:>10}  "
-            f"{run_targets}/{len(TARGETS)} run",
+            f"--------  {sep_cols}  -------",
+            f"{'TOTAL':<8}  {_fmt_counts(tot)}  {run_targets}/{len(TARGETS)} run",
+            "",
+            "By scope (targets run)",
+            f"Scope                  {header_cols}",
+            f"---------------------  {sep_cols}",
+        ]
+    )
+
+    in_scope_t = _tally([r for r in executed if r["in_truequery_scope"]])
+    out_scope_t = _tally([r for r in executed if not r["in_truequery_scope"]])
+    lines.extend(
+        [
+            f"{'in_scope (default-on)':<21}  {_fmt_counts(in_scope_t)}",
+            f"{'out_of_scope':<21}  {_fmt_counts(out_scope_t)}",
+            f"---------------------  {sep_cols}",
+            f"{'TOTAL':<21}  {_fmt_counts(tot)}",
             "",
             "By mistake class (targets run)",
-            "Mistake class                  Planted  Caught  Missed  Clean  FalseAlarm  NotChecked",
-            "-----------------------------  -------  ------  ------  -----  ----------  ----------",
+            f"Mistake class                  {header_cols}",
+            f"-----------------------------  {sep_cols}",
         ]
     )
 
     for mclass in MISTAKE_CLASSES:
-        rows = [r for r in results if r["mistake_class"] == mclass]
+        rows = [r for r in executed if r["mistake_class"] == mclass]
         if not rows:
             continue
         t = _tally(rows)
-        lines.append(
-            f"{mclass:<29}  {t['planted']:>7}  {t['caught']:>6}  {t['missed']:>6}  "
-            f"{t['clean']:>5}  {t['false_alarm']:>10}  {t['not_checked']:>10}"
-        )
+        lines.append(f"{mclass:<29}  {_fmt_counts(t)}")
 
     lines.extend(
         [
-            "-----------------------------  -------  ------  ------  -----  ----------  ----------",
-            f"{'TOTAL':<29}  {tot['planted']:>7}  {tot['caught']:>6}  {tot['missed']:>6}  "
-            f"{tot['clean']:>5}  {tot['false_alarm']:>10}  {tot['not_checked']:>10}",
+            f"-----------------------------  {sep_cols}",
+            f"{'TOTAL':<29}  {_fmt_counts(tot)}",
         ]
     )
 
     if details:
         lines.extend(["", "Per-case details"])
         for r in results:
-            outcome = (
-                "NOT_CHECKED"
-                if r["verdict"] == "not_checked"
-                else (
-                    "CAUGHT"
-                    if r["label"] == "planted" and r["verdict"] == "flagged"
-                    else (
-                        "MISSED"
-                        if r["label"] == "planted"
-                        else (
-                            "FALSE_ALARM"
-                            if r["verdict"] == "flagged"
-                            else "CLEAN_OK"
-                        )
-                    )
-                )
-            )
+            outcome = r["outcome"]
+            outcome_label = "not run" if outcome == "NOT_RUN" else outcome
+            exit_str = "-" if r["exit_code"] is None else str(r["exit_code"])
             rule_str = ",".join(r["rules"]) if r["rules"] else "-"
+            nc_str = (
+                "; ".join(r["not_checked"]) if r.get("not_checked") else "-"
+            )
             lines.append(
-                f"  {r['id']:<28}  {r['label']:<7}  {outcome:<11}  "
-                f"exit={r['exit_code']}  rules={rule_str}"
+                f"  {r['id']:<28}  {r['label']:<7}  {outcome_label:<13}  "
+                f"exit={exit_str}  rules={rule_str}  not_checked={nc_str}"
             )
     return "\n".join(lines)
 

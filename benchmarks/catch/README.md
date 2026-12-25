@@ -1,12 +1,14 @@
 # TrueQuery Catch Benchmark
 
 A deterministic, offline CLI benchmark measuring how often TrueQuery flags
-silently wrong SQL queries (`planted`) and how often it stays quiet on correct
-queries (`clean`), including tricky-but-correct shapes.
+silently wrong SQL queries (`planted`) for their actual mistake and how often
+it stays quiet on correct queries (`clean`), including tricky-but-correct
+shapes.
 
 No language model runs anywhere in this benchmark. Every case runs through
-TrueQuery's CLI (`truequery verify --query` on database targets, `truequery
-detect --fail-on warning` on the dbt sample project).
+TrueQuery's CLI with default rule settings (`truequery verify --query` on
+database targets, `truequery detect --fail-on warning` on the dbt sample
+project).
 
 ## Design
 
@@ -15,7 +17,11 @@ detect --fail-on warning` on the dbt sample project).
   - DuckDB (`12 planted`, `12 clean`)
   - Postgres (`8 planted`, `8 clean`)
   - MySQL (`8 planted`, `8 clean`)
-  - dbt sample project (`8 planted`, `8 clean`)
+  - dbt sample project (`8 planted`, `8 clean`, static file analysis only — no
+    warehouse connection)
+- **Domain business rules:** Every schema and query obeys the written rules in
+  [`RULES.md`](RULES.md) (which rows are test, sandbox, internal, archived,
+  contractor, or terminated, and when they are excluded).
 - **10 common SQL mistake classes** chosen from everyday analytics and
   data-engineering bugs rather than TrueQuery's rule list:
   1. `join_fanout` — double-counting across 1-to-many joins
@@ -25,19 +31,50 @@ detect --fail-on warning` on the dbt sample project).
   5. `bad_filter_value` — wrong categorical literal or casing mismatch returning an empty slice
   6. `date_boundary_and_timezone` — inclusive `BETWEEN` on timestamps dropping end-of-day rows
   7. `integer_division_and_rounding` — silent integer division truncation and unweighted averages of averages
-  8. `wrong_business_slice` — missing business exclusions (test accounts, cancelled/archived rows, contractors) with no contract declared *(outside TrueQuery's current claims)*
-  9. `aggregation_and_window_logic` — `SUM(DISTINCT ...)`, `UNION` dropping equal amounts, `LAST_VALUE` default frame, `LIMIT` without `ORDER BY` *(mostly outside TrueQuery's current claims)*
-  10. `sql_logic_and_dbt_hygiene` — unparenthesized `OR`/`AND`, unreachable `CASE WHEN` branches *(outside TrueQuery's current claims)*, `SELECT *` and hardcoded tables in dbt
+  8. `wrong_business_slice` — missing business exclusions (test accounts, cancelled/archived rows, contractors) with no contract declared *(outside default-on scope)*
+  9. `aggregation_and_window_logic` — `SUM(DISTINCT ...)`, `UNION` dropping equal amounts, `LAST_VALUE` default frame, `LIMIT` without `ORDER BY` *(outside default-on scope)*
+  10. `sql_logic_and_predicates` — unparenthesized `OR`/`AND`, unreachable `CASE WHEN` branches, `COUNT(*)` after `LEFT JOIN` in dbt
+- **Default rule settings and scope:**
+  - All runs use TrueQuery's out-of-the-box defaults (opt-in rules such as
+    `sql/limit-requires-order-by`, `sql/union-all-default`, and
+    `sql/average-of-ratios` stay off).
+  - The 10 `wrong_grain` cases (`5 planted`, `5 clean`) receive `--grain` from
+    `cases.yaml`, modeling a user or contract declaring the expected row grain.
+  - The summary table reports separate totals for cases in TrueQuery's
+    default-on scope (`34 planted`, `34 clean`) and cases outside default-on
+    scope (`16 planted`, `16 clean`).
 - **Tricky clean controls:** 23 of the 50 clean cases use shapes that look
   risky at a glance (such as summing the many-side column across a 1:N join,
   `LEFT JOIN ... WHERE right.id IS NULL` anti-joins, `NOT IN` with `IS NOT NULL`,
   `BETWEEN` on a pure `DATE` column, `1.0 * a / NULLIF(b, 0)`, and
   parenthesized `(a OR b) AND c`).
 - **Original data only:** every schema, table, row, and query is written from
-  scratch for this benchmark.
-- **Frozen before the first run:** `cases.yaml`, `schemas/`, `cases/`,
-  `dbt_project/`, and `SHA256SUMS` were committed before TrueQuery ran on any
-  case. `run.py` verifies `SHA256SUMS` on every invocation.
+  scratch for this benchmark using invented names.
+- **Frozen with change log:** `cases.yaml`, `RULES.md`, `schemas/`, `cases/`,
+  `dbt_project/`, and `SHA256SUMS` are verified by `run.py` on every
+  invocation. Any post-run edit to a case or schema is logged in
+  [`CHANGES.md`](CHANGES.md).
+
+## Outcome definitions
+
+- **`Caught` (`CAUGHT`):** A `planted` case where TrueQuery exited `1` and at
+  least one fired rule matches that case's `expected_rules` in `cases.yaml`.
+- **`Other` (`OTHER_FINDING`):** A `planted` case where TrueQuery exited `1`,
+  but only with rule(s) outside `expected_rules` (flagged, not caught for its
+  stated mistake).
+- **`Missed` (`MISSED`):** A `planted` case where TrueQuery exited `0`.
+- **`Quiet` (`QUIET`):** A `clean` control where TrueQuery exited `0`.
+- **`FalseAlarm` (`FALSE_ALARM`):** A `clean` control where TrueQuery exited
+  `1`.
+- **`NotChecked`:** Number of executed cases where TrueQuery itself reported a
+  `Not checked` notice in its JSON output (such as a `recall_limits` note like
+  `"integer division between columns"`, an unparsed file, or a `not_verified`
+  result check).
+- **`Errors` (`ERROR`):** Number of executed cases where TrueQuery exited with
+  a code other than `0` or `1`.
+- **`not run` (`NOT_RUN`):** Target (and its cases in `--details`) skipped
+  because `--no-docker` was passed, a driver was missing, or Docker failed to
+  start.
 
 ## Running
 
@@ -51,15 +88,19 @@ python benchmarks/catch/run.py
 # Run without Docker explicitly on local targets only
 python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt
 
-# Include per-case outcomes and fired rules
+# Include per-case outcomes, fired rules, and Not checked notices
 python benchmarks/catch/run.py --details
 ```
 
-With Docker running (or `TRUEQUERY_BENCH_PG_DSN` and `TRUEQUERY_BENCH_MYSQL_DSN`
-set in the environment), `run.py` creates throwaway databases with read-only
-roles and runs all 5 targets.
+With Docker running (and `TRUEQUERY_BENCH_PG_DSN` / `TRUEQUERY_BENCH_MYSQL_DSN`
+unset), `run.py` pulls pinned `postgres:16` and `mysql:8.4` images, binds
+`127.0.0.1:15432` (Postgres) and `127.0.0.1:13307` (MySQL), creates throwaway
+databases with read-only roles, and tears the containers down when finished. If
+Docker fails to pull or start, those targets report `not run` cleanly rather
+than crashing. The table header prints the TrueQuery version and commit,
+Python, `sqlglot`, `duckdb`, and database server versions for reproducibility.
 
 ## Publishing policy
 
-Benchmark numbers are kept out of docs and `README.md` until each published
-figure is reviewed and approved.
+Benchmark numbers are kept out of docs, `README.md`, and `CHANGELOG.md` until
+each published figure is reviewed and approved.

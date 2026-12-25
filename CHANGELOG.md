@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Public deterministic catch benchmark in `benchmarks/catch/`:** 100 frozen
+  SQL cases (`50 planted`, `50 clean` including tricky-but-correct controls)
+  across SQLite, DuckDB, PostgreSQL, MySQL, and a static dbt sample project,
+  covering 10 common SQL mistake classes with per-domain rules (`RULES.md`),
+  SHA-256 verification (`SHA256SUMS`), and a CLI runner (`benchmarks/catch/run.py`)
+  that scores expected-rule catches, other findings, misses, quiet controls,
+  false alarms, TrueQuery `Not checked` notices, and CLI errors with no model
+  calls. Nothing in the `truequery` package changed.
 - **`truequery facts map`: every table once, look-alikes grouped.** An
   agent can see the near-copies, cut-down copies and tables that may hold
   the same thing side by side before it picks one, instead of one table at
