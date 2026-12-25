@@ -1,0 +1,37 @@
+name: packages
+
+# Every agent's package is built from one source (packaging/). This job
+# fails when a committed package differs from a fresh build: run
+# `python tools/build_packages.py` and commit the result.
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The build reads YAML with PyYAML, one of the engine's own
+      # dependencies; installing the engine gives the same version the
+      # tests use.
+      - name: Install the engine
+        run: python -m pip install -e plugin/engine
+      # The packaging code isn't in ci.yml's lint paths; lint it here.
+      - name: Lint the packaging code
+        run: |
+          python -m pip install ruff==0.6.9
+          ruff check --select F,E9 packaging tools/build_packages.py
+      - name: Committed packages match a fresh build
+        run: python tools/build_packages.py --check

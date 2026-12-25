@@ -1,0 +1,11 @@
+#!/bin/sh
+# `truequery` for the agent, in TrueQuery's package for Codex. The skill
+# runs this launcher (`../../bin/truequery` from its folder) when another
+# `truequery` comes first on PATH. It runs the engine this package was
+# built with, from PyPI, through uv's `uvx`; nothing is installed into the
+# user's own Python.
+if command -v uvx >/dev/null 2>&1; then
+  exec uvx --from "truequery==0.5.0" truequery "$@"
+fi
+echo "truequery: this TrueQuery package runs its checker with uv's uvx, which isn't installed. Install uv from https://docs.astral.sh/uv/ and try again." >&2
+exit 127

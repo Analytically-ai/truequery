@@ -1,0 +1,9 @@
+{
+  "author": {
+    "name": "Analytically.ai",
+    "url": "https://analytically.ai"
+  },
+  "description": "TrueQuery: one standard for data work, built into your AI coding agent. A skill that teaches the agent the procedure, and an offline checker that verifies the work as it's written.",
+  "name": "truequery",
+  "version": "0.5.0"
+}

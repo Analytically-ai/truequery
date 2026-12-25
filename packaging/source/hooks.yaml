@@ -1,0 +1,68 @@
+# The three moments TrueQuery hooks into, and each agent's event names
+# for them. Only agents that have hooks are listed. `{version}` is the
+# engine version the build reads.
+moments:
+  session_start: >-
+    When a session starts: take the session's baselines (contracts,
+    metrics, ignores, the user's config) before the agent does anything.
+    Prints nothing.
+  after_edit: >-
+    After the agent edits or writes a file, or runs a shell command:
+    check what changed and tell the agent at once.
+  end_of_turn: >-
+    When the agent ends its turn: check every file it touched and, where
+    the agent allows it, send the turn back with what is still wrong.
+
+# The command a package that runs the published engine uses, as
+# arguments. `{harness}` is the engine's harness name (hook.py's
+# HARNESSES): it reads that agent's payload and answers in its format.
+published_command: ["uvx", "--from", "truequery=={version}", "truequery",
+                    "hook", "--harness", "{harness}"]
+
+agents:
+  claude:
+    harness: claude
+    events:
+      session_start: SessionStart
+      after_edit: PostToolUse
+      end_of_turn: Stop
+    # Tool names the after_edit hook must fire on.
+    after_edit_tools: [Write, Edit, MultiEdit, Bash]
+  muse:
+    harness: muse
+    events:
+      session_start: SessionStart
+      after_edit: PostToolUse
+      end_of_turn: Stop
+    after_edit_tools: [edit_file, write_file, multi_edit, apply_patch, bash]
+  codex:
+    harness: codex
+    events:
+      session_start: SessionStart
+      after_edit: PostToolUse
+      end_of_turn: Stop
+    # Codex reports file edits as `apply_patch` (with the patch text in
+    # tool_input.command) and shell commands as `Bash`.
+    after_edit_tools: [apply_patch, Bash]
+  cortex:
+    # Cortex Code has hooks (docs in packaging/targets/cortex/SOURCES.md),
+    # but the engine has no Cortex harness yet (`truequery hook --harness`
+    # takes claude, codex or muse), so its package carries no hooks until
+    # W1-5 adds one. Its names are recorded here for that item.
+    harness: null
+    events:
+      session_start: SessionStart
+      after_edit: PostToolUse
+      end_of_turn: Stop
+    after_edit_tools: [edit, write, bash]
+
+# plugin/ holds one hooks file that both Claude Code and Muse Code read
+# (both marketplaces install ./plugin). It runs the plugin's own engine
+# through its shim, not the published one, so a plugin update can never
+# leave an old checker behind. The matcher is the released one, kept as
+# it is; a test checks that it covers every after_edit tool of both.
+plugin:
+  agents: [claude, muse]
+  command: 'sh "${CLAUDE_PLUGIN_ROOT}/scripts/tq-hook.sh"'
+  after_edit_matcher: >-
+    Write|Edit|MultiEdit|edit_file|write_file|multi_edit|apply_patch|^bash$|^Bash$

@@ -24,6 +24,16 @@
   is a finding even when they are all lookups. `LEFT JOIN` queries get the
   same findings as before; when one of several outer joins is a lookup on
   its declared key, the fix now names the other one.
+- **One packaging source for every agent.** `python tools/build_packages.py`
+  builds TrueQuery's package for each agent from `packaging/` (the
+  manifest, the MCP server, the hooks) and the skill: the Claude Code and
+  Muse Code plugin in `plugin/` (unchanged, byte for byte), and new
+  packages in `packages/codex/`, `packages/cortex/` and
+  `packages/antigravity/`, which run the
+  engine from PyPI pinned to their version. They aren't installable from
+  this repo yet; the install pages come with those agents' items. `--check`
+  fails, listing the files, when a committed package differs from a fresh
+  build; the new `packages` CI job runs it. Nothing changes for users.
 
 ## 0.5.0 (2026-12-21)
 

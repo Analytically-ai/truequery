@@ -1,0 +1,31 @@
+{
+  "author": {
+    "name": "Analytically.ai",
+    "url": "https://analytically.ai"
+  },
+  "description": "TrueQuery: one standard for data work, built into your AI coding agent. A skill that teaches the agent the procedure, and an offline checker that verifies the work as it's written.",
+  "homepage": "https://analytically.ai/truequery",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "capabilities": [],
+    "category": "Developer Tools",
+    "developerName": "Analytically.ai",
+    "displayName": "TrueQuery",
+    "longDescription": "TrueQuery: one standard for data work, built into your AI coding agent. A skill that teaches the agent the procedure, and an offline checker that verifies the work as it's written.",
+    "shortDescription": "Checks your agent's data work",
+    "websiteURL": "https://analytically.ai/truequery"
+  },
+  "keywords": [
+    "data",
+    "sql",
+    "dbt",
+    "analytics-engineering",
+    "data-quality"
+  ],
+  "license": "Apache-2.0",
+  "mcpServers": "./.mcp.json",
+  "name": "truequery",
+  "repository": "https://github.com/Analytically-ai/truequery",
+  "skills": "./skills/",
+  "version": "0.5.0"
+}

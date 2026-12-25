@@ -1,0 +1,3 @@
+# Line endings for this package's launchers in any checkout.
+bin/truequery      text eol=lf
+bin/truequery.cmd  text eol=crlf

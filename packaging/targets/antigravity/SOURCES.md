@@ -1,0 +1,37 @@
+# Antigravity: sources for the plugin format
+
+All read and verified on 2026-12-24 against Antigravity CLI (`agy` 1.6.4)
+and its official customization documentation.
+
+| What | Source |
+|---|---|
+| Native plugin directory layout (`plugin.json` at plugin root, `mcp_config.json`, `hooks.json`, `skills/<name>/SKILL.md`, `rules/AGENTS.md`) and manifest fields (`name`, `version`, `description`, `author` with `name`/`url`, `homepage`, `repository`, `license`, `keywords`; verified zero warnings with `agy plugin validate --strict`) | `agy` 1.6.4 built-in customization guide (`agy-customizations/docs/plugins.md`), Antigravity docs (`https://antigravity.google/docs/plugins`, `https://antigravity.google/docs/cli/reference.md`) |
+| Plugin validator (`agy plugin validate [target] [--strict] [--json]`): checks manifest, skills, MCP config, hooks, and flags skipped/ignored files or fields; exits non-zero on errors, or warnings with `--strict`; supports GitHub subfolder URLs `https://github.com/<owner>/<repo>/tree/<branch>/<path>` | `agy plugin validate --help` (`agy` 1.6.4, read 2026-12-24) |
+| MCP server configuration (`mcp_config.json` with `mcpServers.<name>.command`, `args`; stdio servers inherit the agent's environment and do not expand `${env:VAR}` placeholders — verified with `agy plugin validate --strict` on `agy` 1.6.4) | `agy` 1.6.4 built-in customization guide (`agy-customizations/docs/mcp_servers.md`), Antigravity docs (`https://antigravity.google/docs/mcp`) |
+| Skills layout (`skills/<name>/SKILL.md` with YAML frontmatter `name` and `description`) | `agy` 1.6.4 built-in customization guide (`agy-customizations/docs/skills.md`) |
+| Native plugin lifecycle hooks (`hooks.json` at plugin root, camelCase protojson payloads for `SessionStart`, `PostToolUse`, `Stop`; `PLUGIN_ROOT` and `PLUGIN_DATA` env vars; `Stop` returns `{"decision": "continue", "reason": "..."}`; `PostToolUse` returns `{}` or `{"overwriteResult": "..."}`) | `agy` 1.6.4 built-in customization guide (`agy-customizations/docs/hooks.md`) |
+
+## Choices, and what the format can't express yet
+
+- **Minimal W1-4 step 1 scope:** Manifest (`plugin.json`), skill
+  (`skills/truequery/`), MCP server (`mcp_config.json`), and fallback
+  launchers (`bin/truequery`, `bin/truequery.cmd`, `.gitattributes`).
+  Everything runs the published engine from PyPI via
+  `uvx --from truequery==<version>`.
+- **No `env` block in `mcp_config.json`:** Probed with `agy plugin validate
+  --strict` on `agy` 1.6.4: `${env:VAR}` is not expanded in Antigravity MCP
+  configs (it raises a warning and passes the literal string); stdio MCP
+  servers inherit the agent's environment directly, so env vars are omitted.
+- **No `logo` asset yet:** `agy plugin validate --strict` emits a single
+  informational note (not a warning or error) that no `logo` field is set.
+  Left unset until a shared plugin icon exists (same as Codex).
+- **No `hooks.json` in this step.** Antigravity supports native plugin hooks
+  at `<plugin_root>/hooks.json`, with `SessionStart`, `PostToolUse`
+  (grouped by tool-name regex `matcher`), and `Stop` (`{"decision":
+  "continue", "reason": "..."}`), all using strict camelCase protojson
+  payloads. Because the engine currently accepts only `--harness` in
+  `{claude, codex, muse}`, this target emits no `hooks.json` until the
+  engine gains an `antigravity` harness (documented in `RESULT-W1-4.md`).
+- **Validator:** `agy plugin validate packages/antigravity --strict` is run
+  by `validate()`. On machines where `agy` is not on PATH (such as Linux CI),
+  `pk.run_validator` returns `skipped: agy not installed` (never a pass).
