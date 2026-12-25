@@ -67,10 +67,27 @@ def _read_yaml(path):
         return None
 
 
-def _add(index, table, columns):
+class DeclaredKeys(dict):
+    """{relation: [frozenset key, ...]}, the keys the offline checks may
+    trust, with where each came from (`sources[(relation, key)]`:
+    "contract" or "dbt", for a dbt schema YAML test or the manifest's).
+    A static result cleared only by one of them says so (`declared
+    clears`), and `verify --query` checks it on the data first."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sources: dict = {}
+
+    def source(self, table: str, key) -> str:
+        return self.sources.get((table, frozenset(key)), "dbt")
+
+
+def _add(index, table, columns, source="dbt"):
     key = frozenset(str(c).lower() for c in columns if isinstance(c, str))
     if key and key not in index.setdefault(table, []):
         index[table].append(key)
+        if isinstance(index, DeclaredKeys):
+            index.sources.setdefault((table, key), source)
 
 
 def _test_entries(spec):
@@ -93,7 +110,8 @@ def _from_contracts(root, index):
         if is_draft_contract(contract):
             continue
         for key in contract["keys"]:
-            _add(index, table, key if isinstance(key, list) else [key])
+            _add(index, table, key if isinstance(key, list) else [key],
+                 "contract")
 
 
 def _from_dbt_yaml(path, index):
@@ -169,7 +187,7 @@ def declared_keys_for(path, root=None):
         proj_root = _project_root(os.path.join(os.path.abspath(root), "_"))
     cache_key = (proj_root, cdir)
     if cache_key not in _CACHE:
-        index: dict[str, list[frozenset]] = {}
+        index: DeclaredKeys = DeclaredKeys()
         if cdir is not None:
             _from_contracts(cdir, index)
         for yml in _models_ymls(proj_root) if proj_root is not None else []:

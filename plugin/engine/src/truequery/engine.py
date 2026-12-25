@@ -54,6 +54,9 @@ class FileResult:
     diagnostics: list = field(default_factory=list)
     suppressed: list = field(default_factory=list)
     key_lookups: list = field(default_factory=list)
+    # Static findings a declared key alone kept quiet (a contract's, a dbt
+    # test's): the receipt says so; verify --query checks them on the data.
+    declared_clears: list = field(default_factory=list)
     # "sql"; "project" for DAG/schema .py/.yml/.yaml files; "macro"
     # for a file of dbt macro definitions; "python" for a .py file with
     # at least one checked SQL fragment; "pandas" for a .py file with no
@@ -535,13 +538,23 @@ def statement_spans(path: str, text: str, dialect: str | None,
     return _chunk_hashes(text, dialect or fallback)
 
 
-@analyzer.quiet_sqlglot()
 def check_file(path: str, dialect: str | None = None,
                mode: str = "build", tiers=None,
                settings=None, text: str | None = None,
                root: str | None = None
                ) -> tuple[list[Finding], list[Diagnostic], list[str]]:
     """Check one file from disk. The CLI and hook use run()."""
+    return check_file_full(path, dialect, mode, tiers, settings, text,
+                           root)[:3]
+
+
+@analyzer.quiet_sqlglot()
+def check_file_full(path: str, dialect: str | None = None,
+                    mode: str = "build", tiers=None,
+                    settings=None, text: str | None = None,
+                    root: str | None = None) -> tuple:
+    """check_file, plus the static findings only a declared key kept
+    quiet (`declared_clears`: dicts with rule, line, why, fix, keys)."""
     if text is None:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
@@ -558,7 +571,9 @@ def check_file(path: str, dialect: str | None = None,
                    for d in res["diagnostics"]]
     findings.sort(key=Finding.sort_key)
     diagnostics.sort(key=Diagnostic.sort_key)
-    return findings, diagnostics, sorted(set(res.get("key_lookups", [])))
+    clears = [dict(c, file=path) for c in res.get("declared_clears", [])]
+    return (findings, diagnostics, sorted(set(res.get("key_lookups", []))),
+            clears)
 
 
 NOT_UTF8 = "not UTF-8 text (not checked)"
@@ -673,15 +688,18 @@ def run(paths: list[str], root: str, dialect: str | None = None,
             results.append(FileResult(path=path, rel=rel, mode=file_mode,
                                       kind="macro"))
             continue
-        findings, diagnostics, key_lookups = check_file(
+        findings, diagnostics, key_lookups, clears = check_file_full(
             path, dialect=base_dialect, mode=file_mode, tiers=tiers,
             settings=settings, text=text, root=root)
         # Preview dbt-model check (incremental without unique_key).
         findings += _aux_findings(text, path, file_mode, tiers, settings)
         for diagnostic in diagnostics:
             diagnostic.file = rel
+        for clear in clears:
+            clear["file"] = rel
         result = FileResult(path=path, rel=rel, mode=file_mode,
-                            diagnostics=diagnostics, key_lookups=key_lookups)
+                            diagnostics=diagnostics, key_lookups=key_lookups,
+                            declared_clears=clears)
         _apply_ignores(result, findings, _chunk_hashes(text, base_dialect),
                        ignores)
         results.append(result)

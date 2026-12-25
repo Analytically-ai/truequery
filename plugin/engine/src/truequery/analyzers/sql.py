@@ -333,6 +333,9 @@ class Locator:
         # Rules append their slug here when a declared-key lookup
         # suppresses a firing; check_text reports them.
         self.suppressed = []
+        # (slug, node, why, fix, [declared key]) for a finding a declared
+        # key alone kept quiet: check_text reports them as declared_clears.
+        self.cleared = []
         # Occurrence indexes are keyed per (rule, node text): the nth
         # firing of the same rule on the same node text points at the
         # nth textual occurrence. A per-rule counter misattributes when
@@ -795,6 +798,7 @@ class _Pass:
         self.active, self.ctx, self.path, self.mode = active, ctx, path, mode
         self.dialect = dialect
         self.findings, self.diagnostics, self.key_lookups = [], [], []
+        self.declared_clears: list = []
 
     def chunk(self, chunk, start_line, base, stmts):
         self.text, self.start_line, self.base = chunk, start_line, base
@@ -1007,6 +1011,17 @@ class _Pass:
         for suppressed in loc.suppressed:
             if suppressed not in self.key_lookups:
                 self.key_lookups.append(suppressed)
+        for slug, node, why, fix, keys in loc.cleared:
+            if not any(slug == s for s, _, _, _ in self.active):
+                continue
+            line, _ = loc.locate(slug, node)
+            self.declared_clears.append({
+                "rule": slug, "line": line, "why": why, "fix": fix,
+                "keys": [{"table": k["table"], "key": k["key"],
+                          "source": k["source"],
+                          "node": (k["node"].sql(dialect=self.ctx.dialect)
+                                   if k["node"] is not None
+                                   else None)} for k in keys]})
 
 
 @contextlib.contextmanager
@@ -1169,4 +1184,5 @@ def check_text(text, dialect=None, path="<input>", mode="build", registry=None,
     key_lookups = run.key_lookups
     findings.sort(key=lambda f: (f["line"], f["col"], f["rule"]))
     return {"path": path, "findings": findings, "diagnostics": diagnostics,
-            "verified": not diagnostics, "key_lookups": key_lookups}
+            "verified": not diagnostics, "key_lookups": key_lookups,
+            "declared_clears": run.declared_clears}

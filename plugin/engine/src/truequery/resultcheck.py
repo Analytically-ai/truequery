@@ -2045,6 +2045,75 @@ def check_count_star(sql: str, runner, contract_keys, target, connection) -> lis
     return out
 
 
+_CLEARED = {
+    "sql/count-star-after-left-join": (
+        "COUNT(*) counts each row once: {table} is joined on its key ({key}), "
+        "so the LEFT JOIN matches at most one {table} row"),
+    "sql/group-by-bare-column": (
+        "the bare column is one value per group: {table}'s key ({key}) is in "
+        "the GROUP BY"),
+}
+
+
+def check_declared_clears(clears: list, runner, target, connection) -> list:
+    """With the data at hand, a static finding that only a declared key (a
+    contract's, a dbt test's, from schema YAML or the manifest) kept quiet
+    is decided by the live check on that key, inside the budget (owner,
+    2026-12-24): every key holds, a pass naming it "re-confirmed on the
+    data"; one doesn't hold, the static finding, saying so (a fail, so the
+    exit code is 1); a check can't run, the warning that the key wasn't
+    re-confirmed (exit code unchanged). One line per finding."""
+    out = []
+    for clear in clears:
+        rule = clear["rule"]
+        held, refused = [], None
+        for k in clear["keys"]:
+            table, key, source = k["table"], tuple(k["key"]), k["source"]
+            node = None
+            if k.get("node"):
+                try:
+                    node = sqlglot.parse_one(k["node"], read=runner.dialect,
+                                             into=exp.Table)
+                except Exception:  # noqa: BLE001 - fall back to the name
+                    node = None
+            if node is None:
+                node = exp.to_table(table, dialect=runner.dialect)
+            metrics, why = (reconfirm(runner, table, node, key, {}, source)
+                            if key else ({"key_source": source,
+                                          "reconfirmed": False},
+                                         "no key columns were found"))
+            if why:
+                refused = (table, key, source, metrics, why)
+                break
+            held.append((table, key, metrics))
+        base = {"table": clear["keys"][0]["table"] if clear["keys"] else None,
+                "declared_clear": True, "static_line": clear.get("line")}
+        if refused is None:
+            table, key, metrics = held[0]
+            text = _CLEARED.get(rule, "{table}'s key ({key}) clears it").format(
+                table=table, key=", ".join(key))
+            notes = "".join(key_note(k, m) for _, k, m in held)
+            out.append(ResultFinding(
+                rule, "error", "pass", target, connection, text + notes, "",
+                {**base, "key": list(key), **metrics,
+                 "replaces_static": True}))
+            continue
+        table, key, source, metrics, why = refused
+        where = "a dbt test" if source == DBT else "a contract"
+        if "rows_now" in metrics:
+            out.append(ResultFinding(
+                rule, "error", "fail", target, connection,
+                f"{clear['why']} (the key {table} ({', '.join(key)}) declared "
+                f"by {where} doesn't hold on the data: {why})", clear["fix"],
+                {**base, "key": list(key), **metrics}))
+        else:
+            text, fix = declared_unconfirmed(table, key, source, why)
+            out.append(ResultFinding(
+                rule, "error", "not_verified", target, connection, text, fix,
+                {**base, "key": list(key), **metrics}))
+    return out
+
+
 def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding:
     def finding(status, why, fix="", metrics=None):
         return ResultFinding(GRAIN, "warning", status, target, connection, why,
@@ -2265,7 +2334,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                assertion_file: bool = False,
                contracts: dict | None = None,
                reconcile: list | None = None,
-               count_star: bool = False) -> tuple[list, list]:
+               count_star: bool = False,
+               declared_clears: list | None = None) -> tuple[list, list]:
     """(findings, extra query records as a ProbeLog, whose `summary` has the
     probe count and time). `started` is when the original
     query began, so the extra queries use what's left of the time cap.
@@ -2279,7 +2349,10 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     `result/row-reconciliation`, with the id
     `contract:<dataset>:reconciles_with:<against>`. With `count_star` (the
     static checks flagged `sql/count-star-after-left-join`), the joins it
-    flagged are looked up for a key (`check_count_star`)."""
+    flagged are looked up for a key (`check_count_star`).
+    `declared_clears` are the static findings a declared key alone kept
+    quiet (engine's `declared_clears`): each is decided on the data
+    (`check_declared_clears`)."""
     from dataclasses import replace
     from truequery import answercheck as AC
     from truequery import declared as D
@@ -2366,6 +2439,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     if count_star:
         findings += check_count_star(sql, runner, contract_keys, target,
                                      connection)
+    if declared_clears:
+        findings += check_declared_clears(declared_clears, runner, target,
+                                          connection)
     if counted:
         from truequery import joinedrows
         joinedrows.settle(findings, counted, runner, contract_keys, catalog)

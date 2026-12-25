@@ -225,6 +225,9 @@ def cmd_detect(args: argparse.Namespace) -> int:
     _stderr_diagnostics(results, verbose=args.verbose)
     if not (args.json or args.sarif) and findings:
         print(_summary_line(results, findings))
+    clear = RP.declared_clear_line(RP.declared_clear_items(results))
+    if clear and not (args.json or args.sarif):
+        print(clear)
     return _exit_for(results, args)
 
 
@@ -481,15 +484,21 @@ def _query_text(args, root):
     return text, rel, rel
 
 
-def _static_findings(root, rel, sql, dialect, settings_map, cfg):
+def _static_findings(root, rel, sql, dialect, settings_map, cfg,
+                     clears: list | None = None):
     """The same static checks as `detect`: from the file (ignores apply),
-    or from the text for --sql and stdin."""
+    or from the text for --sql and stdin. `clears` gets the findings a
+    declared key alone kept quiet (checked on the data by verify)."""
     if rel is not None:
         results = run([os.path.join(root, rel)], root, dialect=dialect,
                       settings=settings_map, config=cfg)
+        if clears is not None:
+            clears += [c for r in results for c in r.declared_clears]
         return [f for r in results for f in r.findings]
-    findings, _, _ = E.check_file("<input>", dialect=dialect,
-                                  settings=settings_map, text=sql, root=root)
+    findings, _, _, found = E.check_file_full(
+        "<input>", dialect=dialect, settings=settings_map, text=sql, root=root)
+    if clears is not None:
+        clears += found
     return findings
 
 
@@ -680,7 +689,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     # 2. The offline static checks, the same as `detect`.
     try:
         _, settings_map = _effective_for(args, root)
-        static = _static_findings(root, rel, sql, dialect, settings_map, cfg)
+        clears: list = []
+        static = _static_findings(root, rel, sql, dialect, settings_map, cfg,
+                                  clears)
     except (P.ContextError, ValueError) as exc:
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -777,7 +788,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 metrics=metrics_run, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts,
                 reconcile=reconcile_plans,
-                count_star=any(f.rule == RC.COUNT_STAR for f in static))
+                count_star=any(f.rule == RC.COUNT_STAR for f in static),
+                declared_clears=clears)
             checks = RC.note_auto(checks, auto,
                                   flag_metric=metric[0] if metric else None)
     finally:

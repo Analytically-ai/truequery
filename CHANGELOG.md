@@ -102,7 +102,13 @@
   hold clears nothing and the line says so; a check that can't run is a
   warning that the key wasn't re-confirmed (exit code unchanged). An `AVG`
   grouped by a contract key that repeats in the data was a finding before;
-  it still is, now saying the key doesn't hold.
+  it still is, now saying the key doesn't hold. The same holds for a
+  static finding a declared key keeps quiet (`sql/count-star-after-left-join`
+  on a `LEFT JOIN` on the key, `sql/group-by-bare-column` with the key in
+  the `GROUP BY`): `verify --query` and the hook's result checks check the
+  key first, so a contract or dbt key that repeats now gives the finding
+  (exit 1) there. Offline, `detect` and `review` still trust the key and
+  add one line: "cleared by a declared key, not checked against the data."
 
 ## 0.5.0 (2026-12-21)
 

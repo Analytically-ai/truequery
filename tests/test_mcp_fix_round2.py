@@ -256,7 +256,11 @@ def test_cli_upward_lookup_is_unchanged(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(proj)
     keylookup.clear_cache()
     cli.main(["detect", "models"])
-    assert "group-by-bare-column" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[sql/group-by-bare-column]" not in out
+    # Since W3-4 amendment 3 the quiet is said, offline, in one line.
+    assert ("sql/group-by-bare-column on models/w.sql:1 (key widgets (ref) from a "
+            "contract): cleared by a declared key, not checked against the data.") in out
 
 
 def test_jail_restores_every_loader(tmp_path):

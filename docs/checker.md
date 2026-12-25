@@ -222,6 +222,21 @@ limit), the check is a warning that the key wasn't re-confirmed, never a
 pass and not a finding. The database's own key needs no check; a measured
 key is checked before any use.
 
+The same goes for the two static rules a declared key can quiet,
+`sql/count-star-after-left-join` (a `LEFT JOIN` on the key) and
+`sql/group-by-bare-column` (the key in the `GROUP BY`). Offline (`detect`,
+`review`, pre-commit, the per-edit hook) they trust the key, and say so in
+one line:
+
+```
+Not checked  sql/count-star-after-left-join on share.sql:1 (key colours (id) from a contract): cleared by a declared key, not checked against the data.
+```
+
+`verify --query` and the hook's own result checks check that key on the
+data first: it holds, a pass line that says "re-confirmed on the data";
+it repeats, the static finding (exit 1); the check can't run, the warning
+that the key wasn't re-confirmed.
+
 A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when
 the query gives a sign and the data confirms it:

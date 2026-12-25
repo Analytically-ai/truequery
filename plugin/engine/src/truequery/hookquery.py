@@ -316,6 +316,21 @@ class Deadline:
         return int((self.end - time.monotonic()) * 1000)
 
 
+def _declared_clears(root: str, rel: str | None, sql: str, kind: str) -> list:
+    """The static findings a declared key alone keeps quiet in `sql`
+    (engine's `declared_clears`), or [] when the project declares no key:
+    the static pass runs again only then."""
+    from truequery import keylookup
+    path = os.path.join(root, rel) if rel else "<input>"
+    if not keylookup.declared_keys_for(path, root=root):
+        return []
+    from truequery import engine as E
+    from truequery import settings as S
+    return E.check_file_full(path, dialect=kind,
+                             settings=S.effective(root=root).check_map(),
+                             text=sql, root=root)[3]
+
+
 def run_check(root: str, cfg: dict, session: dict, *, connection: str,
               sql: str, rel: str | None, deadline: Deadline) -> Outcome:
     """Run `verify --query`'s result checks on `sql` (the file `rel`, or
@@ -446,7 +461,10 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             # joined table: Stop then drops the static finding for this
             # text, as verify --query does (hook.py, `_count_star_settled`).
             # Files only: Stop never sees an inline query.
-            count_star=rel is not None)
+            count_star=rel is not None,
+            # A static finding only a declared key kept quiet is decided
+            # on the data here, as verify --query does.
+            declared_clears=_declared_clears(root, rel, sql, kind))
         checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()

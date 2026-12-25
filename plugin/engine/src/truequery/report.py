@@ -342,6 +342,7 @@ def build_receipt(results, modes: list[str], contracts: dict,
             "embedded_sql_reasons": {
                 r.rel: E.unchecked_reasons(r) or ["not checked"]
                 for r in results if E.is_embedded(r)},
+            "declared_clears": declared_clear_items(results),
             "invalid_contracts": list(invalid_contracts or []),
             "invalid_metrics": list(invalid_metrics or []),
             "metadata": "no adapter",
@@ -420,6 +421,33 @@ def _result_item(check: dict) -> str:
     if check.get("undecided"):
         state += "; a reconciles_with comparison wasn't decided"
     return f"{check['file']} ({by}, {state})"
+
+
+DECLARED_CLEAR = "cleared by a declared key, not checked against the data."
+_CLEAR_SOURCE = {"contract": "a contract", "dbt": "a dbt test"}
+
+
+def declared_clear_items(results) -> list[str]:
+    """Each static finding a declared key alone kept quiet, as
+    "<rule> on <file>:<line> (key <table> (<cols>) from a contract)"."""
+    out = []
+    for r in results:
+        for c in getattr(r, "declared_clears", None) or []:
+            keys = "; ".join(
+                f"{k['table']} ({', '.join(k['key'])}) from "
+                f"{_CLEAR_SOURCE.get(k['source'], 'a dbt test')}"
+                for k in c["keys"])
+            item = f"{c['rule']} on {c['file']}:{c['line']} (key {keys})"
+            if item not in out:
+                out.append(item)
+    return out
+
+
+def declared_clear_line(items) -> str | None:
+    """The one offline line for results cleared only by a declared key."""
+    if not items:
+        return None
+    return f"{'Not checked':<13}{'; '.join(items)}: {DECLARED_CLEAR}"
 
 
 def render_receipt(receipt: dict) -> str:
@@ -507,6 +535,9 @@ def render_receipt(receipt: dict) -> str:
                      + ("; run `truequery verify --query <file>` on each "
                         "read-only query before giving a number from it"
                         if any(c.get("action", True) for c in todo) else ""))
+    clear = declared_clear_line(nc.get("declared_clears") or [])
+    if clear:
+        lines.append(clear)
     unverified = nc.get("unparsed_files", nc["unverified_files"])
     if unverified:
         lines.append(f"{'Not checked':<13}{_plural(len(unverified), 'file')} "
