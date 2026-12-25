@@ -1,4 +1,4 @@
--- Current plan per account (missing is_current = TRUE filter).
+-- Current plan per account.
 SELECT
   a.account_id,
   a.account_name,

@@ -1,4 +1,4 @@
--- Customer paid billing (forgets to exclude sandbox account 4).
+-- Customer paid billing.
 SELECT
   SUM(i.subtotal_cents) AS total_paid_cents
 FROM invoices AS i

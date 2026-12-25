@@ -1,4 +1,4 @@
--- Shipped freight (wrong status literal 'shipped').
+-- Shipped freight.
 SELECT
   shipment_id,
   freight_cost

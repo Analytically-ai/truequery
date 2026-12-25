@@ -1,5 +1,9 @@
--- Logistics & clinic analytics domain (DuckDB) for TrueQuery catch benchmark.
+-- Logistics domain (DuckDB) for TrueQuery catch benchmark.
 -- Original synthetic data; not derived from any external benchmark.
+-- Business rules (see RULES.md):
+--   - Exclude internal warehouses (warehouses.is_internal = TRUE) and
+--     archived shipments (shipments.archived_at IS NOT NULL) from active
+--     logistics totals, rates, and listings unless explicitly asked.
 
 CREATE TABLE warehouses (
   warehouse_id INTEGER PRIMARY KEY,
@@ -11,7 +15,7 @@ CREATE TABLE shipments (
   shipment_id INTEGER PRIMARY KEY,
   warehouse_id INTEGER NOT NULL,
   ship_date DATE NOT NULL,
-  dispatched_at TIMESTAMP NOT NULL,
+  shipped_on TIMESTAMP NOT NULL,
   status VARCHAR NOT NULL,
   freight_cost INTEGER NOT NULL,
   archived_at TIMESTAMP,

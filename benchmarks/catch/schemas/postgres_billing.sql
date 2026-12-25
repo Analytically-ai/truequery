@@ -1,5 +1,8 @@
 -- SaaS billing domain (PostgreSQL 16) for TrueQuery catch benchmark.
 -- Original synthetic data; not derived from any external benchmark.
+-- Business rules (see RULES.md):
+--   - Exclude sandbox accounts (accounts.is_sandbox = TRUE) from billing
+--     totals, rates, and listings unless explicitly asked.
 
 CREATE TABLE accounts (
   account_id INTEGER PRIMARY KEY,
@@ -46,9 +49,9 @@ CREATE TABLE suppressed_accounts (
 );
 
 INSERT INTO accounts VALUES
-  (1, 'Northwind Health', 'enterprise', FALSE, NULL),
+  (1, 'Alderbrook Health', 'enterprise', FALSE, NULL),
   (2, 'Cedar Labs', 'startup', FALSE, NULL),
-  (3, 'Harbor Freight Co', 'midmarket', FALSE, NULL),
+  (3, 'Kestrel Cargo Co', 'midmarket', FALSE, NULL),
   (4, 'Demo Sandbox', 'enterprise', TRUE, NULL);
 
 INSERT INTO account_plans VALUES

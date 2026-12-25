@@ -1,5 +1,9 @@
 -- Retail subscription domain (SQLite) for TrueQuery catch benchmark.
 -- Original synthetic data; not derived from any external benchmark.
+-- Business rules (see RULES.md):
+--   - Exclude test accounts (customers.is_test = 1) unless explicitly asked.
+--   - Historical orders from closed accounts (deleted_at IS NOT NULL) count in
+--     order revenue/counts; active-customer lists exclude deleted_at IS NOT NULL.
 
 CREATE TABLE customers (
   customer_id INTEGER PRIMARY KEY,

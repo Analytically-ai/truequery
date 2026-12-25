@@ -1,7 +1,11 @@
--- Paid invoices mart querying hardcoded warehouse table instead of ref().
+-- Paid invoice size buckets (small < 10000, standard 10000..49999, large >= 50000).
 SELECT
   invoice_id,
-  account_id,
-  subtotal_cents
-FROM analytics_prod.stg_invoices
+  subtotal_cents,
+  CASE
+    WHEN subtotal_cents >= 10000 THEN 'standard'
+    WHEN subtotal_cents >= 50000 THEN 'large'
+    ELSE 'small'
+  END AS size_bucket
+FROM {{ ref('stg_invoices') }}
 WHERE status = 'paid'

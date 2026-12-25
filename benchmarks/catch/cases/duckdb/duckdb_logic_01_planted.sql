@@ -1,4 +1,4 @@
--- Freight cost tiering (unreachable CASE branch: >= 200 shadows >= 400).
+-- Freight cost tiering.
 SELECT
   shipment_id,
   freight_cost,

@@ -1,5 +1,5 @@
--- Net revenue across all orders (forgets to exclude test accounts and cancelled orders).
+-- Completed order revenue for non-test customers.
 SELECT
-  SUM(o.amount_cents) AS net_revenue_cents
+  SUM(o.amount_cents) AS completed_revenue_cents
 FROM orders AS o
 JOIN customers AS c ON c.customer_id = o.customer_id;

@@ -1,4 +1,4 @@
--- Enterprise accounts (wrong casing 'Enterprise').
+-- Enterprise accounts.
 SELECT
   account_id,
   account_name

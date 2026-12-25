@@ -1,4 +1,4 @@
--- Most recent completed order (missing ORDER BY before LIMIT 1).
+-- Most recent completed order.
 SELECT
   order_id,
   customer_id,

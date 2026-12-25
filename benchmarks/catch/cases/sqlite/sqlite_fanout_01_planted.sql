@@ -1,4 +1,4 @@
--- Revenue and item count per customer (double-counts multi-item orders).
+-- Revenue and item count per customer.
 SELECT
   c.customer_id,
   c.full_name,

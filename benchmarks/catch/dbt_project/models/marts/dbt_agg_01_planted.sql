@@ -1,4 +1,4 @@
--- Top 10 recent invoices (missing ORDER BY before LIMIT in dbt).
+-- Top 10 recent invoices.
 SELECT
   invoice_id,
   account_id,

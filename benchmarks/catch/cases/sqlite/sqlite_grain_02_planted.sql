@@ -1,4 +1,4 @@
--- Latest order per customer (missing deduplication to one row per customer).
+-- Latest order per customer.
 SELECT
   c.customer_id,
   c.full_name,

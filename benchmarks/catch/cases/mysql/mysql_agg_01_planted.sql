@@ -1,4 +1,4 @@
--- Each timesheet alongside employee's latest billed amount (missing window frame).
+-- Each timesheet alongside employee's latest billed amount.
 SELECT
   sheet_id,
   emp_id,

@@ -1,4 +1,4 @@
--- Total items sold per country (only sums the many-side table order_items).
+-- Total items sold per country.
 SELECT
   c.country,
   SUM(i.quantity) AS total_units

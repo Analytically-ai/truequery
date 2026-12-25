@@ -1,10 +1,12 @@
--- March 2026 invoices using half-open timestamp bounds.
+-- March 2026 paid invoices for non-sandbox accounts.
 SELECT
-  invoice_id,
-  issued_at,
-  subtotal_cents
-FROM invoices
-WHERE issued_at >= TIMESTAMP '2026-03-01 00:00:00'
-  AND issued_at < TIMESTAMP '2026-04-01 00:00:00'
-  AND status = 'paid'
-ORDER BY invoice_id;
+  i.invoice_id,
+  i.issued_at,
+  i.subtotal_cents
+FROM invoices AS i
+JOIN accounts AS a ON a.account_id = i.account_id
+WHERE a.is_sandbox = FALSE
+  AND i.issued_at >= TIMESTAMP '2026-03-01 00:00:00'
+  AND i.issued_at < TIMESTAMP '2026-04-01 00:00:00'
+  AND i.status = 'paid'
+ORDER BY i.invoice_id;

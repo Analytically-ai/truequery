@@ -1,4 +1,4 @@
--- Active delivered freight cost (forgets archived_at IS NULL filter).
+-- Active delivered freight cost.
 SELECT
   SUM(freight_cost) AS active_freight_cost
 FROM shipments

@@ -1,4 +1,4 @@
--- Customer 1 completed or pending orders (missing parentheses around OR).
+-- Customer 1 completed or pending orders.
 SELECT
   order_id,
   customer_id,

@@ -1,17 +1,11 @@
--- Paid revenue per account using ref() and a CTE.
-WITH paid_invoices AS (
-  SELECT
-    invoice_id,
-    account_id,
-    subtotal_cents
-  FROM {{ ref('stg_invoices') }}
-  WHERE status = 'paid'
-)
+-- Paid invoice size buckets (small < 10000, standard 10000..49999, large >= 50000).
 SELECT
-  a.account_id,
-  a.account_name,
-  SUM(p.subtotal_cents) AS paid_cents
-FROM {{ ref('stg_accounts') }} AS a
-JOIN paid_invoices AS p ON p.account_id = a.account_id
-WHERE a.is_sandbox = FALSE
-GROUP BY a.account_id, a.account_name
+  invoice_id,
+  subtotal_cents,
+  CASE
+    WHEN subtotal_cents >= 50000 THEN 'large'
+    WHEN subtotal_cents >= 10000 THEN 'standard'
+    ELSE 'small'
+  END AS size_bucket
+FROM {{ ref('stg_invoices') }}
+WHERE status = 'paid'

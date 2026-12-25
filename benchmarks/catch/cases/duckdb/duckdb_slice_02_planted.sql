@@ -1,4 +1,4 @@
--- External warehouse freight (forgets WHERE w.is_internal = FALSE).
+-- External warehouse freight.
 SELECT
   w.region,
   SUM(s.freight_cost) AS total_freight

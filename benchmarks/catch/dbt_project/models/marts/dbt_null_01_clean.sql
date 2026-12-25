@@ -1,4 +1,4 @@
--- Invoices for accounts outside sandbox accounts (NULL-safe NOT IN in dbt).
+-- Invoices for accounts not on the outreach suppression list.
 SELECT
   invoice_id,
   account_id,
@@ -6,6 +6,6 @@ SELECT
 FROM {{ ref('stg_invoices') }}
 WHERE account_id NOT IN (
   SELECT account_id
-  FROM {{ ref('stg_accounts') }}
-  WHERE is_sandbox = TRUE AND account_id IS NOT NULL
+  FROM {{ ref('stg_suppressed_accounts') }}
+  WHERE account_id IS NOT NULL
 )

@@ -1,4 +1,4 @@
--- Completed orders (wrong casing and spelling 'Complete').
+-- Completed orders.
 SELECT
   order_id,
   customer_id,

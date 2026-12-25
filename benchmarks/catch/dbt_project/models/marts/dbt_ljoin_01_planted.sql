@@ -1,4 +1,4 @@
--- Accounts and paid invoices (WHERE turns LEFT JOIN into INNER in dbt).
+-- Every account, with its paid invoices.
 SELECT
   a.account_id,
   a.account_name,

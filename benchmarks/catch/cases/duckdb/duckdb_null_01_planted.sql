@@ -1,4 +1,4 @@
--- Shipments tagged priority (deprecated_tag is NULL in every row).
+-- Count of shipments tagged priority.
 SELECT
   shipment_id,
   warehouse_id,

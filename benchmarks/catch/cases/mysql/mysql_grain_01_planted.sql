@@ -1,4 +1,4 @@
--- Current role per employee (missing is_current = 1 filter).
+-- Current role per employee.
 SELECT
   e.emp_id,
   e.emp_name,

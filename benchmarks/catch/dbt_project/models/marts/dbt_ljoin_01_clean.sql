@@ -1,4 +1,4 @@
--- Accounts with no invoices (valid LEFT JOIN anti-join in dbt).
+-- Accounts with no invoices.
 SELECT
   a.account_id,
   a.account_name

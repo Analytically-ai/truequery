@@ -1,4 +1,4 @@
--- March invoices dbt model (BETWEEN on issued_at timestamp drops Mar 31).
+-- March invoices dbt model.
 SELECT
   invoice_id,
   account_id,

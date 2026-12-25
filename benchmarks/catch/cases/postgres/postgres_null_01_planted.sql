@@ -1,4 +1,4 @@
--- Accounts without a legacy code (= NULL bug).
+-- Accounts without a legacy code.
 SELECT
   account_id,
   account_name

@@ -1,5 +1,9 @@
 -- HR & timesheet domain (MySQL 8.4) for TrueQuery catch benchmark.
 -- Original synthetic data; not derived from any external benchmark.
+-- Business rules (see RULES.md):
+--   - Exclude contractors (employees.is_contractor = 1) and terminated
+--     employees (employees.terminated_at IS NOT NULL) from active FTE totals,
+--     averages, and listings unless explicitly asked.
 
 CREATE TABLE employees (
   emp_id INT PRIMARY KEY,
@@ -23,7 +27,7 @@ CREATE TABLE timesheets (
   sheet_id INT PRIMARY KEY,
   emp_id INT NOT NULL,
   work_date DATE NOT NULL,
-  submitted_at DATETIME NOT NULL,
+  logged_time DATETIME NOT NULL,
   status VARCHAR(32) NOT NULL,
   billed_amount INT NOT NULL,
   FOREIGN KEY (emp_id) REFERENCES employees (emp_id)

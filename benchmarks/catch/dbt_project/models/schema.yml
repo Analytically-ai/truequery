@@ -18,3 +18,10 @@ models:
     columns:
       - name: payment_id
         tests: [unique, not_null]
+  - name: stg_suppressed_accounts
+    description: Accounts excluded from billing outreach (account_id is nullable).
+    columns:
+      - name: suppress_id
+        tests: [unique, not_null]
+      - name: account_id
+        description: Nullable account reference; rows may carry NULL for global holds.

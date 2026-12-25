@@ -1,4 +1,4 @@
--- Positive paid or open invoices (missing parentheses around OR in dbt).
+-- Positive paid or open invoices.
 SELECT
   invoice_id,
   account_id,

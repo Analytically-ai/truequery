@@ -1,4 +1,4 @@
--- Current monthly quota per warehouse (missing is_current = TRUE).
+-- Current monthly quota per warehouse.
 SELECT
   w.warehouse_id,
   w.region,

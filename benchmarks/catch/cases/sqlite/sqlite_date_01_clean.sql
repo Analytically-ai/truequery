@@ -1,9 +1,11 @@
--- January 2026 orders (BETWEEN on pure date column order_date includes Jan 31).
+-- January 2026 completed orders for non-test customers.
 SELECT
-  order_id,
-  order_date,
-  amount_cents
-FROM orders
-WHERE order_date BETWEEN '2026-01-01' AND '2026-01-31'
-  AND status = 'completed'
-ORDER BY order_id;
+  o.order_id,
+  o.order_date,
+  o.amount_cents
+FROM orders AS o
+JOIN customers AS c ON c.customer_id = o.customer_id
+WHERE c.is_test = 0
+  AND o.order_date BETWEEN '2026-01-01' AND '2026-01-31'
+  AND o.status = 'completed'
+ORDER BY o.order_id;

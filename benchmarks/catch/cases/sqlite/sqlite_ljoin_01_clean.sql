@@ -1,4 +1,4 @@
--- Orders with no settled payment (valid LEFT JOIN anti-join using IS NULL).
+-- Orders with no settled payment.
 SELECT
   o.order_id,
   o.customer_id,

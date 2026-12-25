@@ -1,4 +1,4 @@
--- Active FTE approved billing (forgets is_contractor = 0 and terminated_at IS NULL).
+-- Active FTE approved billing.
 SELECT
   SUM(t.billed_amount) AS fte_billed_amount
 FROM timesheets AS t

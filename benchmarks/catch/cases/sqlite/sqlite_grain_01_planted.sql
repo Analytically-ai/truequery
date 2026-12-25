@@ -1,4 +1,4 @@
--- One row per customer with current tier (missing is_current = 1 filter).
+-- One row per customer with current tier.
 SELECT
   c.customer_id,
   c.full_name,
