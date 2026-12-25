@@ -2136,9 +2136,9 @@ def lookup_direction(kept, runner, contract_keys):
         for key in table_keys(name, node, contract_keys, runner):
             if {k.lower() for k in key} <= cols:
                 return (f"{name} is joined on its own key ({', '.join(key)}), "
-                        f"so the join goes from each {name} row to its rows on "
-                        f"the other side, and a {name} row with none still "
-                        "counts 1")
+                        f"so the join goes from each row of {name} to its rows "
+                        f"on the other side, and a row of {name} with none "
+                        "still counts 1")
     if getattr(runner, "lookups_refused", 0) > before:
         # A key of the other side couldn't be looked up: can't tell.
         return ("the other side's keys couldn't be looked up "
@@ -2181,7 +2181,10 @@ def check_declared_clears(clears: list, runner, target, connection,
                        {} if contract_keys is None else contract_keys)]
                    if why]
             if way:
-                status = ("not_verified" if way[0].endswith("can't be told")
+                # The key settles nothing here, so the static finding stands
+                # (as with the database's own keys); only a budget that ran
+                # out first makes it a warning (owner, 2026-12-24).
+                status = ("not_verified" if "couldn't be looked up" in way[0]
                           else "fail")
                 text = (f"{clear['why']} ({way[0]})" if status == "fail" else
                         f"the declared key settles COUNT(*) only when the join "

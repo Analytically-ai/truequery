@@ -1404,10 +1404,21 @@ def join_pinning(join, side, sel):
     items = ([from_.this] if from_ is not None and from_.this is not None
              else []) + [j.this for j in sel.args.get("joins") or []
                          if j.this is not None]
+    root = sel
+    while root.parent is not None:
+        root = root.parent
+    ctes = {c.alias_or_name.lower() for c in root.find_all(exp.CTE)}
+
+    def table_or_none(item):
+        # A CTE's name isn't a table: its rows and keys can't be told here.
+        if isinstance(item, exp.Table) and item.args.get("db") is None \
+                and item.name.lower() in ctes:
+            return None
+        return item
     others = [i for i in items if i is not side]
-    by_alias = {_alias_key(i): i for i in others}
+    by_alias = {_alias_key(i): table_or_none(i) for i in others}
     alias = _alias_key(side)
-    lone = others[0] if len(others) == 1 else None
+    lone = table_or_none(others[0]) if len(others) == 1 else None
 
     def ours(col):
         table = col.args.get("table")
