@@ -2176,8 +2176,9 @@ def check_declared_clears(clears: list, runner, target, connection,
                                    "key_source": loose["source"]}))
                 continue
             way = [why for k in clear["keys"] if "kept" in k
-                   for why in [lookup_direction(k["kept"], runner,
-                                                contract_keys or {})]
+                   for why in [lookup_direction(
+                       k["kept"], runner,
+                       {} if contract_keys is None else contract_keys)]
                    if why]
             if way:
                 status = ("not_verified" if way[0].endswith("can't be told")
