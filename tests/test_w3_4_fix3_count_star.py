@@ -245,3 +245,20 @@ def test_parent_to_child_with_manifest_keys_only(tmp_path, isolated_home):
               "LEFT JOIN main.order_items i ON i.order_id = o.order_id GROUP BY o.order_id\n")
     code, static, lines = verify(root, parent)
     assert flagged(code, static, lines), (code, static, lines)
+
+
+# -- the kept side a CTE or a subquery: which way the join goes can't be told ----------
+
+KEPT_CTE = ("WITH c AS (SELECT * FROM customers) SELECT COUNT(*) AS n FROM c "
+            "LEFT JOIN orders o ON o.cust_code = c.cust_code\n")
+KEPT_SUBQUERY = ("SELECT COUNT(*) AS n FROM (SELECT cust_code FROM customers) c "
+                 "LEFT JOIN orders o ON o.cust_code = c.cust_code\n")
+
+
+@pytest.mark.parametrize("keys", SOURCES)
+@pytest.mark.parametrize("sql", [KEPT_CTE, KEPT_SUBQUERY], ids=["cte", "subquery"])
+def test_a_kept_side_that_isnt_a_table_settles_nothing(tmp_path, isolated_home, keys, sql):
+    root = shop(tmp_path / "s", keys=keys)
+    code, static, lines = verify(root, sql)
+    assert flagged(code, static, lines), (code, static, lines)
+    assert not [x for x in lines if x["status"] == "pass"]
