@@ -31,10 +31,15 @@ def test_a_measured_key_that_repeats_says_tell_the_user():
 
 
 def test_a_measured_key_whose_check_couldnt_run_says_measure_again():
+    """Only when the check failed: a cap names the cap (fix round 4)."""
     why, fix = RC.unconfirmed("orders", ("order_id",), {
         "measured_at": "2026-12-01", "measured_rows": 10, "reconfirmed": False},
-        "the time cap was used up", "club")
+        "the check's query failed: no such table", "club")
     assert fix == "measure again (truequery init --from-db club --measure)"
+    why, fix = RC.unconfirmed("orders", ("order_id",), {
+        "measured_at": "2026-12-01", "measured_rows": 10, "reconfirmed": False},
+        "the 5000 ms time cap was used up before this check could run", "club")
+    assert "measure again" not in fix and "time cap" in fix
 
 
 def test_a_declared_key_whose_check_couldnt_run_has_a_fix_that_helps():

@@ -84,13 +84,8 @@
 
   **What changed for you:** on SQLite and MySQL databases with measured
   facts, `verify --query` and the hook can now find a double count (exit 1)
-  where they said "no confirmed key". `verify --query` no longer reports
-  `sql/count-star-after-left-join` when every `LEFT JOIN` it flags is on a
-  key of the joined table (the database's, a contract's, a dbt test's, or a
-  measured one checked again): a pass line names the key instead. The
-  end-of-turn hook drops it too once its own check of the same text found
-  that. `detect` and `review` still flag it. At the end of a turn, a
-  measured key that doesn't hold now gets its own message.
+  where they said "no confirmed key". At the end of a turn, a measured key
+  that doesn't hold now gets its own message.
 
   **What changed for you, contract and dbt keys:** a key a contract or a
   dbt test declares still finds a double count as declared, but it clears
@@ -98,43 +93,57 @@
   checks' query budget. That covers an `AVG` grouped by the key (a
   contract's or dbt test's key now settles it, where before only the
   database's own key did), a `COUNT` of joined rows grouped by the key or
-  with one row picked, and the `COUNT(*)` pass above. A key that doesn't
+  with one row picked. A key that doesn't
   hold clears nothing and the line says so; a check that can't run is a
   warning that the key wasn't re-confirmed (exit code unchanged). An `AVG`
   grouped by a contract key that repeats in the data was a finding before;
-  it still is, now saying the key doesn't hold. The same holds for a
-  static finding a declared key keeps quiet (`sql/count-star-after-left-join`
-  on a `LEFT JOIN` on the key, `sql/group-by-bare-column` with the key in
-  the `GROUP BY`): `verify --query` and the hook's result checks check the
-  key first, so a contract or dbt key that repeats now gives the finding
-  (exit 1) there. Offline, `detect` and `review` still trust the key and
+  it still is, now saying the key doesn't hold. The same holds for
+  `sql/group-by-bare-column` when a declared key in the `GROUP BY` keeps it
+  quiet: `verify --query` and the hook's result checks check the key first,
+  so a contract or dbt key that repeats now gives the finding (exit 1)
+  there. `sql/count-star-after-left-join` is decided on the data whatever
+  the key (below). Offline, `detect` and `review` still trust the key and
   add one line: "cleared by a declared key, not checked against the data."
   `review` leaves that line out for a file whose current text a check on
-  the data settled.
+  the data settled with the same declared keys.
 
   **What changed for you, a `COUNT` of joined rows with a contract or dbt
   key:** when the checks' query budget runs out before that key's check,
   the double-counting finding becomes a warning that the key wasn't
   re-confirmed (exit 0), where before it stayed a finding (exit 1).
 
-  **What changed for you, `COUNT(*)` over an outer join:** in
-  `verify --query` and the hook's result checks, a key on the joined table
-  settles `sql/count-star-after-left-join` only when the `ON` sets each key
-  column, as written, equal to one value from the other side
-  (`ON r.code = c.region_code`; not `ON UPPER(r.code) = c.region_code` or
-  `ON r.code = r.code`), and only when the join goes from many rows to one:
-  not when the kept side's `ON` columns are a key of their own table (each
-  customer to its orders), whatever the key's source (the database, a
-  contract, a dbt test, measured facts). Such queries keep the finding
-  there (exit 1); with a contract or dbt key they were quiet before.
-  `detect` and `review` are unchanged. A `RIGHT JOIN` whose left side is joined on its key now
-  passes in `verify --query`, as a `LEFT JOIN` does.
+  **What changed for you, `COUNT(*)` over an outer join:** `verify --query`
+  and the hook's result checks decide `sql/count-star-after-left-join` on
+  the data, not from a key: one counting query per outer join, inside the
+  checks' query budget, with the query's own `ON` as written and its
+  filters on the kept side. It passes when both hold: the join keeps one
+  row per kept row (as many rows after it as before), and the kept side's
+  `ON` values repeat (many rows share one joined row: a lookup). Otherwise
+  the finding stands (exit 1), whatever any key says: an `ON` that meets
+  several rows (`UPPER(r.code) = c.region_code` over codes that differ only
+  in case, a name with no table that is the joined table's own column, a
+  text code compared with a number, a CTE that changes the key), and each
+  customer joined to their orders (`customers LEFT JOIN orders ON
+  o.cust_code = c.cust_code`), where each customer holds a different value.
+  A view, a CTE or a subquery on either side is counted as the query writes
+  it. A key, from any source, no longer settles it, so a lookup with no key
+  anywhere can now pass (exit 0) where it was a finding, a lookup whose
+  kept rows each hold a different value stays one, and so does a
+  one-to-one join. A `FULL JOIN`, or a `RIGHT JOIN` whose left side is
+  several tables, stays a finding. When the budget or the time cap runs out
+  first, a line says the key wasn't re-confirmed: beside the finding
+  (exit 1), or, when only a contract or dbt key kept it quiet offline, as
+  a warning (exit 0). The end-of-turn hook drops the finding once its own
+  check of the same text passed. `detect` and `review` are unchanged. A
+  `RIGHT JOIN` is read the other way round: its left side is the one that
+  can be NULL.
 
   Also: a `COUNT` of joined rows grouped by another key of the table than
   the one it counts passes, as grouping by the counted key does. A
   measured key whose values repeat now tells the agent to tell the user,
-  never to declare it in a contract. When the budget runs out before a
-  key can be looked up, the line says so instead of "no confirmed key".
+  never to declare it in a contract; one whose check a cap stopped names
+  the cap, not "measure again". When the budget runs out before a key can
+  be looked up, the line says so instead of "no confirmed key".
 
 ## 0.5.0 (2026-12-21)
 

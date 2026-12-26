@@ -176,13 +176,12 @@ contract a `.sql` file builds, by `built_by:` or by its name, declares
 [Databases](databases.md#5-the-commands)).
 
 With the data at hand, one static finding is looked at again: when
-`sql/count-star-after-left-join` flags a `COUNT(*)` and every `LEFT JOIN` it
-names is on a key of the joined table (from a contract, the database, a dbt
-test, or measured and checked again), each preserved row comes out once, so
-`verify --query` replaces the finding with a pass line naming the key.
-The end-of-turn hook drops it too when its own result check of the same
-text found the same. `detect` and `review`, which don't read the data,
-still flag it.
+`sql/count-star-after-left-join` flags a `COUNT(*)`, `verify --query`
+counts rows on the data for each outer join it names (see below), and
+replaces the finding with a pass line when each one is a lookup that keeps
+one row per kept row. The end-of-turn hook drops it too when its own
+result check of the same text found the same. `detect` and `review`,
+which don't read the data, still flag it.
 
 An agent that runs a query is almost always answering a question, so zero
 rows is a finding by default. A total without GROUP BY (`SELECT COUNT(*)
@@ -214,8 +213,9 @@ counts, else one its `GROUP BY` holds, else the first, and names it.
 dbt test is used as declared to find a double count. It clears a finding
 only after one counting query checks it on the data (every row has a
 value, no two share one), inside the checks' budget of extra queries:
-the `AVG` within the key below, the `COUNT` of joined rows below, and the
-`COUNT(*)` over a `LEFT JOIN` on it. The pass line then says "re-confirmed
+the `AVG` within the key below and the `COUNT` of joined rows below
+(`COUNT(*)` over an outer join is decided from counts on the data, with no
+key: below). The pass line then says "re-confirmed
 on the data now over N rows". When the key doesn't hold, nothing is
 cleared: the finding stays and says so. When that query can't run (a
 limit), the check is a warning that the key wasn't re-confirmed, never a
@@ -232,30 +232,45 @@ per-edit hook trusts it too, and says nothing):
 Not checked  sql/count-star-after-left-join on share.sql:1 (key colours (id) from a contract): cleared by a declared key, not checked against the data.
 ```
 
-`verify --query` and the hook's own result checks check that key on the
-data first: it holds, a pass line that says "re-confirmed on the data";
-it repeats, the static finding (exit 1); the check can't run, the warning
-that the key wasn't re-confirmed. `review` leaves the offline line out
-for a file whose current text such a check settled. In `verify --json`, a
+`verify --query` and the hook's own result checks decide it on the data
+first: for `sql/group-by-bare-column` they check the key (it holds, a pass
+line that says "re-confirmed on the data"; it repeats, the static finding,
+exit 1), and for `sql/count-star-after-left-join` they count rows (below);
+when a check can't run, the warning that the key wasn't re-confirmed.
+`review` leaves the offline line out for a file whose current text and
+declared keys such a check settled. In `verify --json`, a
 static finding raised this way is listed in `result_checks` under its own
 rule name (`sql/count-star-after-left-join`, `sql/group-by-bare-column`),
 with `metrics.declared_clear: true` and `metrics.static_line`;
 `static_findings` doesn't list it again.
 
-For `COUNT(*)` over an outer join, a key of the joined table settles the
-count in `verify --query` and the hook only when:
+For `COUNT(*)` over an outer join, `verify --query` and the hook decide
+`sql/count-star-after-left-join` on the data, not from a key. For each
+outer join, one counting query inside the budget, with the query's own `ON`
+as written and the query's filters on the kept side, measures two things:
 
-- the `ON` sets each key column, as written, equal to one value from the
-  other side (`ON r.code = c.region_code`): `ON UPPER(r.code) = …` or
-  `ON r.code = r.code` can still meet several rows of it;
-- the join goes from many rows to one: the kept side's `ON` columns are
-  not a key of their own table. `customers LEFT JOIN orders ON
-  o.cust_code = c.cust_code` with `COUNT(*)` counts 1 for a customer with no
-  orders, however the order key holds, so it stays a finding.
+- the join keeps one row per kept row: as many rows after the join as
+  before it. An `ON` that meets several rows of the joined table
+  (`UPPER(r.code) = c.region_code` over codes that differ only in case, a
+  name with no table that is the joined table's own column, a text code
+  compared with a number) fails this;
+- the kept side's `ON` values repeat: many kept rows share one joined row,
+  so the join is a lookup. When each kept row holds a different value, the
+  join goes from each row to its rows on the other side
+  (`customers LEFT JOIN orders ON o.cust_code = c.cust_code`), and
+  `COUNT(*)` counts 1 for a customer with no orders, so it stays a finding.
 
-This holds for every key source, the database's own keys included. A
-`RIGHT JOIN` is read the other way round: its left side is the one that
-can be NULL.
+Both hold: a pass line that says it was checked on the data, and the
+static finding goes. Either fails: the finding stands, whatever any key
+says (the database's, a contract's, a dbt test's or a measured one). A
+side that is a view, a CTE or a subquery is counted as the query writes
+it. A `FULL JOIN`, a `RIGHT JOIN` whose left side is several tables, and a
+kept-side value written without its table (`ON r.code = region_code`)
+stay findings. When the budget or the time cap runs out first, the line
+says the key wasn't re-confirmed, and nothing passes. `detect` and
+`review` don't read the data, so they still flag it, or trust a declared
+key and say so. A `RIGHT JOIN` is read the other way round: its left side
+is the one that can be NULL.
 
 A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when

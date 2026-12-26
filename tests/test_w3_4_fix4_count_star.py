@@ -168,11 +168,17 @@ def test_the_qualified_lookup_passes_on_the_data(tmp_path, isolated_home, keys):
     assert passed(code, static, lines), (code, static, lines)
 
 
-def test_an_unqualified_kept_column_passes_on_the_data(tmp_path, isolated_home):
-    """region_code is only customers' column, so the database reads it as
-    the kept side's: the same lookup."""
-    code, static, lines, _ = verify(shop(tmp_path / "s"), LOOKUP_UNQUALIFIED_KEPT)
-    assert passed(code, static, lines), (code, static, lines)
+def test_an_unqualified_kept_column_is_not_read_as_the_kept_sides(tmp_path, isolated_home):
+    """region_code is only customers' column, but an unqualified name may be
+    either side's (R2-B1), so its direction isn't told and the finding
+    stays: a false alarm kept on purpose, as on `next`. No query is sent
+    that the database would refuse."""
+    root = shop(tmp_path / "s")
+    code, static, lines, doc = verify(root, LOOKUP_UNQUALIFIED_KEPT)
+    assert flagged(code, static, lines), (code, static, lines)
+    record = json.loads((root / ".truequery" / "evidence.jsonl").read_text(
+        encoding="utf-8").splitlines()[-1])
+    assert record["probes"]["failed"] == 0, record["probes"]
 
 
 # -- R2-B2: no key known for the kept side, a view on it ---------------------------------
@@ -197,7 +203,7 @@ def test_the_parent_line_says_why_with_a_declared_key(tmp_path, isolated_home):
     root = shop(tmp_path / "s", keys="contract")
     code, static, lines, _ = verify(root, PARENT)
     [line] = [x for x in lines if x["status"] == "fail"]
-    assert "a different value in each" in line["why"], line["why"]
+    assert "holds a different c.cust_code" in line["why"], line["why"]
     assert CHECKED not in line["why"]
 
 
@@ -280,9 +286,11 @@ def test_one_counting_query_per_outer_join(tmp_path, isolated_home):
     """The count-star decision costs one extra query per outer join."""
     root = shop(tmp_path / "s")
     for sql, joins in ((LOOKUP, 1), (CHAIN, 2)):
-        _, _, _, doc = verify(root, sql)
-        mine = [q for q in doc["queries"] if q["purpose"].startswith(COUNT_STAR)]
-        assert len(mine) == joins, doc["queries"]
+        verify(root, sql)
+        record = json.loads((root / ".truequery" / "evidence.jsonl").read_text(
+            encoding="utf-8").splitlines()[-1])
+        mine = [q for q in record["queries"] if q["purpose"].startswith(COUNT_STAR)]
+        assert len(mine) == joins, record["queries"]
 
 
 # -- the budget runs out first (S-b) ------------------------------------------------------
@@ -394,3 +402,24 @@ def test_a_changed_contract_key_brings_the_offline_line_back(tmp_path, isolated_
     contracts(root, {"regions": [["rcode"]]})
     code, out, err = run(root, "review")
     assert LINE in out, out
+
+
+# -- shapes the counts can't run apart: the finding stands, no failed query --------------
+
+@pytest.mark.parametrize("sql, why", [
+    ("SELECT c.cust_code, (SELECT COUNT(*) FROM order_lines l LEFT JOIN orders o "
+     "ON o.order_no = l.order_no AND o.cust_code = c.cust_code) AS n FROM customers c\n",
+     "from outside the join"),
+    ("WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 3) "
+     "SELECT COUNT(*) AS n FROM order_lines l LEFT JOIN orders o ON o.order_no = l.order_no\n",
+     "recursive"),
+], ids=["correlated-on", "recursive-with"])
+def test_a_join_that_cant_be_counted_apart_stands(tmp_path, isolated_home, sql, why):
+    root = shop(tmp_path / "s", keys="contract")
+    code, static, lines, _ = verify(root, sql)
+    assert flagged(code, static, lines), (code, static, lines)
+    [line] = [x for x in lines if x["status"] == "fail"]
+    assert why in line["why"], line["why"]
+    record = json.loads((root / ".truequery" / "evidence.jsonl").read_text(
+        encoding="utf-8").splitlines()[-1])
+    assert record["probes"]["failed"] == 0, record["probes"]

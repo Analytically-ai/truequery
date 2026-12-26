@@ -431,15 +431,16 @@ def declared_clear_items(results, result_checks: dict | None = None) -> list[str
     """Each static finding a declared key alone kept quiet, as
     "<rule> on <file>:<line> (key <table> (<cols>) from a contract)".
     Left out for a file whose current text a check on the data settled
-    (`result_checks`' checked entries with `declared_settled`): that one
-    was checked against the data."""
-    settled = {(item.get("file"), rule)
+    (`result_checks`' checked entries with `declared_settled`) with the same
+    declared keys: that one was checked against the data. A key changed
+    since (the file's text unchanged) brings the line back."""
+    settled = {(item.get("file"), token)
                for item in (result_checks or {}).get("checked") or []
-               for rule in item.get("declared_settled") or []}
+               for token in item.get("declared_settled") or []}
     out = []
     for r in results:
         for c in getattr(r, "declared_clears", None) or []:
-            if (c["file"], c["rule"]) in settled:
+            if (c["file"], settled_token(c["rule"], declared_signature(c))) in settled:
                 continue
             keys = "; ".join(
                 f"{k['table']} ({', '.join(k['key'])}) from "
@@ -449,6 +450,20 @@ def declared_clear_items(results, result_checks: dict | None = None) -> list[str
             if item not in out:
                 out.append(item)
     return out
+
+
+def declared_signature(clear: dict) -> list:
+    """The declared keys a static finding was cleared by, as
+    [[table, [columns], source]], sorted."""
+    return sorted([k.get("table") or "", sorted(k.get("key") or []), k.get("source") or ""]
+                  for k in clear.get("keys") or [])
+
+
+def settled_token(rule: str, signature) -> str:
+    """One `declared_settled` entry: the rule and the declared keys its
+    check on the data settled it with. An entry written before keys were
+    recorded (the rule alone) matches nothing, so the line comes back."""
+    return f"{rule} {json.dumps(signature or [], separators=(',', ':'))}"
 
 
 def declared_clear_line(items) -> str | None:

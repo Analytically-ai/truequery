@@ -1455,8 +1455,9 @@ def _lookup_key(join, side, sel, stmt, keys) -> dict:
     ON sets every key column to one value from outside the table, not
     only mentions it; `kept` is the other side's columns the ON reads
     (`join_pinning`), each {table, node, column}, table None when it isn't
-    one base table. verify --query passes only a pinned key, and only in
-    the lookup direction."""
+    one base table. verify --query no longer rests on this key: it counts
+    rows on the data instead (resultcheck.count_star_on_data); the record
+    names the declared key the offline line reports."""
     alias = _alias_key(side).split(":", 1)[-1]
     base = _item_base_table(side, stmt)
     covered = _on_columns_for(join, alias)

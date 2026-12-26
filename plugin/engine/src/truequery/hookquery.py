@@ -457,9 +457,10 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             timeout_ms=timeout_ms, started=started, metrics=auto.metrics,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
             contracts=contracts, reconcile=reconcile_plans,
-            # A COUNT(*) over LEFT JOINs that each match on a key of the
-            # joined table: Stop then drops the static finding for this
-            # text, as verify --query does (hook.py, `_count_star_settled`).
+            # A COUNT(*) over outer joins the data shows are lookups that
+            # keep one row per kept row: Stop then drops the static finding
+            # for this text, as verify --query does (hook.py,
+            # `_count_star_settled`).
             # Files only: Stop never sees an inline query.
             count_star=rel is not None,
             # A static finding only a declared key kept quiet is decided

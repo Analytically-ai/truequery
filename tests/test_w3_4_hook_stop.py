@@ -52,12 +52,28 @@ def test_stop_drops_count_star_settled_by_the_databases_key(tmp_path, isolated_h
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex", "muse"])
-def test_stop_keeps_count_star_without_a_key(tmp_path, isolated_home, harness):
+def test_stop_keeps_count_star_the_data_doesnt_settle(tmp_path, isolated_home, harness):
+    """Fix round 4: no key is needed, the data decides. Joined off the
+    key (one colour row per label, but heroes don't repeat their names),
+    Stop still names the finding."""
     root = colour_project(tmp_path / "h", primary_key=False)
+    (root / "share.sql").write_text(
+        "SELECT COUNT(*) AS n FROM heroes h LEFT JOIN colours c ON c.label = h.name\n",
+        encoding="utf-8")
     out = session_with(root, "share.sql", harness)
     assert RULE in out, out
     session = json.loads((root / ".truequery" / "session.json").read_text())
     assert "count_star_settled" not in session["result_checks"].get("share.sql", {})
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "muse"])
+def test_stop_drops_count_star_the_data_settles_without_a_key(tmp_path, isolated_home,
+                                                              harness):
+    root = colour_project(tmp_path / "h", primary_key=False)
+    out = session_with(root, "share.sql", harness)
+    assert RULE not in out, out
+    session = json.loads((root / ".truequery" / "session.json").read_text())
+    assert session["result_checks"]["share.sql"]["count_star_settled"] is True
 
 
 def test_stop_drops_count_star_settled_by_a_measured_key(tmp_path, isolated_home):

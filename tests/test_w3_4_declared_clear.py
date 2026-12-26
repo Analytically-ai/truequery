@@ -85,27 +85,26 @@ def _count_star(root, keys, budget=10):
 
 
 @pytest.mark.parametrize("source", [RC.CONTRACT, RC.DBT])
-def test_a_declared_key_checked_on_the_data_settles_count_star(
+def test_count_star_is_decided_on_the_data_whatever_the_declared_key(
         tmp_path, isolated_home, source):
-    """(The static rule already reads a contract's keys itself; through
-    verify this pass matters for a key it can't see, such as a dbt test's
-    on a name only the connection resolves.)"""
+    """Fix round 4: a declared key neither settles COUNT(*) nor is needed;
+    the two counts on the data decide. A colour row repeated: the static
+    finding stands (no line). The budget out first: a warning."""
     root = colour_project(tmp_path / "h", primary_key=False)
     keys = (RC.KeyIndex({"colours": [["id"]]}) if source == RC.CONTRACT
             else RC.KeyIndex({}, [(RC.DBT, {"colours": [["id"]]})]))
     [line] = _count_star(root, keys)
-    assert line.status == "pass" and line.metrics["reconfirmed"] is True
-    assert "re-confirmed on the data now over" in line.why
+    assert line.status == "pass" and "checked on the data" in line.why
+    assert "re-confirmed" not in line.why
     import sqlite3
     con = sqlite3.connect(root / "heroes.sqlite")
     con.execute("INSERT INTO colours SELECT * FROM colours LIMIT 1")
     con.commit()
     con.close()
-    [line] = _count_star(root, keys)
-    assert line.status == "not_applicable" and line.metrics["reconfirmed"] is False
-    assert "its values repeat (" in line.why
+    assert _count_star(root, keys) == []
     [line] = _count_star(root, keys, budget=0)
-    assert line.status == "not_verified" and RC.not_reconfirmed(line)
+    assert line.status == "not_verified" and "wasn't re-confirmed" in line.why
+    assert "budget" in line.fix
 
 
 def test_the_databases_own_key_needs_no_check(tmp_path, isolated_home):

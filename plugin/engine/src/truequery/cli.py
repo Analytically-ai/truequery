@@ -794,10 +794,14 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                                   flag_metric=metric[0] if metric else None)
     finally:
         adapter.close()
-    # With the data in hand: a COUNT(*) over LEFT JOINs that each match at
-    # most one row (on a key the run found) counts right. Its static finding
-    # is replaced by the pass line saying so; `detect` still flags it.
-    if any(c.rule == RC.COUNT_STAR and c.status == "pass" for c in checks):
+    # With the data in hand: a COUNT(*) over outer joins that each keep one
+    # row per kept row, the lookup way, counts right (two counts on the
+    # data, no key). Its static finding is replaced by the pass line saying
+    # so; `detect` still flags it.
+    # A declared key's line that fails carries the static finding's text
+    # and the reason, so it replaces the static finding too (said once).
+    if any(c.rule == RC.COUNT_STAR and (c.status == "pass" or (
+            c.status == "fail" and c.metrics.get("declared_clear"))) for c in checks):
         static = [f for f in static if f.rule != RC.COUNT_STAR]
     # Which tables took their key from the dbt manifest (its notes were
     # printed before the run).

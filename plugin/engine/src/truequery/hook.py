@@ -1291,10 +1291,11 @@ COUNT_STAR_RULE = "sql/count-star-after-left-join"
 
 
 def _count_star_settled(session: dict, root: str, rel: str) -> bool:
-    """The hook's own result check of this exact text found every LEFT
-    JOIN the static rule flags matched on a key of the joined table, so
-    COUNT(*) counts each kept row once (resultcheck.check_count_star):
-    Stop drops that static finding, as `verify --query` does."""
+    """The hook's own result check of this exact text found, on the data,
+    that every outer join the static rule flags is a lookup that keeps one
+    row per kept row, so COUNT(*) counts each kept row once
+    (resultcheck.count_star_on_data): Stop drops that static finding, as
+    `verify --query` does."""
     entry = (session.get("result_checks") or {}).get(rel)
     return (isinstance(entry, dict) and entry.get("count_star_settled") is True
             and entry.get("sql_sha256") is not None

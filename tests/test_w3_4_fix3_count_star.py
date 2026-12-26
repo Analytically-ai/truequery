@@ -140,7 +140,7 @@ def test_parent_to_child_is_flagged_whatever_the_key(tmp_path, isolated_home, ke
     assert not any(x["status"] == "pass" for x in lines)
     failing = [x for x in lines if x["status"] == "fail"]
     if failing:   # a declared key: the line says why it can't settle it
-        assert "customers is joined on its own key (cust_code)" in failing[0]["why"]
+        assert "holds a different c.cust_code" in failing[0]["why"]
 
 
 @pytest.mark.parametrize("keys", SOURCES)
@@ -182,7 +182,7 @@ def test_right_join_nullable_left_side_on_its_key_passes(tmp_path, isolated_home
     root = shop(tmp_path / "s", keys=keys)
     code, static, lines = verify(root, RIGHT_LOOKUP)
     assert code == 0 and [x["status"] for x in lines] == ["pass"]
-    assert "colours is joined on its key (id)" in lines[0]["why"]
+    assert "the RIGHT JOIN of colours keeps one row per heroes row" in lines[0]["why"]
     if keys == "contract":
         (root / "q.sql").write_text(RIGHT_LOOKUP, encoding="utf-8")
         _, out, _ = run(root, "detect", "q.sql")

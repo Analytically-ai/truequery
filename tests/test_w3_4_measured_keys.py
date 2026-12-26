@@ -453,25 +453,27 @@ def test_verify_replaces_count_star_on_the_databases_key(tmp_path, isolated_home
     code, out, _ = run(root, "verify", "--query", "share.sql")
     assert code == 0, out
     assert "[sql/count-star-after-left-join]" not in out
-    assert ("COUNT(*) counts each row once: colours is joined on its key (id), so "
-            "the LEFT JOIN matches at most one colours row") in out
+    assert ("COUNT(*) counts each row once: checked on the data, the LEFT JOIN of "
+            "colours keeps one row per heroes row") in out
     code, doc = verify(root, "share.sql")
     assert not [f for f in doc["static_findings"]
                 if f["rule"] == "sql/count-star-after-left-join"]
     [passed] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    assert passed["status"] == "pass" and passed["metrics"]["key_source"] == "database"
+    assert passed["status"] == "pass" and "key_source" not in passed["metrics"]
 
 
-def test_verify_replaces_count_star_on_a_measured_key(tmp_path, isolated_home):
+def test_verify_replaces_count_star_with_or_without_a_measured_key(tmp_path, isolated_home):
+    """Fix round 4: the data decides COUNT(*), so a measured key changes
+    nothing: the same pass before and after measuring, naming no key."""
     root = colour_project(tmp_path / "h", primary_key=False)
-    assert run(root, "verify", "--query", "share.sql")[0] == 1   # no key yet
+    code, before = verify(root, "share.sql")
     measure(root)
-    code, doc = verify(root, "share.sql")
-    assert code == 0
+    code2, doc = verify(root, "share.sql")
+    assert code == code2 == 0
+    [a] = [c for c in before["result_checks"] if c["rule"] == RC.COUNT_STAR]
     [passed] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    assert passed["metrics"]["key_source"] == "measured"
-    assert passed["metrics"]["reconfirmed"] is True
-    assert "(key id: measured by truequery init --from-db --measure on " in passed["why"]
+    assert a["why"] == passed["why"] and passed["status"] == "pass"
+    assert "measured" not in passed["why"] and "key_source" not in passed["metrics"]
 
 
 def test_count_star_stays_when_the_measured_key_repeats_now(tmp_path, isolated_home):
@@ -507,7 +509,7 @@ def test_count_star_over_a_right_join_reads_its_left_side(tmp_path, isolated_hom
         "RIGHT JOIN heroes h ON c.id = h.colour_id\n", encoding="utf-8")
     code, doc = verify(root, "share.sql")
     [line] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    assert line["status"] == "pass" and "the RIGHT JOIN matches at most one colours row" in line["why"]
+    assert line["status"] == "pass" and "the RIGHT JOIN of colours keeps one row per heroes row" in line["why"]
     assert code == 0
 
 
@@ -549,9 +551,9 @@ def test_a_key_that_doesnt_hold_now_settles_no_average(club):
     assert orders["status"] == "fail" and code == 1
 
 
-def test_count_star_takes_the_key_its_on_columns_cover(tmp_path, isolated_home):
-    """A dbt tier gives colours two keys, (label) first by name: the LEFT
-    JOIN is on id alone, so the check uses (id), never just the first."""
+def test_count_star_rests_on_no_key(tmp_path, isolated_home):
+    """A dbt tier gives colours two keys, (label) first by name. Fix round
+    4: neither is used; the pass comes from the two counts on the data."""
     import time as _time
     from truequery import adapters
     root = colour_project(tmp_path / "h", primary_key=False)
@@ -564,5 +566,6 @@ def test_count_star_takes_the_key_its_on_columns_cover(tmp_path, isolated_home):
     finally:
         adapter.close()
     assert passed.status == "pass"
-    assert passed.metrics["key"] == ["id"] and passed.metrics["key_source"] == "dbt"
-    assert "joined on its key (id)" in passed.why
+    assert "key" not in passed.metrics and "key_source" not in passed.metrics
+    assert passed.metrics["kept_rows"] == passed.metrics["joined_rows"]
+    assert "checked on the data" in passed.why
