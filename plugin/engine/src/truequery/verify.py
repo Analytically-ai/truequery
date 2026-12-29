@@ -1902,6 +1902,7 @@ def verify_project(
     adapters_open: dict[str, Any] = {}
     adapter_failed: dict[str, BaseException] = {}
     write_role: list[str] = []
+    more_than_read: list[str] = []   # of those, roles that can't write tables
     connection_warnings: list[str] = []   # e.g. MySQL's TLS warning
     contracts, invalid_contracts = P.load_contracts_reporting(project_root)
     wanted = {d.lower() for d in datasets} if datasets else None
@@ -1959,6 +1960,9 @@ def verify_project(
                     adapters_open[conn_name] = adapter
                     if getattr(adapter, "allow_write_role", False):
                         write_role.append(conn_name)
+                        if getattr(adapter, "role_words", "") == \
+                                "can do more than read":
+                            more_than_read.append(conn_name)
                     connection_warnings.extend(getattr(adapter, "notices", ()))
             reports.append(
                 verify_contract(
@@ -1994,6 +1998,7 @@ def verify_project(
     unknown = sorted(wanted - matched) if wanted is not None else []
     return {
         "write_role": write_role,
+        "more_than_read": more_than_read,
         "connection_warnings": connection_warnings,
         "valid": all(r["valid"] for r in reports) and not invalid_contracts,
         "datasets": reports,

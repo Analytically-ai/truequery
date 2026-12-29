@@ -284,3 +284,15 @@ def test_the_adapter_reads_the_server_language_on_connect(monkeypatch, lc, engli
         with pytest.raises(errors.QueryFailed) as info:
             run()
         assert str(info.value) == f"_PgError [42883]: {errors.OTHER_LANGUAGE_TEXT}"
+
+
+# -- the suggestion rule reads the keyword ----------------------------------------------
+
+def test_a_column_named_like_the_keyword_keeps_its_suggestions():
+    duckdb = pytest.importorskip("duckdb")
+    con = duckdb.connect(":memory:")
+    con.execute("CREATE TABLE t (pivot_date DATE, cust_id INT)")
+    sql = "SELECT custid, pivot_date FROM t"
+    text = errors.scrub(_raised(lambda: con.execute(sql).fetchall()), sql=sql)
+    assert 'Candidate bindings: "cust_id"' in text, text
+    con.close()

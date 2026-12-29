@@ -687,7 +687,7 @@ def _suggestion(text: str, first: str, sql: str | None) -> str:
     after a catalog or binder error, or "". Not after a query with PIVOT."""
     if not first.startswith(("Catalog Error:", "Binder Error:")):
         return ""
-    if "pivot" in str(sql or "")[:MAX_QUERY_CHARS].lower():
+    if _query_words(sql) & {"pivot", "pivot_wider"}:
         return ""
     lines = [line.strip() for line in text.split("\n")[1:4] if line.strip()]
     m = _SUGGESTION.match(lines[0]) if lines else None

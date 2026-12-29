@@ -90,6 +90,7 @@ def run(root: str, datasets: list[str] | None = None,
     return {
         "checked_at": now_dt.isoformat(),
         "write_role": project.get("write_role") or [],
+        "more_than_read": project.get("more_than_read") or [],
         "connection_warnings": project.get("connection_warnings") or [],
         "reader": project["reader"],
         "reader_declined": declined,
@@ -650,7 +651,11 @@ def write_role_lines(doc: dict) -> list[str]:
     # Same words as adapters.postgres.WRITE_ROLE_NOTE, for Postgres and
     # MySQL alike, after the setting's name (not imported here: the MCP
     # server loads this module and must not load the adapters).
-    return [f"connection {name}: connected as a role that can write; reads "
+    # A role that can't write tables but can do more than read (reach the
+    # server, make roles) is named as such.
+    more = set(doc.get("more_than_read") or [])
+    return [f"connection {name}: connected as a role that "
+            f"{'can do more than read' if name in more else 'can write'}; reads "
             "only, in a read-only transaction (allowed by "
             "`allow_write_role` in your own config)"
             for name in doc.get("write_role") or []]

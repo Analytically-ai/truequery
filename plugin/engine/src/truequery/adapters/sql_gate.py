@@ -99,13 +99,43 @@ _ROOT_NAMES = {
 # the database. Exact names, plus prefixes (ending in `*`).
 _FUNCS_ALL_DIALECTS = (
     # Postgres
-    "dblink", "dblink_*", "pg_read_file", "pg_read_binary_file", "pg_ls_dir",
-    "lo_*", "pg_terminate_backend", "pg_cancel_backend",
+    "dblink*", "lo_*",
     "pg_sleep", "pg_sleep_for", "pg_sleep_until", "pg_notify",
     "pg_advisory_*", "pg_try_advisory_*", "set_config", "nextval", "setval",
-    "pg_logical_emit_message", "pg_reload_conf", "pg_switch_wal",
+    # Postgres 16 docs, "Generic File Access Functions"
+    "pg_ls_*", "pg_read_file", "pg_read_binary_file", "pg_stat_file",
+    # "Server Signaling Functions"
+    "pg_cancel_backend", "pg_terminate_backend", "pg_reload_conf",
+    "pg_rotate_logfile*", "pg_log_backend_memory_contexts",
+    # "Backup Control Functions"
+    "pg_create_restore_point", "pg_backup_start", "pg_backup_stop",
+    "pg_start_backup", "pg_stop_backup", "pg_switch_wal", "pg_switch_xlog",
+    # "Recovery Control Functions"
+    "pg_promote", "pg_wal_replay_pause", "pg_wal_replay_resume",
+    # "Snapshot Synchronization Functions"
+    "pg_export_snapshot", "pg_log_standby_snapshot",
+    # "Replication Management Functions"
+    "pg_create_physical_replication_slot", "pg_create_logical_replication_slot",
+    "pg_drop_replication_slot", "pg_copy_physical_replication_slot",
+    "pg_copy_logical_replication_slot", "pg_logical_slot_*",
+    "pg_replication_slot_advance", "pg_replication_origin_*",
+    "pg_logical_emit_message",
+    # "Index Maintenance Functions"
+    "brin_summarize_new_values", "brin_summarize_range", "brin_desummarize_range",
+    "gin_clean_pending_list",
+    # "Statistics Functions" (Monitoring Database Activity): the resets, and
+    # the pg_stat_statements extension's
+    "pg_stat_reset*", "pg_stat_statements_reset",
+    # the adminpack extension: writes and lists the server's files
+    "pg_file_*", "pg_logdir_ls",
     # run SQL given as a string, which the gate can't see into
     "query_to_xml*", "query_to_xmlschema", "query", "query_table",
+    "ts_stat", "ts_rewrite", "crosstab*", "xpath_table",
+    # look up catalog objects by names given as text
+    "pg_get_object_address",
+    # act outside the read-only transaction: a network call (pgsql-http),
+    # another session (pg_background)
+    "http", "http_*", "pg_background_*",
     # read the environment, where connection strings live
     "getenv",
     # SQLite
@@ -115,6 +145,7 @@ _FUNCS_DUCKDB = (
     "read_csv*", "read_json*", "read_ndjson*", "read_parquet", "parquet_*",
     "read_text", "read_blob", "read_xlsx", "glob", "sniff_csv",
     "sqlite_scan", "sqlite_attach", "postgres_scan*", "postgres_attach",
+    "json_execute_serialized_sql",
 )
 
 # A quoted table name that looks like a file: DuckDB reads such names as
@@ -529,6 +560,23 @@ def _mysql_call_refusal(sql: str, server_version: str | None = None) -> str | No
     return None
 
 
+def _postgres_escaped_name(sql: str) -> str | None:
+    """Postgres reads `U&"pg\\005fread_file"` as the name pg_read_file (a
+    Unicode escape); sqlglot reads `U & "…"`, so the name would never be
+    checked. Refused: the name can be written plainly."""
+    try:
+        tokens = list(sqlglot.tokenize(sql, read="postgres"))
+    except (SqlglotError, RecursionError, ValueError):
+        return None   # the parse below refuses it
+    for u, amp, name in zip(tokens, tokens[1:], tokens[2:]):
+        if (u.text in ("U", "u") and amp.token_type == TokenType.AMP
+                and name.token_type == TokenType.IDENTIFIER
+                and amp.start == u.end + 1 and name.start == amp.end + 1):
+            return ('a name written as U&"…" (with Unicode escapes) isn\'t '
+                    "allowed: write the name plainly")
+    return None
+
+
 def _refused(reason: str) -> GateResult:
     return GateResult(False, reason)
 
@@ -605,6 +653,10 @@ def check_readonly(sql: str, dialect: str, *,
         sqlglot.Dialect.get_or_raise(d)
     except (ValueError, SqlglotError):
         return _refused("unknown SQL dialect")
+    if d == "postgres":
+        why = _postgres_escaped_name(sql)
+        if why:
+            return _refused(why)
     if d == "mysql":
         sql, why = mysql_text(sql)
         if sql is None:

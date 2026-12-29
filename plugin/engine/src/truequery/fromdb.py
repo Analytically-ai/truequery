@@ -399,12 +399,14 @@ def schema_report(contracts: list[dict], tables_by_conn: dict) -> list[dict]:
     return out
 
 
-def render_schema(report: list[dict], write_role: list[str]) -> str:
+def render_schema(report: list[dict], write_role: list[str],
+                  more_than_read: tuple | list = ()) -> str:
     label = 13
     lines = ["TrueQuery schema check (the catalog against the contracts)"]
     for name in write_role:
+        words = "can do more than read" if name in more_than_read else "can write"
         lines.append(f"{'Warning':<{label}}connection {name}: connected as a "
-                     "role that can write; reads only, in a read-only "
+                     f"role that {words}; reads only, in a read-only "
                      "transaction (allowed by `allow_write_role` in your "
                      "own config)")
     for r in report:

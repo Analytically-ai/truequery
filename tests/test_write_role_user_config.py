@@ -64,8 +64,11 @@ def fake_pg(monkeypatch):
     a role that can write. Records each connection opened."""
     from truequery.adapters import postgres as PG
     opened: list[str] = []
+    real = PG.PostgresAdapter
 
     class FakePostgres(SQLiteAdapter):
+        role_words = real.role_words
+
         def __init__(self, conninfo="", *, connection_name, params=None,
                      timeout_ms=0):
             opened.append(connection_name)
@@ -659,6 +662,68 @@ def test_refused_role_lines_for_agents_say_tell_the_user(tmp_path,
             "TrueQuery won't use it; run `truequery verify --schema` for the "
             "fix and give it to the user (don't change DATA.md or their "
             "config yourself)") in out
+
+
+def test_a_role_that_can_do_more_than_read_gets_the_same_agent_lines(
+        tmp_path, monkeypatch, fake_pg):
+    from truequery.adapters import postgres as PG
+    monkeypatch.setattr(PG.PostgresAdapter, "check_role_readonly",
+                        lambda self: RoleCheckResult(
+                            read_only=False, how=PG.MORE_THAN_READ,
+                            problems=("it can create and change roles (CREATEROLE)",),
+                            fix_sql=("CREATE ROLE truequery_ro LOGIN PASSWORD '…';",)))
+    root = _project(tmp_path)
+    code, out, err = run_cli(["verify", "--sql", "SELECT 1 AS x"], monkeypatch, root)
+    assert code == 2
+    assert ("connection shop_pg: the role can do more than read, so TrueQuery "
+            "won't use it") in err
+    monkeypatch.chdir(tmp_path)
+    text, is_error = _mcp(root, "truequery_verify_query", {"sql": "SELECT 1 AS x"})
+    assert is_error
+    assert text.splitlines()[0] == (
+        "not run: the connection's role can do more than read, so TrueQuery "
+        "won't use it: give the user the fix below; don't change DATA.md or "
+        "their config yourself: tell the user")
+    code, out, err = run_cli(["context"], monkeypatch, root)
+    assert ("TABLES on shop_pg (postgres): not read: the role can do more than "
+            "read, so TrueQuery won't use it; run `truequery verify --schema` "
+            "for the fix and give it to the user (don't change DATA.md or "
+            "their config yourself)") in out
+
+
+def test_an_allowed_role_that_can_do_more_than_read_is_named_so(
+        tmp_path, monkeypatch, fake_pg):
+    from truequery.adapters import postgres as PG
+    monkeypatch.setattr(PG.PostgresAdapter, "check_role_readonly",
+                        lambda self: RoleCheckResult(
+                            read_only=False, how=PG.MORE_THAN_READ,
+                            problems=("it can create and change roles (CREATEROLE)",),
+                            fix_sql=("CREATE ROLE truequery_ro LOGIN PASSWORD '…';",)))
+    root = _project(tmp_path)
+    _allow(root, ["shop_pg"])
+    for args in (["verify", "--sql", "SELECT COUNT(*) AS n FROM orders"],
+                 ["init", "--from-db", "shop_pg"]):
+        code, out, err = run_cli(args, monkeypatch, root)
+        assert "role that can do more than read" in out + err, (args, out, err)
+        assert "can write" not in out + err, (args, out, err)
+    monkeypatch.chdir(tmp_path)
+    text, is_error = _mcp(root, "truequery_verify_query",
+                          {"sql": "SELECT COUNT(*) AS n FROM orders"})
+    assert not is_error, text
+    assert text.splitlines()[0].endswith(
+        "; warning: the connection's role can do more than read (see Warning below)")
+    # The schema check and a contract run name it from the run's lists.
+    from truequery import dataverify, fromdb
+    assert dataverify.write_role_lines({"write_role": ["a", "b"],
+                                        "more_than_read": ["b"]}) == [
+        "connection a: connected as a role that can write; reads only, in a "
+        "read-only transaction (allowed by `allow_write_role` in your own config)",
+        "connection b: connected as a role that can do more than read; reads "
+        "only, in a read-only transaction (allowed by `allow_write_role` in your "
+        "own config)"]
+    text = fromdb.render_schema([], ["a", "b"], ["b"])
+    assert "connection a: connected as a role that can write;" in text
+    assert "connection b: connected as a role that can do more than read;" in text
 
 
 def test_a_deeply_nested_user_config_is_a_clear_error(tmp_path, monkeypatch,
