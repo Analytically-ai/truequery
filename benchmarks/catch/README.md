@@ -6,9 +6,9 @@ it stays quiet on correct queries (`clean`), including tricky-but-correct
 shapes.
 
 No language model runs anywhere in this benchmark. Every case runs through
-TrueQuery's CLI with default rule settings (`truequery verify --query` on
-database targets, `truequery detect --fail-on warning` on the dbt sample
-project).
+TrueQuery's CLI with default rule settings (`truequery verify --query` plus
+`truequery review --json` for static recall limits on database targets, and
+`truequery review --fail-on warning --json` on the dbt sample project).
 
 ## Design
 
@@ -33,7 +33,7 @@ project).
   7. `integer_division_and_rounding` — silent integer division truncation and unweighted averages of averages
   8. `wrong_business_slice` — missing business exclusions (test accounts, cancelled/archived rows, contractors) with no contract declared *(outside default-on scope)*
   9. `aggregation_and_window_logic` — `SUM(DISTINCT ...)`, `UNION` dropping equal amounts, `LAST_VALUE` default frame, `LIMIT` without `ORDER BY` *(outside default-on scope)*
-  10. `sql_logic_and_predicates` — unparenthesized `OR`/`AND`, unreachable `CASE WHEN` branches, `COUNT(*)` after `LEFT JOIN` in dbt
+  10. `sql_logic_and_predicates` — unparenthesized `OR`/`AND`, unreachable `CASE WHEN` branches
 - **Default rule settings and scope:**
   - All runs use TrueQuery's out-of-the-box defaults (opt-in rules such as
     `sql/limit-requires-order-by`, `sql/union-all-default`, and
@@ -42,7 +42,9 @@ project).
     `cases.yaml`, modeling a user or contract declaring the expected row grain.
   - The summary table reports separate totals for cases in TrueQuery's
     default-on scope (`34 planted`, `34 clean`) and cases outside default-on
-    scope (`16 planted`, `16 clean`).
+    scope (`16 planted`, `16 clean`), as well as separate totals for the
+    originally frozen cases (`original_frozen`) and cases replaced after the
+    first run (`added_after_first_run: true`).
 - **Tricky clean controls:** 23 of the 50 clean cases use shapes that look
   risky at a glance (such as summing the many-side column across a 1:N join,
   `LEFT JOIN ... WHERE right.id IS NULL` anti-joins, `NOT IN` with `IS NOT NULL`,
@@ -66,10 +68,14 @@ project).
 - **`Quiet` (`QUIET`):** A `clean` control where TrueQuery exited `0`.
 - **`FalseAlarm` (`FALSE_ALARM`):** A `clean` control where TrueQuery exited
   `1`.
-- **`NotChecked`:** Number of executed cases where TrueQuery itself reported a
-  `Not checked` notice in its JSON output (such as a `recall_limits` note like
-  `"integer division between columns"`, an unparsed file, or a `not_verified`
-  result check).
+- **`NotChecked`:** Number of executed cases (counting both `planted` and
+  `clean`) where TrueQuery itself reported at least one query-level
+  `Not checked` notice in its JSON output — from `truequery review --json`
+  (`receipt.not_checked`, including `recall_limits` such as
+  `"integer division between columns: column types aren't known from files alone"`
+  and any unparsed or skipped files) and, on database targets, from
+  `truequery verify --query --json` (`not_verified` checks, `scopes_not_checked`,
+  probe caps, or `not_applicable` on an expected rule).
 - **`Errors` (`ERROR`):** Number of executed cases where TrueQuery exited with
   a code other than `0` or `1`.
 - **`not run` (`NOT_RUN`):** Target (and its cases in `--details`) skipped
@@ -96,9 +102,12 @@ With Docker running (and `TRUEQUERY_BENCH_PG_DSN` / `TRUEQUERY_BENCH_MYSQL_DSN`
 unset), `run.py` pulls pinned `postgres:16` and `mysql:8.4` images, binds
 `127.0.0.1:15432` (Postgres) and `127.0.0.1:13307` (MySQL), creates throwaway
 databases with read-only roles, and tears the containers down when finished. If
-Docker fails to pull or start, those targets report `not run` cleanly rather
-than crashing. The table header prints the TrueQuery version and commit,
-Python, `sqlglot`, `duckdb`, and database server versions for reproducibility.
+Docker or a database server is unavailable, `run.py` prints the reason on
+`stderr` and reports `not run` cleanly rather than crashing; schema or fixture
+SQL errors still raise. The table header prints the TrueQuery version and
+commit, Python patch, SQLite library, `sqlglot`, `duckdb`, and database server
+versions; byte-for-byte identity across two machines holds when the `Versions:`
+line matches.
 
 ## Publishing policy
 

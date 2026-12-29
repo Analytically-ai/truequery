@@ -112,12 +112,36 @@ def _pkg_version(name: str, fallback: str = "unknown") -> str:
         return fallback
 
 
-def _git_short_commit() -> str:
-    repo_root = BENCH_DIR.parent.parent
+def _truequery_commit() -> str:
+    """Return the short git commit of the TrueQuery package that will run.
+
+    Uses this repo's HEAD only when the imported `truequery` package lives
+    inside this checkout; otherwise checks the package's own git repo or
+    returns `"external"` so the header never misattributes an external install.
+    """
+    repo_root = BENCH_DIR.parent.parent.resolve()
+    spec = importlib.util.find_spec("truequery")
+    pkg_dir: Path | None = None
+    if spec is not None and spec.origin:
+        pkg_dir = Path(spec.origin).resolve().parent
+    else:
+        found = shutil.which("truequery")
+        if found:
+            pkg_dir = Path(found).resolve().parent
+
+    if pkg_dir is None:
+        return "unknown"
+
+    try:
+        pkg_dir.relative_to(repo_root)
+        git_cwd = repo_root
+    except ValueError:
+        git_cwd = pkg_dir
+
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(repo_root),
+            cwd=str(git_cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             encoding="utf-8",
@@ -127,14 +151,15 @@ def _git_short_commit() -> str:
             return proc.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
-    return "unknown"
+    return "external" if git_cwd != repo_root else "unknown"
 
 
 def _collect_versions(server_versions: dict[str, str]) -> dict[str, str]:
     return {
         "truequery": _pkg_version("truequery"),
-        "commit": _git_short_commit(),
+        "commit": _truequery_commit(),
         "python": platform.python_version(),
+        "sqlite": sqlite3.sqlite_version,
         "sqlglot": _pkg_version("sqlglot"),
         "duckdb": _pkg_version("duckdb", fallback="not installed"),
         "postgres": server_versions.get("postgres", "not run"),
@@ -216,37 +241,49 @@ def _extract_rules(target: str, payload: dict | None) -> list[str]:
     return sorted(set(rules))
 
 
-def _extract_not_checked(
-    target: str, payload: dict | None, expected_rules: list[str]
-) -> list[str]:
-    """Extract query-level 'Not checked' notices from TrueQuery's JSON output."""
+def _extract_receipt_not_checked(payload: dict | None) -> list[str]:
+    """Extract query-level 'Not checked' notices from `truequery review --json`."""
     if not isinstance(payload, dict):
         return []
     reasons: list[str] = []
-    if target == "dbt":
-        nc = (payload.get("receipt") or {}).get("not_checked") or {}
-        if isinstance(nc, dict):
-            file_keys = (
-                "unparsed_files",
-                "procedural_files",
-                "oversize_files",
-                "macro_files",
-                "embedded_sql_files",
-                "invalid_contracts",
-                "invalid_metrics",
+    nc = (payload.get("receipt") or {}).get("not_checked") or {}
+    if isinstance(nc, dict):
+        file_keys = (
+            "unparsed_files",
+            "procedural_files",
+            "oversize_files",
+            "macro_files",
+            "embedded_sql_files",
+            "invalid_contracts",
+            "invalid_metrics",
+        )
+        for key in file_keys:
+            vals = nc.get(key) or []
+            if vals:
+                reasons.append(f"{key}: {', '.join(str(v) for v in vals)}")
+        if "unparsed_files" not in nc and nc.get("unverified_files"):
+            vals = nc["unverified_files"]
+            reasons.append(
+                f"unverified_files: {', '.join(str(v) for v in vals)}"
             )
-            for key in file_keys:
-                vals = nc.get(key) or []
-                if vals:
-                    reasons.append(f"{key}: {', '.join(str(v) for v in vals)}")
-            if "unparsed_files" not in nc and nc.get("unverified_files"):
-                vals = nc["unverified_files"]
-                reasons.append(
-                    f"unverified_files: {', '.join(str(v) for v in vals)}"
-                )
-            for limit in nc.get("recall_limits") or []:
-                reasons.append(str(limit))
-        return sorted(set(reasons))
+        for limit in nc.get("recall_limits") or []:
+            reasons.append(str(limit))
+    return sorted(set(reasons))
+
+
+def _extract_not_checked(
+    target: str,
+    payload: dict | None,
+    expected_rules: list[str],
+    review_payload: dict | None = None,
+) -> list[str]:
+    """Extract query-level 'Not checked' notices from TrueQuery's JSON output."""
+    if target == "dbt":
+        return _extract_receipt_not_checked(payload)
+
+    reasons: list[str] = _extract_receipt_not_checked(review_payload)
+    if not isinstance(payload, dict):
+        return reasons
 
     expected_set = set(expected_rules)
     for chk in payload.get("result_checks") or []:
@@ -263,6 +300,14 @@ def _extract_not_checked(
         if isinstance(metrics, dict) and metrics.get("scopes_not_checked"):
             scopes = metrics["scopes_not_checked"]
             reasons.append(f"{rule}: scopes_not_checked={scopes}")
+    probes = (payload.get("evidence_record") or {}).get("probes") or {}
+    if isinstance(probes, dict):
+        if probes.get("refused_budget"):
+            reasons.append(
+                f"probes: refused_budget={probes['refused_budget']}"
+            )
+        if probes.get("refused_time"):
+            reasons.append(f"probes: refused_time={probes['refused_time']}")
     return sorted(set(reasons))
 
 
@@ -294,6 +339,7 @@ def _not_run_row(case: dict) -> dict:
         "label": case["label"],
         "tricky_control": bool(case.get("tricky_control")),
         "in_truequery_scope": bool(case.get("in_truequery_scope")),
+        "added_after_first_run": bool(case.get("added_after_first_run")),
         "expected_rules": list(case.get("expected_rules") or []),
         "exit_code": None,
         "outcome": "NOT_RUN",
@@ -301,6 +347,10 @@ def _not_run_row(case: dict) -> dict:
         "not_checked": [],
         "stderr": "",
     }
+
+
+class _TargetUnavailable(RuntimeError):
+    """Raised when a target's driver, Docker daemon, or DB server is unavailable."""
 
 
 def _docker_available() -> bool:
@@ -333,11 +383,14 @@ class _PostgresFixture:
         self.ro_pw = secrets.token_hex(12)
         self.server_version = "unknown"
 
-        with psycopg.connect(admin_dsn, autocommit=True) as con:
-            row = con.execute("SHOW server_version").fetchone()
-            if row and row[0]:
-                self.server_version = str(row[0]).split()[0]
-            con.execute(f'CREATE DATABASE "{self.db}"')
+        try:
+            with psycopg.connect(admin_dsn, autocommit=True) as con:
+                row = con.execute("SHOW server_version").fetchone()
+                if row and row[0]:
+                    self.server_version = str(row[0]).split()[0]
+                con.execute(f'CREATE DATABASE "{self.db}"')
+        except psycopg.OperationalError as exc:
+            raise _TargetUnavailable(f"cannot connect to postgres: {exc}") from exc
 
         db_admin = make_conninfo(admin_dsn, dbname=self.db)
         with psycopg.connect(db_admin, autocommit=True) as con:
@@ -387,7 +440,10 @@ class _MysqlFixture:
         self.ro_pw = secrets.token_hex(12)
         self.server_version = "unknown"
 
-        con = pymysql.connect(**self._conn_kw)
+        try:
+            con = pymysql.connect(**self._conn_kw)
+        except pymysql.err.OperationalError as exc:
+            raise _TargetUnavailable(f"cannot connect to mysql: {exc}") from exc
         try:
             with con.cursor() as cur:
                 cur.execute("SELECT VERSION()")
@@ -531,6 +587,10 @@ def _write_data_md(
     (proj / "DATA.md").write_text(text, encoding="utf-8", newline="\n")
 
 
+def _note_not_run(target: str, reason: str) -> None:
+    print(f"catch-bench: {target} not run: {reason}", file=sys.stderr)
+
+
 def _run_db_cases(
     target: str,
     cases: list[dict],
@@ -550,6 +610,7 @@ def _run_db_cases(
     schema_sql = (BENCH_DIR / schema_rel).read_text(encoding="utf-8")
 
     if target == "duckdb" and importlib.util.find_spec("duckdb") is None:
+        _note_not_run(target, "duckdb package is not installed")
         return "not run", [], "not run"
 
     docker_container: str | None = None
@@ -587,32 +648,66 @@ def _run_db_cases(
                 _write_data_md(proj, "duckdb", path="data/bench.duckdb")
             elif target == "postgres":
                 if importlib.util.find_spec("psycopg") is None:
+                    _note_not_run(target, "psycopg package is not installed")
                     return "not run", [], "not run"
                 admin_dsn = os.environ.get("TRUEQUERY_BENCH_PG_DSN")
                 try:
                     if not admin_dsn:
-                        if allow_docker and _docker_available():
-                            docker_container, admin_dsn = _start_docker_postgres()
-                        else:
+                        if not allow_docker:
+                            _note_not_run(
+                                target,
+                                "--no-docker passed and TRUEQUERY_BENCH_PG_DSN is unset",
+                            )
                             return "not run", [], "not run"
+                        if not _docker_available():
+                            _note_not_run(
+                                target,
+                                "Docker is unavailable and TRUEQUERY_BENCH_PG_DSN is unset",
+                            )
+                            return "not run", [], "not run"
+                        try:
+                            docker_container, admin_dsn = (
+                                _start_docker_postgres()
+                            )
+                        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                            raise _TargetUnavailable(
+                                f"Docker postgres startup failed: {exc}"
+                            ) from exc
                     pg_fixture = _PostgresFixture(admin_dsn, schema_sql)
-                except Exception:
+                except _TargetUnavailable as exc:
+                    _note_not_run(target, str(exc))
                     return "not run", [], "not run"
                 server_version = pg_fixture.server_version
                 extra_env["TQ_BENCH_PG_DSN"] = pg_fixture.ro_dsn
                 _write_data_md(proj, "postgres", dsn_env="TQ_BENCH_PG_DSN")
             elif target == "mysql":
                 if importlib.util.find_spec("pymysql") is None:
+                    _note_not_run(target, "pymysql package is not installed")
                     return "not run", [], "not run"
                 admin_dsn = os.environ.get("TRUEQUERY_BENCH_MYSQL_DSN")
                 try:
                     if not admin_dsn:
-                        if allow_docker and _docker_available():
-                            docker_container, admin_dsn = _start_docker_mysql()
-                        else:
+                        if not allow_docker:
+                            _note_not_run(
+                                target,
+                                "--no-docker passed and TRUEQUERY_BENCH_MYSQL_DSN is unset",
+                            )
                             return "not run", [], "not run"
+                        if not _docker_available():
+                            _note_not_run(
+                                target,
+                                "Docker is unavailable and TRUEQUERY_BENCH_MYSQL_DSN is unset",
+                            )
+                            return "not run", [], "not run"
+                        try:
+                            docker_container, admin_dsn = _start_docker_mysql()
+                        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                            raise _TargetUnavailable(
+                                f"Docker mysql startup failed: {exc}"
+                            ) from exc
                     my_fixture = _MysqlFixture(admin_dsn, schema_sql)
-                except Exception:
+                except _TargetUnavailable as exc:
+                    _note_not_run(target, str(exc))
                     return "not run", [], "not run"
                 server_version = my_fixture.server_version
                 extra_env["TQ_BENCH_MYSQL_DSN"] = my_fixture.ro_dsn
@@ -634,6 +729,13 @@ def _run_db_cases(
                     encoding="utf-8",
                     newline="\n",
                 )
+                # Collect static receipt Not checked notices (e.g. recall_limits).
+                _, review_payload, _ = _run_truequery(
+                    cmd,
+                    ["review", qpath.name, "--dialect", target, "--json"],
+                    proj,
+                    env,
+                )
                 argv = ["verify", "--query", qpath.name, "--json"]
                 if case.get("grain"):
                     argv.extend(["--grain", str(case["grain"])])
@@ -641,7 +743,10 @@ def _run_db_cases(
                 expected_rules = list(case.get("expected_rules") or [])
                 rules = _extract_rules(target, payload)
                 not_checked = _extract_not_checked(
-                    target, payload, expected_rules
+                    target,
+                    payload,
+                    expected_rules,
+                    review_payload=review_payload,
                 )
                 outcome = _score_case(
                     case["label"], code, rules, expected_rules
@@ -655,6 +760,9 @@ def _run_db_cases(
                         "tricky_control": bool(case.get("tricky_control")),
                         "in_truequery_scope": bool(
                             case.get("in_truequery_scope")
+                        ),
+                        "added_after_first_run": bool(
+                            case.get("added_after_first_run")
                         ),
                         "expected_rules": expected_rules,
                         "exit_code": code,
@@ -692,7 +800,7 @@ def _run_dbt_cases(
         results: list[dict] = []
         for case in cases:
             rel_in_dbt = Path(case["sql_file"]).relative_to("dbt_project").as_posix()
-            argv = ["detect", rel_in_dbt, "--fail-on", "warning", "--json"]
+            argv = ["review", rel_in_dbt, "--fail-on", "warning", "--json"]
             code, payload, stderr = _run_truequery(cmd, argv, proj, env)
             expected_rules = list(case.get("expected_rules") or [])
             rules = _extract_rules("dbt", payload)
@@ -706,6 +814,9 @@ def _run_dbt_cases(
                     "label": case["label"],
                     "tricky_control": bool(case.get("tricky_control")),
                     "in_truequery_scope": bool(case.get("in_truequery_scope")),
+                    "added_after_first_run": bool(
+                        case.get("added_after_first_run")
+                    ),
                     "expected_rules": expected_rules,
                     "exit_code": code,
                     "outcome": outcome,
@@ -833,6 +944,7 @@ def render_table(report: dict, *, details: bool = False) -> str:
             f"Versions: truequery={vers.get('truequery', 'unknown')} "
             f"({vers.get('commit', 'unknown')}), "
             f"python={vers.get('python', 'unknown')}, "
+            f"sqlite={vers.get('sqlite', 'unknown')}, "
             f"sqlglot={vers.get('sqlglot', 'unknown')}, "
             f"duckdb={vers.get('duckdb', 'unknown')}, "
             f"postgres={vers.get('postgres', 'not run')}, "
@@ -873,10 +985,22 @@ def render_table(report: dict, *, details: bool = False) -> str:
 
     in_scope_t = _tally([r for r in executed if r["in_truequery_scope"]])
     out_scope_t = _tally([r for r in executed if not r["in_truequery_scope"]])
+    orig_t = _tally(
+        [r for r in executed if not r.get("added_after_first_run")]
+    )
+    post_t = _tally([r for r in executed if r.get("added_after_first_run")])
     lines.extend(
         [
             f"{'in_scope (default-on)':<21}  {_fmt_counts(in_scope_t)}",
             f"{'out_of_scope':<21}  {_fmt_counts(out_scope_t)}",
+            f"---------------------  {sep_cols}",
+            f"{'TOTAL':<21}  {_fmt_counts(tot)}",
+            "",
+            "By set (targets run)",
+            f"Set                    {header_cols}",
+            f"---------------------  {sep_cols}",
+            f"{'original_frozen':<21}  {_fmt_counts(orig_t)}",
+            f"{'added_after_first_run':<21}  {_fmt_counts(post_t)}",
             f"---------------------  {sep_cols}",
             f"{'TOTAL':<21}  {_fmt_counts(tot)}",
             "",
