@@ -1819,6 +1819,9 @@ class MCPServer:
         }
 
     def _crash_result(self, tool_name: str, exc: BaseException) -> dict[str, Any]:
+        # Here, not at the top: importing the server must not load the
+        # database adapters (tests/test_offline_guards.py).
+        from truequery.adapters import errors as adapter_errors
         traceback.print_exception(type(exc), exc, exc.__traceback__,
                                   file=self.stderr)
         self.stderr.flush()
@@ -1827,7 +1830,7 @@ class MCPServer:
                 "type": "text",
                 "text": (
                     f"internal error running {tool_name}: "
-                    f"{type(exc).__name__}: {exc} "
+                    f"{adapter_errors.scrub(exc)} "
                     "(details written to stderr)"
                 ).replace("\n", " "),
             }],

@@ -12,7 +12,8 @@
 3. **The query.** `sql_gate.check_readonly` lets only one SELECT through,
    before anything reaches the server.
 
-Errors are `errors.scrub`bed (the SQLSTATE stays; values go). The driver,
+Errors are `errors.scrub`bed (the SQLSTATE stays; values go); when the
+server's `lc_messages` isn't English, only the class and SQLSTATE. The driver,
 `psycopg` 3, is imported only here, and only when a connection is opened.
 """
 
@@ -122,6 +123,9 @@ class PostgresAdapter:
         self.role: RoleCheckResult | None = None
         self._timeout_ms = int(timeout_ms)
         self._in_txn = False
+        # Until the server says its messages are in English, errors show
+        # their code only (`errors.english_messages`).
+        self.english_messages = False
         kwargs = dict(params or {})
         kwargs.update(options=session_options(timeout_ms),
                       application_name="truequery",
@@ -132,7 +136,12 @@ class PostgresAdapter:
             self._con.read_only = True
         except Exception as exc:  # noqa: BLE001 - driver errors are scrubbed
             raise errors.AdapterError(
-                "can't connect: " + errors.scrub(exc)) from None
+                "can't connect: " + errors.scrub(exc, connecting=True)) from None
+        try:
+            lc = self._catalog("SHOW lc_messages")[0][0]
+        except Exception:  # noqa: BLE001 - then only codes are shown
+            lc = None
+        self.english_messages = errors.english_messages(lc)
 
     # -- plumbing -----------------------------------------------------------
 
@@ -154,8 +163,9 @@ class PostgresAdapter:
                 return rows
         except Exception as exc:  # noqa: BLE001
             self._undo_savepoint()
-            raise errors.QueryFailed(errors.scrub(exc),
-                                     code=errors.error_code(exc)) from None
+            raise errors.QueryFailed(
+                errors.scrub(exc, english=self.english_messages),
+                code=errors.error_code(exc)) from None
         finally:
             self._end()
 
@@ -316,7 +326,9 @@ class PostgresAdapter:
                 raise errors.QueryTimeout(
                     f"the query ran longer than {timeout_ms} ms and was "
                     "stopped", code=code) from None
-            raise errors.QueryFailed(errors.scrub(exc), code=code) from None
+            raise errors.QueryFailed(
+                errors.scrub(exc, sql=sql, english=self.english_messages),
+                code=code) from None
         finally:
             self._end()
         truncated = len(fetched) > max_rows

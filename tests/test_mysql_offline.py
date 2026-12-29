@@ -331,7 +331,8 @@ def test_mysql_scrub_keeps_what_helps():
     # A value MySQL prints as a bare number goes too; contractions stay.
     assert errors.scrub(_FakeMySQLError(
         3616, "Longitude 1634627136.000000 is out of range in function "
-              "st_geomfromtext. It must be within (-180.000000, 180.000000].")) \
+              "st_geomfromtext. It must be within (-180.000000, 180.000000]."),
+        sql="SELECT ST_GeomFromText(wkt, 4326) FROM places") \
         == ("_FakeMySQLError [3616]: Longitude … is out of range in function "
             "st_geomfromtext. It must be within (…, …]")
     assert errors.scrub(_FakeMySQLError(

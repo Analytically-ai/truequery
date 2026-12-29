@@ -35,6 +35,14 @@ agent. Update the plugin to get the launcher changes: in Claude Code,
   - File, dataset and connection names are quoted in the commands
     TrueQuery suggests, and shown with control characters escaped in
     `verify --query` and `verify --reconcile` receipts and in `context`.
+- **Database errors are shown with less of their text.** **What changed
+  for you:**
+  - Database error messages are scrubbed the same way on every database
+    (DuckDB, SQLite, Postgres and MySQL). An error keeps the database's
+    own wording, its code and the names your query wrote; anything else
+    in it shows as `(…)`.
+  - A Postgres server whose messages aren't in English gives the error
+    code only.
 - **`truequery demo` (offline SQLite demo, no account):** run `uvx truequery demo`
   from any folder to build a small SQLite shop in a temporary folder, see
   `truequery verify --query` catch a planted join fan-out (`planted.sql`) and

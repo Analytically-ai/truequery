@@ -134,8 +134,9 @@ no data-modifying `WITH`, no `COPY`, `SET`, `pg_sleep`, `set_config` or
 
 It never writes to the database, never prints a password, and never
 prints a data value in an error: errors keep their class and SQLSTATE
-(`InvalidTextRepresentation [22P02]`) and drop the quoted values. Like
-local data, a failed key check names at most five key values, and none
+(`InvalidTextRepresentation [22P02]`) and drop the quoted values. On a
+server whose messages aren't in English (its `lc_messages` setting), an
+error shows only its class and SQLSTATE. Like local data, a failed key check names at most five key values, and none
 for a `pii: true` column.
 
 ## 5. The commands

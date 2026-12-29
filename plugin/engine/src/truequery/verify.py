@@ -1817,13 +1817,28 @@ def error_text(exc: BaseException) -> str:
     if isinstance(exc, OSError):
         return f"couldn't read a file ({exc.strerror or type(exc).__name__})"
     if isinstance(exc, sqlite3.Error):
-        first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        return f"SQLite couldn't read it ({first})"
+        from truequery.adapters import errors as adapter_errors
+        return f"SQLite couldn't read it ({adapter_errors.scrub(exc)})"
     if isinstance(exc, UnicodeDecodeError):
         return "a file isn't valid UTF-8 text"
     first = str(exc).splitlines()[0] if str(exc) else ""
     category = first.split(":", 1)[0].strip() if ":" in first else type(exc).__name__
     return f"the data reader couldn't read it ({category})"
+
+
+def error_detail(exc: BaseException) -> str:
+    """The longer form of `error_text`, for `--verbose`: the error's class
+    and its scrubbed message (no values, no lines of the file)."""
+    if isinstance(exc, (VerificationError, DuckDBMissingError)):
+        return str(exc)
+    import sys
+    adapter_errors = sys.modules.get("truequery.adapters.errors")
+    if adapter_errors is not None and isinstance(exc, adapter_errors.AdapterError):
+        return str(exc)
+    if isinstance(exc, OSError):
+        return error_text(exc)
+    from truequery.adapters import errors as adapter_errors
+    return adapter_errors.scrub(exc)
 
 
 def _stops_the_run(exc: BaseException) -> bool:
@@ -1970,7 +1985,7 @@ def verify_project(
                 "reason": ("reader_missing"
                            if isinstance(exc, DuckDBMissingError) else "error"),
                 "message": error_text(exc),
-                "detail": str(exc),
+                "detail": error_detail(exc),
                 "provenance_note": prov["provenance_note"],
             })
 

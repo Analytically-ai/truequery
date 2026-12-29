@@ -768,7 +768,7 @@ def _nested_same_quotes(path: Path) -> list[int]:
     import io
     import tokenize
     bad, stack = [], []
-    toks = tokenize.generate_tokens(io.StringIO(path.read_text()).readline)
+    toks = tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8")).readline)
     for tok in toks:
         name = tokenize.tok_name[tok.type]
         if name == "FSTRING_START":
