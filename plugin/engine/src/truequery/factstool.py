@@ -36,7 +36,7 @@ from truequery import settings
 from truequery import shellarg as SA
 from truequery.measure import ID_WORDS, MAX_KEY_LENGTH, contract_marks, idish, words
 from truequery.measurelinks import (
-    NAMED_SHARE, OVERLAP, PART_COVERS, VALUES_SHARE, core)
+    COPIES_PER_TABLE, NAMED_SHARE, OVERLAP, PART_COVERS, VALUES_SHARE, core)
 
 PAGE_CHARS = 4_000       # an answer, its first and last line included
 MAX_QUESTION = 500       # characters of a question that are read
@@ -2650,6 +2650,34 @@ def _like_text(facts: Facts, t: Table, other: Table, names: int) -> str:
     return "; ".join(out)
 
 
+def _left_out(db: Database) -> int:
+    """Near-copy pairs the build found but didn't keep: it keeps
+    `COPIES_PER_TABLE` for each table."""
+    return sum(x.get("count") or 0 for x in db.doc["not_checked"]
+               if x.get("what") == "near-copies")
+
+
+def _not_kept(group: list, names: int) -> str:
+    """For the tables of a group that have as many near-copies as the build
+    keeps, when it left some out: that they may have more."""
+    full = [t for t, _, _ in group
+            if len(t.db.copies.get(t.name, ())) >= COPIES_PER_TABLE and _left_out(t.db)]
+    if not full:
+        return ""
+    dbs = list(dict.fromkeys(t.db for t in full))
+    left = sum(_left_out(db) for db in dbs)
+    where = "this database" if len(dbs) == 1 else "these databases"
+    if names < 0:
+        return (f"  Near-copies not kept: {left:,} more pairs in {where}; "
+                f"{F._plural(len(full), 'table')} here may have more.")
+    one = len(full) == 1
+    return (f"  Near-copies not kept: the build keeps {COPIES_PER_TABLE} for each table "
+            f"and left out {left:,} more pairs in {where}. "
+            + _some([_short(t.shown) for t in full], 3)
+            + f" {'has' if one else 'have'} {COPIES_PER_TABLE}, so {'it' if one else 'they'} "
+              "may have near-copies that no group shows.")
+
+
 def _group_block(facts: Facts, n: int, of: int, group: list, also: list[Table],
                  number: dict, room: int) -> list[str]:
     """A group as one block that a page can hold: the column names left out
@@ -2667,6 +2695,8 @@ def _group_block(facts: Facts, n: int, of: int, group: list, also: list[Table],
                                         else " (in no group)") for x in also]
             out.append("  Also like: " + (_some(where, 3) if names >= 0 else
                                           F._plural(len(also), "table") + " elsewhere on the map"))
+        if not_kept := _not_kept(group, names):
+            out.append(not_kept)
         if sum(len(line) + 1 for line in out) <= room:
             break
     return out
@@ -2749,6 +2779,9 @@ def database_map(facts: Facts) -> tuple[str, list[list[str]]]:
         f"Map: {F._plural(len(tables), 'table')}"
         + (f" ({views} of them {'a view' if views == 1 else 'views'})" if views else "")
         + f", each once, by name. {MAP_SAYS}"
+        + (f" The build keeps {COPIES_PER_TABLE} near-copies for each table and left out "
+           f"{left:,} more near-copy pairs: a family of near-copies can be split over "
+           "several groups." if (left := sum(_left_out(db) for db in facts.databases)) else "")
         + (f" A name with … in it is longer than {NAME_CHARS} characters: `truequery facts "
            "search` with a word of it gives it whole." if cut else "")])
     for t in sorted(tables, key=_by_name):

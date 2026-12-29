@@ -342,7 +342,8 @@ def test_a_full_group_of_the_longest_names_and_keys_stays_on_one_page(tmp_path):
     # With nothing but each table's kind, its size and how it differs, it
     # fits with room for the largest counts.
     assert sum(len(line) + 1 for line in block) <= room - T.MAP_GROUP * 60
-    assert block[-1] == "  Also like: 3 tables elsewhere on the map"
+    assert block[-2] == "  Also like: 3 tables elsewhere on the map"
+    assert block[-1].startswith("  Near-copies not kept: ")     # the build kept 5 each
 
 
 def test_a_key_of_many_columns_names_the_first_three(tmp_path):
@@ -573,3 +574,27 @@ def test_a_small_table_without_a_key_says_what_table_says(tmp_path):
     assert lines["events"] == "- events: 40 rows, 2 columns, no key, no links"
     _, table, _ = built.run("facts", "table", "codes")
     assert "or too few rows to tell" in table
+
+
+def test_near_copies_the_build_left_out_are_named(dense, agreeing):
+    facts = _facts(dense)
+    db = facts.databases[0]
+    [left] = [x["count"] for x in db.doc["not_checked"] if x["what"] == "near-copies"]
+    full = {t.shown for t in facts.tables
+            if len(db.copies.get(t.name, ())) >= T.COPIES_PER_TABLE}
+    pages = dense.pages()
+    assert f"left out {left:,} more near-copy pairs" in pages[0].split("\nGroup ")[0]
+    said = [line for page in pages for line in page.splitlines()
+            if line.startswith("  Near-copies not kept")]
+    assert said and all(f"{left:,} more pairs" in line for line in said)
+    groups = [block for page in pages for block in page.split("\nGroup ")[1:]]
+    for block in groups:
+        members = {m.group(2) for line in block.splitlines()
+                   if (m := ENTRY.match(line)) and m.group(1)}
+        if members & full:
+            assert "  Near-copies not kept" in block
+        else:
+            assert "Near-copies not kept" not in block
+    assert not any("near-copy pairs" in page or "Near-copies not kept" in page
+                   for page in agreeing.pages())
+
