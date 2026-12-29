@@ -272,7 +272,8 @@ def dbt_project_dir(path: str | None, root: str) -> str | None:
 
 
 def _shown(path: str, root: str) -> str:
-    return os.path.relpath(path, root) if _inside(path, root) else path
+    """A file inside the project as the other messages name it (`target/manifest.json`, with `/` on every OS)."""
+    return os.path.relpath(path, root).replace(os.sep, "/") if _inside(path, root) else path
 
 
 def manifest_for(path: str | None = None, root: str | None = None,
