@@ -243,7 +243,8 @@ def test_stop_names_count_star_exactly_when_the_static_rule_does(tmp_path, isola
     (root / "w.sql").write_text(SHAPES[name], encoding="utf-8")
     offline = detect_flags(root, "w.sql")
     out = session_with(root, "w.sql")
-    assert (COUNT_STAR in out) == offline, (keys, name, out)
+    # The finding, in brackets; a declared clear is a warning line (round 6).
+    assert (f"[{COUNT_STAR}]" in out) == offline, (keys, name, out)
     assert "checked on the data" not in out, out
     session = json.loads((root / ".truequery" / "session.json").read_text(encoding="utf-8"))
     entry = (session.get("result_checks") or {}).get("w.sql") or {}

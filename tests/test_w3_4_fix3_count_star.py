@@ -178,7 +178,8 @@ def test_the_hook_at_stop_is_the_static_rule(tmp_path, isolated_home, keys, sql)
     from test_w3_4_hook_stop import session_with
     root = shop(tmp_path / "s", keys=keys)
     offline = static_rule(root, sql, "w.sql")
-    assert (COUNT_STAR in session_with(root, "w.sql")) == offline
+    # The finding, in brackets; a declared clear is a warning line (round 6).
+    assert (f"[{COUNT_STAR}]" in session_with(root, "w.sql")) == offline
 
 
 @pytest.mark.parametrize("keys", ["database", "contract"])
