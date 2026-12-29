@@ -163,3 +163,114 @@ def test_stop_names_the_finding_and_no_warning_without_a_declared_key(
     (root / "w.sql").write_text(SHAPES["lookup"], encoding="utf-8")
     out = session_with(root, "w.sql")
     assert f"[{COUNT_STAR}]" in out and LINE not in out, out
+
+
+# -- round 7: the advice names the table and is true for both shapes (review B1) ----------
+
+LOOKUP_ADVICE = ("Before relying on this count, check that regions (rcode) has no repeated "
+                 "values in the data, or ask the user; if you meant to count regions rows, "
+                 "count its key column rcode instead of COUNT(*).")
+EXTENSION_ADVICE = ("Before relying on this count, check that orders (cust_code) has no "
+                    "repeated values in the data, or ask the user; if you meant to count orders "
+                    "rows, count its key column cust_code instead of COUNT(*).")
+OLD_ADVICE = "count the nullable side's key"
+
+
+@pytest.mark.parametrize("keys", ["contract", "dbt"])
+@pytest.mark.parametrize("shape, advice", [("lookup", LOOKUP_ADVICE),
+                                           ("parent", EXTENSION_ADVICE)])
+def test_the_advice_names_the_table_and_its_key(tmp_path, isolated_home, keys, shape, advice):
+    """A lookup (COUNT(*) is right) and a 1:1 extension (COUNT of the
+    joined table is meant): one sentence true for both."""
+    root = shop(tmp_path / "s", keys)
+    (root / "q.sql").write_text(SHAPES[shape], encoding="utf-8")
+    code, out, err = run(root, "verify", "--query", "q.sql")
+    [warn] = warning_lines(out)
+    assert warn.endswith(f"{LINE} {advice}"), warn
+    assert OLD_ADVICE not in out, out
+    code, out, err = run(root, "verify", "--query", "q.sql", "--json")
+    assert [w for w in json.loads(out)["warnings"] if w.endswith(f"{LINE} {advice}")]
+    (root / "w.sql").write_text(SHAPES[shape], encoding="utf-8")
+    [stop] = stop_warnings(session_with(root, "w.sql"))
+    assert stop.endswith(f"{LINE} {advice}") or stop.endswith(f"{LINE} {advice}\"}}}}"), stop
+
+
+def test_the_advice_with_two_tables_names_each():
+    from truequery import report as RP
+    text = RP.clear_advice([{"table": "regions", "key": ["rcode"], "source": "contract"},
+                            {"table": "kinds", "key": ["kind"], "source": "contract"}])
+    assert text == ("Before relying on this count, check that regions (rcode) has no repeated "
+                    "values and kinds (kind) has no repeated values in the data, or ask the "
+                    "user; if you meant to count regions or kinds rows, count one of that "
+                    "table's key columns instead of COUNT(*)."), text
+
+
+def test_the_advice_with_a_composite_key_names_all_its_columns():
+    from truequery import report as RP
+    text = RP.clear_advice([{"table": "regions2", "key": ["kind", "rcode"], "source": "dbt"}])
+    assert text == ("Before relying on this count, check that regions2 (kind, rcode) has no "
+                    "repeated combinations of those values in the data, or ask the user; if "
+                    "you meant to count regions2 rows, count one of its key columns (kind, "
+                    "rcode) instead of COUNT(*)."), text
+
+
+def test_one_clear_per_warning_line_each_with_its_own_advice():
+    from truequery import report as RP
+    clears = [{"rule": COUNT_STAR, "file": "q.sql", "line": 1,
+               "keys": [{"table": "regions", "key": ["rcode"], "source": "contract"}]},
+              {"rule": COUNT_STAR, "file": "q.sql", "line": 2,
+               "keys": [{"table": "orders", "key": ["cust_code"], "source": "dbt"}]}]
+    lines = RP.declared_clear_warnings(clears)
+    assert len(lines) == 2
+    assert "regions (rcode)" in lines[0] and "orders" not in lines[0]
+    assert lines[1].startswith(f"{COUNT_STAR} on q.sql:2 (key orders (cust_code) from a dbt test)")
+
+
+# -- round 7: inline runs use the receipt's name (review nit 1) ---------------------------
+
+@pytest.mark.parametrize("target", [None, "by-region"])
+def test_inline_warning_names_the_target_not_input(tmp_path, isolated_home, target):
+    root = shop(tmp_path / "s", "contract")
+    args = ["verify", "--query", "--sql", SHAPES["lookup"].strip()]
+    if target:
+        args += ["--target", target]
+    code, out, err = run(root, *args)
+    assert code == 0, out + err
+    name = target or "ad-hoc"
+    assert "<input>" not in "\n".join(warning_lines(out)), out
+    assert [x for x in warning_lines(out) if f"{COUNT_STAR} on {name}:1 " in x], out
+    assert [x for x in out.splitlines() if x.startswith("Not checked")
+            and f"{COUNT_STAR} on {name}:1 " in x], out
+
+
+# -- round 7: the MCP first line says there is a warning (review S1) ----------------------
+
+def test_mcp_first_line_mentions_the_warning(tmp_path, isolated_home):
+    from truequery import mcp_server
+    root = shop(tmp_path / "s", "contract")
+    (root / "q.sql").write_text(SHAPES["lookup"], encoding="utf-8")
+    code, out, err = run(root, "verify", "--query", "q.sql")
+    first, error = mcp_server._database_status("truequery_verify_query", code, out, err)
+    assert not error
+    assert first.endswith("; warning: a declared key, not the data, keeps a COUNT(*) over an "
+                          "outer join quiet (see Warning below)"), first
+
+
+def test_mcp_first_line_has_no_warning_without_a_declared_clear(tmp_path, isolated_home):
+    from truequery import mcp_server
+    root = shop(tmp_path / "s", "contract")
+    (root / "q.sql").write_text(NOTHING_TO_CLEAR, encoding="utf-8")
+    code, out, err = run(root, "verify", "--query", "q.sql")
+    first, _ = mcp_server._database_status("truequery_verify_query", code, out, err)
+    assert "warning" not in first, first
+
+
+def test_mcp_tool_call_first_line_mentions_the_warning(tmp_path, isolated_home):
+    """Through the server itself, as an MCP client sees it."""
+    root = shop(tmp_path / "s", "contract")
+    (root / "q.sql").write_text(SHAPES["lookup"], encoding="utf-8")
+    from test_mcp_database_tools import call
+    text, is_error = call(root, "truequery_verify_query", {"path": "q.sql"})
+    assert not is_error
+    assert text.splitlines()[0].endswith("(see Warning below)"), text[:400]
+    assert LOOKUP_ADVICE in text, text
