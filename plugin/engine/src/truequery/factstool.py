@@ -2511,22 +2511,24 @@ MAP_SAYS = ("Tables that the facts measure as near-copies, or as likely to hold 
 
 
 def database_map(facts: Facts) -> tuple[str, list[list[str]]]:
-    """(the heading of every page, the blocks): each table once, by name;
-    a group stands where its first table would."""
+    """(the heading of every page, the blocks): what the map is, said on
+    the first page only, then each table once, by name; a group stands where
+    its first table would."""
     groups = _map_groups(facts)
     number = {id(t): n for n, (group, _) in enumerate(groups, 1) for t, _, _ in group}
     tables = facts.tables
     views = sum(t.entry["type"] == "view" for t in tables)
     cut = any(len(t.shown) > NAME_CHARS for t in tables)
-    head = "\n".join([first_line(facts), (
+    head = first_line(facts)
+    room = PAGE_CHARS - len(head) - 80        # as `pages` counts
+    firsts = {id(group[0][0]): (group, also) for group, also in groups}
+    blocks = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
+    blocks.append([
         f"Map: {F._plural(len(tables), 'table')}"
         + (f" ({views} of them {'a view' if views == 1 else 'views'})" if views else "")
         + f", each once, by name. {MAP_SAYS}"
         + (f" A name with … in it is longer than {NAME_CHARS} characters: `truequery facts "
-           "search` with a word of it gives it whole." if cut else ""))])
-    room = PAGE_CHARS - len(head) - 80        # as `pages` counts
-    firsts = {id(group[0][0]): (group, also) for group, also in groups}
-    blocks = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
+           "search` with a word of it gives it whole." if cut else "")])
     for t in sorted(tables, key=_by_name):
         if id(t) in firsts:
             group, also = firsts[id(t)]
@@ -3024,6 +3026,7 @@ def context_lines(root: str, config: dict) -> list[str]:
             F._plural(len(done), "table")
         out.append(f"FACTS: {SA.shown(name)}: {of} measured {when}"
                    + (" (the build isn't finished)" if going else "")
-                   + f"; `truequery facts search {option}<words>` (or the MCP tool "
-                     "truequery_facts) answers questions about them")
+                   + f"; `{f'truequery facts map {option}'.rstrip()}` lists every table, "
+                     f"`truequery facts search {option}<words>` finds some (or the MCP tool "
+                     "truequery_facts)")
     return out

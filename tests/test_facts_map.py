@@ -136,11 +136,28 @@ def test_a_group_is_never_cut_by_a_page(mid):
                 assert len([x for x in block if x.startswith("  - ")]) == int(m[3])
 
 
-def test_the_heading_says_what_the_map_is(mid):
-    head = mid.page().splitlines()[1]
+def test_the_first_page_says_what_the_map_is_and_the_others_dont(mid):
+    first, *later = mid.pages()
+    head = first.splitlines()[1]
     assert head.startswith(f"Map: {len(mid.tables())} tables, each once, by name.")
     assert "nobody has checked what they mean" in head
     assert "truequery facts table NAME" in head
+    for page in later:
+        lines = page.splitlines()
+        assert lines[0] == first.splitlines()[0]
+        assert ENTRY.match(lines[1]) or GROUP.match(lines[1])
+
+
+def test_context_names_the_map_with_a_second_connection(mid):
+    (mid.root / "DATA.md").write_text(S.DATA_MD.format(
+        spec="kind: sqlite, path: data/shop.sqlite}\n  other: {kind: sqlite, path: o.sqlite")
+        + "", encoding="utf-8")
+    text = mid.run("context")[1]
+    (mid.root / "DATA.md").write_text(S.DATA_MD.format(
+        spec="kind: sqlite, path: data/shop.sqlite"), encoding="utf-8")
+    [line] = [x for x in text.splitlines() if x.startswith("FACTS: shop:")]
+    assert "`truequery facts map --connection shop` lists every table, `truequery facts " \
+        "search --connection shop <words>` finds some" in line
 
 
 # -- groups -------------------------------------------------------------------------------
@@ -348,8 +365,9 @@ def test_one_table_and_an_empty_database_of_tables(tmp_path):
 def test_facts_without_tables_give_a_map_that_says_so():
     facts = T.Facts("shop", [T._database(dict(T._EMPTY), "sqlite", "main", True)])
     head, blocks = T.database_map(facts)
-    assert head.splitlines()[1].startswith("Map: 0 tables, each once, by name.")
-    assert blocks == [] and T.pages(head, blocks) == [head]
+    assert head == T.first_line(facts)
+    [[says]] = blocks
+    assert says.startswith("Map: 0 tables, each once, by name.")
 
 
 def test_a_view_is_listed_and_counted(shop):
@@ -371,7 +389,8 @@ def test_a_map_of_an_unfinished_build_says_so_first(tmp_path, monkeypatch):
     file.unlink()
     store.add_piece(piece, None)
     page = built.page()
-    assert page.splitlines()[2].startswith("The build isn't finished")
+    assert page.splitlines()[1].startswith("The build isn't finished")
+    assert page.splitlines()[2].startswith("Map: 1 table, each once")
     assert [name for name, _ in entries([page])] == ["orders"]
 
 
