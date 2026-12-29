@@ -189,7 +189,7 @@ def run_demo(keep: str | None = None) -> int:
 
     if rm_err is None and not still_exists:
         print(
-            "\nTemporary folder removed. Run `truequery demo --keep` to keep the files."
+            "\nTemporary folder removed. Run `uvx truequery demo --keep` to keep the files."
         )
     else:
         detail = f" ({rm_err})" if rm_err is not None else ""
@@ -283,14 +283,15 @@ def _execute_in_folder(project_root: Path, *, kept: bool) -> int:
             "Next steps",
             "----------",
             "Try it on your own SQL:",
-            "  truequery detect <file.sql>",
-            "  truequery verify --query <file.sql>   (in a project with DATA.md)",
+            "  uvx truequery detect <file.sql>",
+            "  uvx truequery verify --query <file.sql>   (in a project with DATA.md)",
             "Install the plugin (Claude Code or Muse Code):",
             "  claude plugin marketplace add Analytically-ai/truequery",
             "  claude plugin install truequery@analytically",
             "  Muse Code: https://github.com/Analytically-ai/truequery#muse-code",
             "MCP for Cursor, VS Code (Copilot), Codex, Antigravity (early access):",
-            "  uvx truequery mcp --print-config cursor|vscode|codex|antigravity",
+            "  uvx truequery mcp --print-config <client>",
+            "  (client: cursor, vscode, codex or antigravity)",
         ]
     else:
         summary_lines = [

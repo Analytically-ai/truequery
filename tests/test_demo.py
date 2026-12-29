@@ -79,7 +79,12 @@ def test_demo_shows_fanout_fixed_numbers_and_receipt(tmp_path, monkeypatch, caps
     assert "Install the plugin (Claude Code or Muse Code):" in out
     assert "claude plugin install truequery@analytically" in out
     assert "MCP for Cursor, VS Code (Copilot), Codex, Antigravity (early access):" in out
-    assert "uvx truequery mcp --print-config cursor|vscode|codex|antigravity" in out
+    assert "uvx truequery mcp --print-config <client>" in out
+    assert "(client: cursor, vscode, codex or antigravity)" in out
+    # Every suggested command pastes into a shell as one command.
+    steps = out.split("Next steps", 1)[1]
+    assert "|" not in steps
+    assert "uvx truequery detect <file.sql>" in out
     assert "Other agents (Muse Code" not in out
 
     assert "Temporary folder removed." in out
