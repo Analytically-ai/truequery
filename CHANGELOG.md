@@ -40,6 +40,35 @@
   this repo yet; the install pages come with those agents' items. `--check`
   fails, listing the files, when a committed package differs from a fresh
   build; the new `packages` CI job runs it. Nothing changes for users.
+- **dbt tests become declared facts.** TrueQuery reads a dbt project's
+  `target/manifest.json` (manifest v10 or later; never runs dbt). Its
+  `unique`, `not_null`, `relationships`, `accepted_values` and
+  `dbt_utils.unique_combination_of_columns` tests on models, seeds,
+  snapshots and sources become keys, not-null columns, links and allowed
+  values, marked as declared by the project. New command
+  `truequery dbt facts` lists every test with its fact or the reason it
+  gives none (disabled, warn only, a `where:` filter, a singular test, and
+  more). `truequery facts table NAME` shows them beside the measured facts.
+  See `docs/dbt.md`.
+
+  **What changed for you:** in a dbt project with a manifest,
+  `verify --query` and the hook's result checks take a table's key from
+  the manifest when no confirmed contract names that table and the
+  database declares none, and only when the name the query writes resolves
+  on the connection to the table the test is on. So `result/join-fanout`
+  can now find a double count (exit 1) where it said "no confirmed key"
+  before. `verify --query` and a hook finding name the keys taken from the
+  manifest, and say when the manifest is out of date (a project file newer
+  than it, or one it lists gone); `key_source` in `--json` and the evidence
+  says where each key came from. `--dbt-manifest PATH` gives the file. The checker also
+  adds the manifest's keys to those it reads from schema YAML.
+
+  Also: the double-counting fix text now quotes a key column whose name
+  isn't plain lower case (`o."OrderID"`, `b."Order ID"`), with or
+  without dbt; the database's own primary key is used before a dbt test's.
+  When a contract, the database or the manifest gives a table several keys,
+  the double-counting check takes the one the query's `COUNT` counts (else
+  one its `GROUP BY` holds), not the first by name, and names it.
 
 ## 0.5.0 (2026-12-21)
 
