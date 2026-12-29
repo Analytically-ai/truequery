@@ -887,11 +887,14 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         if waived.excepted:
             out["excepted"] = waived.excepted
         out["session_recorded"] = recorded
-        out["warnings"] = warnings
         # The static findings a declared key alone kept quiet, not checked
-        # against the data (as `review`'s not_checked.declared_clears).
+        # against the data (as `review`'s not_checked.declared_clears), and
+        # until W3-4b a warning too.
         out["declared_clears"] = RP.clear_items(
             c for c in clears if c["rule"] == RC.COUNT_STAR)
+        clear_warning = RP.declared_clear_warning(out["declared_clears"])
+        warnings = [*warnings, clear_warning] if clear_warning else warnings
+        out["warnings"] = warnings
         # Names only, as in the text receipt's Changed lines.
         if user_config:
             out["user_config_changed"] = RP.user_config_json(user_config)

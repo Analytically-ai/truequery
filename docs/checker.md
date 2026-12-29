@@ -238,9 +238,12 @@ this way is listed in `result_checks` under its own rule name, with
 database or a measured key doesn't change it, and a contract's or dbt
 test's key on the joined table's `ON` columns keeps it quiet as offline.
 `verify --query` then prints the same offline line (and lists it under
-`declared_clears` in `--json`); the per-edit and end-of-turn hooks say
-nothing, as offline. A `RIGHT JOIN` is read the other way round: its left
-side is the one that can be NULL.
+`declared_clears` in `--json`) and, because the key wasn't checked against
+the data, a warning with it (`Warning` in the receipt, `warnings` in
+`--json`; the exit code doesn't change). The end-of-turn hook says the same
+warning once per file text, without blocking; the per-edit hook says
+nothing new. A `RIGHT JOIN` is read the other way round: its left side is
+the one that can be NULL.
 
 A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when

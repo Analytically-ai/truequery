@@ -472,6 +472,21 @@ def settled_token(rule: str, signature) -> str:
     return f"{rule} {json.dumps(signature or [], separators=(',', ':'))}"
 
 
+# Until W3-4b checks it on the data (owner, 2026-12-29), a `COUNT(*)` over
+# an outer join that only a declared key keeps quiet is also a warning in
+# `verify --query` and at the hook's end of turn.
+COUNT_STAR_CLEAR_ADVICE = ("If that key may not hold in the data, count the "
+                           "nullable side's key instead of COUNT(*).")
+
+
+def declared_clear_warning(items) -> str | None:
+    """The warning's text for count-star findings a declared key alone kept
+    quiet (no label: the caller adds `Warning` or `[TrueQuery] warning:`)."""
+    if not items:
+        return None
+    return f"{'; '.join(items)}: {DECLARED_CLEAR} {COUNT_STAR_CLEAR_ADVICE}"
+
+
 def declared_clear_line(items) -> str | None:
     """The one offline line for results cleared only by a declared key."""
     if not items:
@@ -970,9 +985,13 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
                          offline_clears=()) -> str:
     """The receipt for one `verify --query` run. `offline_clears`: static
     findings a declared key alone kept quiet that no check on the data
-    decided (`sql/count-star-after-left-join`): the offline line."""
+    decided (`sql/count-star-after-left-join`): a warning, and the offline
+    line."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
+    clear_warning = declared_clear_warning(clear_items(offline_clears))
+    if clear_warning:
+        lines.append(f"{'Warning':<13}{clear_warning}")
     # A static finding a declared key kept quiet offline, raised here after
     # the key's check on the data, is one of the static checks' (S8).
     static_counts = dict(static_counts)

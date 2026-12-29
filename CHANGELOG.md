@@ -118,7 +118,9 @@
   change it, and a contract's or dbt test's key keeps it quiet as before.
   When only such a key keeps it quiet, `verify --query` now prints the
   offline line too ("cleared by a declared key, not checked against the
-  data"), and `--json` lists it under `declared_clears`.
+  data") and the same words as a warning (exit code unchanged); `--json`
+  lists it under `declared_clears` and `warnings`. The hook says that
+  warning at the end of the turn, once per file text, without blocking.
 
   Also: a `COUNT` of joined rows grouped by another key of the table than
   the one it counts passes, as grouping by the counted key does. A
