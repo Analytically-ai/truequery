@@ -1,0 +1,27 @@
+{
+  "truequery": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "uvx --from truequery==0.5.0 truequery hook --harness antigravity",
+            "type": "command"
+          }
+        ],
+        "matcher": "^write_file$|^edit_file$|^write_to_file$|^replace_file_content$|^multi_replace_file_content$|^run_command$"
+      }
+    ],
+    "SessionStart": [
+      {
+        "command": "uvx --from truequery==0.5.0 truequery hook --harness antigravity",
+        "type": "command"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "uvx --from truequery==0.5.0 truequery hook --harness antigravity",
+        "type": "command"
+      }
+    ]
+  }
+}

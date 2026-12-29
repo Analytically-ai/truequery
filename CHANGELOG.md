@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Antigravity hooks (`truequery hook --harness antigravity` and
+  `packages/antigravity/hooks.json`):** the Antigravity plugin's hooks check
+  edited SQL and SQLite/DuckDB query runs, append findings to tool output, and
+  send open findings back at the end of the turn (re-checking edits in
+  continued turns up to the engine's chain limit). The package's hooks need the
+  release that ships this option (`0.5.0` on PyPI does not have
+  `--harness antigravity`).
 - **A smoke test in `smoke/`:** a planted double count, its clean twin
   and one prompt to give any coding agent. `python smoke/run.py` builds a
   small SQLite shop and checks both drafts without a model; `python
