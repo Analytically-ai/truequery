@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from test_w3_4_fix3_count_star import LINE, LOOKUP, PARENT, shop
+from test_w3_4_fix3_count_star import LINE, shop
 from test_w3_4_measured_keys import run
 from truequery import mcp_server, resultcheck as RC
 
@@ -80,17 +80,22 @@ def test_budget_out_before_the_lookup_is_not_no_confirmed_key(tmp_path, isolated
 # -- S5: review after verify --------------------------------------------------------
 
 def test_review_drops_the_offline_line_for_a_file_verify_settled(tmp_path, isolated_home):
-    root = shop(tmp_path / "s", keys="contract")
-    (root / "q.sql").write_text(LOOKUP, encoding="utf-8")
+    """A group-by finding a declared key kept quiet offline, which verify
+    then checks on the data (the split leaves COUNT(*) out of this)."""
+    from test_w3_4_declared_static import declared, shades
+    root = declared(tmp_path, "none")
+    shades(root)
     code, out, err = run(root, "review")
     assert LINE in out, out + err                    # offline: the line
-    code, out, err = run(root, "verify", "--query", "q.sql")
+    code, out, err = run(root, "verify", "--query", "grouped.sql")
     assert code == 0, out + err
     code, out, err = run(root, "review")
-    assert LINE not in out, out
-    (root / "q.sql").write_text(LOOKUP.replace("'Blue'", "'Red'"), encoding="utf-8")
+    assert "sql/group-by-bare-column on grouped.sql" not in out, out
+    text = (root / "grouped.sql").read_text(encoding="utf-8")
+    (root / "grouped.sql").write_text(text.replace("COUNT(*)", "COUNT(h.id)"),
+                                      encoding="utf-8")
     code, out, err = run(root, "review")
-    assert LINE in out, out                          # a changed text: back
+    assert "sql/group-by-bare-column on grouped.sql" in out, out   # changed: back
 
 
 # -- S6: MCP's first line points at Not verified ------------------------------------
@@ -108,23 +113,23 @@ def test_mcp_first_line_points_at_not_verified():
 # -- S8: wording ----------------------------------------------------------------------
 
 def test_the_checked_line_counts_a_raised_static_finding(tmp_path, isolated_home):
-    root = shop(tmp_path / "s", keys="contract")
-    code, out = text_verify(root, PARENT)
-    assert code == 1
+    from test_w3_4_declared_static import declared, shades
+    root = declared(tmp_path, "none")
+    shades(root, repeat=True)
+    code, out, err = run(root, "verify", "--query", "grouped.sql")
+    assert code == 1, out + err
     [checked] = [ln for ln in out.splitlines() if ln.startswith("Checked ")]
     assert "static checks (no findings)" not in checked, out
 
 
 def test_keys_used_never_calls_a_key_that_doesnt_hold_confirmed(tmp_path, isolated_home):
-    root = shop(tmp_path / "s", keys="contract")
-    con = sqlite3.connect(root / "shop.sqlite")
-    con.execute("INSERT INTO colours VALUES (1, 'Blue')")
-    con.commit()
-    con.close()
-    code, out = text_verify(root, LOOKUP)
-    assert code == 1, out
+    from test_w3_4_declared_static import declared, shades
+    root = declared(tmp_path, "none")
+    shades(root, repeat=True)
+    code, out, err = run(root, "verify", "--query", "grouped.sql")
+    assert code == 1, out + err
     for ln in out.splitlines():
-        if ln.startswith("Keys used") and "colours (id)" in ln:
+        if ln.startswith("Keys used") and "shades (code)" in ln:
             assert "doesn't hold on the data" in ln, ln
 
 

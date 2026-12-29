@@ -1,8 +1,7 @@
-"""W3-4 fix round 1, the hook's half: at Stop, a static
-`sql/count-star-after-left-join` finding is dropped when the hook's own
-result check of the same text found every LEFT JOIN it flags matched on a
-key of the joined table (as `verify --query` replaces it), and a measured
-key that doesn't hold now gets its own words at Stop."""
+"""W3-4 at Stop: a measured key that doesn't hold now gets its own words.
+Since the owner's split (round 5), a static `sql/count-star-after-left-join`
+finding at Stop is the static rule, as on W2-7: the hook's result checks
+never drop it."""
 
 from __future__ import annotations
 
@@ -42,24 +41,15 @@ def session_with(root, rel, harness="claude"):
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex", "muse"])
-def test_stop_drops_count_star_settled_by_the_databases_key(tmp_path, isolated_home,
-                                                            harness):
-    root = colour_project(tmp_path / "h", primary_key=True)
-    out = session_with(root, "share.sql", harness)
-    assert RULE not in out, out
-    session = json.loads((root / ".truequery" / "session.json").read_text())
-    assert session["result_checks"]["share.sql"]["count_star_settled"] is True
-
-
-@pytest.mark.parametrize("harness", ["claude", "codex", "muse"])
-def test_stop_keeps_count_star_the_data_doesnt_settle(tmp_path, isolated_home, harness):
-    """Fix round 4: no key is needed, the data decides. Joined off the
-    key (one colour row per label, but heroes don't repeat their names),
-    Stop still names the finding."""
-    root = colour_project(tmp_path / "h", primary_key=False)
-    (root / "share.sql").write_text(
-        "SELECT COUNT(*) AS n FROM heroes h LEFT JOIN colours c ON c.label = h.name\n",
-        encoding="utf-8")
+@pytest.mark.parametrize("keys", ["database", "none", "measured"])
+def test_stop_names_count_star_whatever_key_the_data_has(tmp_path, isolated_home,
+                                                          harness, keys):
+    """The owner's split (round 5): no key in the database or the facts
+    file, and no count on the data, keeps COUNT(*) over an outer join
+    quiet at Stop: as on W2-7, Stop names it (no declared key here)."""
+    root = colour_project(tmp_path / "h", primary_key=keys == "database")
+    if keys == "measured":
+        measure(root)
     out = session_with(root, "share.sql", harness)
     assert RULE in out, out
     session = json.loads((root / ".truequery" / "session.json").read_text())
@@ -67,34 +57,13 @@ def test_stop_keeps_count_star_the_data_doesnt_settle(tmp_path, isolated_home, h
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex", "muse"])
-def test_stop_drops_count_star_the_data_settles_without_a_key(tmp_path, isolated_home,
-                                                              harness):
-    root = colour_project(tmp_path / "h", primary_key=False)
-    out = session_with(root, "share.sql", harness)
-    assert RULE not in out, out
-    session = json.loads((root / ".truequery" / "session.json").read_text())
-    assert session["result_checks"]["share.sql"]["count_star_settled"] is True
-
-
-def test_stop_drops_count_star_settled_by_a_measured_key(tmp_path, isolated_home):
-    root = colour_project(tmp_path / "h", primary_key=False)
-    measure(root)
-    assert RULE not in session_with(root, "share.sql")
-
-
-def test_a_changed_text_brings_the_finding_back(tmp_path, isolated_home):
-    """The settled mark is for the text that was checked: once the file
-    changes, Stop checks it again (here: still settled), and a text joined
-    off the key is flagged."""
+def test_stop_keeps_count_star_joined_off_the_key(tmp_path, isolated_home, harness):
     root = colour_project(tmp_path / "h", primary_key=True)
-    assert RULE not in session_with(root, "share.sql")
     (root / "share.sql").write_text(
-        "SELECT COUNT(*) AS n FROM heroes h LEFT JOIN colours c "
-        "ON c.label = h.name\n", encoding="utf-8")
-    sid = "w3-4-stop-claude-share.sql"
-    hook(root, "PostToolUse", sid, tool_name="Write",
-         tool_input={"file_path": str(root / "share.sql")})
-    assert RULE in hook(root, "Stop", sid)
+        "SELECT COUNT(*) AS n FROM heroes h LEFT JOIN colours c ON c.label = h.name\n",
+        encoding="utf-8")
+    out = session_with(root, "share.sql", harness)
+    assert RULE in out, out
 
 
 def test_stop_says_a_measured_key_wasnt_re_confirmed(tmp_path, isolated_home):

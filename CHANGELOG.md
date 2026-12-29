@@ -101,9 +101,9 @@
   `sql/group-by-bare-column` when a declared key in the `GROUP BY` keeps it
   quiet: `verify --query` and the hook's result checks check the key first,
   so a contract or dbt key that repeats now gives the finding (exit 1)
-  there. `sql/count-star-after-left-join` is decided on the data whatever
-  the key (below). Offline, `detect` and `review` still trust the key and
-  add one line: "cleared by a declared key, not checked against the data."
+  there. `sql/count-star-after-left-join` isn't checked on the data
+  (below). Offline, `detect` and `review` still trust the key and add one
+  line: "cleared by a declared key, not checked against the data."
   `review` leaves that line out for a file whose current text a check on
   the data settled with the same declared keys.
 
@@ -112,31 +112,13 @@
   the double-counting finding becomes a warning that the key wasn't
   re-confirmed (exit 0), where before it stayed a finding (exit 1).
 
-  **What changed for you, `COUNT(*)` over an outer join:** `verify --query`
-  and the hook's result checks decide `sql/count-star-after-left-join` on
-  the data, not from a key: one counting query per outer join, inside the
-  checks' query budget, with the query's own `ON` as written and its
-  filters on the kept side. It passes when both hold: the join keeps one
-  row per kept row (as many rows after it as before), and the kept side's
-  `ON` values repeat (many rows share one joined row: a lookup). Otherwise
-  the finding stands (exit 1), whatever any key says: an `ON` that meets
-  several rows (`UPPER(r.code) = c.region_code` over codes that differ only
-  in case, a name with no table that is the joined table's own column, a
-  text code compared with a number, a CTE that changes the key), and each
-  customer joined to their orders (`customers LEFT JOIN orders ON
-  o.cust_code = c.cust_code`), where each customer holds a different value.
-  A view, a CTE or a subquery on either side is counted as the query writes
-  it. A key, from any source, no longer settles it, so a lookup with no key
-  anywhere can now pass (exit 0) where it was a finding, a lookup whose
-  kept rows each hold a different value stays one, and so does a
-  one-to-one join. A `FULL JOIN`, or a `RIGHT JOIN` whose left side is
-  several tables, stays a finding. When the budget or the time cap runs out
-  first, a line says the key wasn't re-confirmed: beside the finding
-  (exit 1), or, when only a contract or dbt key kept it quiet offline, as
-  a warning (exit 0). The end-of-turn hook drops the finding once its own
-  check of the same text passed. `detect` and `review` are unchanged. A
-  `RIGHT JOIN` is read the other way round: its left side is the one that
-  can be NULL.
+  **What changed for you, `COUNT(*)` over an outer join:** in `verify
+  --query` and the hook, `sql/count-star-after-left-join` stays the static
+  rule, as in `detect`: a key in the database or a measured key doesn't
+  change it, and a contract's or dbt test's key keeps it quiet as before.
+  When only such a key keeps it quiet, `verify --query` now prints the
+  offline line too ("cleared by a declared key, not checked against the
+  data"), and `--json` lists it under `declared_clears`.
 
   Also: a `COUNT` of joined rows grouped by another key of the table than
   the one it counts passes, as grouping by the counted key does. A

@@ -1023,13 +1023,7 @@ class _Pass:
                 "rule": slug, "line": line, "why": why, "fix": fix,
                 "keys": [{"table": k["table"], "key": k["key"],
                           "source": k["source"],
-                          "node": self._sql(k["node"]),
-                          **({"pinned": k["pinned"], "join": k["join"],
-                              "kept": [{"table": x["table"],
-                                        "node": self._sql(x["node"]),
-                                        "column": x["column"]}
-                                       for x in k["kept"]]}
-                             if "pinned" in k else {})} for k in keys]})
+                          "node": self._sql(k["node"])} for k in keys]})
 
 
 @contextlib.contextmanager

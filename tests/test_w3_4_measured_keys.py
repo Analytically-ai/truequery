@@ -448,32 +448,22 @@ def test_detect_still_flags_count_star_without_data(tmp_path, isolated_home):
     assert code == 1 and "sql/count-star-after-left-join" in out
 
 
-def test_verify_replaces_count_star_on_the_databases_key(tmp_path, isolated_home):
-    root = colour_project(tmp_path / "h", primary_key=True)
+@pytest.mark.parametrize("measured", [False, True], ids=["database", "measured"])
+def test_verify_keeps_count_star_whatever_key_the_data_has(tmp_path, isolated_home,
+                                                           measured):
+    """The owner's split (round 5): a key in the database or one measured
+    by init --from-db --measure doesn't touch COUNT(*) over an outer join
+    in verify; the static finding stands, as on W2-7 (exit 1), and no
+    count-star line or counting query is added."""
+    root = colour_project(tmp_path / "h", primary_key=not measured)
+    if measured:
+        measure(root)
     code, out, _ = run(root, "verify", "--query", "share.sql")
-    assert code == 0, out
-    assert "[sql/count-star-after-left-join]" not in out
-    assert ("COUNT(*) counts each row once: checked on the data, the LEFT JOIN of "
-            "colours keeps one row per heroes row") in out
+    assert code == 1 and "[sql/count-star-after-left-join]" in out, out
+    assert "checked on the data" not in out
     code, doc = verify(root, "share.sql")
-    assert not [f for f in doc["static_findings"]
-                if f["rule"] == "sql/count-star-after-left-join"]
-    [passed] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    assert passed["status"] == "pass" and "key_source" not in passed["metrics"]
-
-
-def test_verify_replaces_count_star_with_or_without_a_measured_key(tmp_path, isolated_home):
-    """Fix round 4: the data decides COUNT(*), so a measured key changes
-    nothing: the same pass before and after measuring, naming no key."""
-    root = colour_project(tmp_path / "h", primary_key=False)
-    code, before = verify(root, "share.sql")
-    measure(root)
-    code2, doc = verify(root, "share.sql")
-    assert code == code2 == 0
-    [a] = [c for c in before["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    [passed] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    assert a["why"] == passed["why"] and passed["status"] == "pass"
-    assert "measured" not in passed["why"] and "key_source" not in passed["metrics"]
+    assert [f["rule"] for f in doc["static_findings"]] == ["sql/count-star-after-left-join"]
+    assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
 
 
 def test_count_star_stays_when_the_measured_key_repeats_now(tmp_path, isolated_home):
@@ -499,18 +489,17 @@ def test_count_star_stays_when_the_join_is_not_on_the_key(tmp_path, isolated_hom
     assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
 
 
-def test_count_star_over_a_right_join_reads_its_left_side(tmp_path, isolated_home):
-    """Since W3-3 a RIGHT JOIN's nullable side is its left item: here
-    colours, joined on its key, so heroes are counted once each (fix round
-    3; before the rebase this test said a RIGHT JOIN is never settled)."""
+def test_count_star_over_a_right_join_is_the_static_rule(tmp_path, isolated_home):
+    """W3-3 reads a RIGHT JOIN's left item as the nullable side; with no
+    declared key the static finding stands in verify (the split)."""
     root = colour_project(tmp_path / "h", primary_key=True)
     (root / "share.sql").write_text(
         "SELECT COUNT(*) AS n FROM colours c "
         "RIGHT JOIN heroes h ON c.id = h.colour_id\n", encoding="utf-8")
     code, doc = verify(root, "share.sql")
-    [line] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    assert line["status"] == "pass" and "the RIGHT JOIN of colours keeps one row per heroes row" in line["why"]
-    assert code == 0
+    assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
+    assert "sql/count-star-after-left-join" in [f["rule"] for f in doc["static_findings"]]
+    assert code == 1
 
 
 def test_cli_module_still_imports():
@@ -549,23 +538,3 @@ def test_a_key_that_doesnt_hold_now_settles_no_average(club):
     # still holds: that one is a finding.
     [orders] = [c for c in fanout(doc) if c["metrics"].get("table") == "orders"]
     assert orders["status"] == "fail" and code == 1
-
-
-def test_count_star_rests_on_no_key(tmp_path, isolated_home):
-    """A dbt tier gives colours two keys, (label) first by name. Fix round
-    4: neither is used; the pass comes from the two counts on the data."""
-    import time as _time
-    from truequery import adapters
-    root = colour_project(tmp_path / "h", primary_key=False)
-    cfg = P.load_config(str(root))
-    adapter = adapters.connect(str(root), "club", cfg["connections"])
-    try:
-        runner = RC.Runner(adapter, "sqlite", 100, 5_000, _time.monotonic())
-        keys = RC.KeyIndex({}, [(RC.DBT, {"colours": [["label"], ["id"]]})])
-        [passed] = RC.check_count_star(COUNT_STAR, runner, keys, "share.sql", "club")
-    finally:
-        adapter.close()
-    assert passed.status == "pass"
-    assert "key" not in passed.metrics and "key_source" not in passed.metrics
-    assert passed.metrics["kept_rows"] == passed.metrics["joined_rows"]
-    assert "checked on the data" in passed.why

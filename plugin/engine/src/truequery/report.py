@@ -437,18 +437,24 @@ def declared_clear_items(results, result_checks: dict | None = None) -> list[str
     settled = {(item.get("file"), token)
                for item in (result_checks or {}).get("checked") or []
                for token in item.get("declared_settled") or []}
+    return clear_items(c for r in results
+                       for c in getattr(r, "declared_clears", None) or []
+                       if (c["file"], settled_token(c["rule"], declared_signature(c)))
+                       not in settled)
+
+
+def clear_items(clears) -> list[str]:
+    """The items of the offline line, one per static finding a declared
+    key alone kept quiet (engine's `declared_clears`), said once each."""
     out = []
-    for r in results:
-        for c in getattr(r, "declared_clears", None) or []:
-            if (c["file"], settled_token(c["rule"], declared_signature(c))) in settled:
-                continue
-            keys = "; ".join(
-                f"{k['table']} ({', '.join(k['key'])}) from "
-                f"{_CLEAR_SOURCE.get(k['source'], 'a dbt test')}"
-                for k in c["keys"])
-            item = f"{c['rule']} on {c['file']}:{c['line']} (key {keys})"
-            if item not in out:
-                out.append(item)
+    for c in clears:
+        keys = "; ".join(
+            f"{k['table']} ({', '.join(k['key'])}) from "
+            f"{_CLEAR_SOURCE.get(k['source'], 'a dbt test')}"
+            for k in c["keys"])
+        item = f"{c['rule']} on {c['file']}:{c['line']} (key {keys})"
+        if item not in out:
+            out.append(item)
     return out
 
 
@@ -960,8 +966,11 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
                          evidence: str | None = None,
                          warnings=(), waivers=None, changed=None,
                          invalid=(), user_config=None,
-                         record_missing: str | None = None) -> str:
-    """The receipt for one `verify --query` run."""
+                         record_missing: str | None = None,
+                         offline_clears=()) -> str:
+    """The receipt for one `verify --query` run. `offline_clears`: static
+    findings a declared key alone kept quiet that no check on the data
+    decided (`sql/count-star-after-left-join`): the offline line."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
     # A static finding a declared key kept quiet offline, raised here after
@@ -988,6 +997,9 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
         lines.append(keys_line)
     lines.extend(result_not_verified_lines(checks))
     lines.extend(result_not_checked_lines(checks))
+    clear = declared_clear_line(clear_items(offline_clears))
+    if clear:
+        lines.append(clear)
     lines.extend(f"{'Not checked':<13}{text}" for text in invalid)
     lines.extend(result_override_lines(list(overrides)))
     lines.extend(waiver_lines(waivers, report.target))

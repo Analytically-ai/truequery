@@ -457,14 +457,9 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             timeout_ms=timeout_ms, started=started, metrics=auto.metrics,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
             contracts=contracts, reconcile=reconcile_plans,
-            # A COUNT(*) over outer joins the data shows are lookups that
-            # keep one row per kept row: Stop then drops the static finding
-            # for this text, as verify --query does (hook.py,
-            # `_count_star_settled`).
-            # Files only: Stop never sees an inline query.
-            count_star=rel is not None,
             # A static finding only a declared key kept quiet is decided
-            # on the data here, as verify --query does.
+            # on the data here, as verify --query does (COUNT(*) over an
+            # outer join stays the static rule: the owner's split).
             declared_clears=_declared_clears(root, rel, sql, kind))
         checks = RC.note_auto(checks, auto)
     finally:
@@ -507,10 +502,6 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         entry["by"] = "hook"
         if capped:
             entry["capped"] = True
-        if any(c.rule == RC.COUNT_STAR and c.status == "pass" for c in checks):
-            entry["count_star_settled"] = True
-        else:
-            entry.pop("count_star_settled", None)
         settled = RC.declared_settled(checks)
         if settled:
             entry["declared_settled"] = settled

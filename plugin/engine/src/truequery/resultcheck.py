@@ -41,7 +41,7 @@ VALUE = "result/value-not-in-column"     # answercheck.py
 NULL_INPUT = "result/null-input-column"  # answercheck.py
 RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL, VALUE, NULL_INPUT)
 METRIC = "result/metric-reconciles"     # --metric, or a column named after one (resultmetric.py)
-COUNT_STAR = "sql/count-star-after-left-join"   # static; see check_count_star
+COUNT_STAR = "sql/count-star-after-left-join"   # static only (the split: W3-4b)
 RECONCILE = "result/row-reconciliation"  # verify --reconcile, or reconciles_with (reconcile.py)
 OVERRIDABLE = RULES + (METRIC, RECONCILE)
 RETRY_CAP = 3
@@ -2006,295 +2006,6 @@ def _fanout_fix(shape, alias, name, key, measures, window=False,
             f"({keytext}) in a CTE or subquery before the join")
 
 
-@dataclass
-class JoinCount:
-    """What the data said about one outer join under a COUNT(*): "pass"
-    (each kept row meets at most one row, and many kept rows share one:
-    the lookup way), "stands" (the finding stays: `why`), or "unverified"
-    (a cap stopped the counting query: `why`)."""
-    status: str
-    join: str            # LEFT or RIGHT (FULL never gets this far)
-    side: str            # the nullable side, as the text names it
-    kept: str            # the kept side, as the text names it
-    why: str = ""
-    metrics: dict = field(default_factory=dict)
-
-
-def count_star_on_data(sql: str, runner) -> list:
-    """For each outer join under a COUNT(*) that the SQL doesn't build to
-    match once (`_matches_once_by_construction`), one counting query on
-    the data, inside the result checks' budget, with the query's own ON
-    as written and its filters on the kept side (owner and lead,
-    2026-12-25): the rows of the kept side before the join and after it,
-    and whether the kept side's ON values repeat. No key is used: a key,
-    from any source, says nothing about an ON that isn't a bare key, nor
-    about which way the join goes. [] when nothing needs deciding."""
-    from truequery.checks import sql as S
-    try:
-        tree = sqlglot.parse_one(sql, read=runner.dialect)
-    except Exception:  # noqa: BLE001 - unreadable: the static finding stands
-        tree = None
-    if tree is None:
-        return [JoinCount("stands", "LEFT", "the joined table", "the other side",
-                          "the query couldn't be read again for the check")]
-    out, seen = [], set()
-    for count in tree.find_all(exp.Count):
-        arg = count.this
-        if not (isinstance(arg, exp.Star) or (
-                isinstance(arg, exp.Literal) and arg.name == "1")):
-            continue
-        sel = S._owning_select(count)
-        if sel is None or id(sel) in seen or not S._outer_joins(sel):
-            continue
-        seen.add(id(sel))
-        for join, side in S._nullable_sides(sel):
-            if side is not None and S._matches_once_by_construction(
-                    join, sel, side):
-                continue
-            out.append(_join_on_data(sel, join, side, runner))
-    return out
-
-
-def _side_name(item) -> str:
-    if isinstance(item, exp.Table) and item.name:
-        return table_label(item)
-    return getattr(item, "alias_or_name", "") or "a subquery"
-
-
-def _with_clause(sel, dialect: str) -> tuple[str, str | None]:
-    """("WITH ... ", None) with every CTE the SELECT can see, outermost
-    first, so a CTE on either side runs as the query wrote it; ("", why)
-    when that can't be exact (a recursive WITH, a name used twice)."""
-    withs, node = [], sel
-    while node is not None:
-        w = node.args.get("with_") if hasattr(node, "args") else None
-        if w is not None:
-            withs.append(w)
-        node = node.parent
-    ctes, names = [], set()
-    for w in reversed(withs):
-        if w.args.get("recursive"):
-            return "", "the query's WITH is recursive, so its rows can't be counted apart"
-        for cte in w.expressions:
-            name = cte.alias_or_name.lower()
-            if name in names:
-                return "", (f"two CTEs are called {cte.alias_or_name}, so the "
-                            "join's sides can't be run apart as written")
-            names.add(name)
-            ctes.append(cte.sql(dialect=dialect))
-    return ("WITH " + ", ".join(ctes) + " " if ctes else ""), None
-
-
-def _plain_expr(node) -> bool:
-    """No subquery, aggregate or window inside: the expression reads the
-    current row only."""
-    return not any(isinstance(n, (exp.Subquery, exp.Exists, exp.Select,
-                                  exp.AggFunc, exp.Window))
-                   for n in node.walk())
-
-
-def _join_on_data(sel, join, side, runner) -> JoinCount:
-    from truequery.checks import sql as S
-    dialect = runner.dialect
-    kind = S._join_side(join)
-    joins = list(sel.args.get("joins") or [])
-    from_ = sel.args.get("from_")
-    first = from_.this if from_ is not None else None
-    side_name = _side_name(side) if side is not None else "the rows to its left"
-    if kind == "FULL":
-        return JoinCount("stands", kind, side_name, "the other side",
-                         "a FULL JOIN keeps the unmatched rows of both sides")
-    if side is None or first is None:
-        return JoinCount("stands", kind, side_name, "the other side",
-                         "the RIGHT JOIN's other side is several tables, so its "
-                         "rows can't be counted apart")
-    i = next(n for n, j in enumerate(joins) if j is join)
-    if kind == "LEFT":
-        kept_items = [first] + [j.this for j in joins[:i]]
-        before = "FROM " + " ".join([first.sql(dialect=dialect)]
-                                    + [j.sql(dialect=dialect) for j in joins[:i]])
-        after = before + " " + join.sql(dialect=dialect)
-    else:   # RIGHT, the first join: its left item is the nullable side
-        kept_items = [join.this]
-        before = "FROM " + join.this.sql(dialect=dialect)
-        after = "FROM " + first.sql(dialect=dialect) + " " + join.sql(dialect=dialect)
-    kept_name = (_side_name(kept_items[0]) if len(kept_items) == 1
-                 else "the rows to its left")
-    # "customers row(s)", or for several tables "row(s) to its left".
-    one, many = ((f"{kept_name} row", f"{kept_name} rows") if len(kept_items) == 1
-                 else ("row to its left", "rows to its left"))
-    base = JoinCount("stands", kind, side_name, kept_name)
-    with_sql, why = _with_clause(sel, dialect)
-    if why:
-        return replace(base, why=why)
-    kept_aliases = {S._alias_key(item) for item in kept_items} - {""}
-    side_alias = S._alias_key(side)
-
-    def qualified_in(col, aliases) -> bool:
-        table = col.args.get("table")
-        return table is not None and S._ident_key(table) in aliases
-
-    on = join.args.get("on")
-    outside = [c for c in (on.find_all(exp.Column) if on is not None else [])
-               if c.args.get("table") is not None and S._owning_select(c) is sel
-               and not qualified_in(c, kept_aliases | {side_alias})]
-    if outside:
-        # A column of an outer query (a correlated subquery): the join
-        # can't be counted apart from it.
-        return replace(base, why=(
-            f"the ON reads {outside[0].sql(dialect=dialect)}, from outside the "
-            "join, so its rows can't be counted apart"))
-    # The kept side's half of each top-level equality of the ON (or the
-    # USING list): its values tell which way the join goes.
-    exprs = []
-    if join.args.get("using"):
-        for ident in join.args["using"]:
-            name = ident.name if hasattr(ident, "name") else ""
-            alias = kept_items[0].alias_or_name if len(kept_items) == 1 else ""
-            if not name or not alias:
-                continue   # several tables on the kept side: whose column?
-            exprs.append(exp.column(
-                exp.to_identifier(name, quoted=not _PLAIN_NAME.fullmatch(name)),
-                table=exp.to_identifier(alias, quoted=not _PLAIN_NAME.fullmatch(alias))
-            ).sql(dialect=dialect))
-    for conj in S._conjuncts(join.args.get("on")):
-        if not isinstance(conj, (exp.EQ, exp.NullSafeEQ)):
-            continue
-        for a, b in ((conj.left, conj.right), (conj.right, conj.left)):
-            a_cols, b_cols = list(a.find_all(exp.Column)), list(b.find_all(exp.Column))
-            if a_cols and all(qualified_in(c, {side_alias}) for c in a_cols) \
-                    and b_cols and _plain_expr(b) \
-                    and all(qualified_in(c, kept_aliases) for c in b_cols):
-                # An unqualified name may be either side's column (R2-B1:
-                # `r.code = label` is regions' label): never read as kept.
-                text = b.sql(dialect=dialect)
-                if text not in exprs:
-                    exprs.append(text)
-    if not exprs:
-        return replace(base, why=(
-            f"the ON sets no column of {side_name} equal to a value of "
-            f"{kept_name}, so which way the join goes can't be told"))
-    # The query's filters that read only the kept side count: they keep
-    # the same rows before the join and after it.
-    filters = []
-    where = sel.args.get("where")
-    for conj in S._conjuncts(where.this if where is not None else None):
-        cols = list(conj.find_all(exp.Column))
-        if cols and _plain_expr(conj) and all(qualified_in(c, kept_aliases) for c in cols):
-            filters.append(f"({conj.sql(dialect=dialect)})")
-    cond = " WHERE " + " AND ".join(filters) if filters else ""
-    filled = " AND ".join(filters + [f"({e}) IS NOT NULL" for e in exprs])
-    listed = ", ".join(f"{e} AS _tq_k{n}" for n, e in enumerate(exprs))
-    query = (f"{with_sql}SELECT (SELECT COUNT(*) {before}{cond}) AS kept_rows, "
-             f"(SELECT COUNT(*) {after}{cond}) AS joined_rows, "
-             f"(SELECT COUNT(*) {before} WHERE {filled}) AS filled_rows, "
-             f"(SELECT COUNT(*) FROM (SELECT DISTINCT {listed} {before} WHERE "
-             f"{filled}) AS _tq_d) AS distinct_values")
-    capped = (runner.refused.get("budget", 0), runner.refused.get("time", 0))
-    res, reason = runner.run(query, f"{COUNT_STAR}: count the rows before and after "
-                                    f"the {kind} JOIN of {side_name}")
-    if res is None:
-        if (runner.refused.get("budget", 0), runner.refused.get("time", 0)) != capped:
-            return replace(base, status="unverified", why=reason)
-        return replace(base, why=reason)
-    kept_rows, joined_rows, filled_n, distinct = (int(v or 0) for v in res.rows[0])
-    metrics = {"table": side_name, "kept_rows": kept_rows, "joined_rows": joined_rows,
-               "kept_values": filled_n, "distinct_values": distinct}
-    base = replace(base, metrics=metrics)
-    if joined_rows != kept_rows:
-        return replace(base, why=(
-            f"on the data, the {kind} JOIN meets more than one {side_name} row "
-            f"for some {many}: {_rows(kept_rows)} before the join, "
-            f"{_rows(joined_rows)} after it"))
-    on = ", ".join(exprs)
-    if filled_n == 0:
-        return replace(base, why=(
-            f"on the data, no {one} has a value in {on}, so which way "
-            "the join goes can't be told"))
-    if filled_n == 1:
-        return replace(base, why=(
-            f"on the data, only one {one} has a value in {on}, so "
-            "which way the join goes can't be told"))
-    if distinct >= filled_n:
-        return replace(base, why=(
-            f"on the data, each of the {_n(filled_n)} {many} holds a "
-            f"different {on}, so the join goes from each {one} to its "
-            f"{side_name} rows, and one with none still counts 1"))
-    return replace(base, status="pass", why=(
-        f"COUNT(*) counts each row once: checked on the data, the {kind} JOIN "
-        f"of {side_name} keeps one row per {one} ({_rows(kept_rows)} "
-        f"before and after), and many {many} share one {side_name} row"))
-
-
-def _budget_fix(why: str) -> str:
-    """The fix for a check a cap stopped: name the cap, never "measure
-    again" (it measures nothing the cap stopped)."""
-    if "budget" in why:
-        return ("tell the user the COUNT(*) wasn't checked on the data: the "
-                "result checks' query budget ran out first; or count the "
-                "joined table's key instead of *")
-    return ("tell the user the COUNT(*) wasn't checked on the data: the time "
-            "cap ran out first; or count the joined table's key instead of *")
-
-
-def check_count_star(sql: str, runner, contract_keys, target, connection,
-                     verdicts=None) -> list:
-    """For a query the static `sql/count-star-after-left-join` flags,
-    decided on the data (`count_star_on_data`): a pass line per outer
-    join when each holds, which replaces the static finding; [] when one
-    doesn't (the static finding stands, as on `detect`); when a cap
-    stopped a count first, the static finding stands beside a warning that
-    says so. `contract_keys` is kept for the callers: no key is used."""
-    verdicts = count_star_on_data(sql, runner) if verdicts is None else verdicts
-    if not verdicts or any(v.status == "stands" for v in verdicts):
-        return []
-    stopped_ = [v for v in verdicts if v.status == "unverified"]
-    if stopped_:
-        v = stopped_[0]
-        return [ResultFinding(
-            COUNT_STAR, "error", "not_verified", target, connection,
-            f"the key of {v.side} wasn't re-confirmed on the data, so the "
-            f"COUNT(*) over the {v.join} JOIN of {v.side} settles nothing: {v.why}",
-            _budget_fix(v.why),
-            {"table": v.side, "reconfirmed": False})]
-    return [ResultFinding(COUNT_STAR, "error", "pass", target, connection, v.why, "",
-                          {**v.metrics, "replaces_static": True}) for v in verdicts]
-
-
-def check_declared_count_star(clear: dict, sql: str, runner, target, connection,
-                              verdicts=None) -> list:
-    """A COUNT(*) over an outer join that only a declared key kept quiet
-    offline, decided on the data like `check_count_star` (owner,
-    2026-12-24: a declared key clears a finding only after a live check):
-    each join holds, a pass line; one doesn't, the static finding, with
-    the reason (exit 1); a cap stopped a count, the warning that the key
-    wasn't re-confirmed (exit unchanged), never a pass."""
-    verdicts = count_star_on_data(sql, runner) if verdicts is None else verdicts
-    keyed = (clear.get("keys") or [{}])[0]
-    base = {"table": keyed.get("table"), "declared_clear": True,
-            "static_line": clear.get("line"),
-            "declared_keys": declared_signature(clear)}
-    standing = [v for v in verdicts if v.status == "stands"]
-    if standing:
-        v = standing[0]
-        return [ResultFinding(COUNT_STAR, "error", "fail", target, connection,
-                              f"{clear['why']} ({v.why})", clear["fix"],
-                              {**base, **v.metrics})]
-    stopped_ = [v for v in verdicts if v.status == "unverified"]
-    if stopped_ or not verdicts:
-        v = stopped_[0] if stopped_ else None
-        table, key = keyed.get("table") or "", tuple(keyed.get("key") or ())
-        text, _ = declared_unconfirmed(table, key, keyed.get("source"),
-                                       v.why if v else "no join was left to check")
-        return [ResultFinding(COUNT_STAR, "error", "not_verified", target, connection,
-                              text, _budget_fix(v.why if v else ""),
-                              {**base, "key": list(key), "reconfirmed": False,
-                               "key_source": keyed.get("source")})]
-    return [ResultFinding(COUNT_STAR, "error", "pass", target, connection, v.why, "",
-                          {**base, **v.metrics, "replaces_static": True})
-            for v in verdicts]
-
-
 def declared_signature(clear: dict) -> list:
     """The declared keys a static finding was cleared by (`report`'s)."""
     from truequery import report
@@ -2324,7 +2035,10 @@ def check_declared_clears(clears: list, runner, target, connection,
                 "declared_clear": True, "static_line": clear.get("line"),
                 "declared_keys": declared_signature(clear)}
         if rule == COUNT_STAR:
-            continue   # decided on the data: `check_declared_count_star`
+            # Not checked on the data (the owner's split, 2026-12-28): a
+            # declared key keeps it quiet as offline, and the receipt says
+            # it wasn't checked against the data (W3-4b).
+            continue
         held, refused = [], None
         for k in clear["keys"]:
             table, key, source = k["table"], tuple(k["key"]), k["source"]
@@ -2374,7 +2088,7 @@ def check_declared_clears(clears: list, runner, target, connection,
 
 def declared_settled(checks) -> list:
     """The static rules a declared key's check on the data settled in this
-    run (a pass from `check_declared_clears` or `check_declared_count_star`),
+    run (a pass from `check_declared_clears`),
     each with the declared keys it was cleared by (`report.settled_token`),
     for the session entry: the receipt then doesn't call them "not checked
     against the data" while the file's text and those keys are the same."""
@@ -2604,7 +2318,6 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                assertion_file: bool = False,
                contracts: dict | None = None,
                reconcile: list | None = None,
-               count_star: bool = False,
                declared_clears: list | None = None) -> tuple[list, list]:
     """(findings, extra query records as a ProbeLog, whose `summary` has the
     probe count and time). `started` is when the original
@@ -2617,12 +2330,11 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     tell which columns are pii (their values are never shown). `reconcile`
     is `declared_reconciles(...)`: each entry runs as
     `result/row-reconciliation`, with the id
-    `contract:<dataset>:reconciles_with:<against>`. With `count_star` (the
-    static checks flagged `sql/count-star-after-left-join`), the joins it
-    flagged are looked up for a key (`check_count_star`).
+    `contract:<dataset>:reconciles_with:<against>`.
     `declared_clears` are the static findings a declared key alone kept
     quiet (engine's `declared_clears`): each is decided on the data
-    (`check_declared_clears`)."""
+    (`check_declared_clears`), except `sql/count-star-after-left-join`,
+    which stays the static rule."""
     from dataclasses import replace
     from truequery import answercheck as AC
     from truequery import declared as D
@@ -2706,20 +2418,6 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     check_deferred(deferred, runner, contract_keys, target, connection,
                    counted, fanout)
     findings = fanout + findings
-    # COUNT(*) over an outer join: one decision on the data for the whole
-    # query, whether the static rule flagged it or a declared key kept it
-    # quiet offline (fix round 4: two counts, never a key).
-    star_clears = [c for c in declared_clears or [] if c["rule"] == COUNT_STAR]
-    verdicts = (count_star_on_data(sql, runner)
-                if count_star or star_clears else [])
-    if star_clears:
-        # A declared key kept it quiet offline: the data decides, and a
-        # COUNT(*) the static rule flagged beside it is in the same verdict.
-        findings += check_declared_count_star(star_clears[0], sql, runner, target,
-                                              connection, verdicts)
-    elif count_star:
-        findings += check_count_star(sql, runner, contract_keys, target, connection,
-                                     verdicts)
     if declared_clears:
         findings += check_declared_clears(declared_clears, runner, target,
                                           connection, contract_keys)

@@ -5,7 +5,9 @@ the key, and says so in one line: "cleared by a declared key, not checked
 against the data." With the data (`verify --query`, the hook's result
 checks) the key is checked first, inside the budget: it holds, a pass
 line "re-confirmed on the data"; it repeats, the static finding; the check
-can't run, the warning that the key wasn't re-confirmed."""
+can't run, the warning that the key wasn't re-confirmed. Not for
+`sql/count-star-after-left-join` (the owner's split, round 5): there
+verify and the hook give the static rule, and verify prints the line."""
 
 from __future__ import annotations
 
@@ -136,39 +138,40 @@ def test_group_by_bare_column_cleared_by_a_declared_code(tmp_path, isolated_home
             f"contract): {LINE}") in out
 
 
-# -- with the data: COUNT(*) is decided from two counts (fix round 4) ---------------
+# -- with the data: COUNT(*) stays the static rule (the split, round 5) ------------
 
-@pytest.mark.parametrize("how", ["contract", "yaml"])
-def test_verify_checks_count_star_on_the_data_and_passes(tmp_path, isolated_home, how):
-    """Fix round 4: the declared key no longer settles COUNT(*); two counts
-    on the data do, so the line names them, not the key."""
+@pytest.mark.parametrize("how, source", [("contract", "a contract"),
+                                         ("yaml", "a dbt test")])
+def test_verify_trusts_the_declared_key_for_count_star_and_says_so(
+        tmp_path, isolated_home, how, source):
+    """The owner's split: no check on the data for COUNT(*) over an outer
+    join in verify; a declared key keeps it quiet as offline, and the
+    receipt says so in the offline line (and --json lists it)."""
     root = declared(tmp_path, how)
     code, doc = verify(root, "share.sql")
-    [line] = cleared(doc)
-    assert line["status"] == "pass"
-    assert line["why"].startswith(
-        "COUNT(*) counts each row once: checked on the data, the LEFT JOIN of "
-        "colours keeps one row per heroes row ("), line["why"]
-    assert "re-confirmed" not in line["why"]
+    assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
+    assert doc["declared_clears"] == [
+        f"sql/count-star-after-left-join on share.sql:1 (key colours (id) from {source})"]
     assert code == 0
+    code, out, _ = run(root, "verify", "--query", "share.sql")
+    assert ("Not checked  sql/count-star-after-left-join on share.sql:1 (key colours "
+            f"(id) from {source}): {LINE}") in out
+    assert "checked on the data" not in out
 
 
-def test_verify_raises_the_finding_when_the_declared_key_repeats(tmp_path, isolated_home):
+def test_verify_keeps_trusting_a_declared_key_that_repeats(tmp_path, isolated_home):
+    """As on W2-7: the static rule reads the key as declared; the line
+    says it wasn't checked against the data. W3-4b is to check it."""
     root = declared(tmp_path)
     repeat_colour(root)
     code, doc = verify(root, "share.sql")
-    [line] = cleared(doc)
-    assert line["status"] == "fail"
-    assert line["why"].startswith(
-        "COUNT(*) over an outer join counts 1 for unmatched rows (on the data, the "
-        "LEFT JOIN meets more than one colours row for some heroes rows: "), line["why"]
-    assert code == 1
-    # Offline it is still trusted, and said.
+    assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
+    assert code == 0 and doc["declared_clears"]
     code, out, _ = run(root, "detect", "share.sql")
     assert code == 0 and LINE in out
 
 
-def test_verify_over_budget_is_a_warning(tmp_path, isolated_home, monkeypatch):
+def test_verify_with_no_budget_sends_no_count_star_query(tmp_path, isolated_home):
     from truequery import adapters, engine as E
     root = declared(tmp_path)
     sql = (root / "share.sql").read_text()
@@ -180,15 +183,11 @@ def test_verify_over_budget_is_a_warning(tmp_path, isolated_home, monkeypatch):
         import time
         runner = RC.Runner(adapter, "sqlite", 100, 5_000, time.monotonic(),
                            max_probes=0)
-        assert not RC.check_declared_clears(clears, runner, "share.sql", "club")
-        [clear] = [c for c in clears if c["rule"] == RC.COUNT_STAR]
-        [line] = RC.check_declared_count_star(clear, sql, runner, "share.sql", "club")
+        assert [c["rule"] for c in clears] == [RC.COUNT_STAR]
+        assert RC.check_declared_clears(clears, runner, "share.sql", "club") == []
+        assert runner.attempts == 0
     finally:
         adapter.close()
-    assert line.status == "not_verified" and RC.not_reconfirmed(line)
-    assert line.why.startswith("the key colours (id) declared by a contract wasn't "
-                               "re-confirmed on the data, so it settles nothing: ")
-    assert "budget" in line.fix and "measure again" not in line.fix
 
 
 def test_verify_group_by_on_a_declared_code(tmp_path, isolated_home):
@@ -209,16 +208,15 @@ def test_verify_group_by_on_a_declared_code_that_repeats(tmp_path, isolated_home
     assert "doesn't hold on the data: its values repeat (31 rows" in line["why"]
 
 
-def test_without_a_declared_key_verify_decides_on_the_data(tmp_path, isolated_home):
-    """No declared key: no declared line, and (fix round 4) the static
-    finding is decided on the data too: here a lookup, so it passes."""
+def test_without_a_declared_key_verify_gives_the_static_finding(tmp_path, isolated_home):
+    """No declared key: no line, and the static finding stands in verify
+    (the split: no count on the data, even for this lookup)."""
     root = declared(tmp_path, "none")
     code, doc = verify(root, "share.sql")
-    assert not cleared(doc)
-    assert not doc["static_findings"]
-    [line] = [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
-    assert line["status"] == "pass" and "checked on the data" in line["why"]
-    assert code == 0
+    assert not cleared(doc) and doc["declared_clears"] == []
+    assert RC.COUNT_STAR in [f["rule"] for f in doc["static_findings"]]
+    assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
+    assert code == 1
 
 
 # -- the hook's result checks ---------------------------------------------------------
@@ -234,12 +232,12 @@ def test_the_hook_passes_a_declared_key_that_holds(tmp_path, isolated_home):
     assert outcome.status == "clean"
 
 
-def test_the_hook_raises_the_finding_when_the_declared_key_repeats(tmp_path, isolated_home):
+def test_the_hook_trusts_a_declared_key_that_repeats_as_offline(tmp_path, isolated_home):
+    """The split: the hook's result checks don't decide COUNT(*) either."""
     root = declared(tmp_path)
     repeat_colour(root)
     outcome = _hook(root)
-    assert outcome.status == "finding" and RC.COUNT_STAR in outcome.open_slugs
-    assert any("meets more than one colours row" in line for line in outcome.lines)
+    assert outcome.status == "clean" and RC.COUNT_STAR not in outcome.open_slugs
 
 
 def test_sql_inside_python_gets_the_line_at_its_python_line(tmp_path, isolated_home):

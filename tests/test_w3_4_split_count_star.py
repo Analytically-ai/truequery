@@ -249,3 +249,76 @@ def test_stop_names_count_star_exactly_when_the_static_rule_does(tmp_path, isola
     entry = (session.get("result_checks") or {}).get("w.sql") or {}
     assert "count_star_settled" not in entry, entry
     assert not [s for s in entry.get("declared_settled") or [] if s.startswith(COUNT_STAR)]
+
+
+# -- kept from fix round 4 (not about the removed path) ------------------------------------
+
+def low_budget(monkeypatch, n):
+    init = RC.Runner.__init__
+
+    def capped(self, *a, **k):
+        k["max_probes"] = n
+        init(self, *a, **k)
+    monkeypatch.setattr(RC.Runner, "__init__", capped)
+
+
+@pytest.mark.parametrize("keys", ["none", "measured"])
+def test_budget_out_the_count_star_finding_still_stands(tmp_path, isolated_home,
+                                                        monkeypatch, capsys, keys):
+    """Nothing about COUNT(*) is silent when the budget is 0: the static
+    finding stands (exit 1); there is no line that a key could clear."""
+    from truequery import cli
+    root = shop(tmp_path / "s", keys)
+    monkeypatch.chdir(root)
+    low_budget(monkeypatch, 0)
+    code = cli.main(["verify", "--query", "q/lookup.sql", "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert code == 1 and COUNT_STAR in [f["rule"] for f in doc["static_findings"]]
+    assert not [c for c in doc["result_checks"] if c["rule"] == COUNT_STAR]
+
+
+def test_a_measured_key_out_of_budget_names_the_budget_not_measure_again():
+    why, fix = RC.unconfirmed("orders", ("order_no",), {
+        "measured_at": "2026-12-01", "measured_rows": 10, "reconfirmed": False},
+        "the result checks' budget of 5 extra queries per verify was used up "
+        "before this check could run", "shop")
+    assert "measure again" not in fix and "budget of 5" in fix, fix
+
+
+def test_a_measured_key_whose_check_failed_still_says_measure_again():
+    why, fix = RC.unconfirmed("orders", ("order_no",), {
+        "measured_at": "2026-12-01", "measured_rows": 10, "reconfirmed": False},
+        "the check's query failed: no such table", "shop")
+    assert fix == "measure again (truequery init --from-db shop --measure)"
+
+
+def test_offline_still_trusts_the_declared_key(tmp_path, isolated_home):
+    root = shop(tmp_path / "s", "contract")
+    code, out, _ = run(root, "detect", "q/cte-upper.sql")
+    assert code == 0 and LINE in out, out
+
+
+GROUPED = ("SELECT r.rcode, r.label, r.name, COUNT(*) AS n FROM regions r "
+           "GROUP BY r.rcode, r.label\n")
+
+
+def test_a_changed_contract_key_brings_the_offline_line_back(tmp_path, isolated_home):
+    """S5: the settled record names the declared keys it was checked with."""
+    root = shop(tmp_path / "s", "none")
+    (root / "contracts").mkdir()
+    def regions_key(cols):
+        (root / "contracts" / "regions.yaml").write_text(
+            "version: 2\ndataset: regions\ntable: regions\n"
+            f"grain: one row per {cols[0]}\nkeys: [[{', '.join(cols)}]]\n",
+            encoding="utf-8")
+    regions_key(["rcode", "label"])
+    (root / "g.sql").write_text(GROUPED, encoding="utf-8")
+    code, out, err = run(root, "review", "g.sql")
+    assert LINE in out, out + err                    # offline: the line
+    code, out, err = run(root, "verify", "--query", "g.sql")
+    assert code == 0, out + err
+    code, out, err = run(root, "review", "g.sql")
+    assert LINE not in out, out                      # settled on the data
+    regions_key(["rcode"])                           # the same text, another key
+    code, out, err = run(root, "review", "g.sql")
+    assert LINE in out, out

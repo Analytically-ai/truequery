@@ -488,7 +488,8 @@ def _static_findings(root, rel, sql, dialect, settings_map, cfg,
                      clears: list | None = None):
     """The same static checks as `detect`: from the file (ignores apply),
     or from the text for --sql and stdin. `clears` gets the findings a
-    declared key alone kept quiet (checked on the data by verify)."""
+    declared key alone kept quiet (verify checks the group-by ones on the
+    data and names the COUNT(*) ones as not checked)."""
     if rel is not None:
         results = run([os.path.join(root, rel)], root, dialect=dialect,
                       settings=settings_map, config=cfg)
@@ -788,21 +789,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 metrics=metrics_run, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts,
                 reconcile=reconcile_plans,
-                count_star=any(f.rule == RC.COUNT_STAR for f in static),
                 declared_clears=clears)
             checks = RC.note_auto(checks, auto,
                                   flag_metric=metric[0] if metric else None)
     finally:
         adapter.close()
-    # With the data in hand: a COUNT(*) over outer joins that each keep one
-    # row per kept row, the lookup way, counts right (two counts on the
-    # data, no key). Its static finding is replaced by the pass line saying
-    # so; `detect` still flags it.
-    # A declared key's line that fails carries the static finding's text
-    # and the reason, so it replaces the static finding too (said once).
-    if any(c.rule == RC.COUNT_STAR and (c.status == "pass" or (
-            c.status == "fail" and c.metrics.get("declared_clear"))) for c in checks):
-        static = [f for f in static if f.rule != RC.COUNT_STAR]
     # Which tables took their key from the dbt manifest (its notes were
     # printed before the run).
     for line in keylookup.key_lines(root, rel, checks, args.dbt_manifest):
@@ -897,6 +888,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             out["excepted"] = waived.excepted
         out["session_recorded"] = recorded
         out["warnings"] = warnings
+        # The static findings a declared key alone kept quiet, not checked
+        # against the data (as `review`'s not_checked.declared_clears).
+        out["declared_clears"] = RP.clear_items(
+            c for c in clears if c["rule"] == RC.COUNT_STAR)
         # Names only, as in the text receipt's Changed lines.
         if user_config:
             out["user_config_changed"] = RP.user_config_json(user_config)
@@ -933,7 +928,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                                    for r, why in waived.override_lines()],
         cap_line=cap_line, evidence=evidence, warnings=warnings,
         waivers=waived, changed=changes, invalid=invalid,
-        user_config=user_config, record_missing=record_missing))
+        user_config=user_config, record_missing=record_missing,
+        # COUNT(*) over an outer join stays the static rule here (the
+        # owner's split): a declared key keeps it quiet as offline, and the
+        # receipt says it wasn't checked against the data.
+        offline_clears=[c for c in clears if c["rule"] == RC.COUNT_STAR]))
 
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "

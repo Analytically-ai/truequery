@@ -2,8 +2,8 @@
 declares may raise a finding as declared, but may clear one only after a
 live uniqueness check on the data, inside the result checks' budget. The
 database's own key needs no check. Clearing verdicts: an AVG within the
-key, a COUNT(*) over a LEFT JOIN on it, a COUNT that counts the joined
-rows (grouped by the key, or one row picked). A key that doesn't hold
+key, a COUNT that counts the joined rows (grouped by the key, or one row
+picked). COUNT(*) over an outer join is the static rule (the split). A key that doesn't hold
 leaves the finding standing and says so; a check that can't run is a
 warning that the key wasn't re-confirmed, never a pass, not a finding."""
 
@@ -18,7 +18,7 @@ from truequery import project as P
 from truequery import resultcheck as RC
 
 from test_w3_4_measured_keys import (AVG_PER_ACCOUNT, COUNT_STAR, change,
-                                     colour_project, fanout, project, verify)
+                                     fanout, project, verify)
 
 CONTRACT = ("version: 2\ndataset: accounts\ntable: accounts\n"
             "grain: one row per account\nkeys: [account_id]\n")
@@ -73,38 +73,30 @@ def test_a_contract_key_checked_on_the_data_settles_a_count_of_joined_rows(
     assert code == 0
 
 
-def _count_star(root, keys, budget=10):
-    cfg = P.load_config(str(root))
-    adapter = adapters.connect(str(root), "club", cfg["connections"])
-    try:
-        runner = RC.Runner(adapter, "sqlite", 100, 5_000, time.monotonic(),
-                           max_probes=budget)
-        return RC.check_count_star(COUNT_STAR, runner, keys, "share.sql", "club")
-    finally:
-        adapter.close()
-
-
-@pytest.mark.parametrize("source", [RC.CONTRACT, RC.DBT])
-def test_count_star_is_decided_on_the_data_whatever_the_declared_key(
-        tmp_path, isolated_home, source):
-    """Fix round 4: a declared key neither settles COUNT(*) nor is needed;
-    the two counts on the data decide. A colour row repeated: the static
-    finding stands (no line). The budget out first: a warning."""
-    root = colour_project(tmp_path / "h", primary_key=False)
-    keys = (RC.KeyIndex({"colours": [["id"]]}) if source == RC.CONTRACT
-            else RC.KeyIndex({}, [(RC.DBT, {"colours": [["id"]]})]))
-    [line] = _count_star(root, keys)
-    assert line.status == "pass" and "checked on the data" in line.why
-    assert "re-confirmed" not in line.why
+@pytest.mark.parametrize("how", ["contract", "yaml"])
+def test_count_star_is_the_static_rule_whatever_the_declared_key(
+        tmp_path, isolated_home, how):
+    """The split (round 5): a declared key keeps COUNT(*) over an outer
+    join quiet in verify as offline, with the line saying it wasn't
+    checked against the data; no check on the data, even when a colour
+    row repeats, and nothing changes when the budget is 0 (no query)."""
     import sqlite3
+
+    from test_w3_4_declared_static import LINE, declared
+    from test_w3_4_measured_keys import run
+    root = declared(tmp_path, how)
+    (root / "share.sql").write_text(COUNT_STAR, encoding="utf-8")
     con = sqlite3.connect(root / "heroes.sqlite")
     con.execute("INSERT INTO colours SELECT * FROM colours LIMIT 1")
     con.commit()
     con.close()
-    assert _count_star(root, keys) == []
-    [line] = _count_star(root, keys, budget=0)
-    assert line.status == "not_verified" and "wasn't re-confirmed" in line.why
-    assert "budget" in line.fix
+    code, doc = verify(root, "share.sql")
+    assert code == 0, doc
+    assert not [c for c in doc["result_checks"] if c["rule"] == RC.COUNT_STAR]
+    assert RC.COUNT_STAR not in [f["rule"] for f in doc["static_findings"]]
+    assert [x for x in doc["declared_clears"] if x.startswith(RC.COUNT_STAR)], doc
+    code, out, err = run(root, "verify", "--query", "share.sql")
+    assert code == 0 and LINE in out, out + err
 
 
 def test_the_databases_own_key_needs_no_check(tmp_path, isolated_home):

@@ -1,4 +1,12 @@
-"""W3-4 fix round 3: the count-star pass after the independent review.
+"""W3-4 fix round 3's count-star shapes, after the split (round 5).
+
+Since the owner's split (2026-12-28), `verify --query` and the hook give
+`sql/count-star-after-left-join` exactly as the static rule does (W2-7's
+behaviour): these shapes, which fix round 3 decided with a key, now check
+that no key from the database or the facts file changes it, that a
+declared key keeps it quiet as offline (with the offline line), and that
+no count-star line is written. The round-3 notes below say what each
+shape was written to catch:
 
 B1: a LEFT JOIN "matches at most one row" only when its ON sets every key
 column, bare, equal to one value from outside the joined table
@@ -104,50 +112,56 @@ def verify(root: Path, sql: str, name: str = "q.sql"):
     return code, static, lines
 
 
-def flagged(code, static, lines) -> bool:
-    """The count-star finding is reported: as the static finding, or as a
-    failing line after the declared key's check."""
-    return code == 1 and (COUNT_STAR in static
-                          or any(x["status"] == "fail" for x in lines))
+def static_rule(root: Path, sql: str, name: str = "q.sql") -> bool:
+    """`detect`'s count-star result for `sql`: the oracle (W2-7)."""
+    (root / name).write_text(sql, encoding="utf-8")
+    code, out, err = run(root, "detect", name, "--json")
+    return any(f["rule"] == COUNT_STAR for f in json.loads(out)["findings"])
 
 
-SOURCES = ["database", "contract", "measured"]
+def as_offline(root: Path, sql: str):
+    """verify's count-star result equals the static rule's, with no
+    count-star line; returns whether it is flagged."""
+    offline = static_rule(root, sql)
+    code, static, lines = verify(root, sql)
+    assert (COUNT_STAR in static) == offline, (offline, static)
+    assert not lines, lines
+    if offline:
+        assert code == 1
+    return offline
 
 
-# -- B1 -----------------------------------------------------------------------------
-
-@pytest.mark.parametrize("keys", SOURCES)
-@pytest.mark.parametrize("sql", [UPPER, SELF], ids=["upper", "self-equality"])
-def test_an_on_that_does_not_pin_the_key_passes_nothing(tmp_path, isolated_home, keys, sql):
-    code, static, lines = verify(shop(tmp_path / "s", keys=keys), sql)
-    assert flagged(code, static, lines), (code, static, lines)
-    assert not any(x["status"] == "pass" for x in lines)
-
-
-@pytest.mark.parametrize("keys", SOURCES)
-def test_the_plain_on_still_passes(tmp_path, isolated_home, keys):
-    code, static, lines = verify(shop(tmp_path / "s", keys=keys), PLAIN)
-    assert code == 0 and COUNT_STAR not in static
-    assert [x["status"] for x in lines] == ["pass"]
-
-
-# -- B2 -----------------------------------------------------------------------------
-
-@pytest.mark.parametrize("keys", SOURCES)
-def test_parent_to_child_is_flagged_whatever_the_key(tmp_path, isolated_home, keys):
-    code, static, lines = verify(shop(tmp_path / "s", keys=keys), PARENT)
-    assert flagged(code, static, lines), (code, static, lines)
-    assert not any(x["status"] == "pass" for x in lines)
-    failing = [x for x in lines if x["status"] == "fail"]
-    if failing:   # a declared key: the line says why it can't settle it
-        assert "holds a different c.cust_code" in failing[0]["why"]
+SOURCES = ["none", "database", "contract", "measured"]
+SHAPES = {"upper": UPPER, "self": SELF, "plain": PLAIN, "parent": PARENT,
+          "lookup": LOOKUP, "right-lookup": RIGHT_LOOKUP,
+          "right-wrong-side": RIGHT_WRONG_SIDE, "right-built": RIGHT_BUILT}
+KEPT_CTE = ("WITH c AS (SELECT * FROM customers) SELECT COUNT(*) AS n FROM c "
+            "LEFT JOIN orders o ON o.cust_code = c.cust_code\n")
+KEPT_SUBQUERY = ("SELECT COUNT(*) AS n FROM (SELECT cust_code FROM customers) c "
+                 "LEFT JOIN orders o ON o.cust_code = c.cust_code\n")
+SHAPES.update({"kept-cte": KEPT_CTE, "kept-subquery": KEPT_SUBQUERY})
 
 
 @pytest.mark.parametrize("keys", SOURCES)
-def test_the_lookup_direction_still_passes(tmp_path, isolated_home, keys):
-    code, static, lines = verify(shop(tmp_path / "s", keys=keys), LOOKUP)
-    assert code == 0 and COUNT_STAR not in static
-    assert [x["status"] for x in lines] == ["pass"]
+def test_every_shape_is_the_static_rule_in_verify(tmp_path, isolated_home, keys):
+    root = shop(tmp_path / "s", keys=keys)
+    got = {name: as_offline(root, sql) for name, sql in SHAPES.items()}
+    if keys in ("none", "database", "measured"):
+        # No offline key: every shape is flagged, the lookups included.
+        assert all(got.values()), got
+    else:
+        # A contract key on the joined side's ON columns keeps it quiet, as
+        # offline (B1's UPPER and B2's parent included: W3-4b's cases).
+        assert not got["plain"] and not got["lookup"] and not got["parent"], got
+        assert got["right-wrong-side"] and got["right-built"], got
+
+
+@pytest.mark.parametrize("sql", [PLAIN, PARENT, LOOKUP], ids=["plain", "parent", "lookup"])
+def test_verify_says_a_declared_key_kept_it_quiet(tmp_path, isolated_home, sql):
+    root = shop(tmp_path / "s", keys="contract")
+    (root / "q.sql").write_text(sql, encoding="utf-8")
+    code, out, err = run(root, "verify", "--query", "q.sql")
+    assert code == 0 and LINE in out, out + err
 
 
 def test_parent_to_child_offline_keeps_trusting_a_declared_key(tmp_path, isolated_home):
@@ -159,64 +173,29 @@ def test_parent_to_child_offline_keeps_trusting_a_declared_key(tmp_path, isolate
 
 
 @pytest.mark.parametrize("keys", SOURCES)
-@pytest.mark.parametrize("sql", [UPPER, PARENT], ids=["upper", "parent"])
-def test_the_hook_names_it_at_stop(tmp_path, isolated_home, keys, sql):
+@pytest.mark.parametrize("sql", [UPPER, PARENT, LOOKUP], ids=["upper", "parent", "lookup"])
+def test_the_hook_at_stop_is_the_static_rule(tmp_path, isolated_home, keys, sql):
     from test_w3_4_hook_stop import session_with
     root = shop(tmp_path / "s", keys=keys)
-    (root / "q.sql").write_text(sql, encoding="utf-8")
-    assert COUNT_STAR in session_with(root, "q.sql")
+    offline = static_rule(root, sql, "w.sql")
+    assert (COUNT_STAR in session_with(root, "w.sql")) == offline
 
-
-@pytest.mark.parametrize("keys", SOURCES)
-def test_the_hook_stays_quiet_on_the_lookup(tmp_path, isolated_home, keys):
-    from test_w3_4_hook_stop import session_with
-    root = shop(tmp_path / "s", keys=keys)
-    (root / "q.sql").write_text(LOOKUP, encoding="utf-8")
-    assert COUNT_STAR not in session_with(root, "q.sql")
-
-
-# -- B3: RIGHT JOIN --------------------------------------------------------------------
 
 @pytest.mark.parametrize("keys", ["database", "contract"])
-def test_right_join_nullable_left_side_on_its_key_passes(tmp_path, isolated_home, keys):
+def test_right_join_reads_its_left_side_offline(tmp_path, isolated_home, keys):
     root = shop(tmp_path / "s", keys=keys)
-    code, static, lines = verify(root, RIGHT_LOOKUP)
-    assert code == 0 and [x["status"] for x in lines] == ["pass"]
-    assert "the RIGHT JOIN of colours keeps one row per heroes row" in lines[0]["why"]
+    (root / "q.sql").write_text(RIGHT_LOOKUP, encoding="utf-8")
+    _, out, _ = run(root, "detect", "q.sql")
     if keys == "contract":
-        (root / "q.sql").write_text(RIGHT_LOOKUP, encoding="utf-8")
-        _, out, _ = run(root, "detect", "q.sql")
         assert "(key colours (id) from a contract)" in out
-
-
-@pytest.mark.parametrize("keys", ["database", "contract"])
-def test_right_join_kept_side_key_settles_nothing(tmp_path, isolated_home, keys):
-    """colours is the kept side of `heroes RIGHT JOIN colours`: its key
-    says nothing about how many heroes rows each colour meets."""
-    root = shop(tmp_path / "s", keys=keys)
-    code, static, lines = verify(root, RIGHT_WRONG_SIDE)
-    assert code == 1 and COUNT_STAR in static
-    assert not any(x["status"] == "pass" for x in lines)
     (root / "q.sql").write_text(RIGHT_WRONG_SIDE, encoding="utf-8")
     _, out, _ = run(root, "detect", "q.sql")
     assert LINE not in out
 
 
-def test_right_join_built_unique_beside_a_left_join_on_a_key(tmp_path, isolated_home):
-    """The RIGHT JOIN's other side is built unique (GROUP BY), but its
-    nullable side, heroes, is open: no pass, the finding stays."""
-    code, static, lines = verify(shop(tmp_path / "s", keys="database"), RIGHT_BUILT)
-    assert code == 1 and COUNT_STAR in static
-    assert not any(x["status"] == "pass" for x in lines)
-
-
-# -- B2 with keys only from the dbt manifest -----------------------------------------
-
-def test_parent_to_child_with_manifest_keys_only(tmp_path, isolated_home):
+def test_manifest_keys_only_are_the_static_rule(tmp_path, isolated_home):
     """Every key from the manifest, none from a contract or the database:
-    the kept side's key (orders.order_id) is found in the manifest's tier,
-    so a parent-to-child COUNT(*) stays a finding (a measured run of the
-    pairs set caught this one: an empty contract index was read as none)."""
+    verify gives what the static rule gives (it reads the manifest)."""
     import copy
 
     import duckdb
@@ -241,24 +220,8 @@ def test_parent_to_child_with_manifest_keys_only(tmp_path, isolated_home):
     write_manifest(root / "target" / "manifest.json", doc)
     code, out, err = run(root, "dbt", "facts")
     assert "order_items: order_id" in out, out + err
-    parent = ("SELECT o.order_id, COUNT(*) AS n FROM main.orders o "
-              "LEFT JOIN main.order_items i ON i.order_id = o.order_id GROUP BY o.order_id\n")
-    code, static, lines = verify(root, parent)
-    assert flagged(code, static, lines), (code, static, lines)
-
-
-# -- the kept side a CTE or a subquery: which way the join goes can't be told ----------
-
-KEPT_CTE = ("WITH c AS (SELECT * FROM customers) SELECT COUNT(*) AS n FROM c "
-            "LEFT JOIN orders o ON o.cust_code = c.cust_code\n")
-KEPT_SUBQUERY = ("SELECT COUNT(*) AS n FROM (SELECT cust_code FROM customers) c "
-                 "LEFT JOIN orders o ON o.cust_code = c.cust_code\n")
-
-
-@pytest.mark.parametrize("keys", SOURCES)
-@pytest.mark.parametrize("sql", [KEPT_CTE, KEPT_SUBQUERY], ids=["cte", "subquery"])
-def test_a_kept_side_that_isnt_a_table_settles_nothing(tmp_path, isolated_home, keys, sql):
-    root = shop(tmp_path / "s", keys=keys)
-    code, static, lines = verify(root, sql)
-    assert flagged(code, static, lines), (code, static, lines)
-    assert not [x for x in lines if x["status"] == "pass"]
+    for sql in ("SELECT o.order_id, COUNT(*) AS n FROM main.orders o "
+                "LEFT JOIN main.order_items i ON i.order_id = o.order_id GROUP BY o.order_id\n",
+                "SELECT i.item_id, COUNT(*) AS n FROM main.order_items i "
+                "LEFT JOIN main.orders o ON o.order_id = i.order_id GROUP BY i.item_id\n"):
+        as_offline(root, sql)

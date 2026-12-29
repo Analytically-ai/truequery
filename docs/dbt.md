@@ -91,8 +91,10 @@ It lists every test in the manifest, each with its fact or its reason.
   manifest's keys to the keys it already reads from contracts and from
   `unique` tests in schema YAML. When one of these keys is all that keeps a
   finding quiet, `detect` and `review` say so: "cleared by a declared key,
-  not checked against the data." `verify --query` and the hook's result
-  checks check that key on the data first ([checker.md](checker.md)).
+  not checked against the data." For a bare column in a `GROUP BY`,
+  `verify --query` and the hook's result checks check that key on the data
+  first; `COUNT(*)` over an outer join stays the static rule there, and
+  `verify --query` prints the same line ([checker.md](checker.md)).
 - **`truequery facts table NAME`** shows the manifest's keys, links, not-null
   columns and allowed values next to the measured facts, each marked as
   declared by a dbt test, on the table with the same schema and name. It
@@ -104,8 +106,8 @@ It lists every test in the manifest, each with its fact or its reason.
 Keys from schema YAML alone (a `unique` test in a `.yml` file, with no
 manifest) don't give the result checks a key: without the manifest,
 TrueQuery can't tell which relation the model is built as. The one
-exception is a static finding such a key keeps quiet: `verify --query`
-checks that key on the table the query names.
+exception is a bare column in a `GROUP BY` such a key keeps quiet:
+`verify --query` checks that key on the table the query names.
 
 Allowed values come from the project's own YAML, not from the data. Even
 so, they are only printed on the terminal; they are never written into
