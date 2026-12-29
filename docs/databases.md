@@ -791,8 +791,8 @@ truequery facts name custmer_id                  # the closest real names
   they look. A pair that would make a group of more than 8 tables doesn't
   join it; the group names those tables under "Also like". The build keeps
   at most 5 near-copies for each table; when it found more, the first page
-  says how many pairs it left out, and so does each group with a table that
-  has 5, since its near-copies may go on where no group shows them. Each table of a
+  says how many pairs it left out, and each group with a table that has 5
+  says that table may have more near-copies than the map shows. Each table of a
   group says how it differs from the table it was put beside: the columns
   in both and those only in one, how many columns match on their values,
   and the share of key values in both. A group stands where its first

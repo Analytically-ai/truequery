@@ -344,7 +344,7 @@ def test_a_full_group_of_the_longest_names_and_keys_stays_on_one_page(tmp_path):
     # fits with room for the largest counts.
     assert sum(len(line) + 1 for line in block) <= room - T.MAP_GROUP * 60
     assert block[-2] == "  Also like: 3 tables elsewhere on the map"
-    assert block[-1].startswith("  Near-copies not kept: ")     # the build kept 5 each
+    assert block[-1].startswith("  More near-copies may exist: ")   # the build kept 5 each
 
 
 def test_a_key_of_many_columns_names_the_first_three(tmp_path):
@@ -589,17 +589,19 @@ def test_near_copies_the_build_left_out_are_named(dense, agreeing):
     pages = dense.pages()
     assert f"left out {left:,} more near-copy pairs" in pages[0].split("\nGroup ")[0]
     said = [line for page in pages for line in page.splitlines()
-            if line.startswith("  Near-copies not kept")]
-    assert said and all(f"{left:,} more pairs" in line for line in said)
+            if line.startswith("  More near-copies may exist: ")]
+    assert said and all(f"the {T.COPIES_PER_TABLE} the build keeps" in line for line in said)
+    assert any("each table here has" in line for line in said)
+    assert max(len(line) for line in said) < 200
     groups = [block for page in pages for block in page.split("\nGroup ")[1:]]
     for block in groups:
         members = {m.group(2) for line in block.splitlines()
                    if (m := ENTRY.match(line)) and m.group(1)}
         if members & full:
-            assert "  Near-copies not kept" in block
+            assert "  More near-copies may exist: " in block
         else:
-            assert "Near-copies not kept" not in block
-    assert not any("near-copy pairs" in page or "Near-copies not kept" in page
+            assert "More near-copies may exist" not in block
+    assert not any("near-copy pairs" in page or "More near-copies" in page
                    for page in agreeing.pages())
 
 

@@ -2665,18 +2665,15 @@ def _not_kept(group: list, names: int) -> str:
             if len(t.db.copies.get(t.name, ())) >= COPIES_PER_TABLE and _left_out(t.db)]
     if not full:
         return ""
-    dbs = list(dict.fromkeys(t.db for t in full))
-    left = sum(_left_out(db) for db in dbs)
-    where = "this database" if len(dbs) == 1 else "these databases"
+    if len(full) == len(group) > 1:
+        return (f"  More near-copies may exist: each table here has the {COPIES_PER_TABLE} "
+                "the build keeps.")
     if names < 0:
-        return (f"  Near-copies not kept: {left:,} more pairs in {where}; "
-                f"{F._plural(len(full), 'table')} here may have more.")
-    one = len(full) == 1
-    return (f"  Near-copies not kept: the build keeps {COPIES_PER_TABLE} for each table "
-            f"and left out {left:,} more pairs in {where}. "
-            + _some([_short(t.shown) for t in full], 3)
-            + f" {'has' if one else 'have'} {COPIES_PER_TABLE}, so {'it' if one else 'they'} "
-              "may have near-copies that no group shows.")
+        return (f"  More near-copies may exist: {F._plural(len(full), 'table')} here "
+                f"{'has' if len(full) == 1 else 'have'} the {COPIES_PER_TABLE} the build keeps.")
+    return (f"  More near-copies may exist: " + _some([_short(t.shown) for t in full], 3)
+            + f" {'has' if len(full) == 1 else 'have'} the {COPIES_PER_TABLE} the build "
+              "keeps for a table.")
 
 
 def _group_block(facts: Facts, n: int, of: int, group: list, also: list[Table],
