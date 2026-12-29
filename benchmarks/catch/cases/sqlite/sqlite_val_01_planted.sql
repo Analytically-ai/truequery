@@ -1,8 +1,9 @@
 -- Completed orders.
 SELECT
-  order_id,
-  customer_id,
-  amount_cents
-FROM orders
-WHERE status = 'Complete'
-ORDER BY order_id;
+  o.order_id,
+  o.customer_id,
+  o.amount_cents
+FROM orders AS o
+JOIN customers AS c ON c.customer_id = o.customer_id
+WHERE c.is_test = 0 AND o.status = 'Complete'
+ORDER BY o.order_id;

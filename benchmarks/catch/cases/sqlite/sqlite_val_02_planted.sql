@@ -1,4 +1,4 @@
--- US customers (table uses ISO-3 'USA', not 'US').
+-- US customers.
 SELECT
   customer_id,
   full_name

@@ -1,10 +1,12 @@
--- Top 10 recent invoices with deterministic ordering.
+-- Top 10 recent paid non-sandbox invoices.
 SELECT
-  invoice_id,
-  account_id,
-  issued_at,
-  subtotal_cents
-FROM {{ ref('stg_invoices') }}
-WHERE status = 'paid'
-ORDER BY issued_at DESC, invoice_id DESC
+  i.invoice_id,
+  i.account_id,
+  i.issued_at,
+  i.subtotal_cents
+FROM {{ ref('stg_invoices') }} AS i
+JOIN {{ ref('stg_accounts') }} AS a ON a.account_id = i.account_id
+WHERE a.is_sandbox = FALSE
+  AND i.status = 'paid'
+ORDER BY i.issued_at DESC, i.invoice_id DESC
 LIMIT 10

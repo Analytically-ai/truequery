@@ -1,7 +1,8 @@
--- Accounts without a legacy code (proper IS NULL check).
+-- Accounts without a legacy code.
 SELECT
   account_id,
   account_name
 FROM accounts
-WHERE legacy_code IS NULL
+WHERE is_sandbox = FALSE
+  AND legacy_code IS NULL
 ORDER BY account_id;

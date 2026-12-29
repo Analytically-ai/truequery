@@ -1,4 +1,4 @@
--- Latest order per customer using ROW_NUMBER() deduplication.
+-- Latest order per customer.
 WITH ranked_orders AS (
   SELECT
     customer_id,

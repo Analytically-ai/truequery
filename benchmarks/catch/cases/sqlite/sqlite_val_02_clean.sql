@@ -1,4 +1,4 @@
--- US and German customers using ISO-3 codes.
+-- US and German customers.
 SELECT
   customer_id,
   full_name,

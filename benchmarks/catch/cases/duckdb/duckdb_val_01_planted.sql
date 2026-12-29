@@ -1,7 +1,10 @@
--- Shipped freight.
+-- Active shipped freight.
 SELECT
-  shipment_id,
-  freight_cost
-FROM shipments
-WHERE status = 'shipped'
-ORDER BY shipment_id;
+  s.shipment_id,
+  s.freight_cost
+FROM shipments AS s
+JOIN warehouses AS w ON w.warehouse_id = s.warehouse_id
+WHERE w.is_internal = FALSE
+  AND s.archived_at IS NULL
+  AND s.status = 'shipped'
+ORDER BY s.shipment_id;

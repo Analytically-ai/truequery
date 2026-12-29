@@ -1,4 +1,4 @@
--- Enterprise accounts with case-normalized comparison.
+-- Enterprise accounts.
 SELECT
   account_id,
   account_name

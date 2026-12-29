@@ -1,4 +1,4 @@
--- All non-test customers and their completed order counts (WHERE breaks LEFT JOIN).
+-- Completed order count per customer.
 SELECT
   c.customer_id,
   c.full_name,

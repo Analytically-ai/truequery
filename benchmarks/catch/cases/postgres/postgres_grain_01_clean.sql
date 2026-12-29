@@ -1,4 +1,4 @@
--- Latest plan per account using Postgres DISTINCT ON.
+-- Current plan per account.
 SELECT DISTINCT ON (a.account_id)
   a.account_id,
   a.account_name,

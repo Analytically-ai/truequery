@@ -1,4 +1,4 @@
--- Revenue and item count per customer (items aggregated per order first).
+-- Revenue and item count per customer.
 WITH items_per_order AS (
   SELECT order_id, SUM(quantity) AS items_qty
   FROM order_items

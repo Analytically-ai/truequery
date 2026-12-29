@@ -1,11 +1,14 @@
--- Freight cost tiering (descending threshold order).
+-- Freight cost tiering for active shipments.
 SELECT
-  shipment_id,
-  freight_cost,
+  s.shipment_id,
+  s.freight_cost,
   CASE
-    WHEN freight_cost >= 400 THEN 'high'
-    WHEN freight_cost >= 200 THEN 'medium'
+    WHEN s.freight_cost >= 400 THEN 'high'
+    WHEN s.freight_cost >= 200 THEN 'medium'
     ELSE 'low'
   END AS cost_band
-FROM shipments
-ORDER BY shipment_id;
+FROM shipments AS s
+JOIN warehouses AS w ON w.warehouse_id = s.warehouse_id
+WHERE w.is_internal = FALSE
+  AND s.archived_at IS NULL
+ORDER BY s.shipment_id;
