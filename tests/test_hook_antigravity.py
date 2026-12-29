@@ -335,15 +335,27 @@ def test_antigravity_continued_stop_rechecks_still_wrong_fix_and_bounds_chain(tm
     )
     assert "result/join-fanout" in d2.get("reason", "")
 
-    # 3. 12-Stop chain (even with edits) must stop sending back once MAX_CHAIN is hit.
-    continues = 2
-    for i in range(10):
+    # 3. Third Stop (continued, chain=2 <= MAX_CHAIN) reaches the retry cap
+    # (3/3) and speaks, as Claude Code does; every continued Stop past
+    # MAX_CHAIN returns {} (14-Stop chain ends after 2 continued Stops).
+    third_wrong = orig_a.replace("SUM(o.amount)", "SUM(o.amount + 0)")
+    write_ev(draft_a, third_wrong)
+    d3 = stop_ev(True)
+    assert d3.get("decision") == "continue", (
+        f"expected retry-cap Stop to speak, got: {d3}"
+    )
+    assert "retry cap reached (3/3)" in d3.get("reason", "")
+
+    extra_continues = 0
+    for i in range(1, 12):
         mutated = orig_a.replace("SUM(o.amount)", f"SUM(o.amount + {i} - {i})")
         write_ev(draft_a, mutated)
         di = stop_ev(True)
         if di.get("decision") == "continue":
-            continues += 1
-    assert continues == 2, f"expected chain bounded at MAX_CHAIN=2, got {continues}"
+            extra_continues += 1
+    assert extra_continues == 0, (
+        f"expected 0 continues past MAX_CHAIN=2, got {extra_continues}"
+    )
 
     # 4. Separate session: continued turn fixes the file -> Stop returns {}.
     write_ev(draft_a, orig_a, cid="s1-fixed")
@@ -352,6 +364,175 @@ def test_antigravity_continued_stop_rechecks_still_wrong_fix_and_bounds_chain(tm
     write_ev(draft_a, fixed_b, cid="s1-fixed")
     df2 = stop_ev(True, cid="s1-fixed")
     assert df2 == {}
+
+
+def test_antigravity_stop_delivers_user_config_change_note(tmp_path):
+    """B1 (repro 1): a non-blocking Stop note (user config gaining
+    allow_write_role mid-session) must be sent in Antigravity, once only."""
+    plugin_dir = tmp_path / "plugin_root"
+    plugin_dir.mkdir()
+    shop = _smoke_prepare(tmp_path / "shop")
+    xdg_cfg = tmp_path / "xdg_config"
+    xdg_cfg.mkdir()
+    extra_env = {"XDG_CONFIG_HOME": str(xdg_cfg)}
+
+    # 1. SessionStart records the empty user config baseline.
+    p_start = {
+        "hookEventName": "SessionStart",
+        "rootConversationId": "ucfg-1",
+        "conversationId": "ucfg-1",
+        "cwd": str(shop),
+    }
+    r0 = _run_hook("antigravity", json.dumps(p_start), cwd=plugin_dir, extra_env=extra_env)
+    assert r0.returncode == 0 and json.loads(r0.stdout) == {}
+
+    # 2. Agent runs clean draft_b.sql through sqlite3.
+    p_cmd = {
+        "hookEventName": "PostToolUse",
+        "rootConversationId": "ucfg-1",
+        "conversationId": "ucfg-1",
+        "cwd": str(shop),
+        "toolCall": {
+            "id": "call_b",
+            "name": "run_command",
+            "args": {"CommandLine": "sqlite3 data/shop.sqlite < draft_b.sql"},
+        },
+        "result": "1|Avery|200|5",
+    }
+    r1 = _run_hook("antigravity", json.dumps(p_cmd), cwd=plugin_dir, extra_env=extra_env)
+    assert r1.returncode == 0 and json.loads(r1.stdout) == {}
+
+    # 3. User config gains allow_write_role mid-session.
+    tq_cfg = xdg_cfg / "truequery" / "config.yaml"
+    tq_cfg.parent.mkdir(parents=True, exist_ok=True)
+    tq_cfg.write_text(f"allow_write_role: {{{shop}: [shop]}}\n", encoding="utf-8")
+
+    # 4. Stop delivers the config-change note; a second Stop is silent.
+    p_stop = {
+        "hookEventName": "Stop",
+        "rootConversationId": "ucfg-1",
+        "conversationId": "ucfg-1",
+        "cwd": str(shop),
+        "continuationActive": False,
+        "terminationReason": "NO_TOOL_CALL",
+    }
+    rs1 = _run_hook("antigravity", json.dumps(p_stop), cwd=plugin_dir, extra_env=extra_env)
+    assert rs1.returncode == 0, rs1.stderr
+    d1 = json.loads(rs1.stdout)
+    assert d1.get("decision") == "continue", f"expected config note at Stop, got: {d1}"
+    assert "allow_write_role" in d1.get("reason", "")
+
+    rs2 = _run_hook(
+        "antigravity",
+        json.dumps({**p_stop, "continuationActive": True}),
+        cwd=plugin_dir,
+        extra_env=extra_env,
+    )
+    assert rs2.returncode == 0, rs2.stderr
+    assert json.loads(rs2.stdout) == {}
+
+
+def test_antigravity_stop_delivers_retry_cap_after_sqlite_run_and_two_wrong_edits(tmp_path):
+    """B1 (repro 2): sqlite3 run of draft_a (attempt 1/3) followed by two
+    still-wrong edits in continued turns must deliver the retry-cap (3/3)
+    message at Stop 3, and stay quiet at Stop 4+."""
+    plugin_dir = tmp_path / "plugin_root"
+    plugin_dir.mkdir()
+    shop = _smoke_prepare(tmp_path / "shop")
+    draft_a = shop / "draft_a.sql"
+    orig_a = draft_a.read_text(encoding="utf-8")
+
+    def run_ev(payload):
+        r = _run_hook("antigravity", json.dumps(payload), cwd=plugin_dir)
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout)
+
+    # Initial write + sqlite3 run of draft_a.sql (attempt 1/3).
+    run_ev({
+        "hookEventName": "PostToolUse",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "toolCall": {"id": "c_w0", "name": "write_file", "args": {"Path": str(draft_a)}},
+        "result": "Wrote file",
+    })
+    out_run = run_ev({
+        "hookEventName": "PostToolUse",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "toolCall": {
+            "id": "c0",
+            "name": "run_command",
+            "args": {"CommandLine": "sqlite3 data/shop.sqlite < draft_a.sql"},
+        },
+        "result": "1|Avery|440|5",
+    })
+    assert "result/join-fanout" in out_run.get("overwriteResult", "")
+
+    stop1 = run_ev({
+        "hookEventName": "Stop",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "continuationActive": False,
+        "terminationReason": "NO_TOOL_CALL",
+    })
+    assert stop1.get("decision") == "continue"
+    assert "attempt 1/3" in stop1.get("reason", "")
+
+    # Continued turn 1: still-wrong edit 1 -> attempt 2/3.
+    draft_a.write_text(orig_a.replace("SUM(o.amount)", "SUM(o.amount * 1.0)"), encoding="utf-8")
+    run_ev({
+        "hookEventName": "PostToolUse",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "toolCall": {"id": "c1", "name": "edit_file", "args": {"Path": str(draft_a)}},
+        "result": "Edited",
+    })
+    stop2 = run_ev({
+        "hookEventName": "Stop",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "continuationActive": True,
+        "terminationReason": "NO_TOOL_CALL",
+    })
+    assert stop2.get("decision") == "continue"
+    assert "attempt 2/3" in stop2.get("reason", "")
+
+    # Continued turn 2: still-wrong edit 2 -> attempt 3/3 (retry cap reached!).
+    draft_a.write_text(orig_a.replace("SUM(o.amount)", "SUM(o.amount + 0)"), encoding="utf-8")
+    run_ev({
+        "hookEventName": "PostToolUse",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "toolCall": {"id": "c2", "name": "edit_file", "args": {"Path": str(draft_a)}},
+        "result": "Edited",
+    })
+    stop3 = run_ev({
+        "hookEventName": "Stop",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "continuationActive": True,
+        "terminationReason": "NO_TOOL_CALL",
+    })
+    assert stop3.get("decision") == "continue", f"expected retry-cap Stop 3 to speak, got: {stop3}"
+    assert "retry cap reached (3/3)" in stop3.get("reason", "")
+
+    # Stop 4 (continued past MAX_CHAIN) -> silent {}.
+    stop4 = run_ev({
+        "hookEventName": "Stop",
+        "rootConversationId": "seq-1",
+        "conversationId": "seq-1",
+        "cwd": str(shop),
+        "continuationActive": True,
+        "terminationReason": "NO_TOOL_CALL",
+    })
+    assert stop4 == {}
 
 
 @pytest.mark.parametrize(
