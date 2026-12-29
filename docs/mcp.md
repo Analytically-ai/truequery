@@ -199,7 +199,8 @@ Windsurf isn't listed: its documentation now redirects to Devin's, and no curren
 
 Files a tool can write (verified from the code):
 
-- `truequery_context`, `truequery_detect`, `truequery_rules`, `truequery_facts`, and `truequery_review` (with `data: false`): **writes nothing**.
+- `truequery_context`, `truequery_detect`, `truequery_rules`, and `truequery_review` (with `data: false`): **writes nothing**.
+- `truequery_facts`: writes nothing in the root. With `question: "map"` it keeps the map it worked out as `map.json` beside the facts, in your user cache folder (names and counts only; see [Databases](databases.md)).
 - `truequery_verify_schema`: **writes nothing**.
 - `truequery_verify_reconcile`: writes **only** one record (counts, and whether each total matched; no keys or totals) in `<root>/.truequery/evidence.jsonl`.
 - `truequery_verify_query`: writes **only** under `<root>/.truequery/`: one record (counts and check statuses, no values) in `evidence.jsonl`, and the retry count in `session.json`.

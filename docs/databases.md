@@ -798,7 +798,10 @@ truequery facts name custmer_id                  # the closest real names
   counts only, never a value from the data. A name longer than 80
   characters is cut in the middle (`…`); `search` with a word of it gives
   it whole. Like the lists in `table`, a group is a candidate from names,
-  types and values: it doesn't say which table is right.
+  types and values: it doesn't say which table is right. The map is worked
+  out once for each facts file and kept beside it as `map.json` (names and
+  counts only, readable by you alone); a new build or another version of
+  TrueQuery works it out again, and `facts forget` removes it.
 
 - `search` lists the best tables first (at most 25) and puts tables that
   look alike next to each other, with what tells them apart. It matches

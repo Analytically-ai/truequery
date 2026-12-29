@@ -16,12 +16,16 @@ names and counts.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import functools
+import hashlib
 import itertools
+import json
 import math
 import os
 import re
+import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator
@@ -2670,6 +2674,61 @@ MAP_SAYS = ("Tables that the facts measure as near-copies, or as likely to hold 
             "`truequery facts table NAME` shows one in full.")
 
 
+def _code() -> str:
+    """What the map is worked out by: this TrueQuery's version and source."""
+    from truequery import __version__, measure, measurelinks
+    out = hashlib.sha256(__version__.encode())
+    for module in (sys.modules[__name__], F, measure, measurelinks):
+        try:
+            with open(module.__file__, "rb") as handle:
+                out.update(handle.read())
+        except (OSError, TypeError):
+            return ""
+    return out.hexdigest()
+
+
+_CODE = None    # _code(), once: tests set another
+
+
+def kept_map(root: str, name: str, connections: dict
+             ) -> tuple[str, list[list[str]], Facts | None]:
+    """`database_map` of the connection's facts, and the facts when they
+    were read: worked out once for the same facts files and the same
+    TrueQuery, and kept as map.json in the store's folder. Not for a build
+    that isn't finished. Raises Unanswered."""
+    global _CODE
+    if _CODE is None:
+        _CODE = _code()
+    key = None
+    try:
+        target = F.resolve(root, name, connections, any_schema=True, must_exist=False)
+        stores = F.stores_for(target)
+        texts = [(os.path.basename(s.folder), s.facts_text(), s.map_text() if not n else "")
+                 for n, s in enumerate(stores)] if stores and _CODE else []
+        if texts and all(text for _, text, _ in texts) and not any(
+                F.PROGRESS in s.files()[0] for s in stores):
+            digest = hashlib.sha256(json.dumps(
+                [_CODE, name, target.kind, target.id,
+                 [(folder, s.meta(), text) for (folder, text, _), s in zip(texts, stores)]],
+                sort_keys=True).encode("utf-8"))
+            key = digest.hexdigest()
+            kept = json.loads(texts[0][2] or "null")
+            if isinstance(kept, dict) and kept.get("key") == key and \
+                    isinstance(kept.get("head"), str) and isinstance(kept.get("blocks"), list) \
+                    and all(isinstance(b, list) and all(isinstance(x, str) for x in b)
+                            for b in kept["blocks"]):
+                return kept["head"], kept["blocks"], None
+    except (F.FactsError, ValueError, RecursionError):
+        key = None
+    facts = load(root, name, connections, values=False)
+    head, blocks = database_map(facts)
+    if key is not None and not any(db.unfinished for db in facts.databases):
+        with contextlib.suppress(F.FactsError, OSError, ValueError):
+            stores[0].write_map(json.dumps({"version": 1, "key": key, "head": head,
+                                            "blocks": blocks}, ensure_ascii=True) + "\n")
+    return head, blocks, facts
+
+
 def database_map(facts: Facts) -> tuple[str, list[list[str]]]:
     """(the heading of every page, the blocks): what the map is, said on
     the first page only, then each table once, by name; a group stands where
@@ -3127,13 +3186,13 @@ def answer(root: str, config: dict, question: str, args: list[str],
     named = ""
     try:
         named = connection_name(connection, config)
-        facts = load(root, named, config.get("connections") or {},
-                     values=question not in ("name", "map"))
         if question == "map":
             if args:
                 raise Unanswered("facts map takes no words: it lists every table")
-            head, blocks = database_map(facts)
+            head, blocks, facts = kept_map(root, named, config.get("connections") or {})
         else:
+            facts = load(root, named, config.get("connections") or {},
+                         values=question != "name")
             head = first_line(facts)
             blocks = {"search": search, "table": table, "path": path, "name": name
                       }[question](facts, *args)
@@ -3145,7 +3204,8 @@ def answer(root: str, config: dict, question: str, args: list[str],
         LAST.update(no_facts=True)
         return 2, "", (f"truequery: connection {_escape(named)}: the facts can't be used "
                        f"({type(exc).__name__}). Measure again: {make(named)}")
-    unfinished = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
+    unfinished = [[db.unfinished + "."] for db in facts.databases if db.unfinished] \
+        if facts else []
     if question in ("search", "name"):
         blocks = unfinished + blocks
     found = pages(head, blocks)

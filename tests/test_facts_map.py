@@ -488,3 +488,75 @@ def test_a_map_of_many_alike_tables_scores_few_pairs(dense, monkeypatch):
     T.database_map(facts)
     n = len(facts.tables)
     assert len(calls) < 25 * n, f"{len(calls)} pairs scored for {n} tables"
+
+
+# -- worked out once ------------------------------------------------------------------------
+
+@pytest.fixture
+def counted(monkeypatch) -> list:
+    calls, real = [], T.database_map
+    monkeypatch.setattr(T, "database_map", lambda facts: calls.append(1) or real(facts))
+    return calls
+
+
+def _map_file(built: Built) -> Path:
+    [file] = built.cache.glob("truequery/facts/*/facts.json")
+    return file.with_name("map.json")
+
+
+def test_the_map_is_worked_out_once_for_the_same_facts(tmp_path, counted):
+    built = Built(tmp_path, M.warehouse())
+    pages = built.pages()
+    assert len(pages) > 1 and len(counted) == 1
+    assert pages == [p + "\n" for p in T.pages(*T.database_map(_facts(built)))]
+    if os.name != "nt":
+        assert _map_file(built).stat().st_mode & 0o777 == 0o600
+    assert built.pages() == pages and len(counted) == 2      # the last call above
+
+
+def test_new_facts_or_new_code_make_a_new_map(tmp_path, counted, monkeypatch):
+    built = Built(tmp_path, M.warehouse())
+    first = built.page()
+    facts = _map_file(built).with_name("facts.json")
+    facts.write_text(json.dumps(json.loads(facts.read_text("utf-8"))) + "\n", "utf-8")
+    assert built.page() == first and len(counted) == 2
+    monkeypatch.setattr(T, "_CODE", "another build")
+    assert built.page() == first and len(counted) == 3
+    assert built.page() == first and len(counted) == 3
+
+
+@pytest.mark.parametrize("text", ["", "not json", '{"version": 1, "key": "x"}', "[1]",
+                                  '{"version": 1, "key": "K", "head": 1, "blocks": [[2]]}'])
+def test_a_damaged_map_file_is_worked_out_again(tmp_path, counted, text):
+    built = Built(tmp_path, M.warehouse())
+    first = built.page()
+    _map_file(built).write_text(text, "utf-8")
+    assert built.page() == first and len(counted) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need privileges on Windows")
+def test_the_map_file_is_never_written_through_a_link(tmp_path, counted):
+    built = Built(tmp_path, M.warehouse())
+    first, outside = built.page(), tmp_path / "outside.txt"
+    outside.write_text("mine", "utf-8")
+    _map_file(built).unlink()
+    _map_file(built).symlink_to(outside)
+    assert built.page() == first
+    assert outside.read_text("utf-8") == "mine"
+
+
+def test_an_unfinished_build_keeps_no_map(tmp_path, counted):
+    built = Built(tmp_path, M.warehouse())
+    kept = _map_file(built)
+    kept.with_name("facts.json").unlink()
+    built.run("facts", "map")
+    assert not kept.exists()
+
+
+def test_forgetting_the_facts_removes_the_map(tmp_path):
+    built = Built(tmp_path, M.warehouse())
+    built.page()
+    assert _map_file(built).exists()
+    code, _, err = built.run("facts", "forget", "--connection", "shop")
+    assert code == 0, err
+    assert not list(built.cache.glob("truequery/facts/*/*"))

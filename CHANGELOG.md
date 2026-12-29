@@ -81,7 +81,8 @@ agent. Update the plugin to get the launcher changes: in Claude Code,
   their values, the share of key values in both). Groups come from the same
   lists `facts table` shows, at most 8 tables each. Names and counts only,
   never a value; pages of at most 4,000 characters; it reads the stored
-  facts and never connects. The MCP tool `truequery_facts` takes `question:
+  facts and never connects, and keeps the map it worked out beside them
+  (`map.json`) until the facts change. The MCP tool `truequery_facts` takes `question:
   "map"` (no `text`). The skill starts with it, and the `FACTS:` line of
   `truequery context` names it beside `facts search`. `facts table` and
   `facts search` give the same answers as before.
