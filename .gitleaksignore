@@ -1,0 +1,5 @@
+# False positives verified by inspection. Never ignore a real secret.
+# Format: <commit>:<file>:<rule-id>:<line>
+
+# Synthetic dummy password string used to verify DATA.md rejects inline secrets.
+5a311e6dc6c2d2407ef8642e2f00c0392e0ece82:tests/test_adapters_config.py:generic-api-key:52
