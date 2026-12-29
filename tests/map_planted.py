@@ -110,3 +110,25 @@ def write(path: Path, tables: dict) -> Path:
     con.commit()
     con.close()
     return path
+
+
+WORDS = ("alpha", "beta", "gamma", "delta", "omega", "sigma", "kappa", "theta", "zeta",
+         "lambda")
+
+
+def dense(n: int) -> dict:
+    """`n` tables with the same four columns and the same 24 rows, named by
+    two of ten words and a number: every name column holds the same values,
+    and every table shares a word with a fifth of the others."""
+    rows = [(i, f"n{i}", day(i % 28), i * 1.0) for i in range(1, 25)]
+    return {f"{WORDS[k % 10]}_{WORDS[k // 10 % 10]}_{k}":
+            ("id INTEGER, name TEXT, created_at DATE, amount REAL", rows) for k in range(n)}
+
+
+def agreeing(n: int) -> dict:
+    """`n` tables whose names share nothing, with three columns that hold
+    the same 30 values in each and a fourth of their own: every pair agrees
+    on three columns, and nothing else ties them."""
+    return {f"t{k:03d}": (f"a INTEGER, b TEXT, c TEXT, own_{k} INTEGER",
+                          [(i, f"v{i}", f"w{i}", i * k) for i in range(1, 31)])
+            for k in range(n)}

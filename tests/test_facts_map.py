@@ -426,3 +426,65 @@ def test_the_tool_lists_the_map():
     assert "map" in spec["inputSchema"]["properties"]["question"]["enum"]
     assert spec["inputSchema"]["required"] == ["question"]
     assert json.dumps(spec)
+
+
+# -- large databases ---------------------------------------------------------------------
+
+def _exhaustive(alike, n: int) -> list:
+    """What `_Alike._direct` gave before it learnt to skip tables: every
+    table that shares anything with this one, scored."""
+    t, under, agree = alike.tables[n], alike._under(n), alike._agree(n)
+    others = {m for having, some in zip(alike.having, (
+        alike.words[n], alike.columns[n], {(id(t.db), k) for k in alike.keys[n]}))
+        for x in some for m in having[x]}
+    others |= {m for m, x in enumerate(alike.tables) if x.db is t.db and x.name in agree}
+    near = {m for m, x in enumerate(alike.tables) if m != n and x.db is t.db and x.name in {
+        name for c in t.db.copies.get(t.name, ()) for name in c["tables"]}}
+    scored = sorted((-round(alike._score(n, m, under, agree), 6), alike.tables[m].name, m)
+                    for m in others - {n, *near})
+    return [(s, m) for s, _, m in scored if -s >= max(T.LIKE, -T.LIKE_BEST * scored[0][0])
+            ][:T.MAX_LIKE]
+
+
+@pytest.fixture(scope="module")
+def dense(tmp_path_factory) -> Built:
+    return Built(tmp_path_factory.mktemp("dense"), M.dense(150))
+
+
+@pytest.fixture(scope="module")
+def agreeing(tmp_path_factory) -> Built:
+    return Built(tmp_path_factory.mktemp("agreeing"), M.agreeing(60))
+
+
+def _facts(built: Built) -> T.Facts:
+    before = os.environ.get("XDG_CACHE_HOME")
+    os.environ["XDG_CACHE_HOME"] = str(built.cache)
+    try:
+        config = P.load_config(str(built.root))
+        return T.load(str(built.root), "shop", config["connections"], values=False)
+    finally:
+        if before is None:
+            os.environ.pop("XDG_CACHE_HOME")
+        else:
+            os.environ["XDG_CACHE_HOME"] = before
+
+
+@pytest.mark.parametrize("which", ["mid", "dense", "agreeing", "shop"])
+def test_the_look_alikes_are_those_of_scoring_every_table(which, request):
+    alike = _facts(request.getfixturevalue(which)).alike
+    for n in range(len(alike.tables)):
+        assert alike._direct(n) == _exhaustive(alike, n), alike.tables[n].name
+
+
+def test_tables_that_only_share_same_value_columns_still_look_alike(agreeing):
+    alike = _facts(agreeing).alike
+    assert all(alike._direct(n) for n in range(len(alike.tables)))
+
+
+def test_a_map_of_many_alike_tables_scores_few_pairs(dense, monkeypatch):
+    facts, calls = _facts(dense), []
+    real = T._Alike._score
+    monkeypatch.setattr(T._Alike, "_score", lambda self, *a: calls.append(1) or real(self, *a))
+    T.database_map(facts)
+    n = len(facts.tables)
+    assert len(calls) < 25 * n, f"{len(calls)} pairs scored for {n} tables"
