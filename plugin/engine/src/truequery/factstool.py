@@ -2379,7 +2379,10 @@ def _map_key(t: Table) -> str:
     keys = [k for k, _ in t.keys]
     whole = next((k for k in keys if not t.empty(k)), None)
     if whole or keys:
-        cols = " + ".join(_short(t.col(c), 40) for c in whole or keys[0])
+        key = whole or keys[0]
+        more = len(key) - MAP_COLUMNS
+        cols = " + ".join(_short(t.col(c), 40) for c in key[:MAP_COLUMNS]) + (
+            " + " + F._plural(more, "more column") if more > 0 else "")
         return f"one row per {cols}" if whole else f"{cols} unique where filled"
     return "no key" if t.measured else ""
 
@@ -2493,8 +2496,8 @@ def _group_block(facts: Facts, n: int, of: int, group: list, also: list[Table],
                 out.append("    " + (_copy_text(t, like, c, names) if c else
                                      _like_text(facts, t, like, names)))
         if also:
-            where = [f"{_short(x.shown)} ({f'group {number[id(x)]}' if id(x) in number else 'in no group'})"
-                     for x in also]
+            where = [_short(x.shown) + (f" (group {number[id(x)]})" if id(x) in number
+                                        else " (in no group)") for x in also]
             out.append("  Also like: " + (_some(where, 3) if names >= 0 else
                                           F._plural(len(also), "table") + " elsewhere on the map"))
         if sum(len(line) + 1 for line in out) <= room:

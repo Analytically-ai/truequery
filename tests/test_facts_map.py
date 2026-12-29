@@ -295,6 +295,15 @@ def test_long_names_are_shortened_and_a_group_stays_on_one_page(tmp_path):
     test_a_group_is_never_cut_by_a_page(built)
 
 
+def test_a_key_of_many_columns_names_the_first_three(tmp_path):
+    cols = ", ".join(f"part_{n} INTEGER" for n in range(5))
+    built = Built(tmp_path, {"wide": (cols + ", PRIMARY KEY (part_0, part_1, part_2, part_3, "
+                                      "part_4)", [tuple(i * 10 + k for k in range(5))
+                                                  for i in range(30)])})
+    [line] = [x for x in built.page().splitlines() if x.startswith("- wide: ")]
+    assert ", one row per part_0 + part_1 + part_2 + 2 more columns, " in line
+
+
 def test_one_table_and_an_empty_database_of_tables(tmp_path):
     built = Built(tmp_path, {"only": ("id INTEGER, label TEXT", [(1, "a"), (2, "b")])})
     page = built.page()

@@ -72,12 +72,15 @@ def warehouse(codes: int = 8, logs: int = 6, extra: int = 0) -> dict:
                     [(i, 1 + i * 17 % 2000, ("size", "late", "broken")[i % 3], day(i))
                      for i in range(1, 201)]),
     }
+    codes_of = ("color", "size", "channel", "region", "tier", "fabric", "season", "brand",
+                "unit", "tax")
     for n in range(codes):
-        out[f"lkp_{('color', 'size', 'channel', 'region', 'tier', 'fabric', 'season', 'brand', 'unit', 'tax')[n % 10]}{n // 10 or ''}"] = (
+        out[f"lkp_{codes_of[n % 10]}{n // 10 or ''}"] = (
             "code TEXT, description TEXT, sort_order INTEGER",
             [(f"{chr(65 + n)}{i}", f"Thing {n}-{i}", i) for i in range(1, 6 + n)])
+    channels = ("web", "app", "email", "kiosk", "phone", "chat", "sms", "tv")
     for n in range(logs):
-        out[f"{('web', 'app', 'email', 'kiosk', 'phone', 'chat', 'sms', 'tv')[n % 8]}{n // 8 or ''}_events"] = (
+        out[f"{channels[n % 8]}{n // 8 or ''}_events"] = (
             "event_id INTEGER, customer_id INTEGER, event_type TEXT, happened_at TIMESTAMP, "
             "detail TEXT",
             [(i + 10_000 * n, 1 + (i * (n + 3)) % 300, ("view", "click", "buy")[i % 3],
