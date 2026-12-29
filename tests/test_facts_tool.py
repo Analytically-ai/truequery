@@ -1378,7 +1378,7 @@ def test_mcp_without_facts_leaves_making_them_to_the_user(shop, monkeypatch, tmp
 @pytest.mark.parametrize("arguments, said", [
     ({"question": "path", "text": "orders"}, "needs both tables"),
     ({"question": "table", "text": "orders", "to": "x"}, "goes with question 'path'"),
-    ({"question": "drop", "text": "orders"}, "must be search, table, path or name"),
+    ({"question": "drop", "text": "orders"}, "must be search, table, path, name or map"),
     ({"question": "search", "text": " "}, "must be text"),
     ({"question": "search", "text": "a\nb"}, "control character"),
     ({"question": "search", "text": "a", "page": True}, "number from 1"),

@@ -1,4 +1,4 @@
-"""`truequery facts search | table | path | name`, and the MCP tool
+"""`truequery facts search | table | path | name | map`, and the MCP tool
 `truequery_facts`: what `init --from-db NAME --measure` found, asked one
 question at a time.
 
@@ -64,6 +64,9 @@ IN_MOST = 0.5            # a name that more of the tables have says nothing
 IN_MOST_IDS = 0.9        # ... when it is an id's
 MAX_SAME = 8             # names in both tables that `path` lists
 SMALL_SCHEMA = 12        # in fewer tables than this, what two share is no rarer
+MAP_GROUP = 8            # tables in one group of the map, at most
+NAME_CHARS = 80          # of a name on the map; a longer one is cut in the middle
+MAP_COLUMNS = 3          # names of columns only in one table, on the map
 
 
 class Unanswered(Exception):
@@ -1523,6 +1526,31 @@ class _Alike:
                          for m, via in out[:MAX_LIKE]]
         return self.found[n]
 
+    def pairs(self) -> list[tuple[tuple, Table, Table, dict | None]]:
+        """Every pair of tables that `table` lists one of under the other's
+        look-alikes: near-copies and cut-down copies, then those that may hold
+        the same thing (not those only like one of these: they are pairs of
+        their own). [(the order, a table, the other, the near-copy or None)],
+        the surest first."""
+        found: dict[tuple, tuple] = {}
+
+        def key(a: Table, b: Table) -> tuple:
+            return tuple(sorted((a, b), key=_by_name))
+        for db in dict.fromkeys(t.db for t in self.tables):
+            mine = {t.name: t for t in db.tables if id(t) in self.at}
+            for c in db.doc["near_copies"]:
+                a, b = (mine.get(n) for n in c["tables"])
+                if a and b:
+                    found.setdefault(key(a, b), ((0, c["kind"] != F.NEAR_COPY,
+                                                  -c.get("score", 0)), c))
+        for n, t in enumerate(self.tables):
+            for score, m in self._direct(n):
+                pair = key(t, self.tables[m])
+                if pair not in found or (1, score) < found[pair][0][:2]:
+                    found[pair] = ((1, score, 0), None)
+        return [(order, a, b, c) for (a, b), (order, c) in sorted(
+            found.items(), key=lambda x: (x[1][0], _by_name(x[0][0]), _by_name(x[0][1])))]
+
     def agree(self, t: Table, other: Table) -> tuple[list[str], float]:
         """The columns of `t`, when several, that match one of the other's,
         unique there or not, and the lowest share."""
@@ -2152,9 +2180,7 @@ def table(facts: Facts, name: str) -> list[list[str]]:
     if alike:
         blocks += _listed("Look-alikes", alike)
     blocks += _like_lines(facts, t)
-    ways = _ways(t)
-    joins = [w for name_, each in ways.items() for w in each if w.rank != SAME
-             and name_ != t.name] + ways.get(t.name, [])
+    joins = _joins(t)
     for title, kept in (
             ("Joins", [w for w in joins if w.rank in (DECLARED, MEASURED)]),
             ("More joins, through columns that hold the same values",
@@ -2196,6 +2222,14 @@ def table(facts: Facts, name: str) -> list[list[str]]:
     columns = [x for c in t.columns
                for x in _wrapped("  " + _column_line(t, c))]
     return [*blocks, *_listed("Columns", columns)]
+
+
+def _joins(t: Table) -> list[Way]:
+    """Every one-step way from the table, to itself too, but columns that
+    only hold the same values: `table` lists those of some ranks as joins."""
+    ways = _ways(t)
+    return [w for name_, each in ways.items() for w in each if w.rank != SAME
+            and name_ != t.name] + ways.get(t.name, [])
 
 
 def _no_values(facts: Facts, t: Table) -> list[str]:
@@ -2328,6 +2362,176 @@ def _no_such_table(facts: Facts, name: str) -> str:
         f". Closest: {', '.join(t.shown for t in close)}" if close else
         f" ({F._plural(len(facts.tables), 'table')}; a facts search finds one by a word)"
     ) + "".join(f". {db.unfinished}" for db in facts.databases if db.unfinished)
+
+
+# -- the map: every table once, look-alikes grouped ------------------------------------------
+
+def _by_name(t: Table) -> tuple:
+    return (t.name.casefold(), t.name)
+
+
+def _short(name: str, chars: int = NAME_CHARS) -> str:
+    """A name a page can hold: a long one keeps its start and its end."""
+    return name if len(name) <= chars else name[:chars - 21] + "…" + name[-20:]
+
+
+def _map_key(t: Table) -> str:
+    keys = [k for k, _ in t.keys]
+    whole = next((k for k in keys if not t.empty(k)), None)
+    if whole or keys:
+        cols = " + ".join(_short(t.col(c), 40) for c in whole or keys[0])
+        return f"one row per {cols}" if whole else f"{cols} unique where filled"
+    return "no key" if t.measured else ""
+
+
+def _map_line(t: Table) -> str:
+    """Rows, columns, the key and how many links: names and counts only."""
+    links = len([w for w in _joins(t) if w.rank in (DECLARED, MEASURED, LIFTED)])
+    return f"{_short(t.shown)}: " + ", ".join(filter(None, (
+        _size(t), F._plural(len(t.columns), "column"), _map_key(t),
+        t.measured and ("no links" if not links else F._plural(links, "link")))))
+
+
+def _map_groups(facts: Facts) -> list[tuple[list[tuple[Table, Table | None, dict | None]],
+                                             list[Table]]]:
+    """The groups, each [(a table, the one it was put beside, their
+    near-copy)] with the first table alone first, and the tables like one of
+    them that a full group left out. The surest pairs join first; a pair
+    that would make a group of more than `MAP_GROUP` doesn't."""
+    tables = facts.tables
+    at = {id(t): n for n, t in enumerate(tables)}
+    root, members = list(range(len(tables))), [[n] for n in range(len(tables))]
+
+    def find(n: int) -> int:
+        while root[n] != n:
+            root[n] = root[root[n]]
+            n = root[n]
+        return n
+    pairs, left = facts.alike.pairs(), []
+    for _, a, b, _ in pairs:
+        x, y = sorted((find(at[id(a)]), find(at[id(b)])))
+        if x == y:
+            continue
+        if len(members[x]) + len(members[y]) > MAP_GROUP:
+            left.append((a, b))
+            continue
+        root[y] = x
+        members[x] += members[y]
+        members[y] = []
+    out = []
+    for some in (m for m in members if len(m) > 1):
+        mine = {id(tables[n]) for n in some}
+        inside = [(a, b, c) for _, a, b, c in pairs if id(a) in mine and id(b) in mine]
+        first = min((tables[n] for n in some), key=_by_name)
+        listed, done = [(first, None, None)], {id(first)}
+        while len(listed) < len(some):      # the surest pair to one listed already
+            a, b, c = next((a, b, c) for a, b, c in inside
+                           if (id(a) in done) != (id(b) in done))
+            new, old = (b, a) if id(a) in done else (a, b)
+            listed.append((new, old, c))
+            done.add(id(new))
+        also = sorted({id(x): x for a, b in left for x, y in ((a, b), (b, a))
+                       if id(y) in mine and id(x) not in mine}.values(), key=_by_name)
+        out.append((listed, also))
+    return sorted(out, key=lambda g: _by_name(g[0][0][0]))
+
+
+def _copy_text(t: Table, other: Table, c: dict, names: int) -> str:
+    i = c["tables"].index(t.name)
+    there = _short(other.shown)
+    out = [f"cut-down copy of {there} (most of its columns are there)" if
+           c["kind"] == F.CUT_DOWN and i == 0 else
+           f"{there} is a cut-down copy of it (most of its columns are here)"
+           if c["kind"] == F.CUT_DOWN else f"near-copy of {there}"]
+    if names < 0:
+        return out[0]
+    out[0] += ": " + F._plural(len(c["columns"]), "column") + " the same"
+    for x, cols, where in ((t, c["only_in"][i], "here"), (other, c["only_in"][1 - i], "there")):
+        if cols:
+            out.append(f"only {where}: " + (_some([_short(x.col(n), 40) for n in cols], names)
+                                            if names else F._plural(len(cols), "column")))
+    if c.get("key"):
+        key = " + ".join(_short(t.col(k), 40) for k in c["key"]["columns"])
+        mine, its = c["key"]["share"][i], c["key"]["share"][1 - i]
+        out.append(f"{key}: " + ("no value is in both" if not (mine or its) else
+                                 f"{_pct(mine)} of the values here are in {there}, "
+                                 f"{_pct(its)} back"))
+    return "; ".join(out)
+
+
+def _like_text(facts: Facts, t: Table, other: Table, names: int) -> str:
+    there = _short(other.shown)
+    if names < 0:
+        return f"may hold the same thing as {there}"
+    shared, here = facts.alike.telling(t, other)
+    only = facts.alike.telling(other, t)[1]
+    agree, least = facts.alike.agree(t, other)
+    out = [f"may hold the same thing as {there}: " + (
+        f"{F._plural(len(shared), 'column')} in both" if shared else "no column in both")]
+    if agree:
+        out.append(f"{len(agree)} columns match ({_pct(least)}{'' if least == 1 else ' or more'}"
+                   " of the values of one are in the other)")
+    for x, cols, where in ((t, here, "here"), (other, only, "there")):
+        if cols:
+            out.append(f"only {where}: " + (_some([_short(x.col(n), 40) for n in cols], names)
+                                            if names else F._plural(len(cols), "column")))
+    if t.db is other.db and _own_keys(t) & _own_keys(other):
+        out.append(_short(_keys_in_common(t, other), 160))
+    return "; ".join(out)
+
+
+def _group_block(facts: Facts, n: int, of: int, group: list, also: list[Table],
+                 number: dict, room: int) -> list[str]:
+    """A group as one block that a page can hold: the column names left out
+    first, then the differences but their kind."""
+    for names in (MAP_COLUMNS, 0, -1):
+        out = [f"Group {n} of {of}: {len(group)} tables that look alike. Compare them "
+               "before you choose:"]
+        for t, like, c in group:
+            out.append("  - " + _map_line(t))
+            if like is not None:
+                out.append("    " + (_copy_text(t, like, c, names) if c else
+                                     _like_text(facts, t, like, names)))
+        if also:
+            where = [f"{_short(x.shown)} ({f'group {number[id(x)]}' if id(x) in number else 'in no group'})"
+                     for x in also]
+            out.append("  Also like: " + (_some(where, 3) if names >= 0 else
+                                          F._plural(len(also), "table") + " elsewhere on the map"))
+        if sum(len(line) + 1 for line in out) <= room:
+            break
+    return out
+
+
+MAP_SAYS = ("Tables that the facts measure as near-copies, or as likely to hold the same "
+            "thing, are grouped with what was measured; nobody has checked what they mean. "
+            "`truequery facts table NAME` shows one in full.")
+
+
+def database_map(facts: Facts) -> tuple[str, list[list[str]]]:
+    """(the heading of every page, the blocks): each table once, by name;
+    a group stands where its first table would."""
+    groups = _map_groups(facts)
+    number = {id(t): n for n, (group, _) in enumerate(groups, 1) for t, _, _ in group}
+    tables = facts.tables
+    views = sum(t.entry["type"] == "view" for t in tables)
+    cut = any(len(t.shown) > NAME_CHARS for t in tables)
+    head = "\n".join([first_line(facts), (
+        f"Map: {F._plural(len(tables), 'table')}"
+        + (f" ({views} of them {'a view' if views == 1 else 'views'})" if views else "")
+        + f", each once, by name. {MAP_SAYS}"
+        + (f" A name with … in it is longer than {NAME_CHARS} characters: `truequery facts "
+           "search` with a word of it gives it whole." if cut else ""))])
+    room = PAGE_CHARS - len(head) - 80        # as `pages` counts
+    firsts = {id(group[0][0]): (group, also) for group, also in groups}
+    blocks = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
+    for t in sorted(tables, key=_by_name):
+        if id(t) in firsts:
+            group, also = firsts[id(t)]
+            blocks.append(_group_block(facts, number[id(t)], len(groups), group, also,
+                                       number, room))
+        elif id(t) not in number:
+            blocks.append(["- " + _map_line(t)])
+    return head, blocks
 
 
 # -- a path between two tables ----------------------------------------------------------------
@@ -2759,9 +2963,15 @@ def answer(root: str, config: dict, question: str, args: list[str],
     try:
         named = connection_name(connection, config)
         facts = load(root, named, config.get("connections") or {},
-                     values=question != "name")
-        blocks = {"search": search, "table": table, "path": path, "name": name
-                  }[question](facts, *args)
+                     values=question not in ("name", "map"))
+        if question == "map":
+            if args:
+                raise Unanswered("facts map takes no words: it lists every table")
+            head, blocks = database_map(facts)
+        else:
+            head = first_line(facts)
+            blocks = {"search": search, "table": table, "path": path, "name": name
+                      }[question](facts, *args)
     except Unanswered as exc:
         LAST.update(no_facts=isinstance(exc, NoFacts),
                     no_connection=isinstance(exc, NoConnection))
@@ -2773,7 +2983,7 @@ def answer(root: str, config: dict, question: str, args: list[str],
     unfinished = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
     if question in ("search", "name"):
         blocks = unfinished + blocks
-    found = pages(first_line(facts), blocks)
+    found = pages(head, blocks)
     if not 1 <= page <= len(found):
         return 2, "", (f"truequery: there is no page {page}: the answer has "
                        f"{F._plural(len(found), 'page')}")
