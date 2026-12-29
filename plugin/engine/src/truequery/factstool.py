@@ -2556,11 +2556,12 @@ def _map_line(t: Table, key: bool = True) -> str:
 
 
 def _map_groups(facts: Facts) -> list[tuple[list[tuple[Table, Table | None, dict | None]],
-                                             list[Table]]]:
+                                             list[Table], bool]]:
     """The groups, each [(a table, the one it was put beside, their
-    near-copy)] with the first table alone first, and the tables like one of
-    them that a full group left out. The surest pairs join first; a pair
-    that would make a group of more than `MAP_GROUP` doesn't."""
+    near-copy)] with the first table alone first, the tables like one of
+    them that a full group left out, and whether not every two of them are
+    a pair. The surest pairs join first; a pair that would make a group of
+    more than `MAP_GROUP` doesn't."""
     tables = facts.tables
     at = {id(t): n for n, t in enumerate(tables)}
     root, members = list(range(len(tables))), [[n] for n in range(len(tables))]
@@ -2602,7 +2603,7 @@ def _map_groups(facts: Facts) -> list[tuple[list[tuple[Table, Table | None, dict
             listed.append((new, old, c))
             done.add(id(new))
         also = sorted(outside.get(find(some[0]), {}).values(), key=_by_name)
-        out.append((listed, also))
+        out.append((listed, also, len(inside_) < len(some) * (len(some) - 1) // 2))
     return sorted(out, key=lambda g: _by_name(g[0][0][0]))
 
 
@@ -2679,12 +2680,14 @@ def _not_kept(group: list, names: int) -> str:
 
 
 def _group_block(facts: Facts, n: int, of: int, group: list, also: list[Table],
-                 number: dict, room: int) -> list[str]:
+                 number: dict, room: int, chain: bool = False) -> list[str]:
     """A group as one block that a page can hold: the column names left out
-    first, then the keys and the differences but their kind."""
+    first, then the keys and the differences but their kind. `chain`: not
+    every two of them look alike, only each one and the one it is beside."""
+    alike = ", each like one listed above it" if chain else " that look alike"
     for names in (MAP_COLUMNS, 0, -1):
-        out = [f"Group {n} of {of}: {len(group)} tables that look alike. Compare them "
-               "before you choose:"]
+        out = [f"Group {n} of {of}: {len(group)} tables{alike}. Compare them before "
+               "you choose:"]
         for t, like, c in group:
             out.append("  - " + _map_line(t, key=names >= 0))
             if like is not None:
@@ -2767,13 +2770,13 @@ def database_map(facts: Facts) -> tuple[str, list[list[str]]]:
     the first page only, then each table once, by name; a group stands where
     its first table would."""
     groups = _map_groups(facts)
-    number = {id(t): n for n, (group, _) in enumerate(groups, 1) for t, _, _ in group}
+    number = {id(t): n for n, (group, _, _) in enumerate(groups, 1) for t, _, _ in group}
     tables = facts.tables
     views = sum(t.entry["type"] == "view" for t in tables)
     cut = any(len(t.shown) > NAME_CHARS for t in tables)
     head = first_line(facts)
     room = PAGE_CHARS - len(head) - 80        # as `pages` counts
-    firsts = {id(group[0][0]): (group, also) for group, also in groups}
+    firsts = {id(group[0][0]): (group, also, chain) for group, also, chain in groups}
     blocks = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
     blocks.append([
         f"Map: {F._plural(len(tables), 'table')}"
@@ -2786,9 +2789,9 @@ def database_map(facts: Facts) -> tuple[str, list[list[str]]]:
            "search` with a word of it gives it whole." if cut else "")])
     for t in sorted(tables, key=_by_name):
         if id(t) in firsts:
-            group, also = firsts[id(t)]
+            group, also, chain = firsts[id(t)]
             blocks.append(_group_block(facts, number[id(t)], len(groups), group, also,
-                                       number, room))
+                                       number, room, chain))
         elif id(t) not in number:
             blocks.append(["- " + _map_line(t)])
     return head, blocks
@@ -3282,7 +3285,8 @@ def context_lines(root: str, config: dict) -> list[str]:
             F._plural(len(done), "table")
         out.append(f"FACTS: {SA.shown(name)}: {of} measured {when}"
                    + (" (the build isn't finished)" if going else "")
-                   + f"; `{f'truequery facts map {option}'.rstrip()}` lists every table, "
-                     f"`truequery facts search {option}<words>` finds some (or the MCP tool "
+                   + f"; `{f'truequery facts map {option}'.rstrip()}` lists every "
+                   + ("measured table, " if going else "table, ")
+                   + f"`truequery facts search {option}<words>` finds some (or the MCP tool "
                      "truequery_facts)")
     return out

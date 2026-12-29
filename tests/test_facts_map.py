@@ -22,7 +22,8 @@ import pytest
 from truequery import cli, facts as F, factstool as T, mcp_server, project as P
 
 ENTRY = re.compile(r"^(  )?- (.+?): ")
-GROUP = re.compile(r"^Group (\d+) of (\d+): (\d+) tables that look alike")
+GROUP = re.compile(r"^Group (\d+) of (\d+): (\d+) tables(?: that look alike|, each like "
+                   r"one listed above it)")
 
 
 class Built:
@@ -393,6 +394,9 @@ def test_a_map_of_an_unfinished_build_says_so_first(tmp_path, monkeypatch):
     assert page.splitlines()[1].startswith("The build isn't finished")
     assert page.splitlines()[2].startswith("Map: 1 table, each once")
     assert [name for name, _ in entries([page])] == ["orders"]
+    [line] = T.context_lines(str(built.root), P.load_config(str(built.root)))
+    assert "the build isn't finished" in line
+    assert "`truequery facts map` lists every measured table" in line
 
 
 # -- MCP -------------------------------------------------------------------------------------
@@ -598,3 +602,19 @@ def test_near_copies_the_build_left_out_are_named(dense, agreeing):
     assert not any("near-copy pairs" in page or "Near-copies not kept" in page
                    for page in agreeing.pages())
 
+
+@pytest.mark.parametrize("which", ["mid", "dense"])
+def test_a_group_says_all_look_alike_only_when_each_pair_does(which, request):
+    built = request.getfixturevalue(which)
+    facts = _facts(built)
+    paired = {frozenset((a.shown, b.shown)) for _, a, b, _ in facts.alike.pairs()}
+    kinds = set()
+    for page in built.pages():
+        for block in page.split("\nGroup ")[1:]:
+            head, *lines = block.splitlines()
+            members = [m.group(2) for line in lines if (m := ENTRY.match(line)) and m.group(1)]
+            every = all(frozenset(p) in paired for p in itertools.combinations(members, 2))
+            kinds.add(every)
+            assert ("tables that look alike" in head) == every, head
+            assert ("each like one listed above it" in head) != every, head
+    assert kinds == {True, False} if which == "mid" else kinds
