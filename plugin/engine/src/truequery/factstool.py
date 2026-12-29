@@ -72,6 +72,7 @@ SMALL_SCHEMA = 12        # in fewer tables than this, what two share is no rarer
 MAP_GROUP = 8            # tables in one group of the map, at most
 NAME_CHARS = 80          # of a name on the map; a longer one is cut in the middle
 MAP_COLUMNS = 3          # names of columns only in one table, on the map
+FEW_ROWS = 20            # under so many rows, a key isn't measured
 
 
 class Unanswered(Exception):
@@ -2311,7 +2312,7 @@ def table(facts: Facts, name: str) -> list[list[str]]:
              + _where_filled(t, k) for k, declared in t.keys if t.empty(k)]
     if t.measured and not t.keys:
         head.append("No key: no column (or pair tried) is unique"
-                    + (", or too few rows to tell" if (t.rows or 0) < 20 else ""))
+                    + (", or too few rows to tell" if (t.rows or 0) < FEW_ROWS else ""))
     head += _dbt_lines(t)
     blocks = [head]
     missing = _missing_lines(t, links=True)
@@ -2541,7 +2542,9 @@ def _map_key(t: Table) -> str:
         cols = " + ".join(_short(t.col(c), 40) for c in key[:MAP_COLUMNS]) + (
             " + " + F._plural(more, "more column") if more > 0 else "")
         return f"one row per {cols}" if whole else f"{cols} unique where filled"
-    return "no key" if t.measured else ""
+    if not t.measured:
+        return ""
+    return "no key or too few rows to tell" if (t.rows or 0) < FEW_ROWS else "no key"
 
 
 def _map_line(t: Table, key: bool = True) -> str:

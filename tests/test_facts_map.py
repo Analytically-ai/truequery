@@ -560,3 +560,16 @@ def test_forgetting_the_facts_removes_the_map(tmp_path):
     code, _, err = built.run("facts", "forget", "--connection", "shop")
     assert code == 0, err
     assert not list(built.cache.glob("truequery/facts/*/*"))
+
+
+def test_a_small_table_without_a_key_says_what_table_says(tmp_path):
+    big = {f"x{i}": i % 5 for i in range(40)}
+    built = Built(tmp_path, {
+        "codes": ("code INTEGER, label TEXT", [(i, f"c{i}") for i in range(1, 13)]),
+        "events": ("kind INTEGER, note TEXT", [(v, "same") for v in big.values()])})
+    lines = {m.group(2): line for page in built.pages() for line in page.splitlines()
+             if (m := ENTRY.match(line))}
+    assert lines["codes"] == "- codes: 12 rows, 2 columns, no key or too few rows to tell, no links"
+    assert lines["events"] == "- events: 40 rows, 2 columns, no key, no links"
+    _, table, _ = built.run("facts", "table", "codes")
+    assert "or too few rows to tell" in table
