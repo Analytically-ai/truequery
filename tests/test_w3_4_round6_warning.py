@@ -231,7 +231,7 @@ def test_one_clear_per_warning_line_each_with_its_own_advice():
 @pytest.mark.parametrize("target", [None, "by-region"])
 def test_inline_warning_names_the_target_not_input(tmp_path, isolated_home, target):
     root = shop(tmp_path / "s", "contract")
-    args = ["verify", "--query", "--sql", SHAPES["lookup"].strip()]
+    args = ["verify", "--sql", SHAPES["lookup"].strip()]
     if target:
         args += ["--target", target]
     code, out, err = run(root, *args)

@@ -94,8 +94,8 @@ It lists every test in the manifest, each with its fact or its reason.
   not checked against the data." For a bare column in a `GROUP BY`,
   `verify --query` and the hook's result checks check that key on the data
   first; `COUNT(*)` over an outer join stays the static rule there, and
-  `verify --query` and the end-of-turn hook give the same line as a warning
-  ([checker.md](checker.md)).
+  `verify --query` and the end-of-turn hook give the same line as a warning,
+  naming the key to check in the data ([checker.md](checker.md)).
 - **`truequery facts table NAME`** shows the manifest's keys, links, not-null
   columns and allowed values next to the measured facts, each marked as
   declared by a dbt test, on the table with the same schema and name. It

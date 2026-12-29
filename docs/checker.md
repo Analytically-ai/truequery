@@ -240,9 +240,20 @@ test's key on the joined table's `ON` columns keeps it quiet as offline.
 `verify --query` then prints the same offline line (and lists it under
 `declared_clears` in `--json`) and, because the key wasn't checked against
 the data, a warning with it (`Warning` in the receipt, `warnings` in
-`--json`; the exit code doesn't change). The end-of-turn hook says the same
-warning once per file text, without blocking; the per-edit hook says
-nothing new. A `RIGHT JOIN` is read the other way round: its left side is
+`--json`; the exit code doesn't change). The warning names each table and
+all its key columns and says what to check. `COUNT(*)` there counts the
+kept side's rows, which is right only if the key holds in the data (if it
+repeats, the join repeats rows), and only if those rows are what you meant
+to count (to count the joined table's rows, count its key column). For
+example:
+
+```
+Warning      sql/count-star-after-left-join on q.sql:1 (key regions (rcode) from a contract): cleared by a declared key, not checked against the data. Before relying on this count, check that regions (rcode) has no repeated values in the data, or ask the user; if you meant to count regions rows, count its key column rcode instead of COUNT(*).
+```
+
+The end-of-turn hook says the same warning once per file text, without
+blocking; the per-edit hook says nothing new. Over MCP,
+`truequery_verify_query`'s first line says there is a warning. A `RIGHT JOIN` is read the other way round: its left side is
 the one that can be NULL.
 
 A `COUNT` of the table's

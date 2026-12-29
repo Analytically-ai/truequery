@@ -474,17 +474,50 @@ def settled_token(rule: str, signature) -> str:
 
 # Until W3-4b checks it on the data (owner, 2026-12-29), a `COUNT(*)` over
 # an outer join that only a declared key keeps quiet is also a warning in
-# `verify --query` and at the hook's end of turn.
-COUNT_STAR_CLEAR_ADVICE = ("If that key may not hold in the data, count the "
-                           "nullable side's key instead of COUNT(*).")
+# `verify --query` and at the hook's end of turn. Its advice holds for both
+# shapes the key can stand for: a lookup (COUNT(*) is right if the key holds)
+# and a 1:1 extension (counting the joined table's rows is meant).
+def clear_advice(keys) -> str:
+    """`Before relying on this count, check that regions (rcode) has no
+    repeated values in the data, or ask the user; if you meant to count
+    regions rows, count its key column rcode instead of COUNT(*).`, naming
+    every table and all its key columns from a clear's `keys`."""
+    pairs, tables = [], []
+    for k in keys or []:
+        pair = (k.get("table") or "", tuple(k.get("key") or ()))
+        if pair not in pairs:
+            pairs.append(pair)
+        if pair[0] not in tables:
+            tables.append(pair[0])
+
+    def holds(table, cols):
+        what = ("no repeated values" if len(cols) == 1
+                else "no repeated combinations of those values")
+        return f"{table} ({', '.join(cols)}) has {what}"
+    checks = " and ".join(holds(t, c) for t, c in pairs)
+    if len(tables) == 1:
+        cols = [c for t, cs in pairs for c in cs]
+        cols = list(dict.fromkeys(cols))
+        count = (f"count its key column {cols[0]}" if len(cols) == 1
+                 else f"count one of its key columns ({', '.join(cols)})")
+    else:
+        count = "count one of that table's key columns"
+    return (f"Before relying on this count, check that {checks} in the data, "
+            f"or ask the user; if you meant to count {' or '.join(tables)} "
+            f"rows, {count} instead of COUNT(*).")
 
 
-def declared_clear_warning(items) -> str | None:
-    """The warning's text for count-star findings a declared key alone kept
-    quiet (no label: the caller adds `Warning` or `[TrueQuery] warning:`)."""
-    if not items:
-        return None
-    return f"{'; '.join(items)}: {DECLARED_CLEAR} {COUNT_STAR_CLEAR_ADVICE}"
+def declared_clear_warnings(clears) -> list[str]:
+    """One warning text per count-star finding a declared key alone kept
+    quiet (no label: the caller adds `Warning` or `[TrueQuery] warning:`),
+    each with the advice for its own keys; said once each."""
+    out = []
+    for c in clears:
+        [item] = clear_items([c])
+        text = f"{item}: {DECLARED_CLEAR} {clear_advice(c.get('keys'))}"
+        if text not in out:
+            out.append(text)
+    return out
 
 
 def declared_clear_line(items) -> str | None:
@@ -989,9 +1022,8 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     line."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
-    clear_warning = declared_clear_warning(clear_items(offline_clears))
-    if clear_warning:
-        lines.append(f"{'Warning':<13}{clear_warning}")
+    lines.extend(f"{'Warning':<13}{w}"
+                 for w in declared_clear_warnings(offline_clears))
     # A static finding a declared key kept quiet offline, raised here after
     # the key's check on the data, is one of the static checks' (S8).
     static_counts = dict(static_counts)

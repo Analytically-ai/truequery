@@ -1301,14 +1301,14 @@ def declared_clear_note(root: str, session: dict) -> str | None:
     clears = session.pop("_stop_clears", None) or []
     said = session.setdefault("result_said", [])
     lines = []
-    for item in RP.clear_items(clears):
-        rel = next((c["file"] for c in clears
-                    if RP.clear_items([c]) == [item]), "")
-        key = f"declared_clear\0{item}\0{_file_sha(root, rel)}"
+    for c in clears:
+        [item] = RP.clear_items([c])
+        key = f"declared_clear\0{item}\0{_file_sha(root, c.get('file') or '')}"
         if key in said:
             continue
         said.append(key)
-        lines.append(f"[TrueQuery] warning: {RP.declared_clear_warning([item])}")
+        lines.extend(f"[TrueQuery] warning: {w}"
+                     for w in RP.declared_clear_warnings([c]))
     return "\n".join(lines) or None
 
 

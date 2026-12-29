@@ -878,6 +878,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     masked = RC.masked_columns(
         sql, dialect, result.columns, contracts,
         building=RC.builds(contracts, rel, getattr(args, "dataset", None)))
+    # The count-star findings a declared key alone kept quiet; an inline or
+    # stdin query is named as the receipt names it, not `<input>`.
+    star_clears = [dict(c, file=target) if rel is None else c
+                   for c in clears if c["rule"] == RC.COUNT_STAR]
     if args.json:
         out = report.to_dict()
         out["exit_code"] = code
@@ -890,10 +894,8 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         # The static findings a declared key alone kept quiet, not checked
         # against the data (as `review`'s not_checked.declared_clears), and
         # until W3-4b a warning too.
-        out["declared_clears"] = RP.clear_items(
-            c for c in clears if c["rule"] == RC.COUNT_STAR)
-        clear_warning = RP.declared_clear_warning(out["declared_clears"])
-        warnings = [*warnings, clear_warning] if clear_warning else warnings
+        out["declared_clears"] = RP.clear_items(star_clears)
+        warnings = [*warnings, *RP.declared_clear_warnings(star_clears)]
         out["warnings"] = warnings
         # Names only, as in the text receipt's Changed lines.
         if user_config:
@@ -935,7 +937,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         # COUNT(*) over an outer join stays the static rule here (the
         # owner's split): a declared key keeps it quiet as offline, and the
         # receipt says it wasn't checked against the data.
-        offline_clears=[c for c in clears if c["rule"] == RC.COUNT_STAR]))
+        offline_clears=star_clears))
 
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "

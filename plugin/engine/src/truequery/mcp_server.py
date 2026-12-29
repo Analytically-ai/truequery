@@ -847,6 +847,13 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     when nothing could run: refused, no connection, or the query failed."""
     warn = ("; warning: the connection's role can write (see Warning below)"
             if "role that can write" in out + err else "")
+    # Until W3-4b: a COUNT(*) only a declared key keeps quiet (MCP clients
+    # have no end-of-turn hook, so this receipt is where they see it).
+    from truequery.report import DECLARED_CLEAR
+    if any(ln.startswith("Warning ") and DECLARED_CLEAR in ln
+           for ln in out.splitlines()):
+        warn += ("; warning: a declared key, not the data, keeps a COUNT(*) "
+                 "over an outer join quiet (see Warning below)")
     if _DATA_MD_WRITE_ROLE in err:
         return "not run: " + AGENT_WRITE_ROLE_NOTE, True
     if "the role can write, so TrueQuery won't use it" in err:
