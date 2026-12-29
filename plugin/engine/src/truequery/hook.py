@@ -1247,10 +1247,6 @@ def envelope(harness: str, event: str, text: str, block: bool = True,
         if event == "session_start":
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
         if event == "stop":
-            # A nudge (block=False) must not force another turn (keeps
-            # continued Stop chains bounded by MAX_CHAIN and RETRY_CAP).
-            if not block:
-                return {}
             return {"decision": "continue", "reason": text}
         orig = payload.get("result") if isinstance(payload, dict) else None
         combined = (f"{orig}\n\n{text}"
@@ -2067,6 +2063,9 @@ def main(args) -> int:
         except OSError:
             pass
     if not text:
+        return _noop(harness)
+    if (harness == "antigravity" and event == "stop"
+            and continued and session.get("chain", 0) > MAX_CHAIN):
         return _noop(harness)
     block = block or notice is not None
     print(json.dumps(envelope(harness, event, text, block, payload=payload)))
