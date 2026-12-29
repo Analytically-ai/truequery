@@ -793,7 +793,8 @@ truequery facts name custmer_id                  # the closest real names
   group says how it differs from the table it was put beside: the columns
   in both and those only in one, how many columns match on their values,
   and the share of key values in both. A group stands where its first
-  table's name puts it and a page never cuts it. The map holds names and
+  table's name puts it and a page never cuts it: in a long group the map
+  leaves out column names first, then the keys and the differences. The map holds names and
   counts only, never a value from the data. A name longer than 80
   characters is cut in the middle (`…`); `search` with a word of it gives
   it whole. Like the lists in `table`, a group is a candidate from names,

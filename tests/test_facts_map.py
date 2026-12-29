@@ -19,7 +19,7 @@ import facts_shop as S
 import map_planted as M
 import pytest
 
-from truequery import cli, facts as F, factstool as T, mcp_server
+from truequery import cli, facts as F, factstool as T, mcp_server, project as P
 
 ENTRY = re.compile(r"^(  )?- (.+?): ")
 GROUP = re.compile(r"^Group (\d+) of (\d+): (\d+) tables that look alike")
@@ -293,6 +293,39 @@ def test_long_names_are_shortened_and_a_group_stays_on_one_page(tmp_path):
     assert all("…" in name for name in listed)
     assert "is longer than " in "\n".join(pages)
     test_a_group_is_never_cut_by_a_page(built)
+
+
+def test_a_full_group_of_the_longest_names_and_keys_stays_on_one_page(tmp_path):
+    cols = [f"c{i}_" + "z" * 70 for i in range(4)]
+    spec = ", ".join(f"{c} INTEGER" for c in cols) + f", PRIMARY KEY ({', '.join(cols[:3])})"
+    tables = {f"{'y' * 120}_{n}": (spec, [(i, i + n, i * 2, i % 7) for i in range(40)])
+              for n in range(T.MAP_GROUP)}
+    built = Built(tmp_path, tables)
+    pages = built.pages()
+    sizes = [int(m[3]) for p in pages for line in p.splitlines() if (m := GROUP.match(line))]
+    assert max(sizes) >= 6
+    assert all(len(page) < T.PAGE_CHARS for page in pages)
+    test_a_group_is_never_cut_by_a_page(built)
+    # A full group of them, the first a cut-down copy of every other, with the
+    # longest heading: what a page can hold, once its words are shortened.
+    os.environ["XDG_CACHE_HOME"], before = str(built.cache), os.environ.get("XDG_CACHE_HOME")
+    try:
+        facts = T.load(str(built.root), "shop", P.load_config(str(built.root))["connections"])
+    finally:
+        os.environ.pop("XDG_CACHE_HOME") if before is None else \
+            os.environ.__setitem__("XDG_CACHE_HOME", before)
+    first, *rest = sorted(facts.tables, key=T._by_name)
+    copy = {"kind": F.CUT_DOWN, "tables": [], "columns": [], "only_in": [[], []]}
+    group = [(first, None, None), *((t, first, {**copy, "tables": [t.name, first.name]})
+                                    for t in rest)]
+    head = "\n".join([T.first_line(facts), "x" * 520])
+    room = T.PAGE_CHARS - len(head) - 80
+    block = T._group_block(facts, 99, 99, group, rest[:3], {}, room)
+    assert len(group) == T.MAP_GROUP and sum(len(line) + 1 for line in block) <= room
+    # With nothing but each table's kind, its size and how it differs, it
+    # fits with room for the largest counts.
+    assert sum(len(line) + 1 for line in block) <= room - T.MAP_GROUP * 60
+    assert block[-1] == "  Also like: 3 tables elsewhere on the map"
 
 
 def test_a_key_of_many_columns_names_the_first_three(tmp_path):

@@ -2387,11 +2387,11 @@ def _map_key(t: Table) -> str:
     return "no key" if t.measured else ""
 
 
-def _map_line(t: Table) -> str:
+def _map_line(t: Table, key: bool = True) -> str:
     """Rows, columns, the key and how many links: names and counts only."""
     links = len([w for w in _joins(t) if w.rank in (DECLARED, MEASURED, LIFTED)])
     return f"{_short(t.shown)}: " + ", ".join(filter(None, (
-        _size(t), F._plural(len(t.columns), "column"), _map_key(t),
+        _size(t), F._plural(len(t.columns), "column"), key and _map_key(t),
         t.measured and ("no links" if not links else F._plural(links, "link")))))
 
 
@@ -2486,12 +2486,12 @@ def _like_text(facts: Facts, t: Table, other: Table, names: int) -> str:
 def _group_block(facts: Facts, n: int, of: int, group: list, also: list[Table],
                  number: dict, room: int) -> list[str]:
     """A group as one block that a page can hold: the column names left out
-    first, then the differences but their kind."""
+    first, then the keys and the differences but their kind."""
     for names in (MAP_COLUMNS, 0, -1):
         out = [f"Group {n} of {of}: {len(group)} tables that look alike. Compare them "
                "before you choose:"]
         for t, like, c in group:
-            out.append("  - " + _map_line(t))
+            out.append("  - " + _map_line(t, key=names >= 0))
             if like is not None:
                 out.append("    " + (_copy_text(t, like, c, names) if c else
                                      _like_text(facts, t, like, names)))
