@@ -213,7 +213,7 @@ limit), the check is a warning that the key wasn't re-confirmed, never a
 pass and not a finding. The database's own key needs no check; a measured
 key is checked before any use.
 
-Two static rules can be kept quiet by a declared key,
+A declared key can keep a static rule quiet:
 `sql/count-star-after-left-join` (a `LEFT JOIN` on the key) and
 `sql/group-by-bare-column` (the key in the `GROUP BY`). Offline (`detect`,
 `review`, pre-commit) they trust the key, and say so in one line (the
