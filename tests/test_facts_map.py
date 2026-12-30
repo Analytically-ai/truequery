@@ -640,3 +640,18 @@ def test_a_cache_inside_the_project_gets_no_map(tmp_path, counted):
     assert built.page() == first
     assert sorted(p.relative_to(built.root) for p in built.root.rglob("*")) == before
 
+
+def test_a_map_worked_out_while_the_facts_are_forgotten_is_not_kept(tmp_path, counted,
+                                                                   monkeypatch):
+    built = Built(tmp_path, M.warehouse())
+    folder = _map_file(built).parent
+    real = T.database_map
+
+    def forget_meanwhile(facts):
+        for f in folder.iterdir():
+            f.unlink()
+        return real(facts)
+    monkeypatch.setattr(T, "database_map", forget_meanwhile)
+    _map_file(built).unlink(missing_ok=True)
+    built.page()
+    assert not (folder / "map.json").exists()

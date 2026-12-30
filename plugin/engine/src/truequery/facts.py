@@ -775,7 +775,10 @@ class Store:
         return self._read_text(MAP)
 
     def write_map(self, text: str) -> None:
-        self._write(MAP, text)
+        """Kept only beside the facts it was worked out from: not when they
+        were forgotten meanwhile (the folder would hold nothing but this)."""
+        if self._read_text(FACTS) is not None:
+            self._write(MAP, text)
 
     # progress.jsonl
     def pieces(self) -> list[dict]:
