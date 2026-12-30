@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -530,13 +531,16 @@ def test_new_facts_or_new_code_make_a_new_map(tmp_path, counted, monkeypatch):
     assert built.page() == first and len(counted) == 3
 
 
-@pytest.mark.parametrize("text", ["", "not json", '{"version": 1, "key": "x"}', "[1]",
+@pytest.mark.parametrize("text", ["", "not json", '{"version":1,"key":"x', '{"version": 1, "key": "x"}',
+                                  "[1]", "[" * 100_000,
                                   '{"version": 1, "key": "K", "head": 1, "blocks": [[2]]}'])
 def test_a_damaged_map_file_is_worked_out_again(tmp_path, counted, text):
     built = Built(tmp_path, M.warehouse())
     first = built.page()
     _map_file(built).write_text(text, "utf-8")
     assert built.page() == first and len(counted) == 2
+    assert built.page() == first and len(counted) == 2     # replaced: warm again
+    assert json.loads(_map_file(built).read_text("utf-8"))["version"] == 1
 
 
 @pytest.mark.skipif(os.name == "nt", reason="links need privileges on Windows")
@@ -620,3 +624,19 @@ def test_a_group_says_all_look_alike_only_when_each_pair_does(which, request):
             assert ("tables that look alike" in head) == every, head
             assert ("each like one listed above it" in head) != every, head
     assert kinds == {True, False} if which == "mid" else kinds
+
+
+def test_a_cache_inside_the_project_gets_no_map(tmp_path, counted):
+    """The build refuses a facts folder inside the project; the map, which
+    only reads facts kept there some other way, writes nothing there either."""
+    built = Built(tmp_path, M.warehouse())
+    first = built.page()
+    inside = built.root / ".cache"
+    shutil.move(str(built.cache), str(inside))
+    built.cache = inside
+    for kept in inside.rglob("map.json"):
+        kept.unlink()
+    before = sorted(p.relative_to(built.root) for p in built.root.rglob("*"))
+    assert built.page() == first
+    assert sorted(p.relative_to(built.root) for p in built.root.rglob("*")) == before
+

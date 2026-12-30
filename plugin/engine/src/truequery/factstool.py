@@ -2745,14 +2745,21 @@ def kept_map(root: str, name: str, connections: dict
                  [(folder, s.meta(), text) for (folder, text, _), s in zip(texts, stores)]],
                 sort_keys=True).encode("utf-8"))
             key = digest.hexdigest()
-            kept = json.loads(texts[0][2] or "null")
-            if isinstance(kept, dict) and kept.get("key") == key and \
-                    isinstance(kept.get("head"), str) and isinstance(kept.get("blocks"), list) \
-                    and all(isinstance(b, list) and all(isinstance(x, str) for x in b)
-                            for b in kept["blocks"]):
-                return kept["head"], kept["blocks"], None
+            # Never kept inside the project: what is there gets committed and
+            # shared (a build refuses such a folder; this one was put there).
+            F.require_outside(root)
     except (F.FactsError, ValueError, RecursionError):
         key = None
+    if key is not None:
+        try:       # a damaged file is worked out again and replaced
+            kept = json.loads(texts[0][2] or "null")
+        except (ValueError, RecursionError):
+            kept = None
+        if isinstance(kept, dict) and kept.get("key") == key and \
+                isinstance(kept.get("head"), str) and isinstance(kept.get("blocks"), list) \
+                and all(isinstance(b, list) and all(isinstance(x, str) for x in b)
+                        for b in kept["blocks"]):
+            return kept["head"], kept["blocks"], None
     facts = load(root, name, connections, values=False)
     head, blocks = database_map(facts)
     if key is not None and not any(db.unfinished for db in facts.databases):
