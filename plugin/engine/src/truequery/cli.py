@@ -225,6 +225,9 @@ def cmd_detect(args: argparse.Namespace) -> int:
     _stderr_diagnostics(results, verbose=args.verbose)
     if not (args.json or args.sarif) and findings:
         print(_summary_line(results, findings))
+    clear = RP.declared_clear_line(RP.declared_clear_items(results))
+    if clear and not (args.json or args.sarif):
+        print(clear)
     return _exit_for(results, args)
 
 
@@ -481,15 +484,22 @@ def _query_text(args, root):
     return text, rel, rel
 
 
-def _static_findings(root, rel, sql, dialect, settings_map, cfg):
+def _static_findings(root, rel, sql, dialect, settings_map, cfg,
+                     clears: list | None = None):
     """The same static checks as `detect`: from the file (ignores apply),
-    or from the text for --sql and stdin."""
+    or from the text for --sql and stdin. `clears` gets the findings a
+    declared key alone kept quiet (verify checks the group-by ones on the
+    data and names the COUNT(*) ones as not checked)."""
     if rel is not None:
         results = run([os.path.join(root, rel)], root, dialect=dialect,
                       settings=settings_map, config=cfg)
+        if clears is not None:
+            clears += [c for r in results for c in r.declared_clears]
         return [f for r in results for f in r.findings]
-    findings, _, _ = E.check_file("<input>", dialect=dialect,
-                                  settings=settings_map, text=sql, root=root)
+    findings, _, _, found = E.check_file_full(
+        "<input>", dialect=dialect, settings=settings_map, text=sql, root=root)
+    if clears is not None:
+        clears += found
     return findings
 
 
@@ -680,7 +690,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     # 2. The offline static checks, the same as `detect`.
     try:
         _, settings_map = _effective_for(args, root)
-        static = _static_findings(root, rel, sql, dialect, settings_map, cfg)
+        clears: list = []
+        static = _static_findings(root, rel, sql, dialect, settings_map, cfg,
+                                  clears)
     except (P.ContextError, ValueError) as exc:
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -771,12 +783,13 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                 adapter, sql, result, target=target, connection=name,
                 contract_keys=keylookup.result_keys(
                     root, rel, contracts, args.dbt_manifest, sql, dialect,
-                    adapter), grains=grains,
+                    adapter, name, connections), grains=grains,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
                 metrics=metrics_run, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts,
-                reconcile=reconcile_plans)
+                reconcile=reconcile_plans,
+                declared_clears=clears)
             checks = RC.note_auto(checks, auto,
                                   flag_metric=metric[0] if metric else None)
     finally:
@@ -809,6 +822,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
     entry["overridden"] = hidden
     entry.update(waived.session_fields())
+    settled = RC.declared_settled(checks)
+    if settled:
+        entry["declared_settled"] = settled   # the receipt names them checked
+    else:
+        entry.pop("declared_settled", None)
     summary = getattr(extra, "summary", None) or {}
     if RC.stopped(summary):
         entry["capped"] = True  # some checks didn't run (the receipt says so)
@@ -860,6 +878,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     masked = RC.masked_columns(
         sql, dialect, result.columns, contracts,
         building=RC.builds(contracts, rel, getattr(args, "dataset", None)))
+    # The count-star findings a declared key alone kept quiet; an inline or
+    # stdin query is named as the receipt names it, not `<input>`.
+    star_clears = [dict(c, file=target) if rel is None else c
+                   for c in clears if c["rule"] == RC.COUNT_STAR]
     if args.json:
         out = report.to_dict()
         out["exit_code"] = code
@@ -869,6 +891,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         if waived.excepted:
             out["excepted"] = waived.excepted
         out["session_recorded"] = recorded
+        # The static findings a declared key alone kept quiet, not checked
+        # against the data (as `review`'s not_checked.declared_clears), and
+        # until W3-4b a warning too.
+        out["declared_clears"] = RP.clear_items(star_clears)
+        warnings = [*warnings, *RP.declared_clear_warnings(star_clears)]
         out["warnings"] = warnings
         # Names only, as in the text receipt's Changed lines.
         if user_config:
@@ -906,7 +933,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                                    for r, why in waived.override_lines()],
         cap_line=cap_line, evidence=evidence, warnings=warnings,
         waivers=waived, changed=changes, invalid=invalid,
-        user_config=user_config, record_missing=record_missing))
+        user_config=user_config, record_missing=record_missing,
+        # COUNT(*) over an outer join stays the static rule here (the
+        # owner's split): a declared key keeps it quiet as offline, and the
+        # receipt says it wasn't checked against the data.
+        offline_clears=star_clears))
 
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "

@@ -121,8 +121,9 @@ It runs:
   so they see the same snapshot; together they share the time cap
   (`verify_query: {timeout_ms}`, 15 s by default, at most 300000, five
   minutes) and the row cap, and the checks run at
-  most 40 counting queries of their own per verify (catalog lookups
-  for columns and keys aren't counted).
+  most 40 counting queries of their own per verify (the database's own
+  lookups of columns and keys aren't counted; the catalog reads that tell
+  which table a name is, for a key from a dbt test or measured facts, are).
 
 Every session sets `default_transaction_read_only=on`, a statement timeout
 (15 s per query), a 2 s lock timeout and an idle-in-transaction timeout,
@@ -650,6 +651,15 @@ project is refused. The file holds:
 Each fact says whether the database declares it or it was measured, when,
 and over how many rows. Nobody has confirmed any of them: a measured link
 is a strong hint, not a rule of your business.
+
+`verify --query` and the hook's result checks use a measured key for
+`result/join-fanout` only when no contract, the database or a dbt test gives
+the table one, and only after one counting query (inside the checks' query
+budget) shows that it still holds; when it doesn't, or that query can't run,
+the check is a warning saying the key wasn't re-confirmed, never a finding
+or a pass. The finding and the receipt's `Keys used` line say when the key
+was measured and over how many rows. They read only the facts file, and no
+value from it.
 
 **Time and load.** It reads every table several times, with one query at a
 time, through the same read-only checks as every other command. That can

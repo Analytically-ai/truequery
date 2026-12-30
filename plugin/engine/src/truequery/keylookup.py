@@ -18,8 +18,9 @@ The result checks (``verify --query`` and the hook) take keys from
 confirmed contracts first, then from the database's own primary and
 unique keys, then from the manifest (``result_keys``), each manifest key
 only for a name that resolves on the connection to the relation the test
-is on; keys from schema YAML alone don't reach them (without a manifest
-the YAML can't be tied to a relation).
+is on, then from measured facts (``MeasuredKeys``: re-confirmed on the data
+before any verdict rests on one); keys from schema YAML alone don't reach
+them (without a manifest the YAML can't be tied to a relation).
 
 Deterministic, cached per project. Offline, file-level evidence only.
 A contract that fails validation, is a duplicate (a second file for the
@@ -28,6 +29,7 @@ hide a finding (the receipt names invalid, duplicate, and draft contracts).
 Unreadable YAML contributes nothing either; this index never breaks a check.
 """
 import os
+import time
 
 import yaml
 
@@ -65,10 +67,27 @@ def _read_yaml(path):
         return None
 
 
-def _add(index, table, columns):
+class DeclaredKeys(dict):
+    """{relation: [frozenset key, ...]}, the keys the offline checks may
+    trust, with where each came from (`sources[(relation, key)]`:
+    "contract" or "dbt", for a dbt schema YAML test or the manifest's).
+    A static result cleared only by one of them says so (`declared
+    clears`), and `verify --query` checks it on the data first."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sources: dict = {}
+
+    def source(self, table: str, key) -> str:
+        return self.sources.get((table, frozenset(key)), "dbt")
+
+
+def _add(index, table, columns, source="dbt"):
     key = frozenset(str(c).lower() for c in columns if isinstance(c, str))
     if key and key not in index.setdefault(table, []):
         index[table].append(key)
+        if isinstance(index, DeclaredKeys):
+            index.sources.setdefault((table, key), source)
 
 
 def _test_entries(spec):
@@ -91,7 +110,8 @@ def _from_contracts(root, index):
         if is_draft_contract(contract):
             continue
         for key in contract["keys"]:
-            _add(index, table, key if isinstance(key, list) else [key])
+            _add(index, table, key if isinstance(key, list) else [key],
+                 "contract")
 
 
 def _from_dbt_yaml(path, index):
@@ -167,7 +187,7 @@ def declared_keys_for(path, root=None):
         proj_root = _project_root(os.path.join(os.path.abspath(root), "_"))
     cache_key = (proj_root, cdir)
     if cache_key not in _CACHE:
-        index: dict[str, list[frozenset]] = {}
+        index: DeclaredKeys = DeclaredKeys()
         if cdir is not None:
             _from_contracts(cdir, index)
         for yml in _models_ymls(proj_root) if proj_root is not None else []:
@@ -328,17 +348,53 @@ def _near(root: str, rel: str | None) -> str | None:
     return os.path.join(root, rel)
 
 
-def _resolve(adapter, node, seen: dict) -> tuple[str | None, str, str] | None:
+class CatalogReads:
+    """The catalog reads sent to tell which table a name in the query is
+    (`_resolve`), for a key from the dbt manifest or the measured facts.
+    Each is one of the result checks' extra queries: it counts in their
+    budget (`Runner.max_probes`), and each that returns is listed in the
+    evidence's `queries`. Reads sent before the checks start (the
+    manifest's) are kept here until `Runner.adopt` counts them; after that,
+    the runner counts each as it goes, and a read past the budget isn't
+    sent (the name then lends no key)."""
+
+    def __init__(self) -> None:
+        self.before: list[dict | None] = []
+        self.runner = None
+
+    def read(self, purpose: str, call):
+        if self.runner is not None:
+            return self.runner.catalog_read(purpose, call)
+        t0 = time.monotonic()
+        try:
+            result = call()
+        except Exception:
+            self.before.append(None)     # sent, didn't return
+            raise
+        self.before.append({"purpose": purpose, "bytes_scanned": None,
+                            "duration_ms": round((time.monotonic() - t0) * 1000, 1)})
+        return result
+
+
+def _read(reads, purpose: str, call):
+    return call() if reads is None else reads.read(purpose, call)
+
+
+def _resolve(adapter, node, seen: dict,
+             reads: CatalogReads | None = None) -> tuple[str | None, str, str] | None:
     """(database or None, schema, table) that a table as the query writes
     it names on this connection, as the database resolves it; None when it
-    names no table there (or it can't be told). Catalog only."""
+    names no table there (or it can't be told). Catalog only: each read
+    counts in `reads`."""
     from truequery import resultcheck as RC
     kind = getattr(adapter, "dialect", None)
+    label = RC.table_label(node)
     try:
         if kind in ("postgres", "mysql"):
             # A bare name through Postgres's search_path, or in MySQL's
             # current database.
-            found = adapter.resolve_relation(RC.relation_sql(node, kind))
+            found = _read(reads, f"key lookup: which table {label} is",
+                          lambda: adapter.resolve_relation(RC.relation_sql(node, kind)))
             if not found:
                 return None
             schema, _, table = found.rpartition(".")
@@ -352,16 +408,21 @@ def _resolve(adapter, node, seen: dict) -> tuple[str | None, str, str] | None:
         elif kind == "duckdb":
             # A fresh connection: a bare name is in `main` of the open file.
             if "database" not in seen:     # once per query
-                seen["database"] = adapter.execute_readonly(
-                    "SELECT current_database()", max_rows=1,
-                    timeout_ms=5_000).rows[0][0]
+                seen["database"] = _read(
+                    reads, "key lookup: the open database's name",
+                    lambda: adapter.execute_readonly(
+                        "SELECT current_database()", max_rows=1,
+                        timeout_ms=5_000).rows[0][0])
             database = seen["database"]
             catalog = node.args.get("catalog")
             if catalog is not None and catalog.name.lower() != str(database).lower():
                 return None
         else:
             return None
-        for meta in adapter.introspect_schema(schema=schema, tables=[node.name]):
+        metas = _read(reads, f"key lookup: which table {label} is",
+                      lambda: adapter.introspect_schema(schema=schema,
+                                                        tables=[node.name]))
+        for meta in metas:
             got_schema, _, got = meta.relation.rpartition(".")
             if got_schema.lower() == schema.lower() and got.lower() == node.name.lower():
                 return database, got_schema, got
@@ -377,7 +438,8 @@ def _same(a: str | None, b: str | None, exact: bool) -> bool:
 
 
 def _manifest_result_keys(found, contract: dict, sql: str | None,
-                          dialect: str | None, adapter=None) -> dict[str, list[list[str]]]:
+                          dialect: str | None, adapter=None,
+                          reads: CatalogReads | None = None) -> dict[str, list[list[str]]]:
     """The manifest's keys the result checks may use with this query, by
     the name the query writes (lowercase, as the checks look it up).
 
@@ -401,7 +463,7 @@ def _manifest_result_keys(found, contract: dict, sql: str | None,
         label = RC.table_label(node).lower()
         if label.rpartition(".")[2] in taken:
             continue
-        where = _resolve(adapter, node, seen)
+        where = _resolve(adapter, node, seen, reads)
         matches = set() if where is None else {
             rel.unique_id for rel in by_relation
             if _same(rel.name, where[2], exact) and rel.schema is not None
@@ -417,18 +479,117 @@ def _manifest_result_keys(found, contract: dict, sql: str | None,
 
 def result_keys(root: str, rel: str | None, contracts: dict,
                 manifest: str | None = None, sql: str | None = None,
-                dialect: str | None = None, adapter=None):
+                dialect: str | None = None, adapter=None,
+                connection: str | None = None, connections: dict | None = None):
     """Keys for the result checks (a `resultcheck.KeyIndex`): confirmed
     contracts' keys first; after the database's own keys, the dbt
-    manifest's (`_manifest_result_keys`). A manifest that can't be used
-    adds nothing."""
+    manifest's (`_manifest_result_keys`), then the keys measured by
+    `truequery init --from-db --measure` (`MeasuredKeys`, read only when
+    a table has no other key). A manifest that can't be used adds nothing,
+    and so do facts that can't be read."""
     from truequery import resultcheck as RC
     keys = RC.KeyIndex(RC.contract_keys(contracts))
+    # The catalog reads below count in the checks' budget (`Runner.adopt`).
+    keys.catalog = CatalogReads()
     found, _, _ = manifest_for(_near(root, rel), root, manifest, stale_check=False)
     if found is not None:
         keys.later.append((RC.DBT, _manifest_result_keys(
-            found, keys, sql, dialect, adapter)))
+            found, keys, sql, dialect, adapter, keys.catalog)))
+    if adapter is not None and sql and connection and connections:
+        keys.later.append((RC.MEASURED, MeasuredKeys(
+            root, connection, connections, sql, dialect, adapter, keys,
+            keys.catalog)))
     return keys
+
+
+class MeasuredKeys:
+    """The keys measured for the tables a query reads, by the name the
+    query writes (lowercase), as a mapping the result checks look names up
+    in. The facts file is read the first time a name is asked for: only
+    for a table no contract, the database or the dbt manifest gives a key.
+
+    Read only: the facts file (`facts.json`) of the store of the database
+    the connection resolves to, and in it only each table's measured keys,
+    when they were measured and the row count then. Never a value field,
+    never a build's progress, never a write. A name is looked up the way
+    the connection resolves it (`_resolve`), so a same-named table in
+    another schema, or another file, never lends its measured key. A table
+    a contract names takes none. Each `info` holds `at` (when), `rows` (the
+    row count then) and `all_rows`."""
+
+    def __init__(self, root, connection, connections, sql, dialect, adapter,
+                 contract, reads: CatalogReads | None = None):
+        self._args = (root, connection, connections, sql, dialect, adapter,
+                      {name.rpartition(".")[2] for name in contract})
+        self._reads = reads
+        self._keys: dict | None = None
+        self.info: dict[str, dict] = {}
+
+    def get(self, name: str, default=None):
+        if self._keys is None:
+            try:
+                self._keys = self._load(*self._args)
+            except Exception:  # noqa: BLE001 - facts that can't be read add nothing
+                self._keys = {}
+        return self._keys.get(name, default)
+
+    def _load(self, root, connection, connections, sql, dialect, adapter, taken):
+        from truequery import facts as F
+        from truequery import resultcheck as RC
+        kind = getattr(adapter, "dialect", None)
+        if kind not in ("sqlite", "mysql"):
+            return {}     # measuring covers SQLite and MySQL only
+        # No facts for this connection: nothing to look up, and no catalog
+        # read is sent.
+        anchor = F.resolve(root, connection, connections, any_schema=True,
+                           must_exist=False)
+        if not any(store.facts() for store in F.stores_for(anchor)):
+            return {}
+        docs: dict[str, dict] = {}
+        found: dict[str, set] = {}
+        seen: dict = {}
+        for node in _table_nodes(sql, dialect):
+            label = RC.table_label(node).lower()
+            if label.rpartition(".")[2] in taken:
+                continue
+            where = _resolve(adapter, node, seen, self._reads)
+            entry, relation = None, None
+            if where is not None:
+                _, schema, table = where
+                try:
+                    target = F.resolve(root, connection, connections,
+                                       schema=None if kind == "sqlite" else schema,
+                                       must_exist=False)
+                    if target.id not in docs:
+                        docs[target.id] = F.Store(target.id, root).facts()
+                except F.FactsError:
+                    docs.setdefault("", {})
+                    target = None
+                tables = (docs.get(target.id) if target else None) or {}
+                tables = tables.get("tables") or {}
+                relation = f"{schema}.{table}"
+                entry = tables.get(relation) or next(
+                    (e for r, e in sorted(tables.items())
+                     if r.lower() == relation.lower()), None)
+            measured = entry.get("measured") if isinstance(entry, dict) else None
+            keys = (measured or {}).get("keys") or []
+            ok = (isinstance(measured, dict) and isinstance(measured.get("at"), str)
+                  and isinstance(measured.get("rows"), int) and keys
+                  and not entry.get("not_measured"))
+            found.setdefault(label, set()).add(relation if ok else None)
+            if ok:
+                self.info.setdefault(label, {
+                    "at": measured["at"], "rows": measured["rows"],
+                    "all_rows": measured.get("all_rows") is not False,
+                    "keys": [list(k) for k in keys if isinstance(k, list) and k]})
+        # A name that resolves to two tables, or has no facts, lends nothing.
+        out = {}
+        for label, relations in found.items():
+            if len(relations) == 1 and None not in relations and label in self.info:
+                out[label] = self.info[label]["keys"]
+            else:
+                self.info.pop(label, None)
+        return out
 
 
 def manifest_lines(root: str, rel: str | None, sql: str, dialect: str,

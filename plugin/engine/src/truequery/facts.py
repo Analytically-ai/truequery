@@ -25,7 +25,11 @@ is neither a name from the catalog nor one of our own words. While the
 person's own config says `facts_values: false` (`settings.facts_values_off`),
 nothing is stored in them, and `Store` answers as if nothing were.
 
-Never imported by the hooks or the checker (tests/test_offline_guards.py).
+Never imported by the static checker. The hooks' and `verify --query`'s
+result checks import it lazily, to read a table's measured key, when and
+how many rows it was measured over (`keylookup.MeasuredKeys`): only when a
+table has no key from a contract, the database or a dbt test, and never a
+value field (tests/test_offline_guards.py, tests/test_w3_4_measured_keys.py).
 Nothing here connects to a database or loads a driver.
 """
 

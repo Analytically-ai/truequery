@@ -69,6 +69,67 @@
   When a contract, the database or the manifest gives a table several keys,
   the double-counting check takes the one the query's `COUNT` counts (else
   one its `GROUP BY` holds), not the first by name, and names it.
+- **Measured keys count in the double-counting check.** After `truequery
+  init --from-db --measure`, `result/join-fanout` can use a table's measured
+  key when no contract, the database or a dbt test gives it one. Before each
+  use, one counting query checks that the key still holds; when it doesn't,
+  or that query can't run within the checks' query budget, the check is a
+  warning saying the key wasn't re-confirmed (exit code unchanged). The
+  finding and the receipt's new `Keys used` line say when the key was
+  measured and over how many rows. Only the facts file is read, and no value
+  from it; the hook reads it only for a table nothing else gives a key.
+  The catalog reads that tell which table a name is, for a dbt or measured
+  key, now count in the checks' budget of extra queries and are listed in
+  the evidence's `queries`.
+
+  **What changed for you:** on SQLite and MySQL databases with measured
+  facts, `verify --query` and the hook can now find a double count (exit 1)
+  where they said "no confirmed key". At the end of a turn, a measured key
+  that doesn't hold now gets its own message.
+
+  **What changed for you, contract and dbt keys:** a key a contract or a
+  dbt test declares still finds a double count as declared, but it clears
+  one only after one counting query checks it on the data, inside the
+  checks' query budget. That covers an `AVG` grouped by the key (a
+  contract's or dbt test's key now settles it, where before only the
+  database's own key did), a `COUNT` of joined rows grouped by the key or
+  with one row picked. A key that doesn't
+  hold clears nothing and the line says so; a check that can't run is a
+  warning that the key wasn't re-confirmed (exit code unchanged). An `AVG`
+  grouped by a contract key that repeats in the data was a finding before;
+  it still is, now saying the key doesn't hold. The same holds for
+  `sql/group-by-bare-column` when a declared key in the `GROUP BY` keeps it
+  quiet: `verify --query` and the hook's result checks check the key first,
+  so a contract or dbt key that repeats now gives the finding (exit 1)
+  there. `sql/count-star-after-left-join` isn't checked on the data
+  (below). Offline, `detect` and `review` still trust the key and add one
+  line: "cleared by a declared key, not checked against the data."
+  `review` leaves that line out for a file whose current text a check on
+  the data settled with the same declared keys.
+
+  **What changed for you, a `COUNT` of joined rows with a contract or dbt
+  key:** when the checks' query budget runs out before that key's check,
+  the double-counting finding becomes a warning that the key wasn't
+  re-confirmed (exit 0), where before it stayed a finding (exit 1).
+
+  **What changed for you, `COUNT(*)` over an outer join:** in `verify
+  --query` and the hook, `sql/count-star-after-left-join` stays the static
+  rule, as in `detect`: a key in the database or a measured key doesn't
+  change it, and a contract's or dbt test's key keeps it quiet as before.
+  When only such a key keeps it quiet, `verify --query` now prints the
+  offline line too ("cleared by a declared key, not checked against the
+  data") and the same words as a warning that names the table and its key
+  columns and says to check them in the data or ask the user (exit code
+  unchanged); `--json` lists it under `declared_clears` and `warnings`, and
+  MCP's first line says there is a warning. The hook says that warning at
+  the end of the turn, once per file text, without blocking.
+
+  Also: a `COUNT` of joined rows grouped by another key of the table than
+  the one it counts passes, as grouping by the counted key does. A
+  measured key whose values repeat now tells the agent to tell the user,
+  never to declare it in a contract; one whose check a cap stopped names
+  the cap, not "measure again". When the budget runs out before a key can
+  be looked up, the line says so instead of "no confirmed key".
 
 ## 0.5.0 (2026-12-21)
 

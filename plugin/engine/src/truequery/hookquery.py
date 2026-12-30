@@ -316,6 +316,21 @@ class Deadline:
         return int((self.end - time.monotonic()) * 1000)
 
 
+def _declared_clears(root: str, rel: str | None, sql: str, kind: str) -> list:
+    """The static findings a declared key alone keeps quiet in `sql`
+    (engine's `declared_clears`), or [] when the project declares no key:
+    the static pass runs again only then."""
+    from truequery import keylookup
+    path = os.path.join(root, rel) if rel else "<input>"
+    if not keylookup.declared_keys_for(path, root=root):
+        return []
+    from truequery import engine as E
+    from truequery import settings as S
+    return E.check_file_full(path, dialect=kind,
+                             settings=S.effective(root=root).check_map(),
+                             text=sql, root=root)[3]
+
+
 def run_check(root: str, cfg: dict, session: dict, *, connection: str,
               sql: str, rel: str | None, deadline: Deadline) -> Outcome:
     """Run `verify --query`'s result checks on `sql` (the file `rel`, or
@@ -351,6 +366,9 @@ SKIP_WORDS = {
                               "stopped a check"),
     "a declared reconcile undecided": ("a comparison declared in "
                                        "reconciles_with couldn't be decided"),
+    "a measured key not re-confirmed": ("a measured key it needed doesn't "
+                                        "hold now, or couldn't be checked "
+                                        "again"),
 }
 
 
@@ -358,7 +376,8 @@ SKIP_WORDS = {
 # limit or an undecided declared comparison would stop it the same way and
 # cost the hook's whole time cap on every run. The file stays unrecorded,
 # so Stop still names it (it tries once per turn chain).
-_STOPPED = ("a cap stopped a check", "a declared reconcile undecided")
+_STOPPED = ("a cap stopped a check", "a declared reconcile undecided",
+            "a measured key not re-confirmed")
 
 
 def _stopped_before(session: dict, rel: str, sql: str) -> bool:
@@ -427,14 +446,21 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="the query couldn't run")
         checks, extra = RC.run_checks(
             adapter, sql, result, target=rel or INLINE, connection=connection,
+            # Measured keys come last: the facts file is read only for a
+            # table nothing else gives a key (facts.py, read only).
             contract_keys=keylookup.result_keys(root, rel, contracts, None, sql,
-                                                kind, adapter),
+                                                kind, adapter, connection,
+                                                connections),
             grains=RC.plan_grains([(auto.grain["cols"], auto.grain["decl"])]
                                   if auto.grain else [], None),
             dataset=None, expect_rows=False, max_rows=max_rows,
             timeout_ms=timeout_ms, started=started, metrics=auto.metrics,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
-            contracts=contracts, reconcile=reconcile_plans)
+            contracts=contracts, reconcile=reconcile_plans,
+            # A static finding only a declared key kept quiet is decided
+            # on the data here, as verify --query does (COUNT(*) over an
+            # outer join stays the static rule: the owner's split).
+            declared_clears=_declared_clears(root, rel, sql, kind))
         checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()
@@ -456,10 +482,14 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     # clean pass either.
     undecided = any(c.rule == RC.RECONCILE and c.status == "not_verified"
                     for c in checks)
+    # Nor is a key a verdict needed that doesn't hold now, or couldn't be
+    # checked: a measured one, or a declared one before it clears a finding
+    # (that one only when its check can't run, which is a cap: said as one).
+    unconfirmed = any(RC.not_reconfirmed(c) for c in checks)
     sha = RC.sql_sha256(sql)
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     entry = None
-    if not open_slugs and (capped or undecided):
+    if not open_slugs and (capped or undecided or unconfirmed):
         # Not every check ran: not a clean pass (Stop keeps its nudge).
         status = "not_run"
     else:
@@ -472,6 +502,11 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         entry["by"] = "hook"
         if capped:
             entry["capped"] = True
+        settled = RC.declared_settled(checks)
+        if settled:
+            entry["declared_settled"] = settled
+        else:
+            entry.pop("declared_settled", None)
         entries[rel] = entry
     queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
                 "duration_ms": result.duration_ms}] + list(extra)
@@ -494,7 +529,9 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     if status != "finding":
         return Outcome(status, entry=entry, reason=(
             "a cap stopped a check" if capped else
-            "a declared reconcile undecided" if status == "not_run" else ""))
+            "a declared reconcile undecided" if status == "not_run" and undecided
+            else "a measured key not re-confirmed" if status == "not_run"
+            else ""))
     # A finding resting on a key from the dbt manifest says so, and says
     # when the manifest is older than the project's files.
     keyed = [f"[TrueQuery] {line}" for line in keylookup.key_lines(

@@ -903,6 +903,9 @@ def result_check_summary(root: str, rels: list[str], config: dict | None
                                if isinstance(s, str)],
                 "cap_reached": bool(entry.get("cap_reached")),
                 "capped": bool(entry.get("capped")),
+                **({"declared_settled": [s for s in entry["declared_settled"]
+                                         if isinstance(s, str)]}
+                   if isinstance(entry.get("declared_settled"), list) else {}),
                 **{k: [i for i in entry[k] if isinstance(i, dict)]
                    for k in ("requested", "excepted")
                    if isinstance(entry.get(k), list) and entry[k]}}
@@ -1007,6 +1010,7 @@ def save_session(root: str, session: dict) -> bool:
     state never lands in the user's repo. ignores.json stays committable.
     False when it couldn't be written (a link in the way)."""
     from truequery import __version__
+    session.pop("_stop_clears", None)   # this event's only, never stored
     state_dir = os.path.join(root, ".truequery")
     try:
         # Never through a link (safewrite.UnsafePathError is an OSError):
@@ -1265,6 +1269,11 @@ def stop_pass(root: str, session: dict, dialect, continued: bool,
         session["chain"] = 0
     results = run([os.path.join(root, p) for p in touched], root,
                   dialect=dialect, settings=settings, config=config)
+    # COUNT(*) over an outer join that only a declared key kept quiet: the
+    # end of turn warns (`declared_clear_note`), not this pass's findings.
+    session["_stop_clears"] = [
+        c for r in results for c in getattr(r, "declared_clears", []) or []
+        if c.get("rule") == COUNT_STAR_RULE]
     attribute_findings(root, results, dialect, P.connection_dialect(config))
     known = _reported_keys(session)
     for result in results:
@@ -1278,6 +1287,29 @@ def stop_pass(root: str, session: dict, dialect, continued: bool,
     # A touched file that did not parse is never a silent pass.
     block = block or any(not r.verified for r in results)
     return results, block
+
+
+COUNT_STAR_RULE = "sql/count-star-after-left-join"
+
+
+def declared_clear_note(root: str, session: dict) -> str | None:
+    """Until W3-4b (owner, 2026-12-29): a `[TrueQuery]` warning for each
+    file whose `COUNT(*)` over an outer join only a declared key (a
+    contract, a dbt test) keeps quiet, from this Stop's static pass. Said
+    once per file text; never blocking; nothing when no declared key
+    cleared a finding."""
+    clears = session.pop("_stop_clears", None) or []
+    said = session.setdefault("result_said", [])
+    lines = []
+    for c in clears:
+        [item] = RP.clear_items([c])
+        key = f"declared_clear\0{item}\0{_file_sha(root, c.get('file') or '')}"
+        if key in said:
+            continue
+        said.append(key)
+        lines.extend(f"[TrueQuery] warning: {w}"
+                     for w in RP.declared_clear_warnings([c]))
+    return "\n".join(lines) or None
 
 
 def _settings_baseline(session, fp: str) -> str | None:
@@ -1426,6 +1458,16 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                         f"[TrueQuery] {rel} ran against the data, but "
                         f"{UNDECIDED_ADVICE}. `truequery verify --query {rel}` "
                         "shows which comparison and why; tell the user.")
+                elif stopped == HQ.SKIP_WORDS["a measured key not re-confirmed"]:
+                    nudges.append(
+                        f"[TrueQuery] {rel} ran against the data, but the "
+                        "double-counting check needed a key measured by "
+                        "`truequery init --from-db --measure` that doesn't hold "
+                        "now, or couldn't be checked again, so it didn't run: "
+                        f"`truequery verify --query {rel}` shows which key and "
+                        "why; tell the user (a key whose values repeat now "
+                        "can't be used; if the check couldn't run, measure "
+                        "again).")
                 else:
                     nudges.append(
                         f"[TrueQuery] {rel} ran against the data, but a time "
@@ -1931,6 +1973,10 @@ def main(args) -> int:
             if r_text:
                 block = r_block or text is not None
                 text = r_text if text is None else text + "\n" + r_text
+            # A warning, never a block (until W3-4b checks it on the data).
+            c_text = declared_clear_note(root, session)
+            if c_text:
+                text = c_text if text is None else text + "\n" + c_text
             # After data work, the end of the turn names changed or broken
             # declarations, so the agent tells the user (a nudge).
             if (session.get("touched") or session.get("result_checks")

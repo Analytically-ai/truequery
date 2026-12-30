@@ -54,6 +54,9 @@ class FileResult:
     diagnostics: list = field(default_factory=list)
     suppressed: list = field(default_factory=list)
     key_lookups: list = field(default_factory=list)
+    # Static findings a declared key alone kept quiet (a contract's, a dbt
+    # test's): the receipt says so; verify --query checks them on the data.
+    declared_clears: list = field(default_factory=list)
     # "sql"; "project" for DAG/schema .py/.yml/.yaml files; "macro"
     # for a file of dbt macro definitions; "python" for a .py file with
     # at least one checked SQL fragment; "pandas" for a .py file with no
@@ -397,8 +400,11 @@ def _original_offset(sql: str, cleaned: str, offset: int) -> int:
 def check_python_source(text: str, path: str, dialect: str | None = None,
                         mode: str = "build", tiers=None, settings=None,
                         extraction=None, root: str | None = None,
-                        fallback: str | None = None):
+                        fallback: str | None = None,
+                        clears: list | None = None):
     """(findings, fragments, spans) for the SQL inside one .py file.
+    `clears` gets the static findings a declared key alone kept quiet
+    (as check_file_full's), at their Python line.
 
     Each static/templated fragment goes through the same SQL checks as a
     .sql file; one that doesn't parse becomes `unparsed` (listed, never
@@ -422,6 +428,10 @@ def check_python_source(text: str, path: str, dialect: str | None = None,
         prose = not res["diagnostics"] and _reads_as_prose(frag.sql, dialect)
         if prose:
             res["findings"] = []  # not SQL: nothing it says is a finding
+        if clears is not None and not prose:
+            for c in res.get("declared_clears", []):
+                clears.append(dict(c, file=path,
+                                   line=frag.at(c["line"], 1)[0]))
         if res["diagnostics"] or prose:
             # Not checked (in full). Findings from statements of it that
             # did parse are still real and still reported.
@@ -503,7 +513,8 @@ def check_pandas_source(text: str, path: str, mode: str = "build",
 
 def check_python_file(text: str, path: str, dialect: str | None = None,
                       mode: str = "build", tiers=None, settings=None,
-                      root: str | None = None, fallback: str | None = None):
+                      root: str | None = None, fallback: str | None = None,
+                      clears: list | None = None):
     """(findings, fragments, spans, pandas_ran) for one .py file: the SQL
     inside it and its pandas code. Spans are the SQL statements first,
     then the file's Python statements when it imports pandas; a pandas
@@ -511,7 +522,7 @@ def check_python_file(text: str, path: str, dialect: str | None = None,
     `ignore add` and git baselines use."""
     findings, fragments, spans = check_python_source(
         text, path, dialect, mode, tiers, settings, root=root,
-        fallback=fallback)
+        fallback=fallback, clears=clears)
     spans = spans + pandas_checks.statement_spans(text)
     ran, pandas = check_pandas_source(text, path, mode, tiers, settings,
                                       root=root)
@@ -535,13 +546,23 @@ def statement_spans(path: str, text: str, dialect: str | None,
     return _chunk_hashes(text, dialect or fallback)
 
 
-@analyzer.quiet_sqlglot()
 def check_file(path: str, dialect: str | None = None,
                mode: str = "build", tiers=None,
                settings=None, text: str | None = None,
                root: str | None = None
                ) -> tuple[list[Finding], list[Diagnostic], list[str]]:
     """Check one file from disk. The CLI and hook use run()."""
+    return check_file_full(path, dialect, mode, tiers, settings, text,
+                           root)[:3]
+
+
+@analyzer.quiet_sqlglot()
+def check_file_full(path: str, dialect: str | None = None,
+                    mode: str = "build", tiers=None,
+                    settings=None, text: str | None = None,
+                    root: str | None = None) -> tuple:
+    """check_file, plus the static findings only a declared key kept
+    quiet (`declared_clears`: dicts with rule, line, why, fix, keys)."""
     if text is None:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
@@ -558,7 +579,9 @@ def check_file(path: str, dialect: str | None = None,
                    for d in res["diagnostics"]]
     findings.sort(key=Finding.sort_key)
     diagnostics.sort(key=Diagnostic.sort_key)
-    return findings, diagnostics, sorted(set(res.get("key_lookups", [])))
+    clears = [dict(c, file=path) for c in res.get("declared_clears", [])]
+    return (findings, diagnostics, sorted(set(res.get("key_lookups", []))),
+            clears)
 
 
 NOT_UTF8 = "not UTF-8 text (not checked)"
@@ -673,15 +696,18 @@ def run(paths: list[str], root: str, dialect: str | None = None,
             results.append(FileResult(path=path, rel=rel, mode=file_mode,
                                       kind="macro"))
             continue
-        findings, diagnostics, key_lookups = check_file(
+        findings, diagnostics, key_lookups, clears = check_file_full(
             path, dialect=base_dialect, mode=file_mode, tiers=tiers,
             settings=settings, text=text, root=root)
         # Preview dbt-model check (incremental without unique_key).
         findings += _aux_findings(text, path, file_mode, tiers, settings)
         for diagnostic in diagnostics:
             diagnostic.file = rel
+        for clear in clears:
+            clear["file"] = rel
         result = FileResult(path=path, rel=rel, mode=file_mode,
-                            diagnostics=diagnostics, key_lookups=key_lookups)
+                            diagnostics=diagnostics, key_lookups=key_lookups,
+                            declared_clears=clears)
         _apply_ignores(result, findings, _chunk_hashes(text, base_dialect),
                        ignores)
         results.append(result)
@@ -692,10 +718,11 @@ def run(paths: list[str], root: str, dialect: str | None = None,
         rel = P._rel(path, root)
         file_mode = P.resolve_mode(rel, config, mode)
         findings, fragments, spans, pandas = [], [], [], False
+        clears: list = []
         if path.endswith(".py"):
             findings, fragments, spans, pandas = check_python_file(
                 text, path, explicit, file_mode, tiers, settings,
-                root=root, fallback=declared)
+                root=root, fallback=declared, clears=clears)
         unchecked = any(not f.checked for f in fragments)
         if project_checks.applies_to_file(path, text):
             # A DAG stays a project file (the project check really ran
@@ -714,9 +741,11 @@ def run(paths: list[str], root: str, dialect: str | None = None,
             kind = "embedded"
         else:
             continue  # other .py and YAML files apply to no check
+        for clear in clears:
+            clear["file"] = rel
         result = FileResult(path=path, rel=rel, mode=file_mode, kind=kind,
                             embedded_sql=unchecked, fragments=fragments,
-                            pandas=pandas)
+                            pandas=pandas, declared_clears=clears)
         # Python SQL matches ignores per statement; project findings
         # (outside any statement) on rule + file + line.
         _apply_ignores(result, findings, spans, ignores)

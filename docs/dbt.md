@@ -64,16 +64,19 @@ It lists every test in the manifest, each with its fact or its reason.
 
 - **`truequery verify --query`** and the hook's own result checks take a
   table's key from a confirmed contract first, then from the database's own
-  primary or unique key, then from the manifest. Of a table's several
-  `unique` tests, it takes the column the query counts or groups by, not
-  the first by name. So `result/join-fanout`
+  primary or unique key, then from the manifest, then from measured facts
+  (see [databases.md](databases.md#measured-facts-sqlite-and-mysql)). Of a
+  table's several `unique` tests, it takes the column the query counts or
+  groups by, not the first by name. A dbt test's key finds a double count
+  as declared; it clears one only after a counting query checks it on the
+  data ([checker.md](checker.md)). So `result/join-fanout`
   can tell that `orders` rows repeat after a join to its items when the
   only thing that says `orders.order_id` is unique is a dbt `unique` test.
   `verify --query` prints a line naming the keys it took from the manifest,
   and the hook adds the same line to a finding that rests on one (with a
   line when the manifest is out of date). In `--json` and the evidence,
-  `key_source` says where each key came from: `contract`, `database` or
-  `dbt`.
+  `key_source` says where each key came from: `contract`, `database`,
+  `dbt` or `measured`.
   A table takes a key from the manifest only when the name the query
   writes resolves, on the connection the query runs on, to the relation
   the test is on: the same schema and table (and, on DuckDB, the same
@@ -86,7 +89,13 @@ It lists every test in the manifest, each with its fact or its reason.
   contract names takes no key from the manifest.
 - **The checker** (`truequery detect`, `review`, the per-edit hook) adds the
   manifest's keys to the keys it already reads from contracts and from
-  `unique` tests in schema YAML.
+  `unique` tests in schema YAML. When one of these keys is all that keeps a
+  finding quiet, `detect` and `review` say so: "cleared by a declared key,
+  not checked against the data." For a bare column in a `GROUP BY`,
+  `verify --query` and the hook's result checks check that key on the data
+  first; `COUNT(*)` over an outer join stays the static rule there, and
+  `verify --query` and the end-of-turn hook give the same line as a warning,
+  naming the key to check in the data ([checker.md](checker.md)).
 - **`truequery facts table NAME`** shows the manifest's keys, links, not-null
   columns and allowed values next to the measured facts, each marked as
   declared by a dbt test, on the table with the same schema and name. It
@@ -96,8 +105,10 @@ It lists every test in the manifest, each with its fact or its reason.
   `target/` or `manifest.json` that links out of it is not read.
 
 Keys from schema YAML alone (a `unique` test in a `.yml` file, with no
-manifest) don't reach the result checks: without the manifest, TrueQuery
-can't tell which relation the model is built as.
+manifest) don't give the result checks a key: without the manifest,
+TrueQuery can't tell which relation the model is built as. The one
+exception is a bare column in a `GROUP BY` such a key keeps quiet:
+`verify --query` checks that key on the table the query names.
 
 Allowed values come from the project's own YAML, not from the data. Even
 so, they are only printed on the terminal; they are never written into

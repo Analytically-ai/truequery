@@ -1389,6 +1389,27 @@ def _side_is_lookup(join, rhs, stmt, keys):
     return any(key <= covered for key in candidates)
 
 
+def _lookup_key(join, side, stmt, keys) -> dict:
+    """The declared key `_side_is_lookup` matched for the nullable FROM
+    item `side` (the right-hand item of a LEFT JOIN, the left one of a
+    RIGHT JOIN): {table, key, source, node}, for the offline line that
+    says a declared key alone kept the finding quiet. `node` is the table
+    as written when it is one (else None)."""
+    alias = _alias_key(side).split(":", 1)[-1]
+    base = _item_base_table(side, stmt)
+    covered = _on_columns_for(join, alias)
+    for name in (base, base.split(".")[-1]):
+        for key in keys.get(name, []):
+            if key <= covered:
+                source = (keys.source(name, key) if hasattr(keys, "source")
+                          else "dbt")
+                node = side if isinstance(side, exp.Table) \
+                    and side.name.lower() == base.split(".")[-1] else None
+                return {"table": base, "key": sorted(key), "source": source,
+                        "node": node}
+    return {"table": base, "key": [], "source": "dbt", "node": None}
+
+
 # The same fact without a declared key: the SQL itself builds the nullable
 # side with at most one row per joined value (SELECT DISTINCT, GROUP BY,
 # LIMIT 1), so each preserved row comes out once.
@@ -1665,16 +1686,22 @@ def count_star_after_left_join(stmt, loc, ctx):
             continue
         open_ = [(join, side) for join, side in unproved
                  if not (keys and _side_is_lookup(join, side, stmt, keys))]
-        if not open_:
-            loc.suppressed.append("sql/count-star-after-left-join")
-            continue
-        join, side = open_[0]
+        join, side = (open_ or unproved)[0]
         alias = (_alias_display(side) if side is not None
                  else _left_side_display(join, sel))
-        out.append((count,
-                    "COUNT(*) over an outer join counts 1 for unmatched rows",
-                    f"count the nullable-side key instead, e.g. "
-                    f"COUNT({alias}.<key>)"))
+        finding = (count,
+                   "COUNT(*) over an outer join counts 1 for unmatched rows",
+                   f"count the nullable-side key instead, e.g. "
+                   f"COUNT({alias}.<key>)")
+        if not open_:
+            loc.suppressed.append("sql/count-star-after-left-join")
+            # Cleared only by declared keys: the receipt says so
+            # (`loc.cleared`), offline and in verify --query alike.
+            loc.cleared.append(("sql/count-star-after-left-join", *finding,
+                                [_lookup_key(join, side, stmt, keys)
+                                 for join, side in unproved]))
+            continue
+        out.append(finding)
     return out
 
 
@@ -2176,13 +2203,20 @@ def group_by_bare_column(stmt, loc, ctx):
                     if fixed is None:
                         fixed = _group_key_scope(sel, stmt)
                     how = _key_fixes(col, fixed, ctx.keys)
+                    finding = (proj,
+                               "bare column not in GROUP BY returns an arbitrary value (MySQL/SQLite)",
+                               "add it to GROUP BY or aggregate it")
                     if how == "declared":
                         loc.suppressed.append("sql/group-by-bare-column")
+                        held = _declared_fix(col, fixed, ctx.keys)
+                        if held is not None:
+                            # Cleared only by the declared key (no column
+                            # named as the key is grouped either).
+                            loc.cleared.append(("sql/group-by-bare-column",
+                                                *finding, [held]))
                     if how:
                         continue  # one value per group: its key is grouped
-                    out.append((proj,
-                                "bare column not in GROUP BY returns an arbitrary value (MySQL/SQLite)",
-                                "add it to GROUP BY or aggregate it"))
+                    out.append(finding)
                     break
     return out
 
@@ -2287,6 +2321,25 @@ def _key_fixes(col, scope, declared):
     if candidates:
         return "declared" if any(k <= fixed for k in candidates) else ""
     return "named" if fixed & _key_forms(table.split(".")[-1]) else ""
+
+
+def _declared_fix(col, scope, declared) -> dict | None:
+    """The declared key `_key_fixes` found grouped, as {table, key,
+    source, node}; None when a column named as the table's key is grouped
+    too (then the result isn't cleared only by the declared key)."""
+    sources, owner = scope
+    alias = owner(col)
+    table, fixed = sources[alias]
+    if fixed & _key_forms(table.split(".")[-1]):
+        return None
+    for name in (table, table.split(".")[-1]):
+        for key in declared.get(name, []):
+            if key <= fixed:
+                source = (declared.source(name, key)
+                          if hasattr(declared, "source") else "dbt")
+                return {"table": table, "key": sorted(key), "source": source,
+                        "node": None}
+    return None
 
 
 # -- sql/case-without-else-in-aggregate --------------------------------------------------

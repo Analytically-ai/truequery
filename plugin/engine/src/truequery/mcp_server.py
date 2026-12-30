@@ -847,6 +847,13 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     when nothing could run: refused, no connection, or the query failed."""
     warn = ("; warning: the connection's role can write (see Warning below)"
             if "role that can write" in out + err else "")
+    # Until W3-4b: a COUNT(*) only a declared key keeps quiet (MCP clients
+    # have no end-of-turn hook, so this receipt is where they see it).
+    from truequery.report import DECLARED_CLEAR
+    if any(ln.startswith("Warning ") and DECLARED_CLEAR in ln
+           for ln in out.splitlines()):
+        warn += ("; warning: a declared key, not the data, keeps a COUNT(*) "
+                 "over an outer join quiet (see Warning below)")
     if _DATA_MD_WRITE_ROLE in err:
         return "not run: " + AGENT_WRITE_ROLE_NOTE, True
     if "the role can write, so TrueQuery won't use it" in err:
@@ -891,6 +898,10 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     from truequery import resultcheck as RC
     not_checked = sum(1 for ln in out.splitlines()
                       if ln.startswith("Not checked  result/"))
+    # A key that wasn't re-confirmed, or a check a limit stopped: under
+    # "Not verified" (review S6).
+    not_verified = sum(1 for ln in out.splitlines()
+                       if ln.startswith("Not verified "))
     capped = "\nStopped      retry cap reached" in out
     # Every check that ran: the six, the metric check when it ran, and one
     # per reconciles_with comparison (each says it was declared, under
@@ -917,6 +928,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
                     "applied to it (see Not checked below)" + warn), False
         tail = ("; not everything checked: see Not checked below"
                 if not_checked else "")
+        if not_verified:
+            tail += ("; some checks couldn't be settled: see Not verified "
+                     "below")
         if "\nExcepted     " in out:
             tail += ("; an exception in a contract or metric file covers a "
                      "finding (see Excepted below)")
