@@ -578,7 +578,7 @@ def test_a_small_table_without_a_key_says_what_table_says(tmp_path):
         "events": ("kind INTEGER, note TEXT", [(v, "same") for v in big.values()])})
     lines = {m.group(2): line for page in built.pages() for line in page.splitlines()
              if (m := ENTRY.match(line))}
-    assert lines["codes"] == "- codes: 12 rows, 2 columns, no key or too few rows to tell, no links"
+    assert lines["codes"] == "- codes: 12 rows, 2 columns, too few rows to look for a key, no links"
     assert lines["events"] == "- events: 40 rows, 2 columns, no key, no links"
     _, table, _ = built.run("facts", "table", "codes")
     assert "or too few rows to tell" in table
@@ -592,6 +592,7 @@ def test_near_copies_the_build_left_out_are_named(dense, agreeing):
             if len(db.copies.get(t.name, ())) >= T.COPIES_PER_TABLE}
     pages = dense.pages()
     assert f"left out {left:,} more near-copy pairs" in pages[0].split("\nGroup ")[0]
+    assert f"keeps at most {T.COPIES_PER_TABLE} near-copies for each table" in pages[0]
     said = [line for page in pages for line in page.splitlines()
             if line.startswith("  More near-copies may exist: ")]
     assert said and all(f"the {T.COPIES_PER_TABLE} the build keeps" in line for line in said)

@@ -34,7 +34,8 @@ from dataclasses import dataclass, field, replace
 from truequery import facts as F
 from truequery import settings
 from truequery import shellarg as SA
-from truequery.measure import ID_WORDS, MAX_KEY_LENGTH, contract_marks, idish, words
+from truequery.measure import (ID_WORDS, MAX_KEY_LENGTH, MIN_KEY_ROWS, contract_marks, idish,
+                               words)
 from truequery.measurelinks import (
     COPIES_PER_TABLE, NAMED_SHARE, OVERLAP, PART_COVERS, VALUES_SHARE, core)
 
@@ -72,7 +73,7 @@ SMALL_SCHEMA = 12        # in fewer tables than this, what two share is no rarer
 MAP_GROUP = 8            # tables in one group of the map, at most
 NAME_CHARS = 80          # of a name on the map; a longer one is cut in the middle
 MAP_COLUMNS = 3          # names of columns only in one table, on the map
-FEW_ROWS = 20            # under so many rows, a key isn't measured
+FEW_ROWS = MIN_KEY_ROWS  # under so many rows, the build doesn't look for a key
 
 
 class Unanswered(Exception):
@@ -2544,7 +2545,7 @@ def _map_key(t: Table) -> str:
         return f"one row per {cols}" if whole else f"{cols} unique where filled"
     if not t.measured:
         return ""
-    return "no key or too few rows to tell" if (t.rows or 0) < FEW_ROWS else "no key"
+    return "too few rows to look for a key" if (t.rows or 0) < FEW_ROWS else "no key"
 
 
 def _map_line(t: Table, key: bool = True) -> str:
@@ -2709,6 +2710,9 @@ MAP_SAYS = ("Tables that the facts measure as near-copies, or as likely to hold 
 
 def _code() -> str:
     """What the map is worked out by: this TrueQuery's version and source."""
+    # The version covers every release. In an editable install, a change to
+    # a module the map uses other than these four keeps an older map.json
+    # until the facts change: `facts forget`, or a new build, clears it.
     from truequery import __version__, measure, measurelinks
     out = hashlib.sha256(__version__.encode())
     for module in (sys.modules[__name__], F, measure, measurelinks):
@@ -2786,7 +2790,7 @@ def database_map(facts: Facts) -> tuple[str, list[list[str]]]:
         f"Map: {F._plural(len(tables), 'table')}"
         + (f" ({views} of them {'a view' if views == 1 else 'views'})" if views else "")
         + f", each once, by name. {MAP_SAYS}"
-        + (f" The build keeps {COPIES_PER_TABLE} near-copies for each table and left out "
+        + (f" The build keeps at most {COPIES_PER_TABLE} near-copies for each table and left out "
            f"{left:,} more near-copy pairs: a family of near-copies can be split over "
            "several groups." if (left := sum(_left_out(db) for db in facts.databases)) else "")
         + (f" A name with … in it is longer than {NAME_CHARS} characters: `truequery facts "
