@@ -2671,7 +2671,7 @@ def _not_kept(group: list, names: int) -> str:
     if names < 0:
         return (f"  More near-copies may exist: {F._plural(len(full), 'table')} here "
                 f"{'has' if len(full) == 1 else 'have'} the {COPIES_PER_TABLE} the build keeps.")
-    return (f"  More near-copies may exist: " + _some([_short(t.shown) for t in full], 3)
+    return ("  More near-copies may exist: " + _some([_short(t.shown) for t in full], 3)
             + f" {'has' if len(full) == 1 else 'have'} the {COPIES_PER_TABLE} the build "
               "keeps for a table.")
 
