@@ -21,6 +21,7 @@ from truequery import facts as F
 from truequery import initfrom as IF
 from truequery import project as P
 from truequery import safewrite
+from truequery import projectread as PR
 
 HEADER = [
     "A draft written by `truequery init --from-db` from the database's",
@@ -154,8 +155,8 @@ def _described(root: str, connection: str) -> tuple[dict, dict]:
         if ext.lower() not in (".yaml", ".yml"):
             continue
         try:
-            with open(os.path.join(cdir, name), encoding="utf-8",
-                      errors="replace") as handle:
+            with PR.open_text(os.path.join(cdir, name),
+                              errors="replace") as handle:
                 text = handle.read()
         except OSError:
             continue

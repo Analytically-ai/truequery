@@ -8,7 +8,9 @@ import json
 
 from truequery import engine as E
 from truequery import project as P
+from truequery import shellarg as SA
 from truequery import std_registry
+from truequery import projectread as PR
 from truequery.schema import STANDARD_VERSION
 from truequery.words import plural
 
@@ -59,7 +61,7 @@ def _divides(results) -> bool:
         texts = [f.sql for f in result.fragments if f.checked]
         if result.kind == "sql" and result.verified:
             try:
-                with open(result.path, encoding="utf-8") as handle:
+                with PR.open_text(result.path) as handle:
                     texts.append(handle.read())
             except Exception:
                 return True
@@ -115,10 +117,11 @@ def all_diagnostics(results) -> list:
 def render_text(results, tool_version: str) -> str:
     lines = []
     for finding in all_findings(results):
-        lines.append(
+        # Each on one line, whatever the file's name or its SQL holds.
+        lines.append(SA.shown(
             f"{finding.file}:{finding.line}:{finding.col} "
-            f"[{finding.severity}] {finding.rule} — {finding.why}")
-        lines.append(f"    fix: {finding.fix}")
+            f"[{finding.severity}] {finding.rule} — {finding.why}"))
+        lines.append(SA.shown(f"    fix: {finding.fix}"))
     return "\n".join(lines)
 
 
@@ -277,8 +280,10 @@ def build_receipt(results, modes: list[str], contracts: dict,
     oversize = sorted({r.rel for r in results
                        if any(d.message == E.TOO_LARGE
                               for d in r.diagnostics)})
+    odd = sorted({r.rel for r in results
+                  if any(d.message == E.NOT_A_FILE for d in r.diagnostics)})
     unverified = sorted({r.rel for r in results if not r.verified}
-                        - set(oversize))
+                        - set(oversize) - set(odd))
     unparsed = sorted({r.rel for r in results
                        if any(E.parse_failed(d) for d in r.diagnostics)})
     procedural = sorted({r.rel for r in results
@@ -336,6 +341,7 @@ def build_receipt(results, modes: list[str], contracts: dict,
             "unparsed_files": unparsed,
             "procedural_files": procedural,
             "oversize_files": oversize,
+            "not_regular_files": odd,
             "macro_files": sorted(r.rel for r in results if r.kind == "macro"),
             "embedded_sql_files": sorted(
                 r.rel for r in results if E.is_embedded(r)),
@@ -378,14 +384,14 @@ def build_receipt(results, modes: list[str], contracts: dict,
 
 
 def _listed(names: list[str]) -> str:
-    shown = ", ".join(names[:MAX_LISTED])
+    shown = ", ".join(SA.shown(name) for name in names[:MAX_LISTED])
     if len(names) > MAX_LISTED:
         shown += f" and {len(names) - MAX_LISTED} more (--json lists all)"
     return shown
 
 
 def _listed_items(items: list[str]) -> str:
-    shown = "; ".join(items[:MAX_LISTED])
+    shown = "; ".join(SA.shown(item) for item in items[:MAX_LISTED])
     if len(items) > MAX_LISTED:
         shown += f"; and {len(items) - MAX_LISTED} more (--json lists all)"
     return shown
@@ -420,7 +426,7 @@ def _result_item(check: dict) -> str:
         state += "; a limit stopped some checks"
     if check.get("undecided"):
         state += "; a reconciles_with comparison wasn't decided"
-    return f"{check['file']} ({by}, {state})"
+    return SA.shown(f"{check['file']} ({by}, {state})")
 
 
 DECLARED_CLEAR = "cleared by a declared key, not checked against the data."
@@ -629,6 +635,12 @@ def render_receipt(receipt: dict) -> str:
     if oversized:
         lines.append(f"{'Not checked':<13}{_plural(len(oversized), 'file')} "
                      f"over the 10 MB limit: {_listed(oversized)}")
+    odd = nc.get("not_regular_files", [])
+    if odd:
+        lines.append(f"{'Not checked':<13}{_plural(len(odd), 'file')} "
+                     + ("that is not a regular file" if len(odd) == 1
+                        else "that are not regular files")
+                     + f" (a pipe, a device or a folder): {_listed(odd)}")
     macros = nc.get("macro_files", [])
     if macros:
         lines.append(f"{'Not checked':<13}{_plural(len(macros), 'dbt macro file')} "
@@ -860,7 +872,8 @@ def changed_text(changes) -> str | None:
         return None
 
     def names(items):
-        return ", ".join(path if how == "changed" else f"{path} ({how})"
+        return ", ".join(SA.shown(path) if how == "changed"
+                         else f"{SA.shown(path)} ({how})"
                          for path, how in items)
     parts = []
     if changes.get("git"):
@@ -1065,7 +1078,7 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
         lines.append(f"{'Evidence':<13}{evidence}")
     if cap_line:
         lines.append(f"{'Stopped':<13}{cap_line}")
-    return "\n".join(lines)
+    return "\n".join(SA.shown(line) for line in lines)
 
 
 # -- `truequery verify --reconcile` ---------------------------------------------
@@ -1096,4 +1109,4 @@ def render_reconcile_receipt(rec, connection: str, dialect: str,
                  for why in rec.not_checked)
     if evidence:
         lines.append(f"{'Evidence':<13}{evidence}")
-    return "\n".join(lines)
+    return "\n".join(SA.shown(line) for line in lines)

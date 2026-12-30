@@ -34,6 +34,7 @@ import yaml
 
 from truequery import contract_v2 as C2
 from truequery import project as P
+from truequery import projectread as PR
 from truequery import safewrite
 
 SAMPLE_ROWS = 2_000          # rows read per dataset, at most
@@ -552,7 +553,7 @@ def csv_head(real: str, ext: str) -> dict:
     """{"delimiter", "header"} or {"error"}."""
     budget = [MAX_SAMPLE_CHARS]
     try:
-        with open(real, encoding="utf-8-sig", newline="") as handle:
+        with PR.open_stream(real, encoding="utf-8-sig", newline="") as handle:
             lines = []
             for line in _bounded_lines(handle, budget):
                 lines.append(line)
@@ -591,8 +592,8 @@ def csv_sample(files: list[dict], delim: str, header: list[str],
         read_files.append(info["rel"])
         part = dict(info["partitions"])
         try:
-            with open(info["real"], encoding="utf-8-sig",
-                      newline="") as handle:
+            with PR.open_stream(info["real"], encoding="utf-8-sig",
+                                newline="") as handle:
                 reader = csv.reader(_bounded_lines(handle, budget),
                                     delimiter=delim)
                 own: list[str] | None = None  # this file's own header
@@ -617,6 +618,10 @@ def csv_sample(files: list[dict], delim: str, header: list[str],
         except UnicodeDecodeError:
             notes.append(f"{info['rel']} isn't UTF-8 text after its first "
                          "lines: the sample stops there")
+            break
+        except OSError:
+            notes.append(f"{info['rel']} couldn't be read as a file: the "
+                         "sample stops there")
             break
         except _LineTooLong:
             notes.append(f"{info['rel']} has a line longer than 1 MB: the "
@@ -658,7 +663,7 @@ def jsonl_sample(files: list[dict], limit: int = SAMPLE_ROWS) -> dict:
         read_files.append(info["rel"])
         part = dict(info["partitions"])
         try:
-            with open(info["real"], encoding="utf-8-sig") as handle:
+            with PR.open_stream(info["real"], encoding="utf-8-sig") as handle:
                 for line in _bounded_lines(handle, budget):
                     text = line.strip()
                     if not text:
@@ -683,6 +688,10 @@ def jsonl_sample(files: list[dict], limit: int = SAMPLE_ROWS) -> dict:
         except UnicodeDecodeError:
             notes.append(f"{info['rel']} isn't UTF-8 text: the sample stops "
                          "there")
+            break
+        except OSError:
+            notes.append(f"{info['rel']} couldn't be read as a file: the "
+                         "sample stops there")
             break
         except _LineTooLong:
             notes.append(f"{info['rel']} has a line longer than 1 MB: the "

@@ -28,6 +28,7 @@ from dataclasses import dataclass, field, replace
 
 from truequery import facts as F
 from truequery import settings
+from truequery import shellarg as SA
 from truequery.measure import ID_WORDS, MAX_KEY_LENGTH, contract_marks, idish, words
 from truequery.measurelinks import (
     NAMED_SHARE, OVERLAP, PART_COVERS, VALUES_SHARE, core)
@@ -297,7 +298,9 @@ def _so_far(store: F.Store) -> dict:
 
 
 def make(connection: str) -> str:
-    return f"truequery init --from-db {connection} --measure"
+    # The name as one shell word that runs nothing (`<connection>` when it
+    # has no such form).
+    return f"truequery init --from-db {SA.arg(connection) or '<connection>'} --measure"
 
 
 def load(root: str, name: str, connections: dict, values: bool = True) -> Facts:
@@ -2766,7 +2769,7 @@ def answer(root: str, config: dict, question: str, args: list[str],
     except Exception as exc:  # noqa: BLE001 - a facts file that contradicts itself
         LAST.update(no_facts=True)
         return 2, "", (f"truequery: connection {_escape(named)}: the facts can't be used "
-                       f"({type(exc).__name__}). Measure again: {make(_escape(named))}")
+                       f"({type(exc).__name__}). Measure again: {make(named)}")
     unfinished = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
     if question in ("search", "name"):
         blocks = unfinished + blocks
@@ -2802,10 +2805,11 @@ def context_lines(root: str, config: dict) -> list[str]:
             continue
         first, last = _day(min(done)), _day(max(done))
         when = f"on {first}" if first == last else f"{first} to {last}"
-        option = "" if name == chosen else f"--connection {name} "
+        option = "" if name == chosen else \
+            f"--connection {SA.arg(name) or '<connection>'} "
         of = f"{len(done):,} of {F._plural(every, 'table')}" if every > len(done) else \
             F._plural(len(done), "table")
-        out.append(f"FACTS: {name}: {of} measured {when}"
+        out.append(f"FACTS: {SA.shown(name)}: {of} measured {when}"
                    + (" (the build isn't finished)" if going else "")
                    + f"; `truequery facts search {option}<words>` (or the MCP tool "
                      "truequery_facts) answers questions about them")

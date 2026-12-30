@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Launcher hardening.** **What changed for you:**
+  - The hooks first try to start offline from uv's cache, and go to the
+    package index only when the cache doesn't have what they need (the
+    first run, or an update with a new dependency).
+  - When the plugin's checker can't start, the hook says so once a
+    session, with the reason and how to fix it, and for the next 5
+    minutes tries only the quick offline start.
+  - The plugin doesn't use the Python of an activated virtual or conda
+    environment. When there is no other Python 3.11 or newer, uv gets
+    its own (once, from the network).
+  - The project files TrueQuery reads whole (`DATA.md`, contracts,
+    metrics, dbt YAML, SQL and Python files, the agent settings `install`
+    changes, and the files in `.truequery/`) are read only when they are
+    regular files of at most 10 MB; any other is treated as unreadable.
+    dbt's `target/manifest.json` is read only when it is a regular file.
+    Files in `.truequery/` are written only when they are regular files,
+    and `init --from` reads only data files that are regular files.
+  - A `.sql` file that is not a regular file (a pipe or a device) is
+    listed under Not checked, so `review` exits 3 for it.
+  - File, dataset and connection names are quoted in the commands
+    TrueQuery suggests, and shown with control characters escaped in
+    `verify --query` and `verify --reconcile` receipts and in `context`.
 - **`truequery demo` (offline SQLite demo, no account):** run `uvx truequery demo`
   from any folder to build a small SQLite shop in a temporary folder, see
   `truequery verify --query` catch a planted join fan-out (`planted.sql`) and

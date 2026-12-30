@@ -514,10 +514,11 @@ def _args(**kw):
 
 class FakeRunner:
     def __init__(self, code=0):
-        self.code, self.calls = code, []
+        self.code, self.calls, self.folders = code, [], []
 
-    def __call__(self, cmd, check=False):
+    def __call__(self, cmd, check=False, cwd=None):
         self.calls.append(cmd)
+        self.folders.append(cwd)
         return SimpleNamespace(returncode=self.code)
 
 
@@ -589,6 +590,10 @@ class TestSetupData:
         assert DS.run_setup(_args(yes=True), str(tmp_path), runner=runner) == 0
         assert runner.calls == [[sys.executable, "-m", "pip", "install",
                                  V.DUCKDB_SPEC]]
+        # Never from the project, whose uv.toml `uv pip` would read.
+        assert runner.folders[0] and os.path.isdir(runner.folders[0])
+        assert not os.path.realpath(runner.folders[0]).startswith(
+            os.path.realpath(str(tmp_path)))
         assert P.load_config(str(tmp_path))["setup"] == {"data": True}
         assert DS.recorded_answer(str(tmp_path)) is True
         # A failed install records nothing.
@@ -596,6 +601,33 @@ class TestSetupData:
         assert DS.run_setup(_args(yes=True), str(tmp_path),
                             runner=FakeRunner(code=1)) == 2
         assert DS.recorded_answer(str(tmp_path)) is None
+        capsys.readouterr()
+
+    def test_installer_without_a_home_runs_in_a_private_folder(
+            self, tmp_path, capsys, monkeypatch):
+        import stat
+        import tempfile
+        orders_csv(tmp_path)
+        no_reader(monkeypatch)
+        monkeypatch.setattr(DS, "detect_install", lambda e=None: {
+            "kind": "venv", "where": "a venv"})
+        monkeypatch.setattr(DS, "_has_pip", lambda: True)
+        monkeypatch.setenv("HOME", str(tmp_path / "no-such-home"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "no-such-home"))
+        seen = {}
+
+        def runner(cmd, check=False, cwd=None, env=None):
+            seen["cwd"] = cwd
+            seen["mode"] = stat.S_IMODE(os.stat(cwd).st_mode)
+            seen["uv_no_config"] = (env or {}).get("UV_NO_CONFIG")
+            return SimpleNamespace(returncode=0)
+        assert DS.run_setup(_args(yes=True), str(tmp_path), runner=runner) == 0
+        assert seen["cwd"] != tempfile.gettempdir()
+        assert os.path.dirname(seen["cwd"]) == tempfile.gettempdir()
+        if os.name != "nt":
+            assert seen["mode"] == 0o700
+        assert not os.path.exists(seen["cwd"])  # removed afterwards
+        assert seen["uv_no_config"] == "1"
         capsys.readouterr()
 
     def test_plugin_yes_writes_the_marker(self, tmp_path, capsys, monkeypatch):

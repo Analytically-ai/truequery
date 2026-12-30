@@ -28,6 +28,8 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from truequery import projectread as PR
+
 MIN_VERSION = 10
 TESTED_VERSIONS = (10, 11, 12)
 
@@ -208,14 +210,16 @@ def load(path: str, max_bytes: int | None = None, shown: str | None = None) -> M
                 f"{shown} is {size / 1e6:,.0f} MB, more than the "
                 f"{max_bytes / 1e6:,.0f} MB read here; `truequery dbt facts` "
                 "and `truequery verify --query` read it")
-        with open(path, "rb") as fh:
-            doc = json.load(fh)
+        doc = json.loads(PR.read_bytes(
+            path, limit=max_bytes if max_bytes is not None else 1 << 40))
     except ManifestError:
         raise
     except FileNotFoundError:
         raise ManifestError(f"{shown}: no such file") from None
     except IsADirectoryError:
         raise ManifestError(f"{shown} is a folder, not a manifest") from None
+    except PR.NotRegularFile:
+        raise ManifestError(f"{shown} is not a regular file") from None
     except (OSError, ValueError, RecursionError) as exc:
         raise ManifestError(f"{shown} can't be read as JSON "
                             f"({type(exc).__name__})") from None

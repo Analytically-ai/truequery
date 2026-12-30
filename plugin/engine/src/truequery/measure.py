@@ -35,6 +35,7 @@ from truequery import initfrom as IF
 from truequery import project as P
 from truequery import resultcheck as RC
 from truequery import settings
+from truequery import shellarg as SA
 from truequery.adapters import errors
 from truequery.measuresql import DATE, DIALECTS, NUMBER, OTHER, TEXT
 from truequery.resultcheck import MAX_TIMEOUT_MS
@@ -602,7 +603,7 @@ def private_columns(root: str, connections: dict, target: F.Target, name: str
         stored = F.Store(target.id, target.root).files()[0]
         earlier = "" if not {F.FACTS, F.PROGRESS} & set(stored) else (
             ". An earlier build's file is still there: no value from it is shown until "
-            f"this is fixed, and `truequery facts forget --connection {name}` deletes it")
+            f"this is fixed, and `truequery facts forget --connection {SA.arg(name) or '<connection>'}` deletes it")
         raise F.FactsError(f"TrueQuery can't tell which columns to leave out: {problem}. "
                            f"Nothing was measured{earlier}")
     return marks
@@ -1000,5 +1001,6 @@ def summary_lines(name: str, result: Result) -> list[str]:
     for i, line in enumerate(_values_lines(s["values"])):
         lines.append(("  values       " if not i else " " * 15) + line)
     lines.append(f"  file         {s['file']}")
-    lines.append(f"  remove it    truequery facts forget --connection {name}")
+    lines.append("  remove it    truequery facts forget --connection "
+                 + (SA.arg(name) or "<connection>"))
     return lines

@@ -37,6 +37,7 @@ from typing import Any
 import yaml
 
 from truequery import project as P
+from truequery import projectread as PR
 from truequery import safewrite
 from truequery import verify as V
 from truequery.words import plural
@@ -190,6 +191,22 @@ def plan(install: dict, env: dict | None = None) -> dict[str, Any]:
     return {"kind": kind, "marker": None, "command": cmd}
 
 
+def _run_installer(runner, command):
+    """Run the installer in the user's home folder, so it takes the user's
+    own settings and none from the project's folder. With no home folder,
+    in a new private folder (mode 0700), removed afterwards: never a
+    shared one such as the temp folder itself."""
+    home = os.path.expanduser("~")
+    if os.path.isabs(home) and os.path.isdir(home):
+        return runner(command, check=False, cwd=home)
+    import tempfile
+    # With no home there is no user uv config either; uv reads none from
+    # the folders above this one.
+    env = {**os.environ, "UV_NO_CONFIG": "1"}
+    with tempfile.TemporaryDirectory(prefix="truequery-setup-") as folder:
+        return runner(command, check=False, cwd=folder, env=env)
+
+
 def _has_pip() -> bool:
     import importlib.util
     try:
@@ -231,9 +248,8 @@ def record_answer(root: str, wanted: bool) -> str | None:
     stays byte for byte."""
     path = os.path.join(root, "DATA.md")
     try:
-        with open(path, encoding="utf-8", newline="") as handle:
-            text = handle.read()
-    except OSError:
+        text = PR.read_text(path, newline="")
+    except (OSError, UnicodeDecodeError):
         return None
     crlf = "\r\n" in text  # kept as the file has it
     if crlf:
@@ -486,7 +502,7 @@ def run_setup(args, root: str, env: dict | None = None,
         return 2
     sys.stdout.flush()  # our lines first, then the installer's own output
     try:
-        done = runner(step["command"], check=False)
+        done = _run_installer(runner, step["command"])
     except OSError as exc:
         print(f"truequery: couldn't run the installer: {exc}", file=sys.stderr)
         return 2
