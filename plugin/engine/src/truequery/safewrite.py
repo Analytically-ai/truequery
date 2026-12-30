@@ -184,7 +184,7 @@ def makedirs(root: str, path: str, *, perm: int = 0o777) -> None:
 
 def open_text(root: str, path: str, mode: str = "w", *,
               encoding: str = "utf-8", newline: str | None = None,
-              perm: int = 0o666):
+              perm: int = 0o644):
     """Like `open(path, mode, encoding=…, newline=…)` for mode "w", "a" or
     "x", after `check`, and with `O_NOFOLLOW` where the OS has it. The
     parent folder must exist (see `makedirs`). `perm` is for a file it
@@ -216,7 +216,7 @@ def open_text(root: str, path: str, mode: str = "w", *,
 
 def replace_text(root: str, path: str, text: str | Iterable[str], *,
                  encoding: str = "utf-8", newline: str | None = None,
-                 perm: int = 0o666) -> None:
+                 perm: int = 0o644) -> None:
     """Write `text`, whole or in pieces, to `path` atomically (a temp file
     beside it, then `os.replace`). The temp file is made with `O_EXCL |
     O_NOFOLLOW`."""

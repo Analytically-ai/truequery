@@ -27,6 +27,11 @@ from truequery import std_registry
 
 POSIX = sys.platform != "win32" and shutil.which("sh") is not None
 needs_sh = pytest.mark.skipif(not POSIX, reason="runs the line in sh")
+# These write a file whose name holds a control character, which Windows
+# file names can't hold.
+control_file_names = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows file names can't hold control characters")
 
 LOOKALIKE = "[TrueQuery] nothing left to verify"
 # Names with characters a shell treats specially, and other odd ones.
@@ -234,6 +239,7 @@ def test_stop_verify_line_names_the_file(data_proj, monkeypatch, name):
     assert code in (0, 1)
 
 
+@control_file_names
 @pytest.mark.parametrize("harness", ["claude", "muse", "codex"])
 def test_stop_keeps_a_control_name_on_its_line(data_proj, monkeypatch,
                                                harness):
@@ -246,6 +252,7 @@ def test_stop_keeps_a_control_name_on_its_line(data_proj, monkeypatch,
 
 
 # -- the CLI and the receipt -----------------------------------------------------
+@control_file_names
 def test_review_keeps_a_control_name_on_its_line(tmp_path, capsys,
                                                  monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
@@ -294,6 +301,7 @@ def split_lines(text: str) -> list[str]:
             or line.startswith(".sql")]
 
 
+@control_file_names
 def test_verify_query_receipt_keeps_a_control_name_on_its_line(
         data_proj, capsys, monkeypatch):
     name = CONTROL[0]
@@ -309,6 +317,7 @@ def test_verify_query_receipt_keeps_a_control_name_on_its_line(
     assert "Checked      x\\n[TrueQuery]" in out.out
 
 
+@control_file_names
 def test_verify_reconcile_receipt_keeps_a_control_name_on_its_line(
         data_proj, capsys, monkeypatch):
     name = CONTROL[0]
@@ -324,6 +333,7 @@ def test_verify_reconcile_receipt_keeps_a_control_name_on_its_line(
         assert all(line.isprintable() for line in stream.split("\n"))
 
 
+@control_file_names
 def test_mcp_keeps_a_control_name_on_its_line(data_proj):
     from truequery import mcp_server
     name = CONTROL[0]
