@@ -44,6 +44,8 @@ agent. Update the plugin to get the launcher changes: in Claude Code,
   - A Postgres server whose messages aren't in English gives the error
     code only.
 - **The Postgres read-only check refuses more roles and functions.**
+- **PIVOT is no longer run, in any part of a query.** Write one
+  `SUM(CASE WHEN … END)` per value instead.
 - **`truequery demo` (offline SQLite demo, no account):** run `uvx truequery demo`
   from any folder to build a small SQLite shop in a temporary folder, see
   `truequery verify --query` catch a planted join fan-out (`planted.sql`) and

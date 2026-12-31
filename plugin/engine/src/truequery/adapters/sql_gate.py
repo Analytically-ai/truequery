@@ -86,6 +86,10 @@ _REFUSED_NODES: tuple[tuple[type[exp.Expression], str], ...] = (
     (exp.Execute, "EXECUTE"),
 )
 
+# PIVOT is refused at any depth (UNPIVOT isn't).
+_PIVOT_REFUSED = ("PIVOT isn't supported: write one SUM(CASE WHEN … THEN … "
+                  "END) or COUNT(*) FILTER (WHERE …) per value instead")
+
 # Root statements that read but aren't on the allowlist, named in the reason.
 _ROOT_NAMES = {
     exp.Values: "VALUES",
@@ -684,6 +688,8 @@ def check_readonly(sql: str, dialect: str, *,
     for node in root.walk():
         if isinstance(node, exp.Command):
             return _refused(f"{_command_word(node)} isn't allowed: {_ALLOWED}")
+        if isinstance(node, exp.Pivot) and not node.args.get("unpivot"):
+            return _refused(_PIVOT_REFUSED)
         for cls, words in _REFUSED_NODES:
             if isinstance(node, cls):
                 return _refused(f"{words} isn't allowed: {_ALLOWED}")
