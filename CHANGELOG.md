@@ -2,10 +2,11 @@
 
 ## 0.5.1 (2026-12-31)
 
-Launcher hardening, and the checks planned for the next release. dbt
-tests become declared facts, measured keys count in the double-counting
-check, and a key a contract or dbt declares is checked on the data
-before it clears a finding. Also: an offline demo (`uvx truequery
+Launcher hardening, database errors shown with less of their text, a
+stricter Postgres read-only check, and the checks planned for the next
+release. dbt tests become declared facts, measured keys count in the
+double-counting check, and a key a contract or dbt declares is checked
+on the data before it clears a finding. Also: an offline demo (`uvx truequery
 demo`), a smoke test kit, RIGHT and FULL joins read the right way round
 in `sql/count-star-after-left-join`, and one packaging source for every
 agent. Update the plugin to get the launcher changes: in Claude Code,
@@ -35,6 +36,17 @@ agent. Update the plugin to get the launcher changes: in Claude Code,
   - File, dataset and connection names are quoted in the commands
     TrueQuery suggests, and shown with control characters escaped in
     `verify --query` and `verify --reconcile` receipts and in `context`.
+- **Database errors are shown with less of their text.** **What changed
+  for you:**
+  - Database error messages are scrubbed the same way on every database
+    (DuckDB, SQLite, Postgres and MySQL). An error keeps the database's
+    own wording, its code and the names your query wrote; anything else
+    in it shows as `(…)`.
+  - A Postgres server whose messages aren't in English gives the error
+    code only.
+- **The Postgres read-only check refuses more roles and functions.**
+- **PIVOT is no longer run, in any part of a query.** Write one
+  `SUM(CASE WHEN … END)` per value instead.
 - **`truequery demo` (offline SQLite demo, no account):** run `uvx truequery demo`
   from any folder to build a small SQLite shop in a temporary folder, see
   `truequery verify --query` catch a planted join fan-out (`planted.sql`) and

@@ -272,10 +272,12 @@ def test_pii_masked_and_errors_scrubbed(tmp_path, monkeypatch, shop):
                               "FROM users u"], monkeypatch, root)
     assert code == 0 and "<pii>" in out and "DE" in out
     blob = out + err
-    # MySQL echoes the query near a syntax error: the literal goes.
+    # MySQL prints the query near a syntax error: the literal goes. The
+    # read-only check parses ILIKE, so the query reaches the server.
     code, out, err = run_cli(["verify", "--sql", "SELECT name FROM users WHERE "
-                              "name = 'Ann' AND email = 'ann@example.com' GROUP"],
+                              "name = 'Ann' AND email ILIKE 'ann@example.com'"],
                              monkeypatch, root)
+    assert code == 3 and "the query couldn't run" in err, err
     blob += out + err
     code, out, err = run_cli(["verify", "--sql", "SELECT name FROM users WHERE "
                               "name = 'Ann' ORDER BY nope", "--json"],

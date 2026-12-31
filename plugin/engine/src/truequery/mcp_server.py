@@ -845,8 +845,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     """The first line for `truequery_verify_query` and
     `truequery_verify_schema`, from the CLI's own text. ``isError`` only
     when nothing could run: refused, no connection, or the query failed."""
-    warn = ("; warning: the connection's role can write (see Warning below)"
-            if "role that can write" in out + err else "")
+    warn = next((f"; warning: the connection's role {what} (see Warning below)"
+                 for what in ("can write", "can do more than read")
+                 if f"role that {what}" in out + err), "")
     # Until W3-4b: a COUNT(*) only a declared key keeps quiet (MCP clients
     # have no end-of-turn hook, so this receipt is where they see it).
     from truequery.report import DECLARED_CLEAR
@@ -856,10 +857,11 @@ def _database_status(tool_name: str, exit_code: int, out: str,
                  "over an outer join quiet (see Warning below)")
     if _DATA_MD_WRITE_ROLE in err:
         return "not run: " + AGENT_WRITE_ROLE_NOTE, True
-    if "the role can write, so TrueQuery won't use it" in err:
-        return ("not run: the connection's role can write, so TrueQuery "
-                "won't use it: give the user the fix below; don't change "
-                "DATA.md or their config yourself: tell the user"), True
+    for what in ("can write", "can do more than read"):   # Postgres
+        if f"the role {what}, so TrueQuery won't use it" in err:
+            return (f"not run: the connection's role {what}, so TrueQuery "
+                    "won't use it: give the user the fix below; don't change "
+                    "DATA.md or their config yourself: tell the user"), True
     if "the user can do more than read its data, so TrueQuery won't use it" in err:  # MySQL
         return ("not run: the connection's user can do more than read its "
                 "data, so TrueQuery won't use it: give the user the fix "
@@ -1819,6 +1821,9 @@ class MCPServer:
         }
 
     def _crash_result(self, tool_name: str, exc: BaseException) -> dict[str, Any]:
+        # Here, not at the top: importing the server must not load the
+        # database adapters (tests/test_offline_guards.py).
+        from truequery.adapters import errors as adapter_errors
         traceback.print_exception(type(exc), exc, exc.__traceback__,
                                   file=self.stderr)
         self.stderr.flush()
@@ -1827,7 +1832,7 @@ class MCPServer:
                 "type": "text",
                 "text": (
                     f"internal error running {tool_name}: "
-                    f"{type(exc).__name__}: {exc} "
+                    f"{adapter_errors.scrub(exc)} "
                     "(details written to stderr)"
                 ).replace("\n", " "),
             }],

@@ -367,8 +367,9 @@ def _open_connection(root: str, name: str):
             "connection ") else f"truequery: {exc}", file=sys.stderr)
         return None, EXIT_ERROR
     if getattr(adapter, "allow_write_role", False):
-        print(f"truequery: connection {name}: connected as a role that can "
-              "write; reads only, in a read-only transaction "
+        words = getattr(adapter, "role_words", "can write")
+        print(f"truequery: connection {name}: connected as a role that "
+              f"{words}; reads only, in a read-only transaction "
               "(allowed by `allow_write_role` in your own config)",
               file=sys.stderr)
     for notice in getattr(adapter, "notices", ()):
@@ -397,6 +398,7 @@ def cmd_verify_schema(args: argparse.Namespace) -> int:
         chosen.append(c)
     tables_by_conn: dict = {}
     write_role: list[str] = []
+    more_than_read: list[str] = []
     for name in sorted({c["location"]["connection"] for c in chosen}):
         adapter, code = _open_connection(root, name)
         if adapter is None:
@@ -412,6 +414,8 @@ def cmd_verify_schema(args: argparse.Namespace) -> int:
             adapter.close()
         if getattr(adapter, "allow_write_role", False):
             write_role.append(name)
+            if getattr(adapter, "role_words", "") == "can do more than read":
+                more_than_read.append(name)
     report = fromdb.schema_report(chosen, tables_by_conn)
     differs = any(r["differences"] for r in report)
     if args.json:
@@ -419,7 +423,7 @@ def cmd_verify_schema(args: argparse.Namespace) -> int:
                           "exit_code": EXIT_FINDINGS if differs else EXIT_CLEAN},
                          indent=2, sort_keys=True))
     else:
-        print(fromdb.render_schema(report, write_role))
+        print(fromdb.render_schema(report, write_role, more_than_read))
     return EXIT_FINDINGS if differs else EXIT_CLEAN
 
 
@@ -547,7 +551,8 @@ def _connect_for_query(root, name, connections, timeout_ms):
         return None, [], EXIT_UNVERIFIED
     warnings = []
     if getattr(adapter, "allow_write_role", False):
-        warnings.append(f"connection {name} uses a role that can write "
+        words = getattr(adapter, "role_words", "can write")
+        warnings.append(f"connection {name} uses a role that {words} "
                         "(allowed by `allow_write_role` in your own "
                         "config); TrueQuery read only, in a read-only "
                         "transaction")
@@ -1183,8 +1188,9 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, sort_keys=True))
     else:
         if getattr(adapter, "allow_write_role", False):
+            words = getattr(adapter, "role_words", "can write")
             print(f"Warning: connection {args.from_db}: connected as a role "
-                  "that can write; reads only, in a read-only transaction")
+                  f"that {words}; reads only, in a read-only transaction")
         for line in fromdb.render_text(result, written):
             print(line)
         if built:
@@ -1383,7 +1389,10 @@ def _context_catalog(root, name, connections, tables) -> str:
                     "connection's path in DATA.md")
         # One line, no values: the adapters' errors are already scrubbed.
         if type(exc).__name__ == "RoleRefused":
+            how = getattr(getattr(exc, "role", None), "how", None)
             why = ("the user can do more than read its data" if kind == "mysql"
+                   else "the role can do more than read"
+                   if how == "the role can do more than read"
                    else "the role can write")
             return (head + f"not read: {why}, so TrueQuery won't use it; run "
                     "`truequery verify --schema` for the fix and give it to "

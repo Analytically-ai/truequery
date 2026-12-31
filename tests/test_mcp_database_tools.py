@@ -151,8 +151,10 @@ def test_postgres_query_over_mcp(tmp_path, monkeypatch, pg):
     assert "run read-only on shop_pg (postgres)" in text
 
 
-def test_postgres_refused_role_over_mcp(tmp_path, monkeypatch, pg):
-    root = pg_project(tmp_path, monkeypatch, pg, who="member")
+@pytest.mark.parametrize("who,what", [("member", "can write"),
+                                      ("createrole", "can do more than read")])
+def test_postgres_refused_role_over_mcp(tmp_path, monkeypatch, pg, who, what):
+    root = pg_project(tmp_path, monkeypatch, pg, who=who)
     for tool, args in (("truequery_verify_query", {"sql": "SELECT 1 AS x"}),
                        ("truequery_verify_schema", {})):
         if tool == "truequery_verify_schema":
@@ -165,7 +167,7 @@ def test_postgres_refused_role_over_mcp(tmp_path, monkeypatch, pg):
         text, is_error = call(root, tool, args)
         assert is_error, tool
         assert text.splitlines()[0] == (
-            "not run: the connection's role can write, so TrueQuery won't use "
+            f"not run: the connection's role {what}, so TrueQuery won't use "
             "it: give the user the fix below; don't change DATA.md or their "
             "config yourself: tell the user"), tool
         assert "GRANT SELECT" in text

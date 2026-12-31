@@ -430,7 +430,9 @@ def test_crashing_tool_caught_and_server_continues():
     assert crash["isError"] is True
     msg = crash["content"][0]["text"]
     assert "\n" not in msg
-    assert "RuntimeError: boom inside tool" in msg
+    # The class stays; words the messages never use go (they may be data).
+    assert msg.startswith("internal error running truequery_rules: RuntimeError: ")
+    assert "boom" not in msg and msg.endswith("(details written to stderr)")
     assert "Traceback" not in msg
     assert "Traceback" in err_buf.getvalue()
     assert frames[2] == {"jsonrpc": "2.0", "id": 3, "result": {}}

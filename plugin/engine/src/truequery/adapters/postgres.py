@@ -12,7 +12,8 @@
 3. **The query.** `sql_gate.check_readonly` lets only one SELECT through,
    before anything reaches the server.
 
-Errors are `errors.scrub`bed (the SQLSTATE stays; values go). The driver,
+Errors are `errors.scrub`bed (the SQLSTATE stays; values go); when the
+server's `lc_messages` isn't English, only the class and SQLSTATE. The driver,
 `psycopg` 3, is imported only here, and only when a connection is opened.
 """
 
@@ -36,6 +37,14 @@ WRITE_ROLE_NOTE = ("connected as a role that can write; reads only, in a "
                    "read-only transaction")
 
 # No `%` here: these run with parameters too (psycopg placeholders).
+# Postgres's predefined roles that reach the server itself, and what a
+# member can do there.
+SERVER_ROLES = {"pg_read_server_files": "read files",
+                "pg_write_server_files": "write files",
+                "pg_execute_server_program": "run programs",
+                "pg_signal_backend": "cancel and end other sessions"}
+# A role that can't write tables but can reach the server or make roles.
+MORE_THAN_READ = "the role can do more than read"
 _NOT_SYSTEM = ("n.nspname NOT IN ('pg_catalog', 'information_schema') "
                "AND n.nspname !~ '^pg_(toast|temp_)'")
 
@@ -122,6 +131,9 @@ class PostgresAdapter:
         self.role: RoleCheckResult | None = None
         self._timeout_ms = int(timeout_ms)
         self._in_txn = False
+        # Until the server says its messages are in English, errors show
+        # their code only (`errors.english_messages`).
+        self.english_messages = False
         kwargs = dict(params or {})
         kwargs.update(options=session_options(timeout_ms),
                       application_name="truequery",
@@ -132,7 +144,21 @@ class PostgresAdapter:
             self._con.read_only = True
         except Exception as exc:  # noqa: BLE001 - driver errors are scrubbed
             raise errors.AdapterError(
-                "can't connect: " + errors.scrub(exc)) from None
+                "can't connect: " + errors.scrub(exc, connecting=True)) from None
+        try:
+            lc = self._catalog("SHOW lc_messages")[0][0]
+        except Exception:  # noqa: BLE001 - then only codes are shown
+            lc = None
+        self.english_messages = errors.english_messages(lc)
+
+    @property
+    def role_words(self) -> str:
+        """What an allowed role can do, for the warning every run prints:
+        "can write", or "can do more than read" (it can't write tables but
+        reaches the server or makes roles)."""
+        if self.role is not None and self.role.how == MORE_THAN_READ:
+            return "can do more than read"
+        return "can write"
 
     # -- plumbing -----------------------------------------------------------
 
@@ -154,8 +180,9 @@ class PostgresAdapter:
                 return rows
         except Exception as exc:  # noqa: BLE001
             self._undo_savepoint()
-            raise errors.QueryFailed(errors.scrub(exc),
-                                     code=errors.error_code(exc)) from None
+            raise errors.QueryFailed(
+                errors.scrub(exc, english=self.english_messages),
+                code=errors.error_code(exc)) from None
         finally:
             self._end()
 
@@ -215,13 +242,20 @@ class PostgresAdapter:
 
     def check_role_readonly(self) -> RoleCheckResult:
         """What this role can change, as Postgres itself answers it."""
-        (sup, bypass, db, can_create_db, wad_exists, in_wad) = self._catalog(
-            "SELECT r.rolsuper, r.rolbypassrls, current_database(), "
+        (sup, bypass, createrole, createdb, replication, db, can_create_db,
+         wad_exists, in_wad, *in_server) = self._catalog(
+            "SELECT r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, "
+            "r.rolreplication, current_database(), "
             "has_database_privilege(current_user, current_database(), 'CREATE'), "
             "EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_write_all_data'), "
-            "COALESCE((SELECT pg_has_role(current_user, w.oid, 'USAGE') "
-            "  FROM pg_roles w WHERE w.rolname = 'pg_write_all_data'), false) "
-            "FROM pg_roles r WHERE r.rolname = current_user")[0]
+            # USAGE: the role's rights apply now; MEMBER: also through a
+            # SET ROLE (NOINHERIT), which is enough to reach the server.
+            + ", ".join(
+                f"COALESCE((SELECT pg_has_role(current_user, w.oid, '{how}') "
+                f"  FROM pg_roles w WHERE w.rolname = '{name}'), false)"
+                for name, how in (("pg_write_all_data", "USAGE"),
+                                  *((n, "MEMBER") for n in SERVER_ROLES))) +
+            " FROM pg_roles r WHERE r.rolname = current_user")[0]
         problems: list[str] = []
         if sup:
             problems.append("it is a superuser, so it can change anything in "
@@ -271,19 +305,36 @@ class PostgresAdapter:
                     f"schema{'s' if n_create != 1 else ''}")
             if can_create_db:
                 problems.append("it can create schemas in the database")
+        writes = bool(problems)
+        if not sup:
+            if createrole:
+                problems.append("it can create and change roles (CREATEROLE)")
+            if createdb:
+                problems.append("it can create databases (CREATEDB)")
+            if replication:
+                problems.append("it can start replication and change "
+                                "replication slots (REPLICATION)")
+            for name, member in zip(SERVER_ROLES, in_server):
+                if member:
+                    problems.append(f"it is a member of {name}, so it can "
+                                    f"{SERVER_ROLES[name]} on the database server")
         if bypass:
             problems.append("it can bypass row-level security (BYPASSRLS)")
         if not problems:
             return RoleCheckResult(
                 read_only=True,
-                how="the role has no write, create or bypass privileges "
-                    "(asked Postgres: has_table_privilege, "
-                    "has_schema_privilege, has_database_privilege)")
+                how="the role has no write, create or bypass privileges, "
+                    "can't create roles or databases, can't replicate and "
+                    "can't reach the server's files, programs or other "
+                    "sessions (asked Postgres: has_table_privilege, "
+                    "has_schema_privilege, has_database_privilege, pg_has_role)")
         schemas = [r[0] for r in self._catalog(
             "SELECT DISTINCT n.nspname FROM pg_class c JOIN pg_namespace n "
             "ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') "
             "AND " + _NOT_SYSTEM + " ORDER BY 1 LIMIT 5")]
-        return RoleCheckResult(read_only=False, how="the role can write",
+        return RoleCheckResult(read_only=False,
+                               how=("the role can write" if writes or bypass else
+                                    MORE_THAN_READ),
                                problems=tuple(problems),
                                fix_sql=fix_sql(db, schemas))
 
@@ -316,7 +367,9 @@ class PostgresAdapter:
                 raise errors.QueryTimeout(
                     f"the query ran longer than {timeout_ms} ms and was "
                     "stopped", code=code) from None
-            raise errors.QueryFailed(errors.scrub(exc), code=code) from None
+            raise errors.QueryFailed(
+                errors.scrub(exc, sql=sql, english=self.english_messages),
+                code=code) from None
         finally:
             self._end()
         truncated = len(fetched) > max_rows
@@ -445,8 +498,9 @@ def refusal_text(name: str, role: RoleCheckResult, spec: dict) -> str:
     """What `truequery` prints when the role can write (exit 2)."""
     where = (f"the environment variable {spec['dsn_env']}"
              if spec.get("dsn_env") else "your dbt profile")
-    lines = [f"connection {name}: the role can write, so TrueQuery won't use "
-             "it. What it can do:"]
+    what = (MORE_THAN_READ if role.how == MORE_THAN_READ else "the role can write")
+    lines = [f"connection {name}: {what}, so TrueQuery won't use it. What it "
+             "can do:"]
     lines += [f"  - {p}" for p in role.problems]
     lines.append("To fix it, connect as a read-only role. As an administrator, "
                  "run:")

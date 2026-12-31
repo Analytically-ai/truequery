@@ -111,7 +111,7 @@ class SQLiteAdapter:
                     f"the query ran longer than {timeout_ms} ms and was stopped",
                     code=errors.error_code(exc)) from None
             raise errors.QueryFailed(
-                errors.scrub(exc), code=errors.error_code(exc),
+                errors.scrub(exc, sql=sql), code=errors.error_code(exc),
                 unknown=errors.unknown_name(exc, sql)) from None
         finally:
             con.set_progress_handler(None, 0)

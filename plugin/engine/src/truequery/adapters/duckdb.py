@@ -101,7 +101,7 @@ class DuckDBAdapter:
             if state["timed_out"]:
                 raise errors.QueryTimeout(
                     f"the query ran longer than {timeout_ms} ms and was stopped") from None
-            raise errors.QueryFailed(errors.scrub(exc),
+            raise errors.QueryFailed(errors.scrub(exc, sql=sql),
                                      code=errors.error_code(exc)) from None
         finally:
             with lock:
