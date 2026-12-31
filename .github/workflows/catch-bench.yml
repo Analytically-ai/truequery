@@ -23,25 +23,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12.12"
-      - name: Install pinned benchmark dependencies and TrueQuery
+          enable-cache: false
+      - name: Install uv Python 3.12.12 and pinned benchmark dependencies
         run: |
-          python -m pip install \
+          uv python install 3.12.12
+          uv venv --python 3.12.12 .bench-venv
+          uv pip install --python .bench-venv/bin/python \
             sqlglot==30.22.0 \
             PyYAML==6.0.3 \
             duckdb==2.0.1 \
             psycopg==3.3.10 \
             psycopg-binary==3.3.10 \
             PyMySQL==1.2.4
-          python -m pip install --no-deps -e plugin/engine
+          uv pip install --python .bench-venv/bin/python --no-deps -e plugin/engine
       - name: Verify frozen case hashes
-        run: python benchmarks/catch/run.py --verify-hashes
+        run: .bench-venv/bin/python benchmarks/catch/run.py --verify-hashes
       - name: Run local targets (no Docker) for Mac byte-for-byte comparison
         run: |
-          python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt | tee local-run-1.txt
-          python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt > local-run-2.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt --require-targets | tee local-run-1.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt --require-targets > local-run-2.txt
           diff -u local-run-1.txt local-run-2.txt
           sha256sum local-run-1.txt
       - name: Start MySQL 8.4 (pinned digest)
@@ -54,24 +56,41 @@ jobs:
           docker run -d --name tq-bench-pg -e POSTGRES_PASSWORD=ci-only-fixture \
             -p 127.0.0.1:5432:5432 \
             postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          ready=0
           for i in $(seq 1 60); do
-            docker exec tq-bench-pg pg_isready -U postgres -h 127.0.0.1 && break
+            if docker exec tq-bench-pg pg_isready -U postgres -h 127.0.0.1; then
+              ready=1
+              break
+            fi
             sleep 1
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "Postgres 16 did not become ready in time" >&2
+            exit 1
+          fi
           echo "TRUEQUERY_BENCH_PG_DSN=postgresql://postgres:ci-only-fixture@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
       - name: Wait for MySQL 8.4
         run: |
+          ready=0
           for i in $(seq 1 120); do
-            docker exec tq-bench-my mysql -h 127.0.0.1 -uroot -pci-only-fixture \
-              -e 'SELECT 1' >/dev/null 2>&1 && break
+            if docker exec tq-bench-my mysql -h 127.0.0.1 -uroot -pci-only-fixture \
+              -e 'SELECT 1' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
             sleep 1
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "MySQL 8.4 did not become ready in time" >&2
+            exit 1
+          fi
           echo "TRUEQUERY_BENCH_MYSQL_DSN=mysql://root:ci-only-fixture@127.0.0.1:3307/mysql" >> "$GITHUB_ENV"
       - name: Run full 5-target catch benchmark twice and check determinism
         run: |
-          python benchmarks/catch/run.py | tee full-run-1.txt
-          python benchmarks/catch/run.py > full-run-2.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --require-targets | tee full-run-1.txt
+          grep -q "5/5 run" full-run-1.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --require-targets > full-run-2.txt
           diff -u full-run-1.txt full-run-2.txt
           sha256sum full-run-1.txt
-          python benchmarks/catch/run.py --details > full-details.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --require-targets --details > full-details.txt
           cat full-details.txt

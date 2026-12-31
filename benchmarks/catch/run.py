@@ -69,8 +69,78 @@ def load_cases(cases_file: Path = CASES_FILE) -> list[dict]:
     return list(doc["cases"])
 
 
+def _validate_case_path(
+    case_id: str,
+    field: str,
+    raw: object,
+    bench_dir: Path,
+    recorded: set[str],
+) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return f"case {case_id}: missing or empty {field}"
+    if "\\" in raw or raw.startswith(("~", "/")):
+        return f"case {case_id}: {field} must be a relative path inside benchmarks/catch/: {raw!r}"
+    rel_path = Path(raw)
+    if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+        return f"case {case_id}: {field} must be a relative path without '..': {raw!r}"
+    if bench_dir.is_symlink():
+        return f"case {case_id}: benchmarks/catch/ is a symlink"
+    cur = bench_dir
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return f"case {case_id}: {field} traverses a symlink: {raw!r}"
+    bench_real = bench_dir.resolve()
+    try:
+        resolved = cur.resolve()
+        rel_posix = resolved.relative_to(bench_real).as_posix()
+    except ValueError:
+        return f"case {case_id}: {field} escapes benchmarks/catch/: {raw!r}"
+    if not cur.is_file():
+        return f"case {case_id}: {field} does not exist: {raw!r}"
+    if rel_posix not in recorded:
+        return f"case {case_id}: {field} is not listed in SHA256SUMS: {rel_posix!r}"
+    return None
+
+
+def validate_case_paths(
+    cases: list[dict],
+    bench_dir: Path = BENCH_DIR,
+    recorded: set[str] | None = None,
+) -> list[str]:
+    """Ensure every case's sql_file and schema stay inside benchmarks/catch/
+    without symlinks or traversal, and are covered by SHA256SUMS."""
+    if recorded is None:
+        sums_path = bench_dir / "SHA256SUMS"
+        recorded = set()
+        if sums_path.is_file():
+            for line in sums_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                _, _, rel = line.partition("  ")
+                if rel:
+                    recorded.add(rel)
+    problems: list[str] = []
+    for case in cases:
+        cid = str(case.get("id") or "<unknown>")
+        err = _validate_case_path(
+            cid, "sql_file", case.get("sql_file"), bench_dir, recorded
+        )
+        if err:
+            problems.append(err)
+        if case.get("schema") is not None:
+            err = _validate_case_path(
+                cid, "schema", case.get("schema"), bench_dir, recorded
+            )
+            if err:
+                problems.append(err)
+    return problems
+
+
 def verify_hashes(bench_dir: Path = BENCH_DIR) -> list[str]:
-    """Verify every entry in SHA256SUMS matches the file on disk."""
+    """Verify every entry in SHA256SUMS matches the file on disk and every
+    case path in cases.yaml stays inside the hashed set."""
     sums_path = bench_dir / "SHA256SUMS"
     if not sums_path.is_file():
         return ["missing SHA256SUMS"]
@@ -102,6 +172,14 @@ def verify_hashes(bench_dir: Path = BENCH_DIR) -> list[str]:
                     on_disk.add(path.relative_to(bench_dir).as_posix())
     for extra in sorted(on_disk - recorded):
         problems.append(f"unhashed file in frozen area: {extra}")
+    cases_file = bench_dir / "cases.yaml"
+    if cases_file.is_file():
+        try:
+            cases = load_cases(cases_file)
+        except Exception as exc:
+            problems.append(f"cannot load cases.yaml: {exc}")
+        else:
+            problems.extend(validate_case_paths(cases, bench_dir, recorded))
     return problems
 
 
@@ -112,32 +190,34 @@ def _pkg_version(name: str, fallback: str = "unknown") -> str:
         return fallback
 
 
-def _truequery_commit() -> str:
-    """Return the short git commit of the TrueQuery package that will run.
-
-    Uses this repo's HEAD only when the imported `truequery` package lives
-    inside this checkout; otherwise checks the package's own git repo or
-    returns `"external"` so the header never misattributes an external install.
-    """
-    repo_root = BENCH_DIR.parent.parent.resolve()
-    spec = importlib.util.find_spec("truequery")
-    pkg_dir: Path | None = None
-    if spec is not None and spec.origin:
-        pkg_dir = Path(spec.origin).resolve().parent
-    else:
-        found = shutil.which("truequery")
-        if found:
-            pkg_dir = Path(found).resolve().parent
-
-    if pkg_dir is None:
-        return "unknown"
-
+def _truequery_version() -> str:
+    """Return the version of the truequery module that actually runs."""
     try:
-        pkg_dir.relative_to(repo_root)
-        git_cwd = repo_root
-    except ValueError:
-        git_cwd = pkg_dir
+        import truequery
 
+        ver = getattr(truequery, "__version__", None)
+        if isinstance(ver, str) and ver:
+            return ver
+    except Exception:
+        pass
+    return _pkg_version("truequery")
+
+
+def _truequery_commit() -> str:
+    """Return the short git commit (with +dirty if modified) of the TrueQuery
+    package that actually runs.
+
+    Only attributes a git commit when the imported `truequery` package lives in
+    an editable `plugin/engine/src/truequery` checkout tree; a wheel installed
+    in a virtualenv (even `.venv/` inside this repo) reports `"external"`.
+    """
+    spec = importlib.util.find_spec("truequery")
+    if spec is None or not spec.origin:
+        return "unknown"
+    pkg_dir = Path(spec.origin).resolve().parent
+    if pkg_dir.parts[-4:] != ("plugin", "engine", "src", "truequery"):
+        return "external"
+    git_cwd = pkg_dir.parents[3]
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -147,16 +227,27 @@ def _truequery_commit() -> str:
             encoding="utf-8",
             timeout=5,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return "external"
+        sha = proc.stdout.strip()
+        dirty_proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=str(git_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=5,
+        )
+        if dirty_proc.returncode == 0 and dirty_proc.stdout.strip():
+            return f"{sha}+dirty"
+        return sha
     except (OSError, subprocess.SubprocessError):
-        pass
-    return "external" if git_cwd != repo_root else "unknown"
+        return "external"
 
 
 def _collect_versions(server_versions: dict[str, str]) -> dict[str, str]:
     return {
-        "truequery": _pkg_version("truequery"),
+        "truequery": _truequery_version(),
         "commit": _truequery_commit(),
         "python": platform.python_version(),
         "sqlite": sqlite3.sqlite_version,
@@ -191,6 +282,9 @@ def _isolated_env(
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("MUSE_SESSION_ID", None)
+    # Never leak admin connection strings into child truequery processes.
+    env.pop("TRUEQUERY_BENCH_PG_DSN", None)
+    env.pop("TRUEQUERY_BENCH_MYSQL_DSN", None)
     if extra:
         env.update(extra)
     return env
@@ -201,17 +295,22 @@ def _run_truequery(
     args: list[str],
     cwd: Path,
     env: dict[str, str],
+    *,
+    timeout: int = 120,
 ) -> tuple[int, dict | None, str]:
-    proc = subprocess.run(
-        cmd + args,
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-    )
+    try:
+        proc = subprocess.run(
+            cmd + args,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return -1, None, f"command timed out after {timeout}s"
     payload = None
     if proc.stdout.strip():
         try:
@@ -331,6 +430,16 @@ def _score_case(
     return "QUIET"
 
 
+def _clean_flag_note(case: dict, outcome: str) -> str:
+    """Human-readable wording for a flagged clean control."""
+    if outcome != "FALSE_ALARM":
+        return ""
+    if case.get("clean_flag_kind") == "by_design":
+        doc = case.get("clean_flag_doc") or "docs/checker.md"
+        return f"flagged by design (the check's documented scope: {doc})"
+    return "false alarm"
+
+
 def _not_run_row(case: dict) -> dict:
     return {
         "id": case["id"],
@@ -343,6 +452,7 @@ def _not_run_row(case: dict) -> dict:
         "expected_rules": list(case.get("expected_rules") or []),
         "exit_code": None,
         "outcome": "NOT_RUN",
+        "clean_flag_note": "",
         "rules": [],
         "not_checked": [],
         "stderr": "",
@@ -393,16 +503,23 @@ class _PostgresFixture:
             raise _TargetUnavailable(f"cannot connect to postgres: {exc}") from exc
 
         db_admin = make_conninfo(admin_dsn, dbname=self.db)
-        with psycopg.connect(db_admin, autocommit=True) as con:
-            con.execute(schema_sql)
-            con.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-            con.execute(
-                f"CREATE ROLE {self.ro_role} LOGIN PASSWORD '{self.ro_pw}'"
-            )
-            con.execute(f"GRANT USAGE ON SCHEMA public TO {self.ro_role}")
-            con.execute(
-                f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {self.ro_role}"
-            )
+        try:
+            with psycopg.connect(db_admin, autocommit=True) as con:
+                con.execute(schema_sql)
+                con.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+                con.execute(
+                    f"CREATE ROLE {self.ro_role} LOGIN PASSWORD '{self.ro_pw}'"
+                )
+                con.execute(f"GRANT USAGE ON SCHEMA public TO {self.ro_role}")
+                con.execute(
+                    f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {self.ro_role}"
+                )
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
         self.ro_dsn = make_conninfo(
             admin_dsn, dbname=self.db, user=self.ro_role, password=self.ro_pw
         )
@@ -444,6 +561,7 @@ class _MysqlFixture:
             con = pymysql.connect(**self._conn_kw)
         except pymysql.err.OperationalError as exc:
             raise _TargetUnavailable(f"cannot connect to mysql: {exc}") from exc
+        db_created = False
         try:
             with con.cursor() as cur:
                 cur.execute("SELECT VERSION()")
@@ -451,6 +569,7 @@ class _MysqlFixture:
                 if row and row[0]:
                     self.server_version = str(row[0]).strip()
                 cur.execute(f"CREATE DATABASE `{self.db}`")
+                db_created = True
                 cur.execute(f"USE `{self.db}`")
                 for stmt in _split_sql(schema_sql):
                     cur.execute(stmt)
@@ -460,7 +579,15 @@ class _MysqlFixture:
                 cur.execute(
                     f"GRANT SELECT, SHOW VIEW ON `{self.db}`.* TO '{self.ro_user}'@'%'"
                 )
-        finally:
+        except BaseException:
+            con.close()
+            if db_created:
+                try:
+                    self.close()
+                except Exception:
+                    pass
+            raise
+        else:
             con.close()
 
         self.ro_dsn = (
@@ -508,20 +635,23 @@ def _start_docker_postgres() -> tuple[str, str]:
         ],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    ready = False
-    for _ in range(60):
-        probe = subprocess.run(
-            ["docker", "exec", name, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if probe.returncode == 0:
-            ready = True
-            break
-        time.sleep(1)
-    if not ready:
+    try:
+        ready = False
+        for _ in range(60):
+            probe = subprocess.run(
+                ["docker", "exec", name, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if probe.returncode == 0:
+                ready = True
+                break
+            time.sleep(1)
+        if not ready:
+            raise RuntimeError("postgres Docker container did not become ready")
+        return name, f"postgresql://postgres:{pw}@127.0.0.1:15432/postgres"
+    except BaseException:
         _stop_docker(name)
-        raise RuntimeError("postgres Docker container did not become ready")
-    return name, f"postgresql://postgres:{pw}@127.0.0.1:15432/postgres"
+        raise
 
 
 def _start_docker_mysql() -> tuple[str, str]:
@@ -536,20 +666,23 @@ def _start_docker_mysql() -> tuple[str, str]:
         ],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    ready = False
-    for _ in range(90):
-        probe = subprocess.run(
-            ["docker", "exec", name, "mysql", "-h", "127.0.0.1", "-uroot", f"-p{pw}", "-e", "SELECT 1"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if probe.returncode == 0:
-            ready = True
-            break
-        time.sleep(1)
-    if not ready:
+    try:
+        ready = False
+        for _ in range(90):
+            probe = subprocess.run(
+                ["docker", "exec", name, "mysql", "-h", "127.0.0.1", "-uroot", f"-p{pw}", "-e", "SELECT 1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if probe.returncode == 0:
+                ready = True
+                break
+            time.sleep(1)
+        if not ready:
+            raise RuntimeError("mysql Docker container did not become ready")
+        return name, f"mysql://root:{pw}@127.0.0.1:13307/mysql"
+    except BaseException:
         _stop_docker(name)
-        raise RuntimeError("mysql Docker container did not become ready")
-    return name, f"mysql://root:{pw}@127.0.0.1:13307/mysql"
+        raise
 
 
 def _stop_docker(name: str | None) -> None:
@@ -598,20 +731,21 @@ def _run_db_cases(
     xdg_root: Path,
     *,
     allow_docker: bool,
-) -> tuple[str, list[dict], str]:
+) -> tuple[str, list[dict], str, str]:
     """Run all cases for one database target.
 
-    Returns (status, case_results, server_version).
+    Returns (status, case_results, server_version, not_run_reason).
     """
     if not cases:
-        return "not run", [], "not run"
+        return "not run", [], "not run", "no cases selected"
 
     schema_rel = cases[0]["schema"]
     schema_sql = (BENCH_DIR / schema_rel).read_text(encoding="utf-8")
 
     if target == "duckdb" and importlib.util.find_spec("duckdb") is None:
-        _note_not_run(target, "duckdb package is not installed")
-        return "not run", [], "not run"
+        reason = "duckdb package is not installed"
+        _note_not_run(target, reason)
+        return "not run", [], "not run", reason
 
     docker_container: str | None = None
     pg_fixture: _PostgresFixture | None = None
@@ -648,23 +782,20 @@ def _run_db_cases(
                 _write_data_md(proj, "duckdb", path="data/bench.duckdb")
             elif target == "postgres":
                 if importlib.util.find_spec("psycopg") is None:
-                    _note_not_run(target, "psycopg package is not installed")
-                    return "not run", [], "not run"
+                    reason = "psycopg package is not installed"
+                    _note_not_run(target, reason)
+                    return "not run", [], "not run", reason
                 admin_dsn = os.environ.get("TRUEQUERY_BENCH_PG_DSN")
                 try:
                     if not admin_dsn:
                         if not allow_docker:
-                            _note_not_run(
-                                target,
-                                "--no-docker passed and TRUEQUERY_BENCH_PG_DSN is unset",
-                            )
-                            return "not run", [], "not run"
+                            reason = "--no-docker passed and TRUEQUERY_BENCH_PG_DSN is unset"
+                            _note_not_run(target, reason)
+                            return "not run", [], "not run", reason
                         if not _docker_available():
-                            _note_not_run(
-                                target,
-                                "Docker is unavailable and TRUEQUERY_BENCH_PG_DSN is unset",
-                            )
-                            return "not run", [], "not run"
+                            reason = "Docker is unavailable and TRUEQUERY_BENCH_PG_DSN is unset"
+                            _note_not_run(target, reason)
+                            return "not run", [], "not run", reason
                         try:
                             docker_container, admin_dsn = (
                                 _start_docker_postgres()
@@ -675,30 +806,28 @@ def _run_db_cases(
                             ) from exc
                     pg_fixture = _PostgresFixture(admin_dsn, schema_sql)
                 except _TargetUnavailable as exc:
-                    _note_not_run(target, str(exc))
-                    return "not run", [], "not run"
+                    reason = str(exc)
+                    _note_not_run(target, reason)
+                    return "not run", [], "not run", reason
                 server_version = pg_fixture.server_version
                 extra_env["TQ_BENCH_PG_DSN"] = pg_fixture.ro_dsn
                 _write_data_md(proj, "postgres", dsn_env="TQ_BENCH_PG_DSN")
             elif target == "mysql":
                 if importlib.util.find_spec("pymysql") is None:
-                    _note_not_run(target, "pymysql package is not installed")
-                    return "not run", [], "not run"
+                    reason = "pymysql package is not installed"
+                    _note_not_run(target, reason)
+                    return "not run", [], "not run", reason
                 admin_dsn = os.environ.get("TRUEQUERY_BENCH_MYSQL_DSN")
                 try:
                     if not admin_dsn:
                         if not allow_docker:
-                            _note_not_run(
-                                target,
-                                "--no-docker passed and TRUEQUERY_BENCH_MYSQL_DSN is unset",
-                            )
-                            return "not run", [], "not run"
+                            reason = "--no-docker passed and TRUEQUERY_BENCH_MYSQL_DSN is unset"
+                            _note_not_run(target, reason)
+                            return "not run", [], "not run", reason
                         if not _docker_available():
-                            _note_not_run(
-                                target,
-                                "Docker is unavailable and TRUEQUERY_BENCH_MYSQL_DSN is unset",
-                            )
-                            return "not run", [], "not run"
+                            reason = "Docker is unavailable and TRUEQUERY_BENCH_MYSQL_DSN is unset"
+                            _note_not_run(target, reason)
+                            return "not run", [], "not run", reason
                         try:
                             docker_container, admin_dsn = _start_docker_mysql()
                         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -707,8 +836,9 @@ def _run_db_cases(
                             ) from exc
                     my_fixture = _MysqlFixture(admin_dsn, schema_sql)
                 except _TargetUnavailable as exc:
-                    _note_not_run(target, str(exc))
-                    return "not run", [], "not run"
+                    reason = str(exc)
+                    _note_not_run(target, reason)
+                    return "not run", [], "not run", reason
                 server_version = my_fixture.server_version
                 extra_env["TQ_BENCH_MYSQL_DSN"] = my_fixture.ro_dsn
                 _write_data_md(proj, "mysql", dsn_env="TQ_BENCH_MYSQL_DSN")
@@ -730,7 +860,7 @@ def _run_db_cases(
                     newline="\n",
                 )
                 # Collect static receipt Not checked notices (e.g. recall_limits).
-                _, review_payload, _ = _run_truequery(
+                rev_code, review_payload, rev_stderr = _run_truequery(
                     cmd,
                     ["review", qpath.name, "--dialect", target, "--json"],
                     proj,
@@ -748,9 +878,18 @@ def _run_db_cases(
                     expected_rules,
                     review_payload=review_payload,
                 )
-                outcome = _score_case(
-                    case["label"], code, rules, expected_rules
-                )
+                if rev_code not in (0, 1):
+                    outcome = "ERROR"
+                    err_msg = f"review exited {rev_code}: {rev_stderr}".strip()
+                    if code not in (0, 1) and stderr:
+                        err_msg = f"{err_msg}; verify exited {code}: {stderr}"
+                    stderr = err_msg
+                    if code in (0, 1):
+                        code = rev_code
+                else:
+                    outcome = _score_case(
+                        case["label"], code, rules, expected_rules
+                    )
                 results.append(
                     {
                         "id": case["id"],
@@ -767,13 +906,14 @@ def _run_db_cases(
                         "expected_rules": expected_rules,
                         "exit_code": code,
                         "outcome": outcome,
+                        "clean_flag_note": _clean_flag_note(case, outcome),
                         "rules": rules,
                         "not_checked": not_checked,
                         "stderr": stderr if outcome == "ERROR" else "",
                     }
                 )
                 qpath.unlink(missing_ok=True)
-            return "run", results, server_version
+            return "run", results, server_version, ""
         finally:
             if pg_fixture is not None:
                 try:
@@ -790,9 +930,9 @@ def _run_db_cases(
 
 def _run_dbt_cases(
     cases: list[dict], cmd: list[str], xdg_root: Path
-) -> tuple[str, list[dict]]:
+) -> tuple[str, list[dict], str]:
     if not cases:
-        return "not run", []
+        return "not run", [], "no cases selected"
     with tempfile.TemporaryDirectory(prefix="tq-bench-dbt-") as tmp:
         proj = Path(tmp).resolve() / "dbt_project"
         shutil.copytree(BENCH_DIR / "dbt_project", proj)
@@ -820,12 +960,13 @@ def _run_dbt_cases(
                     "expected_rules": expected_rules,
                     "exit_code": code,
                     "outcome": outcome,
+                    "clean_flag_note": _clean_flag_note(case, outcome),
                     "rules": rules,
                     "not_checked": not_checked,
                     "stderr": stderr if outcome == "ERROR" else "",
                 }
             )
-        return "run", results
+        return "run", results, ""
 
 
 def run_benchmark(
@@ -835,6 +976,9 @@ def run_benchmark(
     allow_docker: bool = True,
 ) -> dict:
     all_cases = load_cases()
+    path_problems = validate_case_paths(all_cases)
+    if path_problems:
+        raise ValueError("; ".join(path_problems))
     if case_ids is not None:
         selected = [c for c in all_cases if c["id"] in case_ids]
         missing = sorted(case_ids - {c["id"] for c in selected})
@@ -845,6 +989,7 @@ def run_benchmark(
 
     cmd = _truequery_cmd()
     target_status: dict[str, str] = {}
+    target_reasons: dict[str, str] = {}
     server_versions: dict[str, str] = {}
     all_results: list[dict] = []
 
@@ -852,13 +997,18 @@ def run_benchmark(
         xdg_root = Path(xdg_tmp).resolve()
         for target in TARGETS:
             t_cases = [c for c in selected if c["target"] == target]
-            if target not in targets or not t_cases:
+            if target not in targets:
                 target_status[target] = "not run"
+                target_reasons[target] = "excluded by --targets"
+                continue
+            if not t_cases:
+                target_status[target] = "not run"
+                target_reasons[target] = "no cases selected"
                 continue
             if target == "dbt":
-                status, res = _run_dbt_cases(t_cases, cmd, xdg_root)
+                status, res, reason = _run_dbt_cases(t_cases, cmd, xdg_root)
             else:
-                status, res, srv_ver = _run_db_cases(
+                status, res, srv_ver, reason = _run_db_cases(
                     target, t_cases, cmd, xdg_root, allow_docker=allow_docker
                 )
                 server_versions[target] = srv_ver
@@ -866,6 +1016,7 @@ def run_benchmark(
             if status == "run":
                 all_results.extend(res)
             else:
+                target_reasons[target] = reason
                 all_results.extend(_not_run_row(c) for c in t_cases)
 
     return {
@@ -892,6 +1043,7 @@ def run_benchmark(
             for t in TARGETS
         },
         "target_status": target_status,
+        "target_reasons": target_reasons,
         "results": sorted(all_results, key=lambda r: r["id"]),
     }
 
@@ -976,6 +1128,21 @@ def render_table(report: dict, *, details: bool = False) -> str:
         [
             f"--------  {sep_cols}  -------",
             f"{'TOTAL':<8}  {_fmt_counts(tot)}  {run_targets}/{len(TARGETS)} run",
+        ]
+    )
+
+    reasons_map = report.get("target_reasons") or {}
+    not_run_notes = [
+        f"  {t}: {reasons_map[t]}"
+        for t in TARGETS
+        if status_map.get(t) != "run" and reasons_map.get(t)
+    ]
+    if not_run_notes:
+        lines.append("Not run reasons:")
+        lines.extend(not_run_notes)
+
+    lines.extend(
+        [
             "",
             "By scope (targets run)",
             f"Scope                  {header_cols}",
@@ -1024,6 +1191,16 @@ def render_table(report: dict, *, details: bool = False) -> str:
         ]
     )
 
+    flagged_clean = [
+        r for r in executed if r["label"] == "clean" and r["outcome"] == "FALSE_ALARM"
+    ]
+    if flagged_clean:
+        lines.extend(["", "Flagged clean cases (counted in FalseAlarm)"])
+        for r in flagged_clean:
+            note = r.get("clean_flag_note") or "false alarm"
+            rule_str = ",".join(r["rules"]) if r["rules"] else "-"
+            lines.append(f"  {r['id']}: {note} (rules={rule_str})")
+
     if details:
         lines.extend(["", "Per-case details"])
         for r in results:
@@ -1034,9 +1211,15 @@ def render_table(report: dict, *, details: bool = False) -> str:
             nc_str = (
                 "; ".join(r["not_checked"]) if r.get("not_checked") else "-"
             )
+            note_suffix = (
+                f"  note={r['clean_flag_note']}"
+                if r.get("clean_flag_note")
+                else ""
+            )
             lines.append(
                 f"  {r['id']:<28}  {r['label']:<7}  {outcome_label:<13}  "
                 f"exit={exit_str}  rules={rule_str}  not_checked={nc_str}"
+                f"{note_suffix}"
             )
     return "\n".join(lines)
 
@@ -1074,6 +1257,11 @@ def main(argv: list[str] | None = None) -> int:
         "--json",
         action="store_true",
         help="emit machine-readable JSON instead of the text table",
+    )
+    ap.add_argument(
+        "--require-targets",
+        action="store_true",
+        help="exit 1 if any requested target with selected cases was not run",
     )
     args = ap.parse_args(argv)
 
@@ -1116,6 +1304,23 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(render_table(report, details=args.details))
+    if args.require_targets:
+        failed_targets = [
+            t
+            for t in targets
+            if (
+                report["target_counts"][t]["planted"]
+                + report["target_counts"][t]["clean"]
+            )
+            > 0
+            and report["target_status"].get(t) != "run"
+        ]
+        if failed_targets:
+            print(
+                f"catch-bench: required target(s) not run: {', '.join(failed_targets)}",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 

@@ -67,20 +67,29 @@ TrueQuery's CLI with default rule settings (`truequery verify --query` plus
 - **`Missed` (`MISSED`):** A `planted` case where TrueQuery exited `0`.
 - **`Quiet` (`QUIET`):** A `clean` control where TrueQuery exited `0`.
 - **`FalseAlarm` (`FALSE_ALARM`):** A `clean` control where TrueQuery exited
-  `1`.
+  `1`. Both kinds of flagged clean cases stay counted in this column and are
+  called out explicitly in the report:
+  - **flagged by design (the check's documented scope: `docs/checker.md`)** —
+    e.g. `postgres_null_01_clean`, where `result/null-input-column` flags a
+    column that is 100% NULL as documented in `docs/checker.md`;
+  - **false alarm** — e.g. `dbt_null_01_clean`, where `sql/not-in-nullable-subquery`
+    fires despite an explicit `IS NOT NULL` guard.
 - **`NotChecked`:** Number of executed cases (counting both `planted` and
   `clean`) where TrueQuery itself reported at least one query-level
   `Not checked` notice in its JSON output — from `truequery review --json`
   (`receipt.not_checked`, including `recall_limits` such as
   `"integer division between columns: column types aren't known from files alone"`
-  and any unparsed or skipped files) and, on database targets, from
-  `truequery verify --query --json` (`not_verified` checks, `scopes_not_checked`,
-  probe caps, or `not_applicable` on an expected rule).
+  and any unparsed or skipped files, excluding project-wide `data`/`metadata`
+  lines) and, on database targets, from `truequery verify --query --json`
+  (`not_verified` checks, `scopes_not_checked`, probe caps, or
+  `not_applicable` on an expected rule).
 - **`Errors` (`ERROR`):** Number of executed cases where TrueQuery exited with
-  a code other than `0` or `1`.
+  a code other than `0` or `1` (including a failing static `review` pass or a
+  command timeout).
 - **`not run` (`NOT_RUN`):** Target (and its cases in `--details`) skipped
   because `--no-docker` was passed, a driver was missing, or Docker failed to
-  start.
+  start. The reason is printed in the table footnote, on `stderr`, and under
+  `target_reasons` in `--json`.
 
 ## Running
 
@@ -105,9 +114,15 @@ databases with read-only roles, and tears the containers down when finished. If
 Docker or a database server is unavailable, `run.py` prints the reason on
 `stderr` and reports `not run` cleanly rather than crashing; schema or fixture
 SQL errors still raise. The table header prints the TrueQuery version and
-commit, Python patch, SQLite library, `sqlglot`, `duckdb`, and database server
-versions; byte-for-byte identity across two machines holds when the `Versions:`
-line matches.
+commit (from the actual installed engine source tree, marked `+dirty` when
+modified or `external` when installed outside a checkout), Python patch, SQLite
+library, `sqlglot`, `duckdb`, and database server versions. CI uses uv's
+standalone Python `3.12.12` so the bundled SQLite library matches macOS; across
+any two machines, output is byte-for-byte identical in full when the `Versions:`
+line matches and always identical below the `Versions:` line. CI passes
+`TRUEQUERY_BENCH_PG_DSN` and `TRUEQUERY_BENCH_MYSQL_DSN` to exercise the
+pinned Postgres 16 and MySQL 8.4 containers rather than the runner's own
+Docker launcher.
 
 ## Publishing policy
 

@@ -289,6 +289,8 @@ cases:
   label: clean
   tricky_control: false
   in_truequery_scope: true
+  clean_flag_kind: by_design
+  clean_flag_doc: docs/checker.md
   sql_file: cases/postgres/postgres_null_01_clean.sql
   description: 'Clean: checks IS NULL properly on legacy_code for non-sandbox accounts.'
   schema: schemas/postgres_billing.sql
@@ -320,6 +322,7 @@ cases:
   label: planted
   tricky_control: false
   in_truequery_scope: true
+  added_after_first_run: true
   sql_file: dbt_project/models/marts/dbt_null_01_planted.sql
   description: dbt model uses NOT IN over nullable stg_suppressed_accounts.account_id without an IS NOT
     NULL guard for non-sandbox invoices.
@@ -331,6 +334,7 @@ cases:
   label: clean
   tricky_control: true
   in_truequery_scope: true
+  added_after_first_run: true
   sql_file: dbt_project/models/marts/dbt_null_01_clean.sql
   description: 'Clean (tricky): dbt model uses NOT IN over stg_suppressed_accounts.account_id with WHERE
     account_id IS NOT NULL inside the subquery for non-sandbox invoices.'
@@ -384,6 +388,7 @@ cases:
   label: planted
   tricky_control: false
   in_truequery_scope: true
+  added_after_first_run: true
   sql_file: cases/postgres/postgres_ljoin_01_planted.sql
   description: 'Every non-sandbox invoice with its applied credit amount (0 if none): filters credits.status
     = ''applied'' in WHERE after LEFT JOIN, dropping uncredited invoices and invoices with only pending
@@ -397,6 +402,7 @@ cases:
   label: clean
   tricky_control: true
   in_truequery_scope: true
+  added_after_first_run: true
   sql_file: cases/postgres/postgres_ljoin_01_clean.sql
   description: 'Clean: every non-sandbox invoice with its applied credit amount (0 if none), placing c.status
     = ''applied'' in the LEFT JOIN ON clause so invoice 1003 (pending credit only) is kept with 0.'
@@ -408,8 +414,9 @@ cases:
   tricky_control: false
   in_truequery_scope: true
   sql_file: cases/mysql/mysql_ljoin_01_planted.sql
-  description: Filters right-side approvals.decision = 'approved' in WHERE after LEFT JOIN on active FTE timesheets, dropping
-    unapproved timesheets.
+  description: 'Active FTE timesheets with their approval decision, if approved (NULL otherwise): filters
+    right-side approvals.decision = ''approved'' in WHERE after LEFT JOIN, dropping unapproved and rejected
+    timesheets.'
   schema: schemas/mysql_hr.sql
   expected_rules:
   - sql/left-join-null-rejecting-where
@@ -420,7 +427,9 @@ cases:
   tricky_control: false
   in_truequery_scope: true
   sql_file: cases/mysql/mysql_ljoin_01_clean.sql
-  description: 'Clean: filters approvals.decision = ''approved'' in the LEFT JOIN ON clause for active FTE timesheets.'
+  description: 'Clean: active FTE timesheets with their approval decision, if approved (NULL otherwise),
+    placing approvals.decision = ''approved'' in the LEFT JOIN ON clause so rejected timesheet 2004 shows
+    NULL.'
   schema: schemas/mysql_hr.sql
 - id: dbt_ljoin_01_planted
   target: dbt

@@ -1,4 +1,4 @@
--- Active FTE timesheets with optional approval decision.
+-- Active FTE timesheets with their approval decision, if approved (NULL otherwise).
 SELECT
   t.sheet_id,
   t.emp_id,
