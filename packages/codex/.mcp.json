@@ -3,7 +3,7 @@
     "truequery": {
       "args": [
         "--from",
-        "truequery==0.5.0",
+        "truequery==0.5.1",
         "truequery",
         "mcp"
       ],

@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": "uvx --from truequery==0.5.0 truequery hook --harness codex",
+            "command": "uvx --from truequery==0.5.1 truequery hook --harness codex",
             "type": "command"
           }
         ],
@@ -15,7 +15,7 @@
       {
         "hooks": [
           {
-            "command": "uvx --from truequery==0.5.0 truequery hook --harness codex",
+            "command": "uvx --from truequery==0.5.1 truequery hook --harness codex",
             "type": "command"
           }
         ]
@@ -25,7 +25,7 @@
       {
         "hooks": [
           {
-            "command": "uvx --from truequery==0.5.0 truequery hook --harness codex",
+            "command": "uvx --from truequery==0.5.1 truequery hook --harness codex",
             "type": "command"
           }
         ]
