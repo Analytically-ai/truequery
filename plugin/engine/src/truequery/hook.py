@@ -32,11 +32,13 @@ from truequery import project as P
 from truequery import report as RP
 from truequery import safewrite
 from truequery import settings as S
+from truequery import shellarg as SA
 from truequery.words import plural
 from truequery.analyzers import pandas_checks
 from truequery.analyzers import sql as analyzer
 from truequery.engine import run
 from truequery.extractors import python_sql
+from truequery import projectread as PR
 
 TIMEOUT_SECONDS = 10
 MAX_FINDING_LINES = 20
@@ -268,10 +270,7 @@ def _has_python_sql(path: str) -> bool:
     """A .py file holding SQL fragments or importing pandas (checked
     like a SQL edit)."""
     try:
-        if os.path.getsize(path) > E.MAX_FILE_BYTES:
-            return False
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
+        text = PR.read_text(path, limit=E.MAX_FILE_BYTES)
     except (OSError, UnicodeDecodeError):
         return False
     return (pandas_checks.imports_pandas(text)
@@ -329,7 +328,7 @@ def load_session(root: str, session_id: str | None = None) -> dict:
     """Session state for this harness session. A new session_id starts
     fresh, so findings said in yesterday's session are said again."""
     try:
-        with open(_session_path(root), encoding="utf-8") as handle:
+        with PR.open_text(_session_path(root)) as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         data = {}
@@ -387,8 +386,8 @@ def declared_state(root: str) -> dict[str, str]:
     read) and .truequery/ignores.json."""
     state = P.contracts_fingerprint(root, ("contracts", "metrics"))
     try:
-        with open(os.path.join(root, ".truequery", "ignores.json"),
-                  "rb") as handle:
+        with PR.open_bytes(os.path.join(root, ".truequery",
+                                        "ignores.json")) as handle:
             state[IGNORES_REL] = hashlib.sha256(handle.read()).hexdigest()
     except OSError:
         pass
@@ -483,7 +482,7 @@ def session_user_config_change(root: str) -> dict | None:
     """user_config_change against the last agent session's baseline, read
     from session.json (for review, verify --query and MCP)."""
     try:
-        with open(_session_path(root), encoding="utf-8") as handle:
+        with PR.open_text(_session_path(root)) as handle:
             data = json.load(handle)
     except (OSError, ValueError, RecursionError):
         return None
@@ -636,7 +635,7 @@ def _record_missing(session: dict | None) -> bool:
 def _read_record(root: str):
     """session.json's data (any JSON), or None when absent or unreadable."""
     try:
-        with open(_session_path(root), encoding="utf-8") as handle:
+        with PR.open_text(_session_path(root)) as handle:
             return json.load(handle)
     except (OSError, ValueError, RecursionError):
         return None
@@ -816,13 +815,14 @@ def declared_notes(root: str, session: dict, changed: bool = True
     text = RP.changed_text(declared_changes(root)) if changed else None
     if text and f"changed\0{text}" not in said:
         said.append(f"changed\0{text}")
-        lines.append(f"[TrueQuery] declarations and waivers changed ({text}): "
+        lines.append(f"[TrueQuery] declarations and waivers changed "
+                     f"({SA.shown(text)}): "
                      "tell the user, and confirm them with the owner before "
                      "relying on a result they decide.")
     for note in D.invalid_declarations(root):
         if f"invalid\0{note}" not in said:
             said.append(f"invalid\0{note}")
-            lines.append(f"[TrueQuery] {note}. Tell the user.")
+            lines.append(SA.shown(f"[TrueQuery] {note}. Tell the user."))
     return lines
 
 
@@ -833,7 +833,7 @@ def session_declared_changes(root: str) -> list[tuple[str, str]]:
     nested contracts/ folder). Empty when no hook session recorded a
     baseline. Reads files and session.json only."""
     try:
-        with open(_session_path(root), encoding="utf-8") as handle:
+        with PR.open_text(_session_path(root)) as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return []
@@ -979,7 +979,7 @@ def _not_runnable(sql: str, kinds: list[str]) -> str | None:
 
 def _file_text(root: str, rel: str) -> str | None:
     try:
-        with open(os.path.join(root, rel), encoding="utf-8") as handle:
+        with PR.open_text(os.path.join(root, rel)) as handle:
             return handle.read()
     except (OSError, UnicodeDecodeError):
         return None
@@ -989,7 +989,7 @@ def session_contracts_changed(root: str) -> list[str]:
     """Contract/metric files the hook saw change during the last agent
     session (never later hand edits: nothing is re-compared here)."""
     try:
-        with open(_session_path(root), encoding="utf-8") as handle:
+        with PR.open_text(_session_path(root)) as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return []
@@ -1051,31 +1051,35 @@ def _reported_keys(session: dict) -> dict[str, int]:
 
 # -- messages -----------------------------------------------------------------
 def _finding_line(finding) -> str:
-    return (f"- {finding.file}:{finding.line} [{finding.rule}] "
-            f"{finding.why} (fix: {finding.fix})")
+    # One line, whatever the file's name or its SQL holds.
+    return SA.shown(f"- {finding.file}:{finding.line} [{finding.rule}] "
+                    f"{finding.why} (fix: {finding.fix})")
 
 
 def triage_block(rel: str, new_findings: list) -> str:
-    lines = [f"[TrueQuery] {plural(len(new_findings), 'new finding')} in {rel}"]
+    lines = [f"[TrueQuery] {plural(len(new_findings), 'new finding')} in "
+             f"{SA.shown(rel)}"]
     for finding in new_findings[:MAX_FINDING_LINES]:
         lines.append(_finding_line(finding))
     first = new_findings[0]
+    ignore = SA.command('truequery ignore add {rule} {target} --reason "..."',
+                        {"target": "<file>:<line>"}, rule=first.rule,
+                        target=f"{first.file}:{first.line}")
     lines.append(
-        "Triage: fix it; or ignore narrowly "
-        f"(`truequery ignore add {first.rule} {first.file}:{first.line} "
-        '--reason "..."` — line scope only); or ask once. '
-        "File-level ignores need a human.")
+        f"Triage: fix it; or ignore narrowly ({ignore} — line scope only); "
+        "or ask once. File-level ignores need a human.")
     return "\n".join(lines)
 
 
 def nudge_line(finding) -> str:
     return (f"[TrueQuery] still open: {finding.rule} "
-            f"{finding.file}:{finding.line} (seen)")
+            f"{SA.shown(finding.file)}:{finding.line} (seen)")
 
 
 def clean_line(rel: str, modes=None) -> str:
     scoped = RP.judgment_in_scope(modes)
-    lines = [f"[TrueQuery] checked {rel} (file evidence): no new findings."]
+    lines = [f"[TrueQuery] checked {SA.shown(rel)} (file evidence): no new "
+             "findings."]
     if scoped:
         lines.append(
             "That doesn't mean it's good — "
@@ -1093,10 +1097,12 @@ def unverified_block(diagnostics) -> str:
         reasons.append("procedural code")
     if any(d.message == E.TOO_LARGE for d in diagnostics):
         reasons.append("over the size limit")
+    if any(d.message == E.NOT_A_FILE for d in diagnostics):
+        reasons.append("not a regular file")
     why = " or ".join(reasons) + ", not checked"
     lines = [f"[TrueQuery] UNVERIFIED — {why}:"]
     for diagnostic in diagnostics[:5]:
-        lines.append(f"- {diagnostic.file}: {diagnostic.message}")
+        lines.append(SA.shown(f"- {diagnostic.file}: {diagnostic.message}"))
     if any(E.parse_failed(d) for d in diagnostics):
         lines.append("Run `truequery detect --verbose` for the full parse "
                      "error.")
@@ -1331,7 +1337,7 @@ def _settings_baseline(session, fp: str) -> str | None:
         return None
     if prev_version != __version__:
         return (f"[TrueQuery] TrueQuery was updated this session "
-                f"({prev_version} → {__version__}).")
+                f"({SA.shown(prev_version)} → {__version__}).")
     return "changed" if prev_fp != fp else None
 
 
@@ -1341,7 +1347,9 @@ def _version_notice(session) -> str | None:
     still checks, but says how to get the matching engine."""
     from truequery import __version__
     wanted = os.environ.get("TRUEQUERY_PLUGIN_VERSION", "").strip()
-    if not wanted or wanted == __version__:
+    # A version goes into the command below: never anything else.
+    if (not wanted or wanted == __version__
+            or not re.fullmatch(r"[0-9][0-9A-Za-z.+!]{0,39}", wanted)):
         return None
     key = f"{__version__}->{wanted}"
     if session.get("version_noted") == key:
@@ -1390,7 +1398,7 @@ def _stop_text(root, session, dialect, continued, settings,
 def _file_sha(root: str, rel: str) -> str | None:
     import hashlib
     try:
-        with open(os.path.join(root, rel), encoding="utf-8") as handle:
+        with PR.open_text(os.path.join(root, rel)) as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError):
         return None
@@ -1447,6 +1455,9 @@ def result_stop_text(root: str, session: dict, config: dict | None,
     for rel in session.get("touched", []):
         if not is_sql_path(rel) or not os.path.isfile(os.path.join(root, rel)):
             continue
+        # The name as shown (one line), and the command that checks it.
+        name = SA.shown(rel)
+        verify = SA.command("truequery verify --query {file}", file=rel)
         entry = entries.get(rel)
         if not isinstance(entry, dict):
             stopped = _stopped_skip(session, root, rel) if has_connection \
@@ -1455,8 +1466,8 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                 from truequery import hookquery as HQ
                 if stopped == HQ.SKIP_WORDS["a declared reconcile undecided"]:
                     nudges.append(
-                        f"[TrueQuery] {rel} ran against the data, but "
-                        f"{UNDECIDED_ADVICE}. `truequery verify --query {rel}` "
+                        f"[TrueQuery] {name} ran against the data, but "
+                        f"{UNDECIDED_ADVICE}. {verify} "
                         "shows which comparison and why; tell the user.")
                 elif stopped == HQ.SKIP_WORDS["a measured key not re-confirmed"]:
                     nudges.append(
@@ -1470,17 +1481,16 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                         "again).")
                 else:
                     nudges.append(
-                        f"[TrueQuery] {rel} ran against the data, but a time "
+                        f"[TrueQuery] {name} ran against the data, but a time "
                         "or query limit, or a failed query, stopped some of "
-                        "its checks: run `truequery verify --query "
-                        f"{rel}` to see which, and tell the user what was not "
-                        "checked.")
+                        f"its checks: run {verify} to see which, and tell "
+                        "the user what was not checked.")
                 continue
             if has_connection and once(f"norun\0{rel}"):
                 nudges.append(
-                    f"[TrueQuery] {rel} wasn't run against the data this "
-                    f"session: run `truequery verify --query {rel}` before "
-                    "giving any number from it.")
+                    f"[TrueQuery] {name} wasn't run against the data this "
+                    f"session: run {verify} before giving any number from "
+                    "it.")
             continue
         sha = _file_sha(root, rel)
         if sha is not None and sha != entry.get("sql_sha256"):
@@ -1489,8 +1499,8 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                         if entry.get("by") == "hook" else
                         "its last `truequery verify --query`")
                 nudges.append(
-                    f"[TrueQuery] {rel} changed since {last}: run `truequery "
-                    f"verify --query {rel}`.")
+                    f"[TrueQuery] {name} changed since {last}: run "
+                    f"{verify}.")
             continue
         if entry.get("cap_reached"):
             lines = (found or {}).get(rel)
@@ -1504,12 +1514,11 @@ def result_stop_text(root: str, session: dict, config: dict | None,
             blocks.extend((found or {}).get(rel, []))
             if found is not None:  # the hook re-checks it at the end
                 todo = (f"fix the query (TrueQuery re-checks it at the end "
-                        f"of the turn; run `truequery verify --query {rel}` "
-                        "to see the rows)")
+                        f"of the turn; run {verify} to see the rows)")
             else:
-                todo = f"fix and re-run `truequery verify --query {rel}`"
+                todo = f"fix and re-run {verify}"
             blocks.append(
-                f"[TrueQuery] open result finding on {rel} (attempt "
+                f"[TrueQuery] open result finding on {name} (attempt "
                 f"{attempt}/{RETRY_CAP}): {', '.join(open_)} — {todo}, or "
                 "ask the user if it is intended (row duplication, no rows, "
                 "an empty column).")
@@ -1517,18 +1526,18 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                      for r in entry.get("requested") or []
                      if isinstance(r, dict)]
             if asked:
-                blocks.append(
+                blocks.append(SA.shown(
                     f"[TrueQuery] waiver requested with truequery ignore "
                     f"add, not approved by the owner: {', '.join(asked)} on "
                     f"{rel} stays open. Tell the user; only the owner can "
                     "waive it, with an "
                     "exception (reason, expires) in the contract or metric "
-                    "file.")
+                    "file."))
         hidden = [s for s in entry.get("overridden") or [] if isinstance(s, str)]
         if hidden and once(f"override\0{rel}\0{sha}"):
-            nudges.append(
+            nudges.append(SA.shown(
                 f"[TrueQuery] {', '.join(hidden)} on {rel} is ignored by an "
-                "override, not fixed: say so in the receipt.")
+                "override, not fixed: say so in the receipt."))
     texts = blocks + nudges
     return ("\n".join(texts) if texts else None), bool(blocks)
 
@@ -1600,7 +1609,7 @@ def _read_config(path: str) -> dict:
     file is not a JSON object with a well-formed hooks block: we never
     rewrite a config we can't parse."""
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             data = json.load(handle)
     except FileNotFoundError:
         return {}
@@ -1956,7 +1965,7 @@ def main(args) -> int:
                 if rel not in recorded:
                     recorded.append(rel)
             c_msg = (f"[TrueQuery] contracts/metrics changed this session "
-                     f"({', '.join(newly_changed)}) — confirm contract or "
+                     f"({', '.join(map(SA.shown, newly_changed))}) — confirm contract or "
                      f"metric edits with the user; never alter contracts or "
                      f"metrics to silence a finding.")
             notice = c_msg if notice is None else notice + "\n" + c_msg

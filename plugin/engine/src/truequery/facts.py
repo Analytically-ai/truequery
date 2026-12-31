@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from truequery import contract_v2
 from truequery import safewrite
 from truequery import settings
+from truequery import shellarg as SA
 
 VERSION = 1
 MAX_VALUES = 50          # distinct values in a list, at most (all or no list)
@@ -1071,8 +1072,8 @@ def status_lines(name: str, store: Store) -> list[str]:
     ours, _other = store.files()
     off = why_off or ("--no-values" if meta.get("values") is False else "")
     if not {FACTS, PROGRESS} & set(ours):
-        return [f"connection {name}: nothing measured yet (truequery init "
-                f"--from-db {name} --measure)"
+        return [f"connection {shown(name)}: nothing measured yet (truequery init "
+                f"--from-db {SA.arg(name) or '<connection>'} --measure)"
                 + (f". No values will be stored ({off})" if off else "")]
     lines, unread = [head], FACTS in ours and not doc
     if doc:
@@ -1149,8 +1150,9 @@ def run_status(root: str, connections: dict, only: str | None) -> tuple[int, lis
         found = stores_for(target)
         mine.update(s.folder for s in found)
         if not found:
-            out.append(f"connection {name}: nothing measured yet (truequery "
-                       f"init --from-db {name} --measure)")
+            out.append(f"connection {shown(name)}: nothing measured yet "
+                       f"(truequery init --from-db "
+                       f"{SA.arg(name) or '<connection>'} --measure)")
         for store in found:
             out += status_lines(name, store)
     if not only:

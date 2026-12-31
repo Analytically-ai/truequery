@@ -34,6 +34,7 @@ import time
 import yaml
 
 from truequery import project as _project
+from truequery import projectread as PR
 from truequery.project import (
     SKIP_DIRS,
     ContextError,
@@ -61,7 +62,7 @@ def clear_cache() -> None:
 
 def _read_yaml(path):
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             return yaml.safe_load(handle)
     except (OSError, ValueError, yaml.YAMLError):
         return None

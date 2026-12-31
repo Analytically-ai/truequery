@@ -29,7 +29,7 @@ repos:
 - `0`: every staged file was checked and had no findings at or above `--fail-on` (default `error`).
 - `1`: findings at or above `--fail-on`.
 - `2`: usage or configuration error.
-- `3`: no findings at or above `--fail-on`, but at least one file could not be checked (unparseable SQL, procedural blocks such as PL/pgSQL or `BEGIN … END`, undecodable text, or files over the 10 MB limit). Passing `args: [--allow-unverified]` turns exit code `3` into `0` so pre-commit only blocks commits on verified findings.
+- `3`: no findings at or above `--fail-on`, but at least one file could not be checked (unparseable SQL, procedural blocks such as PL/pgSQL or `BEGIN … END`, undecodable text, files over the 10 MB limit, or names that are not regular files, such as a pipe). Passing `args: [--allow-unverified]` turns exit code `3` into `0` so pre-commit only blocks commits on verified findings.
 
 ## GitHub Actions
 

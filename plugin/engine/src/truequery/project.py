@@ -19,6 +19,7 @@ from sqlglot.dialects.dialect import Dialect
 from truequery import contract_v2
 from truequery import safewrite
 from truequery.analyzers import sql as analyzer
+from truequery import projectread as PR
 
 SKIP_DIRS = ("target", "dbt_packages", "node_modules", ".venv", ".git",
              ".truequery", "__pycache__")
@@ -137,7 +138,7 @@ def detect_stack(root: str, keep=None) -> str:
         if os.path.lexists(probe) and not kept(probe):
             continue
         try:
-            with open(probe, encoding="utf-8") as handle:
+            with PR.open_text(probe, head=16000) as handle:
                 head = handle.read(4000).lower()
         except OSError:
             continue
@@ -149,7 +150,7 @@ def detect_stack(root: str, keep=None) -> str:
         return "plain"
     for path in files[:50]:
         try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
+            with PR.open_text(path, errors="replace", head=8000) as handle:
                 text = handle.read(2000)
         except OSError:
             continue
@@ -168,7 +169,7 @@ def _known_or_none(name) -> str | None:
 
 def _read_yaml_file(path: str):
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             return yaml.safe_load(handle)
     except (OSError, ValueError, yaml.YAMLError):
         return None
@@ -239,7 +240,7 @@ def load_config(root: str) -> dict | None:
     """Parse the tq-config fence from DATA.md. None when absent; raises
     ConfigError when the fence is there but is not a YAML mapping."""
     try:
-        with open(os.path.join(root, "DATA.md"), encoding="utf-8") as handle:
+        with PR.open_text(os.path.join(root, "DATA.md")) as handle:
             text = handle.read()
     except OSError:
         return None
@@ -539,7 +540,7 @@ class ContractError(ValueError):
 def _read_contract(path: str):
     """The YAML of a contract. A key written twice is an error: YAML would
     keep the last one, and with it drop a column or a `pii` mark."""
-    with open(path, encoding="utf-8") as handle:
+    with PR.open_text(path) as handle:
         loader = yaml.SafeLoader(handle)
         try:
             node = loader.get_single_node()
@@ -632,7 +633,7 @@ class Contracts(dict):
             if not real.startswith(real_root.rstrip(os.sep) + os.sep):
                 self.unreadable.append(rel + LINK_OUT)
                 return
-            with open(path, "rb") as handle:
+            with PR.open_bytes(path) as handle:
                 text = handle.read()
             if (b"pii" not in text.lower() and b"\0" not in text
                     and b"\\" not in text):
@@ -1146,7 +1147,7 @@ def tables_in_files(paths: list[str], dialect: str | None = None) -> list[str]:
     refs: list[str] = []
     for path in paths:
         try:
-            with open(path, encoding="utf-8") as handle:
+            with PR.open_text(path) as handle:
                 text = handle.read()
         except (OSError, UnicodeDecodeError):
             continue  # the engine already lists it as not checked
@@ -1279,7 +1280,7 @@ def seed_plan(root: str, skipped: list | None = None
                 continue
             path = os.path.join(dirpath, name)
             try:
-                with open(path, encoding="utf-8") as handle:
+                with PR.open_text(path) as handle:
                     data = yaml.safe_load(handle)
             except (OSError, ValueError, yaml.YAMLError):
                 continue
@@ -1359,7 +1360,7 @@ def contracts_fingerprint(root: str, dirs=("contracts", "metrics")
                 continue
             full = os.path.join(folder, name)
             try:
-                with open(full, "rb") as handle:
+                with PR.open_bytes(full) as handle:
                     digest = hashlib.sha256(handle.read()).hexdigest()
             except OSError:
                 continue

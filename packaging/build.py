@@ -248,6 +248,10 @@ _LAUNCHER_SH = """#!/bin/sh
 # `truequery` comes first on PATH. It runs the engine this package was
 # built with, from PyPI, through uv's `uvx`; nothing is installed into the
 # user's own Python.
+# PYTHONPATH and PYTHONHOME are the user's settings for their own Python
+# work; the engine needs neither, and an empty or relative PYTHONPATH entry
+# means the current folder, the project.
+unset PYTHONPATH PYTHONHOME
 if command -v uvx >/dev/null 2>&1; then
   exec uvx --from "truequery=={version}" truequery "$@"
 fi
@@ -259,12 +263,22 @@ _LAUNCHER_CMD = """@echo off
 rem `truequery` for the agent on Windows, in TrueQuery's package for
 rem {agent}. It runs the engine this package was built with, from PyPI,
 rem through uv's uvx (the sh script beside this file does the same).
-where uvx >nul 2>nul
-if errorlevel 1 (
+setlocal EnableExtensions DisableDelayedExpansion
+set "NoDefaultCurrentDirectoryInExePath=1"
+rem (cmd.exe then looks for commands on PATH only, not in the current
+rem folder; uvx is called by the full path of the uvx.exe found on PATH.)
+rem PYTHONPATH and PYTHONHOME are the user's settings for their own Python
+rem work; the engine needs neither, and an empty or relative PYTHONPATH
+rem entry means the current folder, the project.
+set "PYTHONPATH="
+set "PYTHONHOME="
+set "TQUVX="
+for %%I in (uvx.exe) do set "TQUVX=%%~$PATH:I"
+if not defined TQUVX (
   echo truequery: this TrueQuery package runs its checker with uv's uvx, which isn't installed. Install uv from https://docs.astral.sh/uv/ and try again. 1>&2
   exit /b 127
 )
-uvx --from "truequery=={version}" truequery %*
+"%TQUVX%" --from "truequery=={version}" truequery %*
 exit /b %ERRORLEVEL%
 """
 

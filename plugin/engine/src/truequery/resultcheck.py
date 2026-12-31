@@ -31,6 +31,8 @@ import sqlglot
 from sqlglot import exp
 
 from truequery import piimask
+from truequery import shellarg
+from truequery import projectread as PR
 from truequery.piimask import EVERY_NAME
 
 FANOUT = "result/join-fanout"
@@ -2668,7 +2670,7 @@ def _declares_reconciles(path: str) -> bool:
     """Whether a contract file that doesn't load still has a top-level
     `reconciles_with:` (wording only: what didn't run)."""
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             return any(line.startswith("reconciles_with:") for line in handle)
     except (OSError, UnicodeDecodeError):
         return False
@@ -2882,8 +2884,7 @@ def hidden_keys(sides, dialect: str, keys, contracts: dict) -> bool | str:
 def _cell(value) -> str:
     if value is None:
         return "NULL"
-    text = str(value).replace("\r", "\\r").replace("\n", "\\n").replace(
-        "\t", "\\t")
+    text = shellarg.shown(str(value))  # \n, \r, \t and the rest escaped
     return text if len(text) <= CELL_WIDTH else text[:CELL_WIDTH - 1] + "…"
 
 
@@ -2909,7 +2910,7 @@ def render_result_table(result, masked: set[int], contracts=None) -> str:
     elif masked:
         title += (f"; {PII_MASK} = a column a contract marks pii, or one "
                   "that can't be told apart from it")
-    header = [str(c) for c in result.columns]
+    header = [shellarg.shown(str(c)) for c in result.columns]
     body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]
             for row in result.rows[:RESULT_ROWS]]
     widths = [max([len(h)] + [len(r[i]) for r in body])

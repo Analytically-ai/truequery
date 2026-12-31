@@ -16,6 +16,8 @@ import sqlglot
 import yaml
 from sqlglot import exp
 
+from truequery import projectread as PR
+
 # Closed vocabularies for Contract v2 and Metric v1.
 CONTRACT_V2_KINDS = ("table", "files")
 CONTRACT_V2_STATUSES = ("confirmed", "draft")
@@ -1305,7 +1307,7 @@ def validate_metric(raw: dict, path: str,
 def load_metric(path: str,
                 allowed_columns: set[str] | None = None) -> dict:
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             raw = yaml.safe_load(handle)
     except yaml.YAMLError as exc:
         raise ValueError(f"{path}: not valid YAML: {_yaml_problem(exc)}") \

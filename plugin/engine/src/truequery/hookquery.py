@@ -28,6 +28,8 @@ import time
 from dataclasses import dataclass, field
 
 from truequery import project as P
+from truequery import shellarg as SA
+from truequery import projectread as PR
 
 # One hard time cap per hook event, for every query and probe it runs.
 HOOK_TIME_CAP_MS = 5_000
@@ -706,24 +708,26 @@ def _finding_lines(failing, open_slugs, rel, connection, entry,
         tag = D.finding_tag(c, waived) if waived is not None else ""
         # Each part on its own: an apostrophe in the why and one in the
         # fix must not read as one long quoted literal.
-        lines.append(_short_literals(f"[TrueQuery] {label} [{c.rule}] {c.why}")
-                     + tag + (f" (fix: {_short_literals(c.fix)})"
-                              if c.fix else ""))
-        lines.extend(_short_literals(f"  {line}") for line in c.display)
+        # And each on one line, whatever a file name or a value holds.
+        lines.append(SA.shown(
+            _short_literals(f"[TrueQuery] {label} [{c.rule}] {c.why}")
+            + tag + (f" (fix: {_short_literals(c.fix)})" if c.fix else "")))
+        lines.extend(SA.shown(_short_literals(f"  {line}"))
+                     for line in c.display)
     if entry is not None and entry.get("cap_reached"):
         lines.append("[TrueQuery] " + RC.CAP_MESSAGE.format(cap=RC.RETRY_CAP)
                      + ".")
     elif rel is not None:
-        lines.append(
+        lines.append(SA.shown(
             f"[TrueQuery] checked the result of {rel} read-only on connection "
             f"{connection} (attempt {RC.shown_attempt(entry['attempts'])}/"
             f"{RC.RETRY_CAP}): fix the query and run it again, or tell the "
-            "user if this result is intended.")
+            "user if this result is intended."))
     else:
-        lines.append(
+        lines.append(SA.shown(
             f"[TrueQuery] checked the result of this inline query read-only "
             f"on connection {connection}: fix the query and run it again, or "
-            "tell the user if this result is intended.")
+            "tell the user if this result is intended."))
     return lines
 
 
@@ -753,7 +757,7 @@ def post_tool_use(root: str, cfg: dict, session: dict, command, workdir
                 continue
             rel = P._rel(real, real_root)
             try:
-                with open(real, encoding="utf-8") as handle:
+                with PR.open_text(real) as handle:
                     sql = handle.read()
             except (OSError, UnicodeDecodeError):
                 continue
@@ -825,7 +829,7 @@ def stop_checks(root: str, cfg: dict, session: dict, continued: bool
         if not P.is_sql_path(rel) or not os.path.isfile(full):
             continue
         try:
-            with open(full, encoding="utf-8") as handle:
+            with PR.open_text(full) as handle:
                 sql = handle.read()
         except (OSError, UnicodeDecodeError):
             continue

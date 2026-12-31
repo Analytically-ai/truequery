@@ -24,6 +24,7 @@ from truequery.analyzers import pandas_checks, project_checks
 from truequery.analyzers import sql as analyzer
 from truequery.extractors import python_sql
 from truequery.models import Diagnostic, Finding
+from truequery import projectread as PR
 
 ENGINE_VERSION = __version__
 
@@ -114,8 +115,8 @@ def load_ignores(root: str) -> list[dict]:
     validates on write; the hook never breaks on a bad file).
     """
     try:
-        with open(os.path.join(root, ".truequery", IGNORES_NAME),
-                   encoding="utf-8") as handle:
+        with PR.open_text(os.path.join(root, ".truequery",
+                                       IGNORES_NAME)) as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return []
@@ -564,8 +565,7 @@ def check_file_full(path: str, dialect: str | None = None,
     """check_file, plus the static findings only a declared key kept
     quiet (`declared_clears`: dicts with rule, line, why, fix, keys)."""
     if text is None:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
+        text = PR.read_text(path, limit=MAX_FILE_BYTES)
     res = analyzer.check_text(text, dialect=dialect, path=path, mode=mode,
                               tiers=tiers,
                               settings=settings, root=root)
@@ -605,6 +605,7 @@ def is_macro_file(text: str) -> bool:
     return not analyzer.strip_comments(rest, "generic").strip()
 
 TOO_LARGE = "file over the 10 MB size limit (not checked)"
+NOT_A_FILE = "not a regular file: a pipe, a device or a folder (not checked)"
 
 
 def is_procedural(diagnostic) -> bool:
@@ -616,17 +617,19 @@ def is_procedural(diagnostic) -> bool:
 
 def parse_failed(diagnostic) -> bool:
     """Not checked because it didn't parse (not size, not procedural)."""
-    return diagnostic.message != TOO_LARGE and not is_procedural(diagnostic)
+    return (diagnostic.message not in (TOO_LARGE, NOT_A_FILE)
+            and not is_procedural(diagnostic))
 
 
 def _read(path: str) -> str | None:
-    """File text; None when unreadable. NOT_UTF8 and TOO_LARGE are
+    """File text; None when unreadable. NOT_UTF8, TOO_LARGE and NOT_A_FILE are
     sentinels handled by run(): the file is reported as not checked."""
     try:
-        if os.path.getsize(path) > MAX_FILE_BYTES:
-            return TOO_LARGE
-        with open(path, encoding="utf-8") as handle:
-            return handle.read()
+        return PR.read_text(path, limit=MAX_FILE_BYTES)
+    except PR.TooLarge:
+        return TOO_LARGE
+    except PR.NotRegularFile:
+        return NOT_A_FILE
     except UnicodeDecodeError:
         return NOT_UTF8
     except OSError:
@@ -684,8 +687,8 @@ def run(paths: list[str], root: str, dialect: str | None = None,
             continue
         rel = P._rel(path, root)
         file_mode = P.resolve_mode(rel, config, mode)
-        if text is NOT_UTF8 or text is TOO_LARGE:
-            # Never silent: an undecodable or oversize file is listed
+        if text is NOT_UTF8 or text is TOO_LARGE or text is NOT_A_FILE:
+            # Never silent: an undecodable, oversize or odd file is listed
             # as not checked, with the reason.
             results.append(FileResult(path=path, rel=rel, mode=file_mode,
                                       diagnostics=[Diagnostic(rel, text)]))
@@ -713,7 +716,8 @@ def run(paths: list[str], root: str, dialect: str | None = None,
         results.append(result)
     for path in discover_aux(paths):
         text = _read(path)
-        if text is None or text is NOT_UTF8 or text is TOO_LARGE:
+        if text is None or text is NOT_UTF8 or text is TOO_LARGE \
+                or text is NOT_A_FILE:
             continue
         rel = P._rel(path, root)
         file_mode = P.resolve_mode(rel, config, mode)

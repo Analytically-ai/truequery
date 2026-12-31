@@ -17,7 +17,9 @@ from truequery import report as RP
 from truequery import safewrite
 from truequery import schema
 from truequery import settings as S
+from truequery import shellarg as SA
 from truequery import std_registry
+from truequery import projectread as PR
 from truequery.analyzers import sql as analyzer
 from truequery.engine import ENGINE_VERSION, active_overrides, run
 
@@ -113,7 +115,8 @@ def _exit_for(results, args) -> int:
 
 def _stderr_diagnostics(results, verbose: bool = False) -> None:
     for diagnostic in RP.all_diagnostics(results):
-        print(f"{diagnostic.file}: {diagnostic.message}", file=sys.stderr)
+        print(SA.shown(f"{diagnostic.file}: {diagnostic.message}"),
+              file=sys.stderr)
         if verbose and diagnostic.detail:
             print(f"  detail: {diagnostic.detail}", file=sys.stderr)
 
@@ -129,6 +132,8 @@ def _unverified_reason(results) -> str:
         reasons.append("procedural code")
     if any(d.message == E.TOO_LARGE for d in diags):
         reasons.append("over the size limit")
+    if any(d.message == E.NOT_A_FILE for d in diags):
+        reasons.append("not a regular file")
     return " / ".join(reasons) or "could not parse"
 
 
@@ -476,7 +481,7 @@ def _query_text(args, root):
     path = args.query if os.path.isabs(args.query) else os.path.join(
         root, args.query)
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError):
         raise ValueError(f"can't read {args.query}") from None
@@ -618,7 +623,7 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
         ev_path = V.append_evidence(root, [record])
         evidence = (f"{P._rel(ev_path, root)} (+1 record)" if ev_path else None)
     except OSError as exc:
-        evidence = f"not written: {exc}"
+        evidence = f"not written: {_evidence_problem(exc)}"
     code = {"fail": EXIT_FINDINGS, "not_verified": EXIT_UNVERIFIED}.get(
         rec.status, EXIT_CLEAN)
     if args.json:
@@ -628,10 +633,10 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, sort_keys=True, default=str))
         return code
     if rec.status == "fail":
-        print(f"{rec.target} [{rec.rule}] {rec.why}")
+        print(SA.shown(f"{rec.target} [{rec.rule}] {rec.why}"))
     extra = RN.example_lines(rec)
-    for line in extra:
-        print(line)
+    for line in extra:   # keys from the data: one line each
+        print(SA.shown(line))
     if rec.status == "fail" or extra:
         print()
     print(RP.render_reconcile_receipt(rec, name, dialect, evidence=evidence,
@@ -859,7 +864,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         ev_path = V.append_evidence(root, [record])
         evidence = (f"{P._rel(ev_path, root)} (+1 record)" if ev_path else None)
     except OSError as exc:
-        evidence = f"not written: {exc}"
+        evidence = f"not written: {_evidence_problem(exc)}"
     static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
     report = RC.QueryCheckReport(
         target=target, connection=name, dialect=dialect, sql_sha256=sha,
@@ -911,16 +916,16 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, sort_keys=True, default=str))
         return code
     for f in static:
-        print(f"{f.file}:{f.line} [{f.rule}] {f.why} (fix: {f.fix})")
+        print(SA.shown(f"{f.file}:{f.line} [{f.rule}] {f.why} (fix: {f.fix})"))
     for c in failing:
         tag = D.finding_tag(c, waived)
-        print(f"{target} [{c.rule}] {c.why}{tag}" + (f" (fix: {c.fix})"
-                                                    if c.fix else ""))
+        print(SA.shown(f"{target} [{c.rule}] {c.why}{tag}"
+                       + (f" (fix: {c.fix})" if c.fix else "")))
         for line in c.display:   # values from the data: stdout only
-            print(f"  {line}")
+            print(SA.shown(f"  {line}"))
     notes = [line for c in checks if c.status == "pass" for line in c.display]
     for line in notes:   # e.g. an IN-list value no row holds: stdout only
-        print(f"note: {line}")
+        print(SA.shown(f"note: {line}"))
     if static or failing or notes:
         print()
     print(RC.render_result_table(result, masked, contracts))
@@ -1369,9 +1374,10 @@ def _context_catalog(root, name, connections, tables) -> str:
             # An agent reads this line: say who decides, not the user's fix.
             if "allow_write_role in DATA.md" in str(exc):
                 return head + "not read: " + adapters.AGENT_WRITE_ROLE_NOTE
+            check = SA.command("truequery verify --sql 'SELECT 1' "
+                               "--connection {name}", name=name)
             return (head + "not read: the user's own TrueQuery config isn't "
-                    "valid; run `truequery verify --sql 'SELECT 1' "
-                    f"--connection {name}` for the error, and tell the user")
+                    f"valid; run {check} for the error, and tell the user")
         if kind not in ("postgres", "mysql"):
             return (head + "the catalog couldn't be read; check the "
                     "connection's path in DATA.md")
@@ -1411,7 +1417,7 @@ def cmd_context(args: argparse.Namespace) -> int:
         if args.target:
             rel = P._rel(os.path.abspath(args.target), root)
             try:
-                with open(args.target, encoding="utf-8") as handle:
+                with PR.open_text(args.target) as handle:
                     target_text = handle.read()
             except OSError:
                 print(f"truequery: no such file or folder: {args.target}",
@@ -1447,7 +1453,10 @@ def cmd_context(args: argparse.Namespace) -> int:
             directives += factstool.context_lines(root, config)
     if data["readable"]:
         names = data["readable"]
-        if len(names) <= CONTEXT_DATA_LIMIT:
+        # The names go into a command: only when each is one plain word
+        # (`truequery verify` with no names checks them all).
+        if (len(names) <= CONTEXT_DATA_LIMIT
+                and all(SA.arg(n) == n for n in names)):
             directives.append(
                 f"DATA: {_context_names(names)} (local data; check it before "
                 f"writing code: truequery verify {' '.join(names)})")
@@ -1529,8 +1538,18 @@ def cmd_context(args: argparse.Namespace) -> int:
 CONTEXT_DATA_LIMIT = 10  # datasets named on one directive line
 
 
+def _evidence_problem(exc: OSError) -> str:
+    """Why the evidence log wasn't written, in plain words."""
+    if isinstance(exc, safewrite.UnsafePathError):
+        return str(exc)
+    from truequery import verify as V
+    return (f"`.truequery/{V.EVIDENCE_FILE}` can't be written "
+            f"({exc.strerror or type(exc).__name__})")
+
+
 def _context_names(names: list[str]) -> str:
     """At most CONTEXT_DATA_LIMIT names, then how many more."""
+    names = [SA.shown(n) for n in names]
     if len(names) <= CONTEXT_DATA_LIMIT:
         return ", ".join(names)
     more = len(names) - CONTEXT_DATA_LIMIT
@@ -1772,7 +1791,7 @@ def _rules_set(args: argparse.Namespace, root) -> int:
         else:
             data_md = os.path.join(root, "DATA.md")
             try:
-                with open(data_md, encoding="utf-8") as handle:
+                with PR.open_text(data_md) as handle:
                     text = handle.read()
             except OSError:
                 print("truequery: no DATA.md here; run `truequery init` first "
@@ -1975,9 +1994,8 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     path = P._rel(os.path.abspath(raw_path), root)
     config = P.load_config(root)
     try:
-        with open(raw_path if os.path.isabs(raw_path)
-                   else os.path.join(root, raw_path),
-                   encoding="utf-8") as handle:
+        with PR.open_text(raw_path if os.path.isabs(raw_path)
+                          else os.path.join(root, raw_path)) as handle:
             text = handle.read()
     except OSError:
         print(f"truequery: no such file: {raw_path}", file=sys.stderr)
@@ -2001,7 +2019,7 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
         print(f"truequery: ignore add: not written: {exc}", file=sys.stderr)
         return EXIT_ERROR
     try:
-        with open(ignores_path, encoding="utf-8") as handle:
+        with PR.open_text(ignores_path) as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         data = {"ignores": []}

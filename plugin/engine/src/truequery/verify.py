@@ -50,6 +50,7 @@ from sqlglot import exp
 from truequery import assertions as A
 from truequery import contract_v2
 from truequery import project as P
+from truequery import projectread as PR
 from truequery import safewrite
 from truequery.words import plural
 
@@ -220,10 +221,13 @@ _EVIDENCE_IGNORES = ("evidence.jsonl", "evidence.jsonl.1")
 def _ignore_evidence(project_root: str, ev_dir: str) -> None:
     path = os.path.join(ev_dir, ".gitignore")
     try:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-    except OSError:
+        text = PR.read_text(path)
+    except FileNotFoundError:
         text = None
+    except (OSError, UnicodeDecodeError):
+        # A .gitignore that can't be read as text (a pipe, a device, over
+        # the size limit, not UTF-8) is left as it is.
+        return
     if text is None:
         text = ("# TrueQuery session state (ignores.json is meant to be "
                 "committed)\nsession.json\nhook.log\n")
@@ -283,8 +287,7 @@ def _sqlite_wal_closed(real_db: str) -> bool:
     """True for a database in WAL mode that nobody has open: the header says
     WAL (bytes 18-19 are 2) and there is no `-wal` file beside it."""
     try:
-        with open(real_db, "rb") as fh:
-            header = fh.read(20)
+        header = PR.read_bytes(real_db, head=20)
     except OSError:
         return False
     return (len(header) == 20 and header[:16] == b"SQLite format 3\x00"
