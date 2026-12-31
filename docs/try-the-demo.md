@@ -1,5 +1,36 @@
 # Try TrueQuery on the demo shop
 
+## Quick start (one command, no clone)
+
+Run the offline demo from any folder with no account, no key, and no
+database setup:
+
+```bash
+uvx truequery demo
+```
+
+Or, if you already installed TrueQuery with `pip install truequery`:
+
+```bash
+truequery demo
+```
+
+The command builds a small SQLite shop in a temporary folder (4 customers,
+6 orders, 10 order items), runs `truequery verify --query` on a query that
+double-counts multi-item orders (`planted.sql`), then checks the fixed query
+(`fixed.sql`). It prints the `result/join-fanout` finding, the corrected
+numbers, and the TrueQuery receipt, then removes the temporary folder.
+
+To keep the files and inspect `DATA.md`, `data/shop.sqlite`, `planted.sql`,
+and `fixed.sql` yourself:
+
+```bash
+uvx truequery demo --keep
+uvx truequery demo --keep ./my-demo
+```
+
+## Full shop project (with an agent)
+
 This guide sits outside `examples/shop/` on purpose: the agent reads the
 files in the project it works on, and the notes below say what a good
 answer contains.

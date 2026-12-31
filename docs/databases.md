@@ -41,7 +41,12 @@ On every connect, TrueQuery asks Postgres what the role can do:
   table, view and foreign table outside the system schemas. This sees
   writes granted through membership in another role and through
   `pg_write_all_data`, which `information_schema` grants miss;
-- CREATE on any schema, or on the database.
+- CREATE on any schema, or on the database;
+- CREATEROLE, CREATEDB or REPLICATION;
+- membership (direct, through a group, inherited or through `SET ROLE`)
+  in `pg_read_server_files`, `pg_write_server_files`,
+  `pg_execute_server_program` or `pg_signal_backend`, which reach the
+  server's files, its programs and other sessions.
 
 If any of these is true, it stops (exit 2), says what the role can do (such
 as "it can change 1 table through its membership in another role", with no
@@ -121,20 +126,28 @@ It runs:
   so they see the same snapshot; together they share the time cap
   (`verify_query: {timeout_ms}`, 15 s by default, at most 300000, five
   minutes) and the row cap, and the checks run at
-  most 40 counting queries of their own per verify (catalog lookups
-  for columns and keys aren't counted).
+  most 40 counting queries of their own per verify (the database's own
+  lookups of columns and keys aren't counted; the catalog reads that tell
+  which table a name is, for a key from a dbt test or measured facts, are).
 
 Every session sets `default_transaction_read_only=on`, a statement timeout
 (15 s per query), a 2 s lock timeout and an idle-in-transaction timeout,
 and rolls back after each query. The read-only gate refuses anything but
 one SELECT before it reaches the server: no INSERT, UPDATE, DELETE or DDL,
 no data-modifying `WITH`, no `COPY`, `SET`, `pg_sleep`, `set_config` or
-`dblink`.
+`dblink`, and none of the server's file access, signaling, backup,
+recovery, replication, snapshot or statistics-reset functions
+(`pg_ls_dir`, `pg_stat_file`, `pg_terminate_backend`, `lo_import`, …),
+functions that run SQL given as a string (`ts_stat`, `crosstab`,
+`xpath_table`, …) or
+act outside the transaction (`http_get`, `pg_background_launch`). A name
+written with Unicode escapes (`U&"…"`) is refused: write it plainly.
 
 It never writes to the database, never prints a password, and never
 prints a data value in an error: errors keep their class and SQLSTATE
-(`InvalidTextRepresentation [22P02]`) and drop the quoted values. Like
-local data, a failed key check names at most five key values, and none
+(`InvalidTextRepresentation [22P02]`) and drop the quoted values. On a
+server whose messages aren't in English (its `lc_messages` setting), an
+error shows only its class and SQLSTATE. Like local data, a failed key check names at most five key values, and none
 for a `pii: true` column.
 
 ## 5. The commands
@@ -214,7 +227,8 @@ and the owner waives it with `exceptions:` in the contract or metric (see
 [Who can waive a finding](checker.md#who-can-waive-a-finding)). It prints
 up to 20 result rows, `pii: true` columns as `<pii>`. A version 1
 contract marks columns in `pii:` at the top (`pii: [email]`) or under
-`columns`.
+`columns`. PIVOT is refused at any depth. Write one `SUM(CASE WHEN … END)`
+or `COUNT(*) FILTER (WHERE …)` per value instead.
 
 While a contract that mentions `pii` has a mistake in the file, every value
 is hidden, for every table: the mistake can be in the line that says which
@@ -650,6 +664,15 @@ project is refused. The file holds:
 Each fact says whether the database declares it or it was measured, when,
 and over how many rows. Nobody has confirmed any of them: a measured link
 is a strong hint, not a rule of your business.
+
+`verify --query` and the hook's result checks use a measured key for
+`result/join-fanout` only when no contract, the database or a dbt test gives
+the table one, and only after one counting query (inside the checks' query
+budget) shows that it still holds; when it doesn't, or that query can't run,
+the check is a warning saying the key wasn't re-confirmed, never a finding
+or a pass. The finding and the receipt's `Keys used` line say when the key
+was measured and over how many rows. They read only the facts file, and no
+value from it.
 
 **Time and load.** It reads every table several times, with one query at a
 time, through the same read-only checks as every other command. That can

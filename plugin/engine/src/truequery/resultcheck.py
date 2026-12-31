@@ -22,14 +22,17 @@ the hooks can import this module's constants and stay offline
 from __future__ import annotations
 
 import hashlib
+import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import sqlglot
 from sqlglot import exp
 
 from truequery import piimask
+from truequery import shellarg
+from truequery import projectread as PR
 from truequery.piimask import EVERY_NAME
 
 FANOUT = "result/join-fanout"
@@ -40,6 +43,7 @@ VALUE = "result/value-not-in-column"     # answercheck.py
 NULL_INPUT = "result/null-input-column"  # answercheck.py
 RULES = (FANOUT, GRAIN, EMPTY, ALL_NULL, VALUE, NULL_INPUT)
 METRIC = "result/metric-reconciles"     # --metric, or a column named after one (resultmetric.py)
+COUNT_STAR = "sql/count-star-after-left-join"   # static only (the split: W3-4b)
 RECONCILE = "result/row-reconciliation"  # verify --reconcile, or reconciles_with (reconcile.py)
 OVERRIDABLE = RULES + (METRIC, RECONCILE)
 RETRY_CAP = 3
@@ -1256,6 +1260,8 @@ class Runner:
         self.attempts = 0
         self.probe_s = 0.0
         self.refused: dict[str, int] = {}
+        # A measured key re-confirmed (or not) once per verify, by table.
+        self.reconfirmed: dict = {}
 
     def left_ms(self) -> int:
         return self.timeout_ms - int((time.monotonic() - self.started) * 1000)
@@ -1263,6 +1269,11 @@ class Runner:
     def _refuse(self, kind: str, reason: str):
         self.refused[kind] = self.refused.get(kind, 0) + 1
         return None, reason
+
+    def budget_text(self) -> str:
+        n = self.max_probes
+        return (f"the result checks' budget of {n} extra "
+                f"quer{'y' if n == 1 else 'ies'} per verify was used up")
 
     def run(self, sql: str, purpose: str):
         """(result, None) or (None, reason): never raises, never a value."""
@@ -1300,11 +1311,42 @@ class Runner:
                              "duration_ms": res.duration_ms})
         return res, None
 
+    def adopt(self, reads) -> None:
+        """Count the key lookup's catalog reads (`keylookup.CatalogReads`):
+        those already sent, and from now on each as it is sent."""
+        if reads is None or reads.runner is self:
+            return
+        for rec in reads.before:
+            self.attempts += 1
+            if rec is not None:
+                self.queries.append(rec)
+                self.probe_s += rec["duration_ms"] / 1000
+        reads.before, reads.runner = [], self
+
+    def catalog_read(self, purpose: str, call):
+        """One catalog read for a key lookup, counted like an extra query;
+        not sent once the budget is used up (raises: the name lends no key)."""
+        if self.attempts >= self.max_probes:
+            # Said where the key would have been used (review S3).
+            self.lookups_refused = getattr(self, "lookups_refused", 0) + 1
+            raise RuntimeError("the result checks' query budget is used up")
+        self.attempts += 1
+        t0 = time.monotonic()
+        try:
+            result = call()
+        finally:
+            spent = time.monotonic() - t0
+            self.probe_s += spent
+        self.queries.append({"purpose": purpose, "bytes_scanned": None,
+                             "duration_ms": round(spent * 1000, 1)})
+        return result
+
     def summary(self) -> dict:
         """Counts and milliseconds only. `probes` counts every extra query
         sent to the database, including ones that failed or timed out;
-        the `queries` list holds only those that returned. Catalog lookups
-        (columns, keys) aren't counted: they read metadata, not rows."""
+        the `queries` list holds only those that returned. The reads that
+        tell which table a name is, for a dbt or measured key, count too
+        (`adopt`); the database's own key and column lookups don't."""
         return {"probes": self.attempts,
                 "probe_ms": round(self.probe_s * 1000, 1),
                 "probe_budget": self.max_probes,
@@ -1332,30 +1374,284 @@ def _rows(value: int) -> str:
 
 
 # -- the checks -----------------------------------------------------------------
+class KeyIndex(dict):
+    """The keys the result checks may use, by table name (lowercase):
+    confirmed contracts' keys as the dict itself, then, after the
+    database's own keys, `later`: (source, {name: [key, ...]}) tiers, such
+    as the dbt manifest's unique tests. A plain dict works too: contracts
+    only."""
+
+    def __init__(self, keys: dict | None = None,
+                 later: list | None = None) -> None:
+        super().__init__(keys or {})
+        self.later: list[tuple[str, dict]] = list(later or [])
+
+
+# Where a key came from, as `key_source` in a finding's metrics.
+CONTRACT, DATABASE, DBT, MEASURED = "contract", "database", "dbt", "measured"
+
+
 def _key_for(name: str, node, contract_keys: dict, adapter,
              dialect: str) -> tuple[str, ...] | None:
-    """T's key: a confirmed contract's `keys:` (`shop.orders`, then the bare
-    `orders`), else the catalog's primary key, else its first unique key.
-    On Postgres the name resolves as Postgres would (`to_regclass`: a bare
-    name through the role's `search_path`), so a same-named table in
-    another schema never lends its key."""
+    return key_and_source(name, node, contract_keys, adapter, dialect)[0]
+
+
+def key_and_source(name: str, node, contract_keys: dict, adapter,
+                   dialect: str, prefer=None
+                   ) -> tuple[tuple[str, ...] | None, str | None]:
+    """(T's key, where it came from), in this order: a confirmed contract's
+    `keys:` (`shop.orders`, then the bare `orders`); the catalog's primary
+    key, then its unique keys; then the later tiers of a `KeyIndex` (the
+    dbt manifest's tests, then the measured facts: a measured key is used
+    only once `reconfirm` says it still holds). On Postgres the name
+    resolves as Postgres would (`to_regclass`: a bare name through the
+    role's `search_path`), so a same-named table in another schema never
+    lends its key.
+
+    The first source with a key decides; when it gives the table several
+    keys, `prefer` (a function from a key to a rank, lower first) picks
+    among them, so the choice never rests on how the keys are named or
+    ordered: `pick_key`."""
     bare = name.rpartition(".")[2]
     keys = contract_keys.get(name.lower()) or contract_keys.get(bare.lower())
     if keys:
-        return tuple(keys[0])
+        return pick_key(keys, prefer), CONTRACT
+    found = _catalog_keys(name, node, bare, adapter, dialect)
+    if found:
+        return pick_key(found, prefer), DATABASE
+    for source, tier in getattr(contract_keys, "later", ()):
+        # Only the name as the query writes it: the tier was built for this
+        # query, each name already resolved on this connection.
+        keys = tier.get(name.lower())
+        if keys:
+            return pick_key(keys, prefer), source
+    return None, None
+
+
+def measured_info(contract_keys, name: str) -> dict:
+    """When the key the measured tier gives `name` was measured, and over
+    how many rows: {} for any other key."""
+    for source, tier in getattr(contract_keys, "later", ()):
+        if source == MEASURED:
+            return getattr(tier, "info", {}).get(name.lower()) or {}
+    return {}
+
+
+def _day(at: str) -> str:
+    return str(at)[:10]
+
+
+def reconfirm(runner, name: str, node, key, info: dict,
+              source: str = MEASURED) -> tuple[dict, str | None]:
+    """Check a key on the data as it is now, with one counting query inside
+    the result checks' budget: every row has a value in each key column and
+    no two rows share one. (metrics, None) when it holds; (metrics, why
+    not) when it doesn't, or the query can't run (a cap, an error). Asked
+    once per table and key in a verify. A measured key is checked before
+    any use; a key a contract or a dbt test declares only before it clears
+    a finding (`confirm_clear`). The row count when it was measured is
+    shown, never used to decide."""
+    cache_key = (name.lower(), tuple(k.lower() for k in key))
+    if cache_key in runner.reconfirmed:
+        return runner.reconfirmed[cache_key]
+    measured = source == MEASURED
+    metrics = ({"key_source": MEASURED, "measured_at": _day(info.get("at", "")),
+                "measured_rows": info.get("rows")} if measured
+               else {"key_source": source})
+    now = " now" if measured else ""
+    table = node.copy()
+    table.set("joins", None)
+    table.set("alias", None)
+    dialect = runner.dialect
+    source = table.sql(dialect=dialect)
+    cols = [exp.column(exp.to_identifier(
+        k, quoted=not _PLAIN_NAME.fullmatch(k))).sql(dialect=dialect) for k in key]
+    filled = " AND ".join(f"{c} IS NOT NULL" for c in cols)
+    sql = (f"SELECT (SELECT COUNT(*) FROM {source}) AS table_rows, "
+           f"(SELECT COUNT(*) FROM {source} WHERE {filled}) AS filled_rows, "
+           f"(SELECT COUNT(*) FROM (SELECT DISTINCT {', '.join(cols)} FROM "
+           f"{source} WHERE {filled}) AS _tq_k) AS distinct_keys")
+    res, reason = runner.run(sql, f"{FANOUT}: re-confirm the "
+                                  f"{'measured' if measured else 'declared'} key of {name}")
+    if res is None:
+        out = ({**metrics, "reconfirmed": False}, reason)
+    else:
+        rows, filled_n, distinct = (int(v or 0) for v in res.rows[0])
+        metrics.update({"rows_now": rows, "reconfirmed": rows == filled_n == distinct})
+        if rows == filled_n == distinct:
+            out = (metrics, None)
+        elif filled_n < rows:
+            out = (metrics, f"it has empty cells{now} ({_rows(rows)}, "
+                            f"{_n(rows - filled_n)} without a value)")
+        else:
+            out = (metrics, f"its values repeat{now} ({_rows(rows)}, "
+                            f"{_n(distinct)} different values)")
+    runner.reconfirmed[cache_key] = out
+    return out
+
+
+def key_note(key, metrics: dict) -> str:
+    """Where a key that isn't the database's own came from, for the end of
+    a fan-out line: a dbt test, or a measured key with its date, the row
+    count then and now; a declared key that cleared a finding says it was
+    checked on the data. Nothing for the database's key, nor for a
+    contract's on a line that didn't clear (that text is as it always
+    was)."""
+    source = (metrics or {}).get("key_source")
+    keyname = ", ".join(key)
+    checked = (f"; re-confirmed on the data now over {_rows(metrics['rows_now'])}"
+               if source in (CONTRACT, DBT) and metrics.get("reconfirmed") else "")
+    if source == DBT:
+        return (f" (key {keyname}: declared by a dbt test, not enforced by "
+                f"the database{checked})")
+    if source == CONTRACT and checked:
+        return f" (key {keyname}: declared in a contract{checked})"
+    if source == MEASURED and metrics.get("reconfirmed"):
+        return (f" (key {keyname}: measured by truequery init --from-db "
+                f"--measure on {metrics['measured_at']} over {_rows(metrics['measured_rows'])}, "
+                f"re-confirmed now over {_rows(metrics['rows_now'])})")
+    return ""
+
+
+def unconfirmed(name: str, key, metrics: dict, why: str, connection: str) -> tuple[str, str]:
+    """(why, fix) for a measured key that wasn't re-confirmed. When the
+    check ran and the key doesn't hold now (its values repeat, or it has
+    empty cells), the fix is to tell the user: declaring it would make a
+    false key (review S1). When the check couldn't run: measure again."""
+    text = (f"the key {name} ({', '.join(key)}) measured on "
+            f"{metrics.get('measured_at')} over {_rows(metrics.get('measured_rows') or 0)} "
+            f"wasn't re-confirmed, so it isn't used: {why}")
+    if "rows_now" in metrics:
+        return text, (f"tell the user: {name} has no one row per "
+                      f"{', '.join(key)} now, so nothing may rest on it as a key")
+    if "budget" in why or "time cap" in why:
+        # Measuring again changes nothing a cap stopped (review round 2).
+        cap = why.split(" was used up", 1)[0] if " was used up" in why else why
+        return text, (f"tell the user the key wasn't re-confirmed: {cap} was "
+                      "used up first")
+    return text, f"measure again (truequery init --from-db {connection} --measure)"
+
+
+def declared_unconfirmed(name: str, key, source: str, why: str
+                         ) -> tuple[str, str]:
+    """(why, fix) for a key a contract or dbt test declares that a verdict
+    would clear a finding on, when the data didn't confirm it."""
+    where = "a dbt test" if source == DBT else "a contract"
+    return (f"the key {name} ({', '.join(key)}) declared by {where} wasn't "
+            f"re-confirmed on the data, so it settles nothing: {why}",
+            "tell the user the key wasn't checked on the data, so nothing "
+            "here rests on it")
+
+
+def confirm_clear(runner, name: str, node, key, source: str, metrics: dict
+                  ) -> tuple[dict, str | None]:
+    """Before a verdict clears a finding on a table's key (an average
+    within the key, a COUNT(*) over a LEFT JOIN on it, a COUNT that counts
+    joined rows): the database's own key needs no check; a measured one
+    was re-confirmed already (`usable_key`); a key a contract or dbt test
+    declares is checked on the data first, inside the budget. (metrics,
+    None) when it may clear; (metrics, why not) when it may not, and then
+    the verdict is a not_verified warning, never a pass."""
+    if source in (CONTRACT, DBT):
+        return reconfirm(runner, name, node, key, {}, source)
+    return metrics, None
+
+
+def clear_refused(finding, name: str, key, metrics: dict, why: str):
+    """A finding a declared key would have cleared, after `confirm_clear`
+    said no. The key doesn't hold on the data: the finding stays (a
+    declared key may raise one), saying so. The check couldn't run: a
+    not_verified warning that the key wasn't re-confirmed, never a pass,
+    and not a finding either."""
+    source = metrics.get("key_source")
+    merged = {**finding.metrics, **metrics}
+    if "rows_now" in metrics:
+        where = "a dbt test" if source == DBT else "a contract"
+        return replace(finding, why=f"{finding.why} (the key {', '.join(key)} "
+                       f"declared by {where} doesn't hold on the data: {why})",
+                       metrics=merged)
+    text, fix = declared_unconfirmed(name, key, source, why)
+    return replace(finding, status="not_verified", why=text, fix=fix,
+                   metrics=merged)
+
+
+def not_reconfirmed(finding) -> bool:
+    """A warning that a key a verdict needed (measured, or declared before
+    it clears a finding) wasn't re-confirmed on the data."""
+    m = getattr(finding, "metrics", None) or {}
+    return (finding.status == "not_verified" and m.get("reconfirmed") is False
+            and m.get("key_source") in (MEASURED, CONTRACT, DBT))
+
+
+def usable_key(name: str, node, contract_keys, runner, prefer=None):
+    """(key, source, metrics, why not): the key the checks may rest a
+    verdict on (of several, the one `prefer` ranks first). A measured key
+    is re-confirmed first; one that isn't comes back with its reason, and
+    no verdict may use it."""
+    key, source = key_and_source(name, node, contract_keys, runner.adapter,
+                                 runner.dialect, prefer)
+    if not key:
+        return None, None, {}, None
+    if source != MEASURED:
+        return key, source, {"key_source": source}, None
+    metrics, why = reconfirm(runner, name, node, key,
+                             measured_info(contract_keys, name))
+    return key, source, metrics, why
+
+
+def pick_key(keys, prefer=None) -> tuple[str, ...]:
+    """One of a table's keys: the best ranked by `prefer`, ties (and no
+    `prefer`) going to the order the source gives them in (a contract's
+    order; the primary key before unique keys)."""
+    keys = [tuple(k) for k in keys if k]
+    if prefer is None or len(keys) < 2:
+        return keys[0]
+    return min(keys, key=lambda k: (prefer(k), keys.index(k)))
+
+
+def key_preference(shape, alias: str, aggs, window=None):
+    """How the fan-out check ranks a table's keys for this query: first a
+    key that the COUNTs over the table count (`COUNT(o.owner_id)` takes
+    `owner_id` over `email`), then one the GROUP BY (or the window's
+    PARTITION BY) holds, then the rest. Any of them is a key of the table,
+    so the measure is right with each; this picks the one the query's own
+    reading (W3-2's count of one picked entity, an average within a key)
+    is about."""
+    counted: set[str] = set()
+    for agg in aggs:
+        if isinstance(agg, exp.Count):
+            for col in agg.find_all(exp.Column):
+                if (col.table and col.table.lower() == alias) or (
+                        not col.table and len(shape.sources) == 1):
+                    counted.add(col.name.lower())
+
+    def rank(key) -> int:
+        cols = {k.lower() for k in key}
+        if counted and cols <= counted:
+            return 0
+        if _groups_hold_key(shape, alias, key, window):
+            return 1
+        return 2
+    return rank
+
+
+def _catalog_keys(name: str, node, bare: str, adapter,
+                  dialect: str) -> list[tuple[str, ...]]:
+    """The table's primary key, then its unique keys, as the catalog has
+    them ([] when it names none, or can't be read)."""
     relation = None
     try:
         resolve = getattr(adapter, "resolve_relation", None)
         if resolve is not None:
             relation = resolve(relation_sql(node, dialect))
             if relation is None:
-                return None
+                return []
             schema, _, table = relation.rpartition(".")
             metas = adapter.introspect_schema(schema=schema, tables=[table])
         else:
             metas = adapter.introspect_schema(tables=[bare])
     except Exception:  # noqa: BLE001 - no key is "not applicable", never a crash
-        return None
+        return []
     for meta in metas:
         if relation is not None:
             if meta.relation != relation:
@@ -1364,11 +1660,12 @@ def _key_for(name: str, node, contract_keys: dict, adapter,
             continue
         elif "." in name and meta.relation.lower() != name.lower():
             continue
-        if meta.primary_key:
-            return tuple(meta.primary_key)
-        if meta.unique_keys:
-            return tuple(meta.unique_keys[0])
-    return None
+        keys = [tuple(meta.primary_key)] if meta.primary_key else []
+        keys += [tuple(k) for k in meta.unique_keys or []
+                 if k and tuple(k) not in keys]
+        if keys:
+            return keys
+    return []
 
 
 def check_fanout(shape, runner, contract_keys, target, connection,
@@ -1496,6 +1793,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
         units.setdefault((alias, wkey), (window, []))[1].append(agg)
     flat = [(alias, agg) for alias, agg, _ in measures]
     failed_alias: set = set()
+    lookup_refused: set = set()
     keys: dict = {}
     for (alias, wkey), (window, aggs) in units.items():
         name, node = shape.sources.get(alias, (None, None))
@@ -1507,28 +1805,86 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                alias)
             continue
         if alias not in keys:
-            keys[alias] = _key_for(name, node, contract_keys, runner.adapter,
-                                   runner.dialect)
-        key = keys[alias]
+            # Of several keys, the one this query's COUNTs or GROUP BY are
+            # about (`key_preference`), never the first by name.
+            before = getattr(runner, "lookups_refused", 0)
+            keys[alias] = usable_key(
+                name, node, contract_keys, runner,
+                key_preference(shape, alias,
+                               [a for al, a in flat if al == alias], window))
+            if not keys[alias][0] and getattr(runner, "lookups_refused", 0) > before:
+                lookup_refused.add(alias)
+        key, source, kmetrics, unsure = keys[alias]
         if not key:
             failed_alias.add(alias)
+            if alias in lookup_refused:
+                # The read that tells which table the name is (for a dbt or
+                # measured key) wasn't sent: not "no key".
+                out.append(ResultFinding(
+                    FANOUT, "warning", "not_verified", target, connection,
+                    f"no key of {name} was re-confirmed: "
+                    f"{runner.budget_text()} before the key could be looked "
+                    "up" + tag,
+                    "tell the user the double-counting check didn't run on "
+                    f"{name}", scoped({"table": name})))
+                continue
             na(f"no confirmed key for {name}", name)
             continue
+        if unsure:
+            # A measured key that doesn't hold now, or couldn't be checked:
+            # a warning, never a finding or a pass.
+            failed_alias.add(alias)
+            why, fix = unconfirmed(name, key, kmetrics, unsure, connection)
+            out.append(ResultFinding(FANOUT, "warning", "not_verified", target,
+                                     connection, why + tag, fix, scoped({
+                                         "table": name, "key": list(key),
+                                         **kmetrics})))
+            continue
+        note = key_note(key, kmetrics)
         wtext = None if window is None else window_text(window)
         written = aggs   # as the query has them, for joinedrows below
-        if _groups_hold_key(shape, alias, key, window) and not _declared_key(
-                name, contract_keys):
+        if _groups_hold_key(shape, alias, key, window) and any(
+                isinstance(a, exp.Avg) for a in aggs):
             # Each group holds one row of the table: its repeats all carry
-            # the same value, so an average of them is that value.
-            aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
+            # the same value, so an average of them is that value. Only a
+            # key the data holds now proves that: the database's own, a
+            # measured one re-confirmed in this verify, or a declared one
+            # (a contract's, a dbt test's: not enforced) checked on the
+            # data first (`confirm_clear`).
+            cmetrics, cwhy = confirm_clear(runner, name, node, key, source,
+                                           kmetrics)
+            if cwhy and "rows_now" not in cmetrics:
+                # The check couldn't run (a limit, an error): a warning,
+                # never a pass, and not a finding either.
+                why, fix = declared_unconfirmed(name, key, source, cwhy)
+                out.append(ResultFinding(
+                    FANOUT, "warning", "not_verified", target, connection,
+                    why + tag, fix, scoped({"table": name, "key": list(key),
+                                            **cmetrics})))
+                continue
+            if cwhy:
+                # The key doesn't hold on the data: measured as before (a
+                # declared key may raise a finding), and the line says so.
+                where = "a dbt test" if source == DBT else "a contract"
+                kmetrics = cmetrics
+                if note.endswith(")"):
+                    # One bracket, not two in a row (review S8).
+                    note = note[:-1] + f"; it doesn't hold on the data: {cwhy})"
+                else:
+                    note += (f" (the key {', '.join(key)} declared by {where} "
+                             f"doesn't hold on the data: {cwhy})")
+            else:
+                kmetrics = cmetrics
+                note = key_note(key, kmetrics)
+                aggs = [a for a in aggs if not isinstance(a, exp.Avg)]
             if not aggs:
                 group = "group" if window is None else "partition"
                 out.append(ResultFinding(
                     FANOUT, "warning", "pass", target, connection,
                     f"no fan-out effect on {name}{at}: each {group} is one "
-                    f"{name} row, so AVG over it is that row's value",
+                    f"{name} row, so AVG over it is that row's value{note}",
                     "", scoped({"table": name, "key": list(key),
-                                "avg_within_key": True,
+                                **kmetrics, "avg_within_key": True,
                                 **({"window": wtext} if wtext else {})})))
                 continue
         sql = fanout_sql(shape, alias, key, runner.dialect, window)
@@ -1539,7 +1895,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                                      scoped({"table": name})))
             continue
         joined, distinct = (int(v or 0) for v in res.rows[0])
-        metrics = scoped({"table": name, "key": list(key),
+        metrics = scoped({"table": name, "key": list(key), **kmetrics,
                           "joined_rows": joined, "distinct_keys": distinct})
         if wtext:
             metrics["window"] = wtext
@@ -1555,7 +1911,7 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
                    f"rows for {_n(distinct)} distinct {name} ({keyname}){per}, "
                    f"so they are counted {ratio:.2f} times each on average; "
                    + _agg_effect([(alias, a) for a in aggs], alias, name,
-                                 wtext))
+                                 wtext) + note)
             # A COUNT beside an AVG stays a finding (joinedrows settles a
             # COUNT on its own), even when the AVG itself is exact.
             if cases is not None and all(isinstance(a, exp.Count)
@@ -1567,24 +1923,17 @@ def _check_scope(shape, runner, contract_keys, target, connection, cases,
             out.append(ResultFinding(FANOUT, "warning", "fail", target,
                                      connection, why,
                                      _fanout_fix(shape, alias, name, key,
-                                                 flat, window is not None),
+                                                 flat, window is not None,
+                                                 runner.dialect),
                                      metrics))
         else:
             out.append(ResultFinding(FANOUT, "warning", "pass", target,
                                      connection, f"no fan-out on {name}{at}"
-                                     + (f" ({wtext} window)" if wtext else ""),
-                                     "", metrics))
+                                     + (f" ({wtext} window)" if wtext else "")
+                                     + note, "", metrics))
     for note in notes:
         na(note)
     return None
-
-
-def _declared_key(name: str, contract_keys: dict) -> bool:
-    """The key comes from a contract, which the database doesn't enforce:
-    it may repeat in the data, so it proves no group is one row."""
-    bare = name.rpartition(".")[2]
-    return bool(contract_keys.get(name.lower())
-                or contract_keys.get(bare.lower()))
 
 
 def _groups_hold_key(shape, alias, key, window) -> bool:
@@ -1628,7 +1977,11 @@ def _agg_effect(measures, alias, name, window: str | None = None) -> str:
     return "; ".join(bits)
 
 
-def _fanout_fix(shape, alias, name, key, measures, window=False) -> str:
+_PLAIN_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+def _fanout_fix(shape, alias, name, key, measures, window=False,
+                dialect: str | None = None) -> str:
     others = [a for a in shape.sources if a != alias]
     used = set()
     select = shape.select
@@ -1640,7 +1993,11 @@ def _fanout_fix(shape, alias, name, key, measures, window=False) -> str:
     filtering = [a for a in others if a not in used]
     names = [shape.sources[a][0] or a for a in filtering]
     kinds = {type(a).__name__ for al, a in measures if al == alias}
-    keytext = ", ".join(f"{alias}.{k}" for k in key)
+    # A key column with a space or a capital is quoted as the database
+    # needs it (`b."Order ID"`).
+    keytext = ", ".join(exp.Column(
+        this=exp.to_identifier(k, quoted=not _PLAIN_NAME.fullmatch(k)),
+        table=exp.to_identifier(alias)).sql(dialect=dialect) for k in key)
     # Most databases have no COUNT(DISTINCT …) as a window.
     if kinds == {"Count"} and not window:
         return f"count each {name} row once: COUNT(DISTINCT {keytext})"
@@ -1649,6 +2006,98 @@ def _fanout_fix(shape, alias, name, key, measures, window=False) -> str:
                 f"FROM {', '.join(names)} …) instead of the join")
     return (f"pre-aggregate the joined table to one row per {name} key "
             f"({keytext}) in a CTE or subquery before the join")
+
+
+def declared_signature(clear: dict) -> list:
+    """The declared keys a static finding was cleared by (`report`'s)."""
+    from truequery import report
+    return report.declared_signature(clear)
+
+
+_CLEARED = {
+    "sql/group-by-bare-column": (
+        "the bare column is one value per group: the key of {table} ({key}) "
+        "is in the GROUP BY"),
+}
+
+
+def check_declared_clears(clears: list, runner, target, connection,
+                          contract_keys=None) -> list:
+    """With the data at hand, a static finding that only a declared key (a
+    contract's, a dbt test's, from schema YAML or the manifest) kept quiet
+    is decided by the live check on that key, inside the budget (owner,
+    2026-12-24): every key holds, a pass naming it "re-confirmed on the
+    data"; one doesn't hold, the static finding, saying so (a fail, so the
+    exit code is 1); a check can't run, the warning that the key wasn't
+    re-confirmed (exit code unchanged). One line per finding."""
+    out = []
+    for clear in clears:
+        rule = clear["rule"]
+        base = {"table": clear["keys"][0]["table"] if clear["keys"] else None,
+                "declared_clear": True, "static_line": clear.get("line"),
+                "declared_keys": declared_signature(clear)}
+        if rule == COUNT_STAR:
+            # Not checked on the data (the owner's split, 2026-12-28): a
+            # declared key keeps it quiet as offline, and the receipt says
+            # it wasn't checked against the data (W3-4b).
+            continue
+        held, refused = [], None
+        for k in clear["keys"]:
+            table, key, source = k["table"], tuple(k["key"]), k["source"]
+            node = None
+            if k.get("node"):
+                try:
+                    node = sqlglot.parse_one(k["node"], read=runner.dialect,
+                                             into=exp.Table)
+                except Exception:  # noqa: BLE001 - fall back to the name
+                    node = None
+            if node is None:
+                node = exp.to_table(table, dialect=runner.dialect)
+            metrics, why = (reconfirm(runner, table, node, key, {}, source)
+                            if key else ({"key_source": source,
+                                          "reconfirmed": False},
+                                         "no key columns were found"))
+            if why:
+                refused = (table, key, source, metrics, why)
+                break
+            held.append((table, key, metrics))
+        if refused is None:
+            table, key, metrics = held[0]
+            text = _CLEARED.get(rule, "the key of {table} ({key}) clears it").format(
+                table=table, key=", ".join(key),
+                join=clear["keys"][0].get("join") or "LEFT")
+            notes = "".join(key_note(k, m) for _, k, m in held)
+            out.append(ResultFinding(
+                rule, "error", "pass", target, connection, text + notes, "",
+                {**base, "key": list(key), **metrics,
+                 "replaces_static": True}))
+            continue
+        table, key, source, metrics, why = refused
+        where = "a dbt test" if source == DBT else "a contract"
+        if "rows_now" in metrics:
+            out.append(ResultFinding(
+                rule, "error", "fail", target, connection,
+                f"{clear['why']} (the key {table} ({', '.join(key)}) declared "
+                f"by {where} doesn't hold on the data: {why})", clear["fix"],
+                {**base, "key": list(key), **metrics}))
+        else:
+            text, fix = declared_unconfirmed(table, key, source, why)
+            out.append(ResultFinding(
+                rule, "error", "not_verified", target, connection, text, fix,
+                {**base, "key": list(key), **metrics}))
+    return out
+
+
+def declared_settled(checks) -> list:
+    """The static rules a declared key's check on the data settled in this
+    run (a pass from `check_declared_clears`),
+    each with the declared keys it was cleared by (`report.settled_token`),
+    for the session entry: the receipt then doesn't call them "not checked
+    against the data" while the file's text and those keys are the same."""
+    from truequery import report
+    return sorted({report.settled_token(c.rule, (c.metrics or {}).get("declared_keys"))
+                   for c in checks if c.status == "pass"
+                   and (getattr(c, "metrics", None) or {}).get("declared_clear")})
 
 
 def check_grain(result, runner, sql, grain, target, connection) -> ResultFinding:
@@ -1870,7 +2319,8 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
                metrics=None, allow_empty: bool = False,
                assertion_file: bool = False,
                contracts: dict | None = None,
-               reconcile: list | None = None) -> tuple[list, list]:
+               reconcile: list | None = None,
+               declared_clears: list | None = None) -> tuple[list, list]:
     """(findings, extra query records as a ProbeLog, whose `summary` has the
     probe count and time). `started` is when the original
     query began, so the extra queries use what's left of the time cap.
@@ -1882,13 +2332,18 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     tell which columns are pii (their values are never shown). `reconcile`
     is `declared_reconciles(...)`: each entry runs as
     `result/row-reconciliation`, with the id
-    `contract:<dataset>:reconciles_with:<against>`."""
+    `contract:<dataset>:reconciles_with:<against>`.
+    `declared_clears` are the static findings a declared key alone kept
+    quiet (engine's `declared_clears`): each is decided on the data
+    (`check_declared_clears`), except `sql/count-star-after-left-join`,
+    which stays the static rule."""
     from dataclasses import replace
     from truequery import answercheck as AC
     from truequery import declared as D
     dialect = adapter.dialect
     shape = parse_shape(sql, dialect)
     runner = Runner(adapter, dialect, max_rows, timeout_ms, started)
+    runner.adopt(getattr(contract_keys, "catalog", None))
     pii_cache: dict = {}
 
     # A file that builds a dataset: what that dataset's contract marks, and
@@ -1965,6 +2420,9 @@ def run_checks(adapter, sql: str, result, *, target: str, connection: str,
     check_deferred(deferred, runner, contract_keys, target, connection,
                    counted, fanout)
     findings = fanout + findings
+    if declared_clears:
+        findings += check_declared_clears(declared_clears, runner, target,
+                                          connection, contract_keys)
     if counted:
         from truequery import joinedrows
         joinedrows.settle(findings, counted, runner, contract_keys, catalog)
@@ -2212,7 +2670,7 @@ def _declares_reconciles(path: str) -> bool:
     """Whether a contract file that doesn't load still has a top-level
     `reconciles_with:` (wording only: what didn't run)."""
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             return any(line.startswith("reconciles_with:") for line in handle)
     except (OSError, UnicodeDecodeError):
         return False
@@ -2426,8 +2884,7 @@ def hidden_keys(sides, dialect: str, keys, contracts: dict) -> bool | str:
 def _cell(value) -> str:
     if value is None:
         return "NULL"
-    text = str(value).replace("\r", "\\r").replace("\n", "\\n").replace(
-        "\t", "\\t")
+    text = shellarg.shown(str(value))  # \n, \r, \t and the rest escaped
     return text if len(text) <= CELL_WIDTH else text[:CELL_WIDTH - 1] + "…"
 
 
@@ -2453,7 +2910,7 @@ def render_result_table(result, masked: set[int], contracts=None) -> str:
     elif masked:
         title += (f"; {PII_MASK} = a column a contract marks pii, or one "
                   "that can't be told apart from it")
-    header = [str(c) for c in result.columns]
+    header = [shellarg.shown(str(c)) for c in result.columns]
     body = [[PII_MASK if i in masked else _cell(v) for i, v in enumerate(row)]
             for row in result.rows[:RESULT_ROWS]]
     widths = [max([len(h)] + [len(r[i]) for r in body])

@@ -191,7 +191,72 @@ top [result/null-input-column] tracks.elevation is NULL in all 12 rows: WHERE el
 ```
 
 `result/join-fanout` fails when a join repeats a table's rows and the query
-adds up, averages or counts that table's columns. A `COUNT` of the table's
+adds up, averages or counts that table's columns. It needs the table's key,
+taken in this order: a confirmed contract, the database's own primary or
+unique key, a `unique` test in the project's dbt manifest
+([dbt.md](dbt.md)), then a key measured by `truequery init --from-db
+--measure`, which is checked on the data again before each use
+([databases.md](databases.md#measured-facts-sqlite-and-mysql));
+`key_source` in `--json` and the evidence says which. When that source
+gives the table several keys, the check takes the one the query's `COUNT`
+counts, else one its `GROUP BY` holds, else the first, and names it.
+
+**Declared keys raise, checked keys clear.** A key from a contract or a
+dbt test is used as declared to find a double count. It clears a finding
+only after one counting query checks it on the data (every row has a
+value, no two share one), inside the checks' budget of extra queries:
+the `AVG` within the key below and the `COUNT` of joined rows below
+(not `COUNT(*)` over an outer join: below). The pass line then says
+"re-confirmed on the data now over N rows". When the key doesn't hold, nothing is
+cleared: the finding stays and says so. When that query can't run (a
+limit), the check is a warning that the key wasn't re-confirmed, never a
+pass and not a finding. The database's own key needs no check; a measured
+key is checked before any use.
+
+A declared key can keep a static rule quiet:
+`sql/count-star-after-left-join` (a `LEFT JOIN` on the key) and
+`sql/group-by-bare-column` (the key in the `GROUP BY`). Offline (`detect`,
+`review`, pre-commit) they trust the key, and say so in one line (the
+per-edit hook trusts it too, and says nothing):
+
+```
+Not checked  sql/count-star-after-left-join on share.sql:1 (key colours (id) from a contract): cleared by a declared key, not checked against the data.
+```
+
+For `sql/group-by-bare-column`, `verify --query` and the hook's own result
+checks check the key on the data first: it holds, a pass line that says
+"re-confirmed on the data"; it repeats, the static finding, exit 1; the
+check can't run, the warning that the key wasn't re-confirmed. `review`
+leaves the offline line out for a file whose current text and declared
+keys such a check settled. In `verify --json`, a static finding raised
+this way is listed in `result_checks` under its own rule name, with
+`metrics.declared_clear: true` and `metrics.static_line`;
+`static_findings` doesn't list it again.
+
+`sql/count-star-after-left-join` isn't checked on the data. In `verify
+--query` and the hook it is the static rule, as in `detect`: a key in the
+database or a measured key doesn't change it, and a contract's or dbt
+test's key on the joined table's `ON` columns keeps it quiet as offline.
+`verify --query` then prints the same offline line (and lists it under
+`declared_clears` in `--json`) and, because the key wasn't checked against
+the data, a warning with it (`Warning` in the receipt, `warnings` in
+`--json`; the exit code doesn't change). The warning names each table and
+all its key columns and says what to check. `COUNT(*)` there counts the
+kept side's rows, which is right only if the key holds in the data (if it
+repeats, the join repeats rows), and only if those rows are what you meant
+to count (to count the joined table's rows, count its key column). For
+example:
+
+```
+Warning      sql/count-star-after-left-join on q.sql:1 (key regions (rcode) from a contract): cleared by a declared key, not checked against the data. Before relying on this count, check that regions (rcode) has no repeated values in the data, or ask the user; if you meant to count regions rows, count its key column rcode instead of COUNT(*).
+```
+
+The end-of-turn hook says the same warning once per file text, without
+blocking; the per-edit hook says nothing new. Over MCP,
+`truequery_verify_query`'s first line says there is a warning. A `RIGHT JOIN` is read the other way round: its left side is
+the one that can be NULL.
+
+A `COUNT` of the table's
 key can also be how people write "count the joined rows". That passes when
 the query gives a sign and the data confirms it:
 
@@ -241,12 +306,10 @@ that also groups (`SUM(SUM(x)) OVER ()`), which adds up the groups, not
 the table's rows; the grouped aggregates beside it are checked. `STDDEV`
 and `VARIANCE` are weighted by repeated rows as `AVG` is, and say so. `MIN`,
 `MAX` and `COUNT(*)` aren't measured, as a window or grouped. An `AVG`
-over a table whose key (from the database: a primary or unique key) is in
-the `GROUP BY` or `PARTITION BY` passes: each group holds one of its rows,
-so the average is that row's value (not `STDDEV` or `VARIANCE`: the
-sample forms give NULL for one row and 0 for its repeats). A key from a
-contract alone isn't
-enough there: the database doesn't enforce it. A window
+over a table whose key is in the `GROUP BY` or `PARTITION BY` passes: each
+group holds one of its rows, so the average is that row's value (not
+`STDDEV` or `VARIANCE`: the sample forms give NULL for one row and 0 for
+its repeats). A window
 beside a function TrueQuery doesn't know isn't measured: the function may
 be an aggregate.
 

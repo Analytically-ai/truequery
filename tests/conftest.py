@@ -8,16 +8,51 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "plugin", "engi
 import pytest
 
 
+_HOME_VARS = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+_SESSION = {}
+
+
+def _point_home_at(env, home):
+    env["HOME"] = env["USERPROFILE"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["XDG_CACHE_HOME"] = str(home / ".cache")
+
+
+def pytest_configure(config):
+    """The whole test session, collection and child processes included, gets
+    a home folder of its own, so nothing reaches the developer's real
+    ~/.claude, user config or user cache (facts stores, session markers),
+    even where a test undoes its own environment changes."""
+    import pathlib
+    import tempfile
+    _SESSION["before"] = {k: os.environ.get(k) for k in _HOME_VARS}
+    _SESSION["home"] = pathlib.Path(tempfile.mkdtemp(prefix="truequery-tests-home-"))
+    _point_home_at(os.environ, _SESSION["home"])
+
+
+def pytest_unconfigure(config):
+    import shutil
+    for k, v in _SESSION.pop("before", {}).items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    home = _SESSION.pop("home", None)
+    if home is not None:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
-def isolated_home(tmp_path_factory, monkeypatch):
-    """Never read or write the developer's real ~/.claude, user config or
-    user cache (the hook's session markers)."""
+def isolated_home(tmp_path_factory):
+    """Each test also gets a fresh home folder. Its own MonkeyPatch, so a test
+    that calls `monkeypatch.undo()` can't put the real home back."""
     home = tmp_path_factory.mktemp("home")
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
-    return home
+    with pytest.MonkeyPatch.context() as mp:
+        for k, v in (("HOME", home), ("USERPROFILE", home),
+                     ("XDG_CONFIG_HOME", home / ".config"),
+                     ("XDG_CACHE_HOME", home / ".cache")):
+            mp.setenv(k, str(v))
+        yield home
 
 
 @pytest.fixture

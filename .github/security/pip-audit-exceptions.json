@@ -1,0 +1,4 @@
+{
+  "format": "One entry per advisory: {id, package, reason, expires (YYYY-MM-DD)}. Expired entries fail CI. No blanket ignores.",
+  "exceptions": []
+}

@@ -845,14 +845,23 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     """The first line for `truequery_verify_query` and
     `truequery_verify_schema`, from the CLI's own text. ``isError`` only
     when nothing could run: refused, no connection, or the query failed."""
-    warn = ("; warning: the connection's role can write (see Warning below)"
-            if "role that can write" in out + err else "")
+    warn = next((f"; warning: the connection's role {what} (see Warning below)"
+                 for what in ("can write", "can do more than read")
+                 if f"role that {what}" in out + err), "")
+    # Until W3-4b: a COUNT(*) only a declared key keeps quiet (MCP clients
+    # have no end-of-turn hook, so this receipt is where they see it).
+    from truequery.report import DECLARED_CLEAR
+    if any(ln.startswith("Warning ") and DECLARED_CLEAR in ln
+           for ln in out.splitlines()):
+        warn += ("; warning: a declared key, not the data, keeps a COUNT(*) "
+                 "over an outer join quiet (see Warning below)")
     if _DATA_MD_WRITE_ROLE in err:
         return "not run: " + AGENT_WRITE_ROLE_NOTE, True
-    if "the role can write, so TrueQuery won't use it" in err:
-        return ("not run: the connection's role can write, so TrueQuery "
-                "won't use it: give the user the fix below; don't change "
-                "DATA.md or their config yourself: tell the user"), True
+    for what in ("can write", "can do more than read"):   # Postgres
+        if f"the role {what}, so TrueQuery won't use it" in err:
+            return (f"not run: the connection's role {what}, so TrueQuery "
+                    "won't use it: give the user the fix below; don't change "
+                    "DATA.md or their config yourself: tell the user"), True
     if "the user can do more than read its data, so TrueQuery won't use it" in err:  # MySQL
         return ("not run: the connection's user can do more than read its "
                 "data, so TrueQuery won't use it: give the user the fix "
@@ -891,6 +900,10 @@ def _database_status(tool_name: str, exit_code: int, out: str,
     from truequery import resultcheck as RC
     not_checked = sum(1 for ln in out.splitlines()
                       if ln.startswith("Not checked  result/"))
+    # A key that wasn't re-confirmed, or a check a limit stopped: under
+    # "Not verified" (review S6).
+    not_verified = sum(1 for ln in out.splitlines()
+                       if ln.startswith("Not verified "))
     capped = "\nStopped      retry cap reached" in out
     # Every check that ran: the six, the metric check when it ran, and one
     # per reconciles_with comparison (each says it was declared, under
@@ -917,6 +930,9 @@ def _database_status(tool_name: str, exit_code: int, out: str,
                     "applied to it (see Not checked below)" + warn), False
         tail = ("; not everything checked: see Not checked below"
                 if not_checked else "")
+        if not_verified:
+            tail += ("; some checks couldn't be settled: see Not verified "
+                     "below")
         if "\nExcepted     " in out:
             tail += ("; an exception in a contract or metric file covers a "
                      "finding (see Excepted below)")
@@ -1237,6 +1253,8 @@ def _jail(real_root: str):
     - ``.truequery/ignores.json``, the dbt YAML next to a model
       (``_yaml_unique_key``), the stack markers and project YAML
       (``detect_stack``, ``_read_yaml_file``) when they link out;
+    - a dbt ``manifest.json`` (``keylookup._manifest_at``) whose real
+      path is outside the root;
     - the upward lookups (``keylookup._nearest``) stop at the root.
     The CLI never enters this, so its behaviour is unchanged. Entering it
     while another thread holds it raises ``RuntimeError``."""
@@ -1269,6 +1287,7 @@ def _jail(real_root: str):
     orig_yaml_unique_key = PC._yaml_unique_key
     orig_detect_stack = P.detect_stack
     orig_read_yaml_file = P._read_yaml_file
+    orig_manifest_at = keylookup._manifest_at
 
     def lexically_inside(path: str) -> bool:
         try:
@@ -1385,6 +1404,16 @@ def _jail(real_root: str):
             return None
         return orig_read_yaml_file(path)
 
+    def jailed_manifest_at(path: str, max_bytes: Any = None,
+                           shown: str | None = None):
+        # A dbt manifest (or its target/ folder) linking out of the root
+        # gives no keys: the checks say "no confirmed key" instead.
+        if not inside(path):
+            from truequery import dbtmanifest
+            _record_outside(skipped, path, real_root)
+            raise dbtmanifest.ManifestError(f"{shown or path} {_OUTSIDE_MARK}")
+        return orig_manifest_at(path, max_bytes, shown)
+
     def counting_run(*args: Any, **kwargs: Any):
         results = orig_run(*args, **kwargs)
         stats["files"] = sum(1 for r in results if r.kind != "macro")
@@ -1411,6 +1440,7 @@ def _jail(real_root: str):
         patch(PC, "_yaml_unique_key", jailed_yaml_unique_key)
         patch(P, "detect_stack", jailed_detect_stack)
         patch(P, "_read_yaml_file", jailed_read_yaml_file)
+        patch(keylookup, "_manifest_at", jailed_manifest_at)
         yield skipped, stats
     finally:
         for mod, name, value in reversed(saved):
@@ -1791,6 +1821,9 @@ class MCPServer:
         }
 
     def _crash_result(self, tool_name: str, exc: BaseException) -> dict[str, Any]:
+        # Here, not at the top: importing the server must not load the
+        # database adapters (tests/test_offline_guards.py).
+        from truequery.adapters import errors as adapter_errors
         traceback.print_exception(type(exc), exc, exc.__traceback__,
                                   file=self.stderr)
         self.stderr.flush()
@@ -1799,7 +1832,7 @@ class MCPServer:
                 "type": "text",
                 "text": (
                     f"internal error running {tool_name}: "
-                    f"{type(exc).__name__}: {exc} "
+                    f"{adapter_errors.scrub(exc)} "
                     "(details written to stderr)"
                 ).replace("\n", " "),
             }],

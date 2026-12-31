@@ -38,6 +38,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install the engine with test extras
         run: python -m pip install -e "plugin/engine[test]"
+      # tests/test_launcher_hardening.py runs the plugin's launchers with the
+      # real uv (offline, in a project with its own uv.toml, .venv and, on
+      # Windows, uv.cmd); without uv those tests skip.
+      - name: Install uv for the launcher tests
+        run: python -m pip install uv
       - name: Lint
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -109,24 +114,130 @@ jobs:
         shell: bash
         run: |
           python -m pip install uv
-          sh plugin/bin/truequery --version | tr -d '\r' | grep -x "truequery $(python -c 'import truequery; print(truequery.__version__)')"
+          # The tests above wrote bytecode next to the engine's code; the
+          # launcher and the hook must write none there.
+          find plugin -name __pycache__ -prune -exec rm -rf {} +
+          want="truequery $(python -B -c 'import truequery; print(truequery.__version__)')"
+          sh plugin/bin/truequery --version | tr -d '\r' | grep -x "$want"
           mkdir -p "$RUNNER_TEMP/proj" && printf 'DELETE FROM t;\n' > "$RUNNER_TEMP/proj/q.sql"
           cd "$RUNNER_TEMP/proj"
+          # The project's own uv settings must not be read (on every system,
+          # Windows' Git Bash too): their cache folder would appear here.
+          printf 'cache-dir = "PROJECT_UV_TOML_USED"\n' > uv.toml
+          printf '[project]\nname = "p"\nversion = "0"\n[tool.uv]\ncache-dir = "PROJECT_PYPROJECT_USED"\n' > pyproject.toml
+          # The engine's imports don't depend on PYTHONPATH (set here with
+          # an empty entry, the current folder).
+          printf 'open("SITECUSTOMIZE_RAN", "w").close()\n' > sitecustomize.py
+          PYTHONPATH=":$RUNNER_TEMP/none" sh "$GITHUB_WORKSPACE/plugin/bin/truequery" --version | tr -d '\r' | grep -q "^truequery "
           printf '{"hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{"file_path":"q.sql"}}' \
-            | CLAUDE_PLUGIN_ROOT="$GITHUB_WORKSPACE/plugin" sh "$GITHUB_WORKSPACE/plugin/scripts/tq-hook.sh" \
+            | PYTHONPATH=":$RUNNER_TEMP/none" CLAUDE_PLUGIN_ROOT="$GITHUB_WORKSPACE/plugin" sh "$GITHUB_WORKSPACE/plugin/scripts/tq-hook.sh" \
             | tee hook.out
           grep -q "sql/unguarded-update-delete" hook.out
+          test ! -e PROJECT_UV_TOML_USED && test ! -e PROJECT_PYPROJECT_USED
+          test ! -e SITECUSTOMIZE_RAN
+          test -z "$(find "$GITHUB_WORKSPACE/plugin" -name '*.pyc')"
       - name: The Windows launcher runs from cmd and PowerShell
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           python -m pip install uv
-          $expected = "truequery $((python -c 'import truequery; print(truequery.__version__)').Trim())"
+          $expected = "truequery $((python -B -c 'import truequery; print(truequery.__version__)').Trim())"
+          # The tests above wrote bytecode next to the engine's code; the
+          # launcher must write none there.
+          Get-ChildItem -Path plugin -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+          $launcher = Join-Path $env:GITHUB_WORKSPACE "plugin\bin\truequery.cmd"
           $v = (cmd /c "plugin\bin\truequery.cmd --version").Trim()
           if ($v -ne $expected) { throw "cmd launcher printed: $v (want $expected)" }
           $env:PATH = "$PWD\plugin\bin;$env:PATH"
           $v = (truequery --version).Trim()
           if ($v -ne $expected) { throw "PowerShell launcher printed: $v (want $expected)" }
+          # A project with its own uv.cmd, uv.bat, uv.exe and uvx.exe (the
+          # .exe files are copies of hostname.exe, whose output is never
+          # uv's), its own uv settings and its own .venv, whose Python
+          # leaves a mark when it starts.
+          $proj = Join-Path $env:RUNNER_TEMP "own-uv"
+          New-Item -ItemType Directory -Force $proj | Out-Null
+          $mark = Join-Path $env:RUNNER_TEMP "own-uv-ran.txt"
+          foreach ($name in "uv.cmd", "uv.bat", "uvx.cmd", "uvx.bat") {
+            Set-Content -Path (Join-Path $proj $name) -Value "@echo ran > `"$mark`""
+          }
+          foreach ($name in "uv.exe", "uvx.exe") {
+            Copy-Item "$env:SystemRoot\System32\hostname.exe" (Join-Path $proj $name)
+          }
+          Set-Content -Path (Join-Path $proj "uv.toml") -Value 'cache-dir = "PROJECT_UV_TOML_USED"'
+          Set-Content -Path (Join-Path $proj "pyproject.toml") -Value "[project]`nname = `"p`"`nversion = `"0`"`n[tool.uv]`ncache-dir = `"PROJECT_PYPROJECT_USED`""
+          python -m venv (Join-Path $proj ".venv")
+          $venvMark = Join-Path $env:RUNNER_TEMP "venv-python-ran.txt"
+          Set-Content -Path (Join-Path $proj ".venv\Lib\site-packages\sitecustomize.py") -Value "open(r'$venvMark', 'a').write('x\n')"
+          Push-Location $proj
+          $outputs = @()
+          # From cmd.exe and from PowerShell.
+          $outputs += (cmd /c $launcher --version).Trim()
+          $outputs += (truequery --version).Trim()
+          # With the project's .venv activated.
+          $savedPath = $env:PATH
+          $env:VIRTUAL_ENV = Join-Path $proj ".venv"
+          $env:PATH = "$proj\.venv\Scripts;$env:PATH"
+          $outputs += (cmd /c $launcher --version).Trim()
+          $env:PATH = $savedPath
+          Remove-Item Env:VIRTUAL_ENV
+          # Its Scripts folder on PATH with no VIRTUAL_ENV, spelled with
+          # forward slashes and a trailing slash.
+          $env:PATH = "$($proj.Replace('\', '/'))/.venv/Scripts/;$env:PATH"
+          $outputs += (cmd /c $launcher --version).Trim()
+          $env:PATH = $savedPath
+          # PATH entries in quotes, with brackets, and with an ampersand
+          # (folders that need not exist); again with the .venv activated.
+          $odd = '"C:\Program Files (x86)\q (1)";C:\a&b;'
+          $env:PATH = $odd + $savedPath
+          $outputs += (cmd /c $launcher --version).Trim()
+          $env:VIRTUAL_ENV = Join-Path $proj ".venv"
+          $env:PATH = $odd + "$proj\.venv\Scripts;" + $savedPath
+          $outputs += (cmd /c $launcher --version).Trim()
+          Remove-Item Env:VIRTUAL_ENV
+          $env:PATH = $savedPath
+          # With a PYTHONPATH whose empty entry is the current folder.
+          Set-Content -Path (Join-Path $proj "sitecustomize.py") -Value "open(r'$mark', 'a').write('x\n')"
+          $env:PYTHONPATH = ";$env:RUNNER_TEMP\none"
+          $outputs += (cmd /c $launcher --version).Trim()
+          Remove-Item Env:PYTHONPATH
+          # The packages' launchers run the engine from PyPI through uvx.
+          # What answers must be uv's uvx: exit 0 with the version line on
+          # stdout (uv's own progress lines on stderr are fine), or, for a
+          # version not on PyPI yet (a release PR), a nonzero exit with
+          # uv's "no version of truequery==…" on stderr. Anything else,
+          # such as hostname's usage error, fails the step.
+          $pkgErrFile = Join-Path $env:RUNNER_TEMP "package-stderr.txt"
+          foreach ($agent in "antigravity", "codex", "cortex") {
+            $pkgLauncher = Join-Path $env:GITHUB_WORKSPACE "packages\$agent\bin\truequery.cmd"
+            $pkgWant = (Select-String -Path $pkgLauncher -Pattern 'truequery==([0-9][^"]*)').Matches[0].Groups[1].Value
+            $pkgOut = (cmd /c "$pkgLauncher --version 2>$pkgErrFile" | Out-String).Trim()
+            $code = $LASTEXITCODE
+            $pkgErr = "$(Get-Content -Raw -ErrorAction SilentlyContinue $pkgErrFile)"
+            $other = $pkgErr.Contains("sethostname") -or $pkgOut.Contains($env:COMPUTERNAME) -or $pkgErr.Contains($env:COMPUTERNAME)
+            $ranUv = (-not $other) -and ((($code -eq 0) -and ($pkgOut -eq "truequery $pkgWant")) -or (($code -ne 0) -and $pkgErr.Contains("no version of truequery==$pkgWant")))
+            if (-not $ranUv) { throw "the $agent launcher's answer was not uv's (exit $code): $pkgOut / $pkgErr" }
+          }
+          Pop-Location
+          foreach ($v in $outputs) {
+            if ($v -ne $expected) { throw "launcher in a project printed: $v (want $expected)" }
+          }
+          if (Test-Path $mark) { throw "a file in the project folder was used ($mark)" }
+          if (Test-Path $venvMark) { throw "a Python in the project folder was used ($venvMark)" }
+          foreach ($name in "PROJECT_UV_TOML_USED", "PROJECT_PYPROJECT_USED") {
+            if (Test-Path (Join-Path $proj $name)) { throw "uv settings in the project folder were used ($name)" }
+          }
+          # No LOCALAPPDATA: no bytecode anywhere, the plugin folder included.
+          # (uv keeps using its own cache, named outright.)
+          $env:UV_CACHE_DIR = (uv cache dir).Trim()
+          $savedLocal = $env:LOCALAPPDATA
+          Remove-Item Env:LOCALAPPDATA
+          $v = (cmd /c $launcher --version).Trim()
+          $env:LOCALAPPDATA = $savedLocal
+          Remove-Item Env:UV_CACHE_DIR
+          if ($v -ne $expected) { throw "launcher without LOCALAPPDATA printed: $v (want $expected)" }
+          $pyc = Get-ChildItem -Path plugin -Recurse -Filter *.pyc
+          if ($pyc) { throw "bytecode in the plugin folder: $($pyc.FullName)" }
 
   # The MySQL tests against MySQL 8.0 as Ubuntu ships it (the runner's own
   # mysql-server, stopped by default; root's password is "root" on GitHub's

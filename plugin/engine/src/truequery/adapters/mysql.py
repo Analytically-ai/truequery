@@ -892,7 +892,7 @@ class MySQLAdapter:
                     f"the query ran longer than {timeout_ms} ms and was "
                     "stopped", code=code) from None
             raise errors.QueryFailed(
-                errors.scrub(exc), code=code,
+                errors.scrub(exc, sql=sql), code=code,
                 unknown=errors.unknown_name(exc, sql)) from None
         finally:
             self._end()

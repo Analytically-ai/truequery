@@ -28,6 +28,8 @@ import time
 from dataclasses import dataclass, field
 
 from truequery import project as P
+from truequery import shellarg as SA
+from truequery import projectread as PR
 
 # One hard time cap per hook event, for every query and probe it runs.
 HOOK_TIME_CAP_MS = 5_000
@@ -316,6 +318,21 @@ class Deadline:
         return int((self.end - time.monotonic()) * 1000)
 
 
+def _declared_clears(root: str, rel: str | None, sql: str, kind: str) -> list:
+    """The static findings a declared key alone keeps quiet in `sql`
+    (engine's `declared_clears`), or [] when the project declares no key:
+    the static pass runs again only then."""
+    from truequery import keylookup
+    path = os.path.join(root, rel) if rel else "<input>"
+    if not keylookup.declared_keys_for(path, root=root):
+        return []
+    from truequery import engine as E
+    from truequery import settings as S
+    return E.check_file_full(path, dialect=kind,
+                             settings=S.effective(root=root).check_map(),
+                             text=sql, root=root)[3]
+
+
 def run_check(root: str, cfg: dict, session: dict, *, connection: str,
               sql: str, rel: str | None, deadline: Deadline) -> Outcome:
     """Run `verify --query`'s result checks on `sql` (the file `rel`, or
@@ -351,6 +368,9 @@ SKIP_WORDS = {
                               "stopped a check"),
     "a declared reconcile undecided": ("a comparison declared in "
                                        "reconciles_with couldn't be decided"),
+    "a measured key not re-confirmed": ("a measured key it needed doesn't "
+                                        "hold now, or couldn't be checked "
+                                        "again"),
 }
 
 
@@ -358,7 +378,8 @@ SKIP_WORDS = {
 # limit or an undecided declared comparison would stop it the same way and
 # cost the hook's whole time cap on every run. The file stays unrecorded,
 # so Stop still names it (it tries once per turn chain).
-_STOPPED = ("a cap stopped a check", "a declared reconcile undecided")
+_STOPPED = ("a cap stopped a check", "a declared reconcile undecided",
+            "a measured key not re-confirmed")
 
 
 def _stopped_before(session: dict, rel: str, sql: str) -> bool:
@@ -409,7 +430,7 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         from truequery import verify as V
         if not V.duckdb_status()["installed"]:
             return Outcome("not_run", reason="DuckDB isn't installed")
-    from truequery import adapters
+    from truequery import adapters, keylookup
     contracts, _ = P.load_contracts_reporting(root)
     auto = RC.auto_facts(root, sql, kind, rel, contracts)
     reconcile_plans = RC.declared_reconciles(root, sql, kind, rel, contracts)
@@ -427,13 +448,21 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
             return Outcome("not_run", reason="the query couldn't run")
         checks, extra = RC.run_checks(
             adapter, sql, result, target=rel or INLINE, connection=connection,
-            contract_keys=RC.contract_keys(contracts),
+            # Measured keys come last: the facts file is read only for a
+            # table nothing else gives a key (facts.py, read only).
+            contract_keys=keylookup.result_keys(root, rel, contracts, None, sql,
+                                                kind, adapter, connection,
+                                                connections),
             grains=RC.plan_grains([(auto.grain["cols"], auto.grain["decl"])]
                                   if auto.grain else [], None),
             dataset=None, expect_rows=False, max_rows=max_rows,
             timeout_ms=timeout_ms, started=started, metrics=auto.metrics,
             allow_empty=False, assertion_file=RC.is_assertion_path(rel),
-            contracts=contracts, reconcile=reconcile_plans)
+            contracts=contracts, reconcile=reconcile_plans,
+            # A static finding only a declared key kept quiet is decided
+            # on the data here, as verify --query does (COUNT(*) over an
+            # outer join stays the static rule: the owner's split).
+            declared_clears=_declared_clears(root, rel, sql, kind))
         checks = RC.note_auto(checks, auto)
     finally:
         adapter.close()
@@ -455,10 +484,14 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     # clean pass either.
     undecided = any(c.rule == RC.RECONCILE and c.status == "not_verified"
                     for c in checks)
+    # Nor is a key a verdict needed that doesn't hold now, or couldn't be
+    # checked: a measured one, or a declared one before it clears a finding
+    # (that one only when its check can't run, which is a cap: said as one).
+    unconfirmed = any(RC.not_reconfirmed(c) for c in checks)
     sha = RC.sql_sha256(sql)
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     entry = None
-    if not open_slugs and (capped or undecided):
+    if not open_slugs and (capped or undecided or unconfirmed):
         # Not every check ran: not a clean pass (Stop keeps its nudge).
         status = "not_run"
     else:
@@ -471,6 +504,11 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
         entry["by"] = "hook"
         if capped:
             entry["capped"] = True
+        settled = RC.declared_settled(checks)
+        if settled:
+            entry["declared_settled"] = settled
+        else:
+            entry.pop("declared_settled", None)
         entries[rel] = entry
     queries = [{"purpose": "query", "bytes_scanned": result.bytes_scanned,
                 "duration_ms": result.duration_ms}] + list(extra)
@@ -493,10 +531,17 @@ def _run_check(root, cfg, session, *, connection, sql, rel, deadline):
     if status != "finding":
         return Outcome(status, entry=entry, reason=(
             "a cap stopped a check" if capped else
-            "a declared reconcile undecided" if status == "not_run" else ""))
-    return Outcome("finding", lines=_finding_lines(
-        failing, open_slugs, rel, connection, entry, waived),
-        open_slugs=open_slugs, entry=entry)
+            "a declared reconcile undecided" if status == "not_run" and undecided
+            else "a measured key not re-confirmed" if status == "not_run"
+            else ""))
+    # A finding resting on a key from the dbt manifest says so, and says
+    # when the manifest is older than the project's files.
+    keyed = [f"[TrueQuery] {line}" for line in keylookup.key_lines(
+        root, rel, [c for c in failing if c.rule in open_slugs], stale=True)]
+    lines = _finding_lines(failing, open_slugs, rel, connection, entry, waived)
+    # Before the last line, which says what to do.
+    lines[-1:-1] = keyed
+    return Outcome("finding", lines=lines, open_slugs=open_slugs, entry=entry)
 
 
 def _computed_or_sorted(sql: str, dialect: str, columns: list[str]
@@ -663,24 +708,26 @@ def _finding_lines(failing, open_slugs, rel, connection, entry,
         tag = D.finding_tag(c, waived) if waived is not None else ""
         # Each part on its own: an apostrophe in the why and one in the
         # fix must not read as one long quoted literal.
-        lines.append(_short_literals(f"[TrueQuery] {label} [{c.rule}] {c.why}")
-                     + tag + (f" (fix: {_short_literals(c.fix)})"
-                              if c.fix else ""))
-        lines.extend(_short_literals(f"  {line}") for line in c.display)
+        # And each on one line, whatever a file name or a value holds.
+        lines.append(SA.shown(
+            _short_literals(f"[TrueQuery] {label} [{c.rule}] {c.why}")
+            + tag + (f" (fix: {_short_literals(c.fix)})" if c.fix else "")))
+        lines.extend(SA.shown(_short_literals(f"  {line}"))
+                     for line in c.display)
     if entry is not None and entry.get("cap_reached"):
         lines.append("[TrueQuery] " + RC.CAP_MESSAGE.format(cap=RC.RETRY_CAP)
                      + ".")
     elif rel is not None:
-        lines.append(
+        lines.append(SA.shown(
             f"[TrueQuery] checked the result of {rel} read-only on connection "
             f"{connection} (attempt {RC.shown_attempt(entry['attempts'])}/"
             f"{RC.RETRY_CAP}): fix the query and run it again, or tell the "
-            "user if this result is intended.")
+            "user if this result is intended."))
     else:
-        lines.append(
+        lines.append(SA.shown(
             f"[TrueQuery] checked the result of this inline query read-only "
             f"on connection {connection}: fix the query and run it again, or "
-            "tell the user if this result is intended.")
+            "tell the user if this result is intended."))
     return lines
 
 
@@ -710,7 +757,7 @@ def post_tool_use(root: str, cfg: dict, session: dict, command, workdir
                 continue
             rel = P._rel(real, real_root)
             try:
-                with open(real, encoding="utf-8") as handle:
+                with PR.open_text(real) as handle:
                     sql = handle.read()
             except (OSError, UnicodeDecodeError):
                 continue
@@ -782,7 +829,7 @@ def stop_checks(root: str, cfg: dict, session: dict, continued: bool
         if not P.is_sql_path(rel) or not os.path.isfile(full):
             continue
         try:
-            with open(full, encoding="utf-8") as handle:
+            with PR.open_text(full) as handle:
                 sql = handle.read()
         except (OSError, UnicodeDecodeError):
             continue

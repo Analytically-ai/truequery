@@ -17,7 +17,9 @@ from truequery import report as RP
 from truequery import safewrite
 from truequery import schema
 from truequery import settings as S
+from truequery import shellarg as SA
 from truequery import std_registry
+from truequery import projectread as PR
 from truequery.analyzers import sql as analyzer
 from truequery.engine import ENGINE_VERSION, active_overrides, run
 
@@ -113,7 +115,8 @@ def _exit_for(results, args) -> int:
 
 def _stderr_diagnostics(results, verbose: bool = False) -> None:
     for diagnostic in RP.all_diagnostics(results):
-        print(f"{diagnostic.file}: {diagnostic.message}", file=sys.stderr)
+        print(SA.shown(f"{diagnostic.file}: {diagnostic.message}"),
+              file=sys.stderr)
         if verbose and diagnostic.detail:
             print(f"  detail: {diagnostic.detail}", file=sys.stderr)
 
@@ -129,6 +132,8 @@ def _unverified_reason(results) -> str:
         reasons.append("procedural code")
     if any(d.message == E.TOO_LARGE for d in diags):
         reasons.append("over the size limit")
+    if any(d.message == E.NOT_A_FILE for d in diags):
+        reasons.append("not a regular file")
     return " / ".join(reasons) or "could not parse"
 
 
@@ -225,6 +230,9 @@ def cmd_detect(args: argparse.Namespace) -> int:
     _stderr_diagnostics(results, verbose=args.verbose)
     if not (args.json or args.sarif) and findings:
         print(_summary_line(results, findings))
+    clear = RP.declared_clear_line(RP.declared_clear_items(results))
+    if clear and not (args.json or args.sarif):
+        print(clear)
     return _exit_for(results, args)
 
 
@@ -359,8 +367,9 @@ def _open_connection(root: str, name: str):
             "connection ") else f"truequery: {exc}", file=sys.stderr)
         return None, EXIT_ERROR
     if getattr(adapter, "allow_write_role", False):
-        print(f"truequery: connection {name}: connected as a role that can "
-              "write; reads only, in a read-only transaction "
+        words = getattr(adapter, "role_words", "can write")
+        print(f"truequery: connection {name}: connected as a role that "
+              f"{words}; reads only, in a read-only transaction "
               "(allowed by `allow_write_role` in your own config)",
               file=sys.stderr)
     for notice in getattr(adapter, "notices", ()):
@@ -389,6 +398,7 @@ def cmd_verify_schema(args: argparse.Namespace) -> int:
         chosen.append(c)
     tables_by_conn: dict = {}
     write_role: list[str] = []
+    more_than_read: list[str] = []
     for name in sorted({c["location"]["connection"] for c in chosen}):
         adapter, code = _open_connection(root, name)
         if adapter is None:
@@ -404,6 +414,8 @@ def cmd_verify_schema(args: argparse.Namespace) -> int:
             adapter.close()
         if getattr(adapter, "allow_write_role", False):
             write_role.append(name)
+            if getattr(adapter, "role_words", "") == "can do more than read":
+                more_than_read.append(name)
     report = fromdb.schema_report(chosen, tables_by_conn)
     differs = any(r["differences"] for r in report)
     if args.json:
@@ -411,7 +423,7 @@ def cmd_verify_schema(args: argparse.Namespace) -> int:
                           "exit_code": EXIT_FINDINGS if differs else EXIT_CLEAN},
                          indent=2, sort_keys=True))
     else:
-        print(fromdb.render_schema(report, write_role))
+        print(fromdb.render_schema(report, write_role, more_than_read))
     return EXIT_FINDINGS if differs else EXIT_CLEAN
 
 
@@ -473,7 +485,7 @@ def _query_text(args, root):
     path = args.query if os.path.isabs(args.query) else os.path.join(
         root, args.query)
     try:
-        with open(path, encoding="utf-8") as handle:
+        with PR.open_text(path) as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError):
         raise ValueError(f"can't read {args.query}") from None
@@ -481,15 +493,22 @@ def _query_text(args, root):
     return text, rel, rel
 
 
-def _static_findings(root, rel, sql, dialect, settings_map, cfg):
+def _static_findings(root, rel, sql, dialect, settings_map, cfg,
+                     clears: list | None = None):
     """The same static checks as `detect`: from the file (ignores apply),
-    or from the text for --sql and stdin."""
+    or from the text for --sql and stdin. `clears` gets the findings a
+    declared key alone kept quiet (verify checks the group-by ones on the
+    data and names the COUNT(*) ones as not checked)."""
     if rel is not None:
         results = run([os.path.join(root, rel)], root, dialect=dialect,
                       settings=settings_map, config=cfg)
+        if clears is not None:
+            clears += [c for r in results for c in r.declared_clears]
         return [f for r in results for f in r.findings]
-    findings, _, _ = E.check_file("<input>", dialect=dialect,
-                                  settings=settings_map, text=sql, root=root)
+    findings, _, _, found = E.check_file_full(
+        "<input>", dialect=dialect, settings=settings_map, text=sql, root=root)
+    if clears is not None:
+        clears += found
     return findings
 
 
@@ -532,7 +551,8 @@ def _connect_for_query(root, name, connections, timeout_ms):
         return None, [], EXIT_UNVERIFIED
     warnings = []
     if getattr(adapter, "allow_write_role", False):
-        warnings.append(f"connection {name} uses a role that can write "
+        words = getattr(adapter, "role_words", "can write")
+        warnings.append(f"connection {name} uses a role that {words} "
                         "(allowed by `allow_write_role` in your own "
                         "config); TrueQuery read only, in a read-only "
                         "transaction")
@@ -608,7 +628,7 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
         ev_path = V.append_evidence(root, [record])
         evidence = (f"{P._rel(ev_path, root)} (+1 record)" if ev_path else None)
     except OSError as exc:
-        evidence = f"not written: {exc}"
+        evidence = f"not written: {_evidence_problem(exc)}"
     code = {"fail": EXIT_FINDINGS, "not_verified": EXIT_UNVERIFIED}.get(
         rec.status, EXIT_CLEAN)
     if args.json:
@@ -618,10 +638,10 @@ def cmd_verify_reconcile(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, sort_keys=True, default=str))
         return code
     if rec.status == "fail":
-        print(f"{rec.target} [{rec.rule}] {rec.why}")
+        print(SA.shown(f"{rec.target} [{rec.rule}] {rec.why}"))
     extra = RN.example_lines(rec)
-    for line in extra:
-        print(line)
+    for line in extra:   # keys from the data: one line each
+        print(SA.shown(line))
     if rec.status == "fail" or extra:
         print()
     print(RP.render_reconcile_receipt(rec, name, dialect, evidence=evidence,
@@ -680,7 +700,9 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     # 2. The offline static checks, the same as `detect`.
     try:
         _, settings_map = _effective_for(args, root)
-        static = _static_findings(root, rel, sql, dialect, settings_map, cfg)
+        clears: list = []
+        static = _static_findings(root, rel, sql, dialect, settings_map, cfg,
+                                  clears)
     except (P.ContextError, ValueError) as exc:
         print(f"truequery: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -727,6 +749,16 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     metrics_run = RC.plan_metrics(metric, auto.metrics)
     # The comparisons declared in reconciles_with (no flag turns them off).
     reconcile_plans = RC.declared_reconciles(root, sql, dialect, rel, contracts)
+    # The dbt manifest (--dbt-manifest, else the project's own): a problem
+    # with it, and its notes (such as its being out of date).
+    from truequery import keylookup
+    lines, error = keylookup.manifest_lines(root, rel, sql, dialect, contracts,
+                                            args.dbt_manifest)
+    if error:
+        print(f"truequery: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    for line in lines:
+        print(f"truequery: {line}", file=sys.stderr)
     # 4. One capped read-only run.
     # On Postgres and MySQL, connecting runs the role check first: a role
     # that can write is refused (exit 2) unless the person's own config
@@ -759,16 +791,23 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
             # 5. The result checks.
             checks, extra = RC.run_checks(
                 adapter, sql, result, target=target, connection=name,
-                contract_keys=RC.contract_keys(contracts), grains=grains,
+                contract_keys=keylookup.result_keys(
+                    root, rel, contracts, args.dbt_manifest, sql, dialect,
+                    adapter, name, connections), grains=grains,
                 dataset=args.dataset, expect_rows=args.expect_rows,
                 max_rows=max_rows, timeout_ms=timeout_ms, started=started,
                 metrics=metrics_run, allow_empty=args.allow_empty,
                 assertion_file=RC.is_assertion_path(rel), contracts=contracts,
-                reconcile=reconcile_plans)
+                reconcile=reconcile_plans,
+                declared_clears=clears)
             checks = RC.note_auto(checks, auto,
                                   flag_metric=metric[0] if metric else None)
     finally:
         adapter.close()
+    # Which tables took their key from the dbt manifest (its notes were
+    # printed before the run).
+    for line in keylookup.key_lines(root, rel, checks, args.dbt_manifest):
+        print(f"truequery: {line}", file=sys.stderr)
     # Ignores hide our own guesses; a declared finding stays open unless
     # an exception in its contract or metric file covers it.
     changes = hook.declared_changes(root)
@@ -793,6 +832,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     entry = RC.record_attempt(entries.get(target), sha, open_slugs, now)
     entry["overridden"] = hidden
     entry.update(waived.session_fields())
+    settled = RC.declared_settled(checks)
+    if settled:
+        entry["declared_settled"] = settled   # the receipt names them checked
+    else:
+        entry.pop("declared_settled", None)
     summary = getattr(extra, "summary", None) or {}
     if RC.stopped(summary):
         entry["capped"] = True  # some checks didn't run (the receipt says so)
@@ -825,7 +869,7 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         ev_path = V.append_evidence(root, [record])
         evidence = (f"{P._rel(ev_path, root)} (+1 record)" if ev_path else None)
     except OSError as exc:
-        evidence = f"not written: {exc}"
+        evidence = f"not written: {_evidence_problem(exc)}"
     static_dicts = [RP.finding_to_dict(f, ENGINE_VERSION) for f in static]
     report = RC.QueryCheckReport(
         target=target, connection=name, dialect=dialect, sql_sha256=sha,
@@ -844,6 +888,10 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
     masked = RC.masked_columns(
         sql, dialect, result.columns, contracts,
         building=RC.builds(contracts, rel, getattr(args, "dataset", None)))
+    # The count-star findings a declared key alone kept quiet; an inline or
+    # stdin query is named as the receipt names it, not `<input>`.
+    star_clears = [dict(c, file=target) if rel is None else c
+                   for c in clears if c["rule"] == RC.COUNT_STAR]
     if args.json:
         out = report.to_dict()
         out["exit_code"] = code
@@ -853,6 +901,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         if waived.excepted:
             out["excepted"] = waived.excepted
         out["session_recorded"] = recorded
+        # The static findings a declared key alone kept quiet, not checked
+        # against the data (as `review`'s not_checked.declared_clears), and
+        # until W3-4b a warning too.
+        out["declared_clears"] = RP.clear_items(star_clears)
+        warnings = [*warnings, *RP.declared_clear_warnings(star_clears)]
         out["warnings"] = warnings
         # Names only, as in the text receipt's Changed lines.
         if user_config:
@@ -868,16 +921,16 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, sort_keys=True, default=str))
         return code
     for f in static:
-        print(f"{f.file}:{f.line} [{f.rule}] {f.why} (fix: {f.fix})")
+        print(SA.shown(f"{f.file}:{f.line} [{f.rule}] {f.why} (fix: {f.fix})"))
     for c in failing:
         tag = D.finding_tag(c, waived)
-        print(f"{target} [{c.rule}] {c.why}{tag}" + (f" (fix: {c.fix})"
-                                                    if c.fix else ""))
+        print(SA.shown(f"{target} [{c.rule}] {c.why}{tag}"
+                       + (f" (fix: {c.fix})" if c.fix else "")))
         for line in c.display:   # values from the data: stdout only
-            print(f"  {line}")
+            print(SA.shown(f"  {line}"))
     notes = [line for c in checks if c.status == "pass" for line in c.display]
     for line in notes:   # e.g. an IN-list value no row holds: stdout only
-        print(f"note: {line}")
+        print(SA.shown(f"note: {line}"))
     if static or failing or notes:
         print()
     print(RC.render_result_table(result, masked, contracts))
@@ -890,7 +943,11 @@ def cmd_verify_query(args: argparse.Namespace) -> int:
                                    for r, why in waived.override_lines()],
         cap_line=cap_line, evidence=evidence, warnings=warnings,
         waivers=waived, changed=changes, invalid=invalid,
-        user_config=user_config, record_missing=record_missing))
+        user_config=user_config, record_missing=record_missing,
+        # COUNT(*) over an outer join stays the static rule here (the
+        # owner's split): a declared key keeps it quiet as offline, and the
+        # receipt says it wasn't checked against the data.
+        offline_clears=star_clears))
 
     if not recorded:
         print("truequery: session.json not written (a link in .truequery/); "
@@ -959,6 +1016,44 @@ def _ask_facts(root: str, args: argparse.Namespace) -> int:
     if err:
         print(err, file=sys.stderr)
     return code
+
+
+def cmd_dbt(args: argparse.Namespace) -> int:
+    """`dbt facts`: the manifest's tests as declared facts. Reads one
+    file; writes nothing."""
+    from truequery import dbtmanifest, keylookup
+    root = os.path.abspath(".")
+    given = args.manifest
+    if given and os.path.isdir(given):
+        if not os.path.isfile(os.path.join(given, "dbt_project.yml")):
+            print(f"truequery: {given} has no dbt_project.yml: give the "
+                  "manifest.json itself", file=sys.stderr)
+            return EXIT_ERROR
+        given = os.path.relpath(dbtmanifest.target_path(
+            os.path.abspath(given), P._read_yaml_file), root)
+    elif not given:
+        if keylookup.dbt_project_dir(None, root) is None:
+            print("truequery: no dbt_project.yml here: run this in a dbt "
+                  "project, or give the path of a manifest.json",
+                  file=sys.stderr)
+            return EXIT_ERROR
+        given = os.path.relpath(dbtmanifest.target_path(root, P._read_yaml_file),
+                                root)
+    found, notes, error = keylookup.manifest_for(None, root, explicit=given)
+    if error:
+        hint = (" (run `dbt parse` to write it)"
+                if error.endswith("no such file") else "")
+        print(f"truequery: {error}{hint}", file=sys.stderr)
+        return EXIT_ERROR
+    shown = keylookup._shown(found.path, root)
+    if args.json:
+        print(json.dumps(dbtmanifest.as_json(found, shown, notes), indent=2))
+    else:
+        for line in notes:
+            print(f"truequery: {line}", file=sys.stderr)
+        for line in dbtmanifest.lines(found, shown):
+            print(line)
+    return 0
 
 
 def cmd_init_from_db(args: argparse.Namespace) -> int:
@@ -1093,8 +1188,9 @@ def cmd_init_from_db(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, sort_keys=True))
     else:
         if getattr(adapter, "allow_write_role", False):
+            words = getattr(adapter, "role_words", "can write")
             print(f"Warning: connection {args.from_db}: connected as a role "
-                  "that can write; reads only, in a read-only transaction")
+                  f"that {words}; reads only, in a read-only transaction")
         for line in fromdb.render_text(result, written):
             print(line)
         if built:
@@ -1284,15 +1380,19 @@ def _context_catalog(root, name, connections, tables) -> str:
             # An agent reads this line: say who decides, not the user's fix.
             if "allow_write_role in DATA.md" in str(exc):
                 return head + "not read: " + adapters.AGENT_WRITE_ROLE_NOTE
+            check = SA.command("truequery verify --sql 'SELECT 1' "
+                               "--connection {name}", name=name)
             return (head + "not read: the user's own TrueQuery config isn't "
-                    "valid; run `truequery verify --sql 'SELECT 1' "
-                    f"--connection {name}` for the error, and tell the user")
+                    f"valid; run {check} for the error, and tell the user")
         if kind not in ("postgres", "mysql"):
             return (head + "the catalog couldn't be read; check the "
                     "connection's path in DATA.md")
         # One line, no values: the adapters' errors are already scrubbed.
         if type(exc).__name__ == "RoleRefused":
+            how = getattr(getattr(exc, "role", None), "how", None)
             why = ("the user can do more than read its data" if kind == "mysql"
+                   else "the role can do more than read"
+                   if how == "the role can do more than read"
                    else "the role can write")
             return (head + f"not read: {why}, so TrueQuery won't use it; run "
                     "`truequery verify --schema` for the fix and give it to "
@@ -1326,7 +1426,7 @@ def cmd_context(args: argparse.Namespace) -> int:
         if args.target:
             rel = P._rel(os.path.abspath(args.target), root)
             try:
-                with open(args.target, encoding="utf-8") as handle:
+                with PR.open_text(args.target) as handle:
                     target_text = handle.read()
             except OSError:
                 print(f"truequery: no such file or folder: {args.target}",
@@ -1362,7 +1462,10 @@ def cmd_context(args: argparse.Namespace) -> int:
             directives += factstool.context_lines(root, config)
     if data["readable"]:
         names = data["readable"]
-        if len(names) <= CONTEXT_DATA_LIMIT:
+        # The names go into a command: only when each is one plain word
+        # (`truequery verify` with no names checks them all).
+        if (len(names) <= CONTEXT_DATA_LIMIT
+                and all(SA.arg(n) == n for n in names)):
             directives.append(
                 f"DATA: {_context_names(names)} (local data; check it before "
                 f"writing code: truequery verify {' '.join(names)})")
@@ -1444,8 +1547,18 @@ def cmd_context(args: argparse.Namespace) -> int:
 CONTEXT_DATA_LIMIT = 10  # datasets named on one directive line
 
 
+def _evidence_problem(exc: OSError) -> str:
+    """Why the evidence log wasn't written, in plain words."""
+    if isinstance(exc, safewrite.UnsafePathError):
+        return str(exc)
+    from truequery import verify as V
+    return (f"`.truequery/{V.EVIDENCE_FILE}` can't be written "
+            f"({exc.strerror or type(exc).__name__})")
+
+
 def _context_names(names: list[str]) -> str:
     """At most CONTEXT_DATA_LIMIT names, then how many more."""
+    names = [SA.shown(n) for n in names]
     if len(names) <= CONTEXT_DATA_LIMIT:
         return ", ".join(names)
     more = len(names) - CONTEXT_DATA_LIMIT
@@ -1687,7 +1800,7 @@ def _rules_set(args: argparse.Namespace, root) -> int:
         else:
             data_md = os.path.join(root, "DATA.md")
             try:
-                with open(data_md, encoding="utf-8") as handle:
+                with PR.open_text(data_md) as handle:
                     text = handle.read()
             except OSError:
                 print("truequery: no DATA.md here; run `truequery init` first "
@@ -1890,9 +2003,8 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
     path = P._rel(os.path.abspath(raw_path), root)
     config = P.load_config(root)
     try:
-        with open(raw_path if os.path.isabs(raw_path)
-                   else os.path.join(root, raw_path),
-                   encoding="utf-8") as handle:
+        with PR.open_text(raw_path if os.path.isabs(raw_path)
+                          else os.path.join(root, raw_path)) as handle:
             text = handle.read()
     except OSError:
         print(f"truequery: no such file: {raw_path}", file=sys.stderr)
@@ -1916,7 +2028,7 @@ def cmd_ignore_add(args: argparse.Namespace) -> int:
         print(f"truequery: ignore add: not written: {exc}", file=sys.stderr)
         return EXIT_ERROR
     try:
-        with open(ignores_path, encoding="utf-8") as handle:
+        with PR.open_text(ignores_path) as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         data = {"ignores": []}
@@ -2168,6 +2280,10 @@ def build_parser() -> argparse.ArgumentParser:
                           help="with --reconcile: equal (same rows, keys and "
                                "totals), subset (every left key is on the "
                                "right), none (default: a summary only)")
+    p_verify.add_argument("--dbt-manifest", default=None, metavar="PATH",
+                          help="with --query: the dbt manifest whose unique "
+                               "tests give keys (default: the dbt project's "
+                               "target/manifest.json, when there is one)")
     p_verify.add_argument("--rows", action="store_true",
                           help="with --query and --json: add the first 20 "
                                "result rows (pii columns as <pii>)")
@@ -2274,6 +2390,21 @@ def build_parser() -> argparse.ArgumentParser:
         p_ask.add_argument("--page", type=int, default=1, metavar="N",
                            help="a later page of a long answer")
     p_facts.set_defaults(func=cmd_facts)
+
+    p_dbt = sub.add_parser(
+        "dbt", help="what a dbt project's tests declare, read from its "
+                    "manifest (never runs dbt, never connects)")
+    p_dbt_sub = p_dbt.add_subparsers(dest="dbt_command", required=True)
+    p_dbtf = p_dbt_sub.add_parser(
+        "facts", help="every test in the manifest: the declared fact it gives "
+                      "(key, not null, link, allowed values) or why it gives "
+                      "none")
+    p_dbtf.add_argument("manifest", nargs="?", default=None, metavar="PATH",
+                        help="a manifest.json, or a dbt project folder "
+                             "(default: this folder's target/manifest.json)")
+    p_dbtf.add_argument("--json", action="store_true",
+                        help="machine-readable list")
+    p_dbt.set_defaults(func=cmd_dbt)
 
     p_scaffold = sub.add_parser(
         "scaffold", help="generate a pipeline's boundaries in plain pandas "
@@ -2407,6 +2538,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="print copy-paste MCP config for a client without writing files "
              "(claude, cursor, vscode, codex, antigravity; alias: gemini)")
     p_mcp.set_defaults(func=cmd_mcp)
+
+    p_demo = sub.add_parser(
+        "demo",
+        help="run an offline SQLite demo showing a planted double count "
+             "and its receipt",
+        description=(
+            "Build an offline SQLite shop in a temporary folder, run "
+            "`truequery verify --query` on a planted double count and its "
+            "fixed twin, and print the finding and receipt. No account, "
+            "key, or network needed."
+        ),
+    )
+    p_demo.add_argument(
+        "--keep", nargs="?", const="", default=None, metavar="DIR",
+        help="keep the demo folder after the run (default: remove it); "
+             "optionally name an empty or new folder")
+
+    def _run_demo(args):
+        from truequery.demo import cmd_demo
+        return cmd_demo(args)
+
+    p_demo.set_defaults(func=_run_demo)
     return parser
 
 

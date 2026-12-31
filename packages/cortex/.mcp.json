@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "truequery": {
+      "args": [
+        "--from",
+        "truequery==0.5.1",
+        "truequery",
+        "mcp"
+      ],
+      "command": "uvx",
+      "type": "stdio"
+    }
+  }
+}

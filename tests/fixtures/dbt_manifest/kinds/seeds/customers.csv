@@ -1,0 +1,3 @@
+customer_id,email,status,tier
+1,a@example.com,active,1
+2,b@example.com,closed,2

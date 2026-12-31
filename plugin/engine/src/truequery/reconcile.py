@@ -31,6 +31,7 @@ from decimal import Decimal
 from typing import Any
 
 from truequery.report import UNCOMMITTED as _UNCOMMITTED
+from truequery import projectread as PR
 
 RULE = "result/row-reconciliation"
 EXPECTS = ("equal", "subset", "none")
@@ -99,7 +100,7 @@ def read_side(spec: str, root: str, dialect: str) -> Side:
         if os.path.commonpath([real, real_root]) != real_root:
             raise ValueError(f"{spec} is outside the project")
         try:
-            with open(real, encoding="utf-8") as handle:
+            with PR.open_text(real) as handle:
                 text = handle.read()
         except (OSError, UnicodeDecodeError):
             raise ValueError(f"can't read {spec}") from None

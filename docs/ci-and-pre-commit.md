@@ -9,7 +9,7 @@ Add TrueQuery to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.5.0
+    rev: v0.5.1
     hooks:
       - id: truequery
 ```
@@ -19,7 +19,7 @@ repos:
 ```yaml
 repos:
   - repo: https://github.com/Analytically-ai/truequery
-    rev: v0.5.0
+    rev: v0.5.1
     hooks:
       - id: truequery-python
 ```
@@ -29,7 +29,7 @@ repos:
 - `0`: every staged file was checked and had no findings at or above `--fail-on` (default `error`).
 - `1`: findings at or above `--fail-on`.
 - `2`: usage or configuration error.
-- `3`: no findings at or above `--fail-on`, but at least one file could not be checked (unparseable SQL, procedural blocks such as PL/pgSQL or `BEGIN … END`, undecodable text, or files over the 10 MB limit). Passing `args: [--allow-unverified]` turns exit code `3` into `0` so pre-commit only blocks commits on verified findings.
+- `3`: no findings at or above `--fail-on`, but at least one file could not be checked (unparseable SQL, procedural blocks such as PL/pgSQL or `BEGIN … END`, undecodable text, files over the 10 MB limit, or names that are not regular files, such as a pipe). Passing `args: [--allow-unverified]` turns exit code `3` into `0` so pre-commit only blocks commits on verified findings.
 
 ## GitHub Actions
 
@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: Analytically-ai/truequery@v0.5.0
+      - uses: Analytically-ai/truequery@v0.5.1
         with:
           path: .
 ```
@@ -68,7 +68,7 @@ jobs:
 ### Uploading SARIF to GitHub Code Scanning
 
 ```yaml
-      - uses: Analytically-ai/truequery@v0.5.0
+      - uses: Analytically-ai/truequery@v0.5.1
         id: truequery
         continue-on-error: true
         with:

@@ -60,7 +60,7 @@ def test_shim_ignores_a_foreign_tq_and_never_fails(tmp_path):
     proc = subprocess.run(
         ["sh", os.path.join(PLUGIN, "scripts", "tq-hook.sh")],
         input="{}", capture_output=True, text=True, timeout=30,
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin",
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "HOME": str(tmp_path),
              "CLAUDE_PLUGIN_ROOT": PLUGIN})
     assert proc.returncode == 0
     assert "foreign" not in proc.stdout
@@ -94,7 +94,7 @@ def _shim(tmp_path, tools, event='{"hook_event_name": "Stop"}'):
     proc = subprocess.run(
         ["sh", os.path.join(PLUGIN, "scripts", "tq-hook.sh")],
         input=event, capture_output=True, text=True,
-        timeout=30, env={"PATH": f"{bindir}:/usr/bin:/bin",
+        timeout=30, env={"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(bindir.parent),
                          "CLAUDE_PLUGIN_ROOT": PLUGIN})
     assert proc.returncode == 0
     return proc.stdout
@@ -111,11 +111,12 @@ def _fake_truequery(version):
             'echo "PATH-ENGINE wants=$TRUEQUERY_PLUGIN_VERSION input=$(cat)"\n')
 
 
-FAKE_UV = ('for a; do [ "$a" = --version ] && { echo "truequery x"; exit 0; }; done\n'
+FAKE_UV = ('[ "$1 $2" = "python find" ] && { echo /opt/py/python3; exit 0; }\n'
+           'case "$*" in *"import truequery"*) exit 0 ;; esac\n'
            'echo "UV $* input=$(cat)"\n')
 
-OWN = (f'run --quiet --no-project --python >=3.11 --with-editable '
-       f'{PLUGIN}/engine -- truequery')
+OWN = (f'run --quiet --offline --project {PLUGIN} --no-project --python '
+       f'/opt/py/python3 --with-editable {PLUGIN}/engine -- truequery')
 
 
 def test_shim_prefers_the_plugins_own_engine_over_path(tmp_path):
@@ -178,21 +179,21 @@ def _launcher(tmp_path, tools, *args):
     return subprocess.run(
         ["sh", os.path.join(PLUGIN, "bin", "truequery"), *args],
         capture_output=True, text=True, timeout=30,
-        env={"PATH": f"{bindir}:/usr/bin:/bin"})
+        env={"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(bindir.parent)})
 
 
 def test_launcher_runs_the_plugins_own_engine(tmp_path):
     # The agent's `truequery` must be this plugin's engine, not whatever
     # else is on PATH (an older install, another tool's tq).
-    proc = _launcher(tmp_path, {"uv": 'echo "UV $*"\n'},
-                     "review", "models/")
+    proc = _launcher(tmp_path, {"uv": FAKE_UV}, "review", "models/")
     if proc is not None:
         assert proc.returncode == 0
         assert "FOREIGN" not in proc.stdout
         engine = os.path.realpath(os.path.join(PLUGIN, "engine"))
         assert proc.stdout.strip() == (
-            "UV run --quiet --no-project --python >=3.11 --with-editable "
-            f"{engine} -- truequery review models/")
+            f"UV run --quiet --offline --project {os.path.dirname(engine)} "
+            "--no-project --python /opt/py/python3 --with-editable "
+            f"{engine} -- truequery review models/ input=")
 
 
 def test_launcher_without_uv_says_how_to_fix_it(tmp_path):
@@ -215,8 +216,9 @@ def test_windows_launcher_runs_the_plugins_own_engine():
     with open(os.path.join(PLUGIN, "bin", "truequery.cmd"),
               encoding="utf-8") as handle:
         cmd = handle.read()
-    assert ('uv run --quiet --no-project --python ">=3.11" --with-editable '
-            '"%~dp0..\\engine" -- truequery %*') in cmd
+    assert ('"%TQUV%" run --quiet %TQOFF% --project "%TQROOT%" --no-project '
+            '--python "%TQPY%" --with-editable "%TQROOT%\\engine" -- '
+            'truequery %*') in cmd
     assert "docs.astral.sh/uv" in cmd and "exit /b 127" in cmd
 
 

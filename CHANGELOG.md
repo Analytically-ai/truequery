@@ -1,5 +1,181 @@
 # Changelog
 
+## 0.5.1 (2026-12-31)
+
+Launcher hardening, database errors shown with less of their text, a
+stricter Postgres read-only check, and the checks planned for the next
+release. dbt tests become declared facts, measured keys count in the
+double-counting check, and a key a contract or dbt declares is checked
+on the data before it clears a finding. Also: an offline demo (`uvx truequery
+demo`), a smoke test kit, RIGHT and FULL joins read the right way round
+in `sql/count-star-after-left-join`, and one packaging source for every
+agent. Update the plugin to get the launcher changes: in Claude Code,
+`claude plugin update truequery@analytically`; in Muse,
+`muse plugins marketplace update analytically`, then
+`muse plugins update truequery`.
+
+- **Launcher hardening.** **What changed for you:**
+  - The hooks first try to start offline from uv's cache, and go to the
+    package index only when the cache doesn't have what they need (the
+    first run, or an update with a new dependency).
+  - When the plugin's checker can't start, the hook says so once a
+    session, with the reason and how to fix it, and for the next 5
+    minutes tries only the quick offline start.
+  - The plugin doesn't use the Python of an activated virtual or conda
+    environment. When there is no other Python 3.11 or newer, uv gets
+    its own (once, from the network).
+  - The project files TrueQuery reads whole (`DATA.md`, contracts,
+    metrics, dbt YAML, SQL and Python files, the agent settings `install`
+    changes, and the files in `.truequery/`) are read only when they are
+    regular files of at most 10 MB; any other is treated as unreadable.
+    dbt's `target/manifest.json` is read only when it is a regular file.
+    Files in `.truequery/` are written only when they are regular files,
+    and `init --from` reads only data files that are regular files.
+  - A `.sql` file that is not a regular file (a pipe or a device) is
+    listed under Not checked, so `review` exits 3 for it.
+  - File, dataset and connection names are quoted in the commands
+    TrueQuery suggests, and shown with control characters escaped in
+    `verify --query` and `verify --reconcile` receipts and in `context`.
+- **Database errors are shown with less of their text.** **What changed
+  for you:**
+  - Database error messages are scrubbed the same way on every database
+    (DuckDB, SQLite, Postgres and MySQL). An error keeps the database's
+    own wording, its code and the names your query wrote; anything else
+    in it shows as `(…)`.
+  - A Postgres server whose messages aren't in English gives the error
+    code only.
+- **The Postgres read-only check refuses more roles and functions.**
+- **PIVOT is no longer run, in any part of a query.** Write one
+  `SUM(CASE WHEN … END)` per value instead.
+- **`truequery demo` (offline SQLite demo, no account):** run `uvx truequery demo`
+  from any folder to build a small SQLite shop in a temporary folder, see
+  `truequery verify --query` catch a planted join fan-out (`planted.sql`) and
+  check its fixed twin (`fixed.sql`) with a receipt, then clean up automatically
+  (or pass `--keep [DIR]` to keep the files). Nothing is written outside the
+  demo folder and no network or optional extras are used.
+- **A smoke test in `smoke/`:** a planted double count, its clean twin
+  and one prompt to give any coding agent. `python smoke/run.py` builds a
+  small SQLite shop and checks both drafts without a model; `python
+  smoke/grade.py <folder>` grades an agent's session from what TrueQuery
+  recorded in the folder, never from what the agent said. CI runs it on
+  every job. Nothing in the `truequery` package changed.
+- **`sql/count-star-after-left-join` reads RIGHT and FULL joins the right
+  way round.** In `a RIGHT JOIN b`, `b` is the table kept whole and `a` the
+  one that can be NULL. The check used to treat `b` as the NULL side, so a
+  declared key on `b` hid a real miscount and the fix named the wrong
+  table. Now a `COUNT(*)` after a `RIGHT JOIN` is quiet only when `a` is one
+  table or subquery that matches each row of `b` once: joined on its own
+  declared key, or built to have one row per joined value (`GROUP BY`,
+  `DISTINCT`, `LIMIT 1`), as a `LEFT JOIN`'s other side already could be.
+  After a `FULL JOIN`, both sides must match once. The fix names the table
+  that can be NULL. **What changed for you:** a `RIGHT JOIN` or `FULL JOIN`
+  query that passed can now have this finding (exit 1), and one whose NULL
+  side matches once no longer does (a `FULL JOIN` of two grouped subqueries
+  on their key, for one). A `RIGHT JOIN` whose left side is several tables
+  is a finding even when they are all lookups. `LEFT JOIN` queries get the
+  same findings as before; when one of several outer joins is a lookup on
+  its declared key, the fix now names the other one.
+- **One packaging source for every agent.** `python tools/build_packages.py`
+  builds TrueQuery's package for each agent from `packaging/` (the
+  manifest, the MCP server, the hooks) and the skill: the Claude Code and
+  Muse Code plugin in `plugin/` (unchanged, byte for byte), and new
+  packages in `packages/codex/`, `packages/cortex/` and
+  `packages/antigravity/`, which run the
+  engine from PyPI pinned to their version. They aren't installable from
+  this repo yet; the install pages come with those agents' items. `--check`
+  fails, listing the files, when a committed package differs from a fresh
+  build; the new `packages` CI job runs it. Nothing changes for users.
+- **dbt tests become declared facts.** TrueQuery reads a dbt project's
+  `target/manifest.json` (manifest v10 or later; never runs dbt). Its
+  `unique`, `not_null`, `relationships`, `accepted_values` and
+  `dbt_utils.unique_combination_of_columns` tests on models, seeds,
+  snapshots and sources become keys, not-null columns, links and allowed
+  values, marked as declared by the project. New command
+  `truequery dbt facts` lists every test with its fact or the reason it
+  gives none (disabled, warn only, a `where:` filter, a singular test, and
+  more). `truequery facts table NAME` shows them beside the measured facts.
+  See `docs/dbt.md`.
+
+  **What changed for you:** in a dbt project with a manifest,
+  `verify --query` and the hook's result checks take a table's key from
+  the manifest when no confirmed contract names that table and the
+  database declares none, and only when the name the query writes resolves
+  on the connection to the table the test is on. So `result/join-fanout`
+  can now find a double count (exit 1) where it said "no confirmed key"
+  before. `verify --query` and a hook finding name the keys taken from the
+  manifest, and say when the manifest is out of date (a project file newer
+  than it, or one it lists gone); `key_source` in `--json` and the evidence
+  says where each key came from. `--dbt-manifest PATH` gives the file. The checker also
+  adds the manifest's keys to those it reads from schema YAML.
+
+  Also: the double-counting fix text now quotes a key column whose name
+  isn't plain lower case (`o."OrderID"`, `b."Order ID"`), with or
+  without dbt; the database's own primary key is used before a dbt test's.
+  When a contract, the database or the manifest gives a table several keys,
+  the double-counting check takes the one the query's `COUNT` counts (else
+  one its `GROUP BY` holds), not the first by name, and names it.
+- **Measured keys count in the double-counting check.** After `truequery
+  init --from-db --measure`, `result/join-fanout` can use a table's measured
+  key when no contract, the database or a dbt test gives it one. Before each
+  use, one counting query checks that the key still holds; when it doesn't,
+  or that query can't run within the checks' query budget, the check is a
+  warning saying the key wasn't re-confirmed (exit code unchanged). The
+  finding and the receipt's new `Keys used` line say when the key was
+  measured and over how many rows. Only the facts file is read, and no value
+  from it; the hook reads it only for a table nothing else gives a key.
+  The catalog reads that tell which table a name is, for a dbt or measured
+  key, now count in the checks' budget of extra queries and are listed in
+  the evidence's `queries`.
+
+  **What changed for you:** on SQLite and MySQL databases with measured
+  facts, `verify --query` and the hook can now find a double count (exit 1)
+  where they said "no confirmed key". At the end of a turn, a measured key
+  that doesn't hold now gets its own message.
+
+  **What changed for you, contract and dbt keys:** a key a contract or a
+  dbt test declares still finds a double count as declared, but it clears
+  one only after one counting query checks it on the data, inside the
+  checks' query budget. That covers an `AVG` grouped by the key (a
+  contract's or dbt test's key now settles it, where before only the
+  database's own key did), a `COUNT` of joined rows grouped by the key or
+  with one row picked. A key that doesn't
+  hold clears nothing and the line says so; a check that can't run is a
+  warning that the key wasn't re-confirmed (exit code unchanged). An `AVG`
+  grouped by a contract key that repeats in the data was a finding before;
+  it still is, now saying the key doesn't hold. The same holds for
+  `sql/group-by-bare-column` when a declared key in the `GROUP BY` keeps it
+  quiet: `verify --query` and the hook's result checks check the key first,
+  so a contract or dbt key that repeats now gives the finding (exit 1)
+  there. `sql/count-star-after-left-join` isn't checked on the data
+  (below). Offline, `detect` and `review` still trust the key and add one
+  line: "cleared by a declared key, not checked against the data."
+  `review` leaves that line out for a file whose current text a check on
+  the data settled with the same declared keys.
+
+  **What changed for you, a `COUNT` of joined rows with a contract or dbt
+  key:** when the checks' query budget runs out before that key's check,
+  the double-counting finding becomes a warning that the key wasn't
+  re-confirmed (exit 0), where before it stayed a finding (exit 1).
+
+  **What changed for you, `COUNT(*)` over an outer join:** in `verify
+  --query` and the hook, `sql/count-star-after-left-join` stays the static
+  rule, as in `detect`: a key in the database or a measured key doesn't
+  change it, and a contract's or dbt test's key keeps it quiet as before.
+  When only such a key keeps it quiet, `verify --query` now prints the
+  offline line too ("cleared by a declared key, not checked against the
+  data") and the same words as a warning that names the table and its key
+  columns and says to check them in the data or ask the user (exit code
+  unchanged); `--json` lists it under `declared_clears` and `warnings`, and
+  MCP's first line says there is a warning. The hook says that warning at
+  the end of the turn, once per file text, without blocking.
+
+  Also: a `COUNT` of joined rows grouped by another key of the table than
+  the one it counts passes, as grouping by the counted key does. A
+  measured key whose values repeat now tells the agent to tell the user,
+  never to declare it in a contract; one whose check a cap stopped names
+  the cap, not "measure again". When the budget runs out before a key can
+  be looked up, the line says so instead of "no confirmed key".
+
 ## 0.5.0 (2026-12-21)
 
 Facts about a database, measured, for an agent to ask before it writes

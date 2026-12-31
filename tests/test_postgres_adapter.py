@@ -10,7 +10,9 @@ import pg_shop
 from truequery.adapters import dbt_profiles as D
 from truequery.adapters import errors
 
-WRITERS = ("super", "member", "create", "wad", "bypassrls")
+WRITERS = ("super", "member", "create", "wad", "bypassrls", "createrole",
+           "readfiles", "writefiles", "program", "createdb", "replication",
+           "signal", "nested")
 
 
 @pytest.fixture(scope="module")
@@ -44,6 +46,21 @@ def test_read_only_role_is_accepted(shop):
     ("create", "create tables in 1 schema"),
     ("wad", "pg_write_all_data"),
     ("bypassrls", "BYPASSRLS"),
+    ("createrole", "it can create and change roles (CREATEROLE)"),
+    ("readfiles", "it is a member of pg_read_server_files, so it can read "
+                  "files on the database server"),
+    ("writefiles", "it is a member of pg_write_server_files, so it can write "
+                   "files on the database server"),
+    ("program", "it is a member of pg_execute_server_program, so it can run "
+                "programs on the database server"),
+    ("createdb", "it can create databases (CREATEDB)"),
+    ("replication", "it can start replication and change replication slots "
+                    "(REPLICATION)"),
+    ("signal", "it is a member of pg_signal_backend, so it can cancel and end "
+               "other sessions on the database server"),
+    # A membership through a group role counts.
+    ("nested", "it is a member of pg_read_server_files, so it can read "
+               "files on the database server"),
 ])
 def test_write_capable_roles_are_refused_with_the_fix(shop, who, words):
     from truequery.adapters import postgres as PG
@@ -94,6 +111,8 @@ def test_allowed_write_role_still_cannot_write(shop):
     "SELECT * FROM shop.orders; DELETE FROM shop.orders",
     "SELECT pg_sleep(1)",
     "SELECT set_config('default_transaction_read_only', 'off', false)",
+    "SELECT pg_get_object_address('function', ARRAY[email], '{}') FROM "
+    "shop.customers",
 ])
 def test_gate_refuses_before_the_server(shop, sql, monkeypatch):
     a = _open(shop, "ro")

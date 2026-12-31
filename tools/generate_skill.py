@@ -3,12 +3,14 @@
 Floor = the non-negotiables: implemented detector records, grouped by
 domain. References = every record in the domain, taught or checked.
 SKILL.md is hand-written, but its "ships with `truequery <version>`" is
-stamped here from plugin.json, so the skill can tell an older install.
+stamped here from the engine's version (plugin/engine/src/truequery/
+__init__.py, the one place a release bumps it by hand; plugin.json is
+written from it by tools/build_packages.py), so the skill can tell an
+older install.
 Never hand-copy records: these files are build output (CI regenerates
 and diffs). Run: .venv/bin/python tools/generate_skill.py [--check]
 """
 
-import json
 import os
 import re
 import sys
@@ -20,14 +22,21 @@ from truequery import schema
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 SKILL = os.path.join(ROOT, "plugin", "skills", "truequery")
 REF = os.path.join(SKILL, "reference")
-PLUGIN_JSON = os.path.join(ROOT, "plugin", ".claude-plugin", "plugin.json")
+ENGINE_INIT = os.path.join(ROOT, "plugin", "engine", "src", "truequery",
+                           "__init__.py")
+_VERSION = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 _SHIPS_WITH = re.compile(r"(ships with `truequery )[^`]*(`)")
 
 
 def skill_md() -> str:
-    """SKILL.md with the plugin's version in its one version sentence."""
-    with open(PLUGIN_JSON, encoding="utf-8") as handle:
-        version = json.load(handle)["version"]
+    """SKILL.md with the engine's version in its one version sentence.
+    Read from the file, not imported: the version on disk is the one a
+    release just bumped, whatever copy of the engine is installed."""
+    with open(ENGINE_INIT, encoding="utf-8") as handle:
+        found = _VERSION.search(handle.read())
+    if not found:
+        raise SystemExit(f"{ENGINE_INIT}: no __version__ line")
+    version = found.group(1)
     with open(os.path.join(SKILL, "SKILL.md"), encoding="utf-8") as handle:
         text = handle.read()
     stamped, count = _SHIPS_WITH.subn(rf"\g<1>{version}\g<2>", text)

@@ -46,6 +46,9 @@ class Case:
     per: str | None = None
     # A window measure's PARTITION BY list (its groups); None: GROUP BY.
     partition: list | None = None
+    # (key, source, metrics) of another key of the table that the GROUP BY
+    # holds when the counted key isn't held (review S10); set by `_sign`.
+    group_key: tuple | None = None
 
 
 class _Data:
@@ -79,18 +82,52 @@ def settle(findings: list, cases: list, runner, contract_keys: dict,
         source = _row_source(case, data) if kind or ratio else None
         if source is None:
             continue
-        if kind and _confirmed(case, kind, data):
+        fmetrics = getattr(found, "metrics", None) or {}
+        gkey, gsource, gmetrics = case.group_key or (
+            case.key, fmetrics.get("key_source"), fmetrics)
+        declared = kind is not None and gsource in (RC.CONTRACT, RC.DBT)
+        if kind and (declared and kind == GROUPED
+                     or _confirmed(case, kind, data)):
+            if declared:
+                # A key a contract or dbt test declares clears this finding
+                # only once the data confirms it (one counting query inside
+                # the budget). For GROUPED that check is the whole
+                # confirmation. A key that doesn't hold leaves the finding
+                # (raised as declared) and says so; a check that can't run
+                # is a warning: never a pass.
+                metrics, why = RC.confirm_clear(
+                    data.runner, case.name, case.node, gkey, gsource,
+                    {**gmetrics, "key_source": gsource})
+                if why:
+                    if case.group_key is not None:
+                        continue   # the finding stays as it was measured
+                    findings[case.index] = RC.clear_refused(
+                        found, case.name, case.key, metrics, why)
+                    continue
+                gmetrics = {**gmetrics, **metrics}
+                if case.group_key is None:
+                    found = replace(found, metrics={**found.metrics, **metrics})
             group = "group" if case.partition is None else "partition"
             how = (f"each {group} is one {case.name} row" if kind == GROUPED
                    else f"the WHERE picks one {case.name} row")
+            if case.group_key is not None:
+                how += f": {', '.join(gkey)} is also a key of {case.name}"
             findings[case.index] = replace(
                 found, status="pass", fix="",
                 why=f"{found.why.partition(':')[0]} ({case.joined:,} joined "
                     f"rows for {case.distinct:,} distinct {case.name} "
                     f"({', '.join(case.key)})"
                     f"{_per(case)}) and "
-                    f"{_counted(case)}, one per {source} row ({how})",
-                metrics={**found.metrics, "counts_joined_rows": kind})
+                    f"{_counted(case)}, one per {source} row ({how})"
+                    + RC.key_note(gkey, gmetrics),
+                metrics={**found.metrics, "counts_joined_rows": kind,
+                         **({"group_key": list(gkey),
+                             "group_key_source": gsource,
+                             "group_key_check": {
+                                 k: gmetrics[k] for k in (
+                                     "reconfirmed", "rows_now", "measured_at",
+                                     "measured_rows") if k in gmetrics}}
+                            if case.group_key is not None else {})})
         elif ratio:
             findings[case.index] = replace(found, fix=(
                 f"{found.fix}; or, if the ratio is about the joined rows and "
@@ -113,10 +150,32 @@ def _sign(case: Case, data) -> str | None:
         return None
     if _grouped_by_key(case, data):
         return GROUPED
+    other = _grouped_key(case, data)
+    if other is not None:
+        case.group_key = other
+        return GROUPED
     if _pins(case, data) and (case.shape.grouped or case.partition
                               or case.distinct == 1):
         return PICKED
     return None
+
+
+def _grouped_key(case: Case, data):
+    """(key, source, metrics) of another key of the table that the GROUP BY
+    (or PARTITION BY) holds, when the key the COUNT counts isn't held: each
+    group is still one row of the table (review S10). A measured key comes
+    re-confirmed (`usable_key`), or not at all."""
+    if case.partition is None and case.shape.select.args.get("group") is None:
+        return None
+
+    def held(key) -> bool:
+        return RC._groups_hold_key(case.shape, case.alias, key, case.partition)
+    key, source, metrics, unsure = RC.usable_key(
+        case.name, case.node, data.contract_keys, data.runner,
+        lambda k: 0 if held(k) else 1)
+    if not key or unsure or tuple(key) == tuple(case.key) or not held(key):
+        return None
+    return tuple(key), source, metrics
 
 
 def _confirmed(case: Case, kind: str, data) -> bool:
@@ -130,8 +189,9 @@ def _confirmed(case: Case, kind: str, data) -> bool:
     dialect = data.runner.dialect
     source = table.sql(dialect=dialect)
     pins = _pins(case, data) if kind == PICKED else []
+    key = case.group_key[0] if case.group_key and kind == GROUPED else case.key
     columns = [col.copy() for col, _ in pins] or [
-        exp.column(exp.to_identifier(k)) for k in case.key]
+        exp.column(exp.to_identifier(k)) for k in key]
     listed = ", ".join(exp.alias_(c, f"_tq_c{i}").sql(dialect=dialect)
                        for i, c in enumerate(columns))
     where = " AND ".join(exp.paren(cond.copy()).sql(dialect=dialect)
@@ -203,9 +263,10 @@ def _row_source(case: Case, data) -> str | None:
     if name is None:
         return None
     if len(others) > 1:
-        key = RC._key_for(name, node, data.contract_keys,
-                          data.runner.adapter, data.runner.dialect)
-        if not key or data.counts(RC.fanout_sql(
+        # A measured key is re-confirmed first; one that isn't settles nothing.
+        key, _, _, unsure = RC.usable_key(name, node, data.contract_keys,
+                                          data.runner)
+        if not key or unsure or data.counts(RC.fanout_sql(
                 case.shape, joined[0], key, data.runner.dialect,
                 case.partition), case.name) != (case.joined, case.joined):
             return None

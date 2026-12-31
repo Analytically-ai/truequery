@@ -2,8 +2,10 @@
 `truequery_facts`: what `init --from-db NAME --measure` found, asked one
 question at a time.
 
-Reads the facts file (`facts.py`) and which columns the project's contracts
-mark `pii: true`, and nothing else: no database, no network, no model. It
+Reads the facts file (`facts.py`), which columns the project's contracts
+mark `pii: true`, and the dbt project's manifest (`dbtmanifest.py`: its
+tests are shown as declared by the project, beside the database's own), and
+nothing else: no database, no network, no model. It
 never builds facts, never sees a query and never calls a fact confirmed.
 The same question on the same file gives the same text.
 
@@ -26,6 +28,7 @@ from dataclasses import dataclass, field, replace
 
 from truequery import facts as F
 from truequery import settings
+from truequery import shellarg as SA
 from truequery.measure import ID_WORDS, MAX_KEY_LENGTH, contract_marks, idish, words
 from truequery.measurelinks import (
     NAMED_SHARE, OVERLAP, PART_COVERS, VALUES_SHARE, core)
@@ -145,6 +148,9 @@ class Table:
     entry: dict
     bare: str
     shown: str = ""              # as SQL writes it
+    # What the dbt manifest's tests declare (`_dbt_overlay`): keys, not
+    # null, allowed values, links. Shown only; no join claim rests on it.
+    dbt: dict = field(default_factory=dict)
 
     @property
     def measured(self) -> dict | None:
@@ -222,6 +228,7 @@ class Facts:
     connection: str
     databases: list[Database]
     no_values: str = ""           # why there are none, in words
+    dbt: str = ""                 # the dbt manifest shown with the facts
 
     @functools.cached_property
     def alike(self) -> "_Alike":
@@ -291,7 +298,9 @@ def _so_far(store: F.Store) -> dict:
 
 
 def make(connection: str) -> str:
-    return f"truequery init --from-db {connection} --measure"
+    # The name as one shell word that runs nothing (`<connection>` when it
+    # has no such form).
+    return f"truequery init --from-db {SA.arg(connection) or '<connection>'} --measure"
 
 
 def load(root: str, name: str, connections: dict, values: bool = True) -> Facts:
@@ -335,6 +344,7 @@ def load(root: str, name: str, connections: dict, values: bool = True) -> Facts:
             f"connection {name}: nothing is measured yet. Make the facts with "
             f"{make(name)} (it reads every table, so on a large database it can "
             "take hours)")
+    _dbt_overlay(root, out)
     if not values:
         for db in out.databases:
             F.strip_values(db.doc)
@@ -345,6 +355,74 @@ def load(root: str, name: str, connections: dict, values: bool = True) -> Facts:
         out.no_values = f"no values are kept or shown ({off})"
     elif not kept:
         out.no_values = "no values are kept for this database"
+    return out
+
+
+def _dbt_overlay(root: str, out: Facts) -> None:
+    """Put what the dbt manifest's tests declare next to each table they
+    are on. A manifest that can't be read adds nothing."""
+    from truequery import dbtmanifest as DM, keylookup
+    try:
+        found, _, _ = keylookup.manifest_for(None, root, stale_check=False)
+    except Exception:  # noqa: BLE001 - the facts stand without it
+        return
+    if found is None:
+        return
+    # A table of the facts is the relation a test is on only when both
+    # name the same schema and table (`main.orders`): a bare name never
+    # matches, so `raw.orders` shows nothing from a model built as
+    # `analytics.orders`. Two relations with that schema and table lend
+    # nothing.
+    claimed: dict[str, set] = {}
+    for rel in found.relations:
+        if rel.schema:
+            claimed.setdefault(f"{rel.schema}.{rel.name}".lower(), set()).add(
+                rel.unique_id)
+    tables: dict[str, list[Table]] = {}
+    for t in out.tables:
+        uid = claimed.get(t.name.lower()) if "." in t.name else None
+        if uid and len(uid) == 1:
+            tables.setdefault(next(iter(uid)), []).append(t)
+    if not tables:
+        return
+    out.dbt = keylookup._shown(found.path, root)
+    for fact in found.mapped():
+        for t in tables.get(fact.relation.unique_id, ()):
+            cols = [t.column(DM._unquote(c)) for c in fact.columns]
+            if None in cols:
+                continue
+            if fact.fact == DM.KEY:
+                keys = t.dbt.setdefault("keys", [])
+                if cols not in keys:
+                    keys.append(cols)
+            elif fact.fact == DM.NOT_NULL:
+                t.dbt.setdefault("not_null", set()).add(cols[0])
+            elif fact.fact == DM.ALLOWED:
+                t.dbt.setdefault("values", {})[cols[0]] = list(fact.values)
+            else:
+                # As the facts name the target, when it is one of their tables.
+                there = tables.get(fact.to.unique_id, [])
+                field_ = DM._unquote(fact.to_columns[0])
+                to = there[0].dot(there[0].column(field_) or field_) if len(there) == 1 \
+                    else f"{fact.to.qualified}.{field_}"
+                links = t.dbt.setdefault("links", [])
+                if (cols[0], to) not in links:
+                    links.append((cols[0], to))
+
+
+def _dbt_lines(t: Table) -> list[str]:
+    """`table NAME`'s lines for the dbt manifest's keys and links."""
+    out = []
+    database = [k for k, declared in t.keys if declared]
+    keys = [k for k in t.dbt.get("keys", []) if k not in database]
+    if keys:
+        out.append(f"One row per {_some([_spelled(t, k) for k in keys[:1]], 1)} "
+                   "(declared by a dbt test, not enforced by the database)"
+                   + (f". Also unique by dbt tests: "
+                      f"{_some([_spelled(t, k) for k in keys[1:]], 5)}" if keys[1:] else ""))
+    for column, to in t.dbt.get("links", []):
+        out.append(f"{t.col(column)} -> {to}: declared by a dbt relationships test, "
+                   "not by the database")
     return out
 
 
@@ -1670,6 +1748,19 @@ def _not_found(facts: Facts, missed: list[str], some: bool) -> list[str]:
 # -- one table ----------------------------------------------------------------------------
 
 def _column_line(t: Table, name: str, chars: int = LIST_CHARS) -> str:
+    line = _measured_line(t, name, chars)
+    said = []
+    if name in t.dbt.get("not_null", ()):
+        said.append("not null by a dbt test")
+    if name in t.dbt.get("values", {}):
+        listed = [value(v) for v in t.dbt["values"][name][:20]]
+        more = len(t.dbt["values"][name]) - len(listed)
+        said.append("allowed by a dbt test: " + (", ".join(listed) or "none")
+                    + (f" and {more:,} more" if more > 0 else ""))
+    return line + "".join(f"; {x}" for x in said)
+
+
+def _measured_line(t: Table, name: str, chars: int = LIST_CHARS) -> str:
     spec, got = t.columns[name], t.facts(name)
     out = [_native(spec)]
     if not name.isprintable():
@@ -2051,6 +2142,7 @@ def table(facts: Facts, name: str) -> list[list[str]]:
     if t.measured and not t.keys:
         head.append("No key: no column (or pair tried) is unique"
                     + (", or too few rows to tell" if (t.rows or 0) < 20 else ""))
+    head += _dbt_lines(t)
     blocks = [head]
     missing = _missing_lines(t, links=True)
     if missing:
@@ -2602,7 +2694,9 @@ def first_line(facts: Facts) -> str:
     when = "not measured" if not days else f"measured {days[0]}" + (
         f" to {days[-1]}" if days[-1] != days[0] else "")
     return (f"Connection {facts.connection}, {when}. Nobody has confirmed these facts, and "
-            "later changes to the data aren't in them.")
+            "later changes to the data aren't in them." + (
+                f" Lines saying \"dbt test\" are what the tests in {facts.dbt} declare."
+                if facts.dbt else ""))
 
 
 def pages(head: str, blocks: list[list[str]], limit: int = PAGE_CHARS) -> list[str]:
@@ -2675,7 +2769,7 @@ def answer(root: str, config: dict, question: str, args: list[str],
     except Exception as exc:  # noqa: BLE001 - a facts file that contradicts itself
         LAST.update(no_facts=True)
         return 2, "", (f"truequery: connection {_escape(named)}: the facts can't be used "
-                       f"({type(exc).__name__}). Measure again: {make(_escape(named))}")
+                       f"({type(exc).__name__}). Measure again: {make(named)}")
     unfinished = [[db.unfinished + "."] for db in facts.databases if db.unfinished]
     if question in ("search", "name"):
         blocks = unfinished + blocks
@@ -2711,10 +2805,11 @@ def context_lines(root: str, config: dict) -> list[str]:
             continue
         first, last = _day(min(done)), _day(max(done))
         when = f"on {first}" if first == last else f"{first} to {last}"
-        option = "" if name == chosen else f"--connection {name} "
+        option = "" if name == chosen else \
+            f"--connection {SA.arg(name) or '<connection>'} "
         of = f"{len(done):,} of {F._plural(every, 'table')}" if every > len(done) else \
             F._plural(len(done), "table")
-        out.append(f"FACTS: {name}: {of} measured {when}"
+        out.append(f"FACTS: {SA.shown(name)}: {of} measured {when}"
                    + (" (the build isn't finished)" if going else "")
                    + f"; `truequery facts search {option}<words>` (or the MCP tool "
                      "truequery_facts) answers questions about them")

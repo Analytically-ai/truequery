@@ -13,6 +13,7 @@ import re
 import yaml
 
 from truequery.extractors import python_sql
+from truequery import projectread as PR
 
 INCREMENTAL = re.compile(r"materialized\s*=\s*['\"]incremental['\"]")
 UNIQUE_KEY = re.compile(r"unique_key\s*=")
@@ -52,7 +53,7 @@ def _yaml_unique_key(path, keep=None):
         if keep is not None and not keep(full):
             continue
         try:
-            with open(full, encoding="utf-8") as handle:
+            with PR.open_text(full) as handle:
                 doc = yaml.safe_load(handle)
         except (OSError, ValueError, yaml.YAMLError):
             continue

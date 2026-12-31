@@ -1,8 +1,9 @@
 """A throwaway Postgres shop for the `test_postgres_*` tests.
 
 From the superuser DSN in `TRUEQUERY_TEST_PG_DSN` (skipped when unset), it
-makes its own database, schema `shop` and six roles, mirroring
-`cc_wkdir/tools/db_fixtures.py`:
+makes its own database, schema `shop` and fourteen roles (the six of
+`cc_wkdir/tools/db_fixtures.py`, plus eight that can do more than read)
+and two group roles:
 
     super      the superuser itself (must be refused)
     ro         SELECT only (accepted)
@@ -10,6 +11,15 @@ makes its own database, schema `shop` and six roles, mirroring
     create     SELECT, plus CREATE on schema shop
     wad        SELECT, plus pg_write_all_data
     bypassrls  SELECT, plus BYPASSRLS
+    createrole SELECT, plus CREATEROLE
+    readfiles  SELECT, plus pg_read_server_files
+    writefiles SELECT, plus pg_write_server_files
+    program    SELECT, plus pg_execute_server_program (NOINHERIT: only
+               through SET ROLE)
+    createdb   SELECT, plus CREATEDB
+    replication SELECT, plus REPLICATION
+    signal     SELECT, plus pg_signal_backend
+    nested     SELECT, plus pg_read_server_files through a group role
 
 Everything is dropped at the end. Role names carry a random suffix, so
 two runs against one server don't collide.
@@ -30,7 +40,9 @@ _spec = importlib.util.spec_from_file_location("shop_seed_pg", SEED_PATH)
 S = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(S)
 
-ROLES = ("ro", "member", "create", "wad", "bypassrls")
+ROLES = ("ro", "member", "create", "wad", "bypassrls", "createrole",
+         "readfiles", "writefiles", "program", "createdb", "replication",
+         "signal", "nested")
 # A table with real Postgres types, for init --from-db and verify --schema.
 EXTRA_DDL = [
     "CREATE TABLE shop.customers (id bigint PRIMARY KEY, "
@@ -58,6 +70,7 @@ class Shop:
         self.db = f"tq_test_{self.suffix}"
         self.role = {r: f"tqt_{r}_{self.suffix}" for r in ROLES}
         self.writers = f"tqt_writers_{self.suffix}"
+        self.files_group = f"tqt_files_{self.suffix}"
         self._pw = {r: secrets.token_hex(12) for r in ROLES}
         base = conninfo_to_dict(self.admin)
         self._make = make_conninfo
@@ -79,6 +92,23 @@ class Shop:
             f"CREATE ROLE {r['bypassrls']} LOGIN BYPASSRLS PASSWORD "
             f"'{self._pw['bypassrls']}';",
             f"GRANT CREATE ON SCHEMA shop TO {r['create']};",
+            f"CREATE ROLE {r['createrole']} LOGIN CREATEROLE PASSWORD "
+            f"'{self._pw['createrole']}';",
+            f"CREATE ROLE {r['readfiles']} LOGIN PASSWORD '{self._pw['readfiles']}' "
+            "IN ROLE pg_read_server_files;",
+            f"CREATE ROLE {r['writefiles']} LOGIN PASSWORD '{self._pw['writefiles']}' "
+            "IN ROLE pg_write_server_files;",
+            f"CREATE ROLE {r['program']} LOGIN NOINHERIT PASSWORD "
+            f"'{self._pw['program']}' IN ROLE pg_execute_server_program;",
+            f"CREATE ROLE {r['createdb']} LOGIN CREATEDB PASSWORD "
+            f"'{self._pw['createdb']}';",
+            f"CREATE ROLE {r['replication']} LOGIN REPLICATION PASSWORD "
+            f"'{self._pw['replication']}';",
+            f"CREATE ROLE {r['signal']} LOGIN PASSWORD '{self._pw['signal']}' "
+            "IN ROLE pg_signal_backend;",
+            f"CREATE ROLE {self.files_group} NOLOGIN IN ROLE pg_read_server_files;",
+            f"CREATE ROLE {r['nested']} LOGIN PASSWORD '{self._pw['nested']}' "
+            f"IN ROLE {self.files_group};",
         ]
         for name in r.values():
             sql += [f'GRANT CONNECT ON DATABASE "{self.db}" TO {name};',
@@ -100,7 +130,8 @@ class Shop:
     def drop(self) -> None:
         with self._psycopg.connect(self.admin, autocommit=True) as con:
             con.execute(f'DROP DATABASE IF EXISTS "{self.db}" WITH (FORCE)')
-            for name in list(self.role.values()) + [self.writers]:
+            for name in list(self.role.values()) + [self.writers,
+                                                    self.files_group]:
                 con.execute(f"DROP ROLE IF EXISTS {name}")
 
 

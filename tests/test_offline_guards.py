@@ -166,7 +166,12 @@ def test_call_guard_hooks_offline(tmp_path, monkeypatch, capsys, harness):
 
 def test_hooks_never_load_the_facts_store(tmp_path, isolated_home):
     """Facts about the project's own database are in the cache, the hook
-    checks a query on that database, and still never loads the store."""
+    checks a query on that database that needs no table's key, and never
+    loads the store, nor the code that measures. The one load the hook may
+    make: `truequery.facts`, read only, when a join's table has no key from
+    a contract, the database or a dbt test
+    (tests/test_w3_4_measured_keys.py, which also bans `truequery.measure*`
+    there)."""
     import sqlite3
     from truequery import facts
     proj = tmp_path / "proj"

@@ -36,6 +36,7 @@ from collections.abc import Iterable
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _BINARY = getattr(os, "O_BINARY", 0)  # Windows: no newline translation
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _FLAGS = {"w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
           "a": os.O_WRONLY | os.O_CREAT | os.O_APPEND,
           "x": os.O_WRONLY | os.O_CREAT | os.O_EXCL}
@@ -49,6 +50,11 @@ class UnsafePathError(OSError):
 
 def _shown(root: str, path: str) -> str:
     return os.path.relpath(path, root).replace(os.sep, "/")
+
+
+def _not_regular(root: str, path: str) -> str:
+    return (f"`{_shown(os.path.abspath(root), path)}` is not a regular file "
+            "(a pipe or a device)")
 
 
 def _is_link(st: os.stat_result, path: str) -> bool:
@@ -178,26 +184,39 @@ def makedirs(root: str, path: str, *, perm: int = 0o777) -> None:
 
 def open_text(root: str, path: str, mode: str = "w", *,
               encoding: str = "utf-8", newline: str | None = None,
-              perm: int = 0o666):
+              perm: int = 0o644):
     """Like `open(path, mode, encoding=…, newline=…)` for mode "w", "a" or
     "x", after `check`, and with `O_NOFOLLOW` where the OS has it. The
     parent folder must exist (see `makedirs`). `perm` is for a file it
     makes (less the umask)."""
     path = check(root, path)
     try:
-        fd = os.open(path, _FLAGS[mode] | _NOFOLLOW | _BINARY, perm)
+        # Non-blocking, so a pipe never waits for a reader; only a regular
+        # file is written (checked on the open descriptor).
+        fd = os.open(path, _FLAGS[mode] | _NOFOLLOW | _BINARY | _NONBLOCK,
+                     perm)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)) and _NOFOLLOW:
             raise UnsafePathError(
                 f"`{_shown(os.path.abspath(root), path)}` "
                 "is a symbolic link") from None
+        if exc.errno == errno.ENXIO:  # a pipe nobody reads, opened non-blocking
+            raise UnsafePathError(_not_regular(root, path)) from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UnsafePathError(_not_regular(root, path))
+        if _NONBLOCK:
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
         raise
     return os.fdopen(fd, mode, encoding=encoding, newline=newline)
 
 
 def replace_text(root: str, path: str, text: str | Iterable[str], *,
                  encoding: str = "utf-8", newline: str | None = None,
-                 perm: int = 0o666) -> None:
+                 perm: int = 0o644) -> None:
     """Write `text`, whole or in pieces, to `path` atomically (a temp file
     beside it, then `os.replace`). The temp file is made with `O_EXCL |
     O_NOFOLLOW`."""

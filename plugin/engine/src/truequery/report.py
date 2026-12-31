@@ -8,7 +8,9 @@ import json
 
 from truequery import engine as E
 from truequery import project as P
+from truequery import shellarg as SA
 from truequery import std_registry
+from truequery import projectread as PR
 from truequery.schema import STANDARD_VERSION
 from truequery.words import plural
 
@@ -59,7 +61,7 @@ def _divides(results) -> bool:
         texts = [f.sql for f in result.fragments if f.checked]
         if result.kind == "sql" and result.verified:
             try:
-                with open(result.path, encoding="utf-8") as handle:
+                with PR.open_text(result.path) as handle:
                     texts.append(handle.read())
             except Exception:
                 return True
@@ -115,10 +117,11 @@ def all_diagnostics(results) -> list:
 def render_text(results, tool_version: str) -> str:
     lines = []
     for finding in all_findings(results):
-        lines.append(
+        # Each on one line, whatever the file's name or its SQL holds.
+        lines.append(SA.shown(
             f"{finding.file}:{finding.line}:{finding.col} "
-            f"[{finding.severity}] {finding.rule} — {finding.why}")
-        lines.append(f"    fix: {finding.fix}")
+            f"[{finding.severity}] {finding.rule} — {finding.why}"))
+        lines.append(SA.shown(f"    fix: {finding.fix}"))
     return "\n".join(lines)
 
 
@@ -277,8 +280,10 @@ def build_receipt(results, modes: list[str], contracts: dict,
     oversize = sorted({r.rel for r in results
                        if any(d.message == E.TOO_LARGE
                               for d in r.diagnostics)})
+    odd = sorted({r.rel for r in results
+                  if any(d.message == E.NOT_A_FILE for d in r.diagnostics)})
     unverified = sorted({r.rel for r in results if not r.verified}
-                        - set(oversize))
+                        - set(oversize) - set(odd))
     unparsed = sorted({r.rel for r in results
                        if any(E.parse_failed(d) for d in r.diagnostics)})
     procedural = sorted({r.rel for r in results
@@ -336,12 +341,14 @@ def build_receipt(results, modes: list[str], contracts: dict,
             "unparsed_files": unparsed,
             "procedural_files": procedural,
             "oversize_files": oversize,
+            "not_regular_files": odd,
             "macro_files": sorted(r.rel for r in results if r.kind == "macro"),
             "embedded_sql_files": sorted(
                 r.rel for r in results if E.is_embedded(r)),
             "embedded_sql_reasons": {
                 r.rel: E.unchecked_reasons(r) or ["not checked"]
                 for r in results if E.is_embedded(r)},
+            "declared_clears": declared_clear_items(results, result_checks),
             "invalid_contracts": list(invalid_contracts or []),
             "invalid_metrics": list(invalid_metrics or []),
             "metadata": "no adapter",
@@ -377,14 +384,14 @@ def build_receipt(results, modes: list[str], contracts: dict,
 
 
 def _listed(names: list[str]) -> str:
-    shown = ", ".join(names[:MAX_LISTED])
+    shown = ", ".join(SA.shown(name) for name in names[:MAX_LISTED])
     if len(names) > MAX_LISTED:
         shown += f" and {len(names) - MAX_LISTED} more (--json lists all)"
     return shown
 
 
 def _listed_items(items: list[str]) -> str:
-    shown = "; ".join(items[:MAX_LISTED])
+    shown = "; ".join(SA.shown(item) for item in items[:MAX_LISTED])
     if len(items) > MAX_LISTED:
         shown += f"; and {len(items) - MAX_LISTED} more (--json lists all)"
     return shown
@@ -419,7 +426,111 @@ def _result_item(check: dict) -> str:
         state += "; a limit stopped some checks"
     if check.get("undecided"):
         state += "; a reconciles_with comparison wasn't decided"
-    return f"{check['file']} ({by}, {state})"
+    return SA.shown(f"{check['file']} ({by}, {state})")
+
+
+DECLARED_CLEAR = "cleared by a declared key, not checked against the data."
+_CLEAR_SOURCE = {"contract": "a contract", "dbt": "a dbt test"}
+
+
+def declared_clear_items(results, result_checks: dict | None = None) -> list[str]:
+    """Each static finding a declared key alone kept quiet, as
+    "<rule> on <file>:<line> (key <table> (<cols>) from a contract)".
+    Left out for a file whose current text a check on the data settled
+    (`result_checks`' checked entries with `declared_settled`) with the same
+    declared keys: that one was checked against the data. A key changed
+    since (the file's text unchanged) brings the line back."""
+    settled = {(item.get("file"), token)
+               for item in (result_checks or {}).get("checked") or []
+               for token in item.get("declared_settled") or []}
+    return clear_items(c for r in results
+                       for c in getattr(r, "declared_clears", None) or []
+                       if (c["file"], settled_token(c["rule"], declared_signature(c)))
+                       not in settled)
+
+
+def clear_items(clears) -> list[str]:
+    """The items of the offline line, one per static finding a declared
+    key alone kept quiet (engine's `declared_clears`), said once each."""
+    out = []
+    for c in clears:
+        keys = "; ".join(
+            f"{k['table']} ({', '.join(k['key'])}) from "
+            f"{_CLEAR_SOURCE.get(k['source'], 'a dbt test')}"
+            for k in c["keys"])
+        item = f"{c['rule']} on {c['file']}:{c['line']} (key {keys})"
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def declared_signature(clear: dict) -> list:
+    """The declared keys a static finding was cleared by, as
+    [[table, [columns], source]], sorted."""
+    return sorted([k.get("table") or "", sorted(k.get("key") or []), k.get("source") or ""]
+                  for k in clear.get("keys") or [])
+
+
+def settled_token(rule: str, signature) -> str:
+    """One `declared_settled` entry: the rule and the declared keys its
+    check on the data settled it with. An entry written before keys were
+    recorded (the rule alone) matches nothing, so the line comes back."""
+    return f"{rule} {json.dumps(signature or [], separators=(',', ':'))}"
+
+
+# Until W3-4b checks it on the data (owner, 2026-12-29), a `COUNT(*)` over
+# an outer join that only a declared key keeps quiet is also a warning in
+# `verify --query` and at the hook's end of turn. Its advice holds for both
+# shapes the key can stand for: a lookup (COUNT(*) is right if the key holds)
+# and a 1:1 extension (counting the joined table's rows is meant).
+def clear_advice(keys) -> str:
+    """`Before relying on this count, check that regions (rcode) has no
+    repeated values in the data, or ask the user; if you meant to count
+    regions rows, count its key column rcode instead of COUNT(*).`, naming
+    every table and all its key columns from a clear's `keys`."""
+    pairs, tables = [], []
+    for k in keys or []:
+        pair = (k.get("table") or "", tuple(k.get("key") or ()))
+        if pair not in pairs:
+            pairs.append(pair)
+        if pair[0] not in tables:
+            tables.append(pair[0])
+
+    def holds(table, cols):
+        what = ("no repeated values" if len(cols) == 1
+                else "no repeated combinations of those values")
+        return f"{table} ({', '.join(cols)}) has {what}"
+    checks = " and ".join(holds(t, c) for t, c in pairs)
+    if len(tables) == 1:
+        cols = [c for t, cs in pairs for c in cs]
+        cols = list(dict.fromkeys(cols))
+        count = (f"count its key column {cols[0]}" if len(cols) == 1
+                 else f"count one of its key columns ({', '.join(cols)})")
+    else:
+        count = "count one of that table's key columns"
+    return (f"Before relying on this count, check that {checks} in the data, "
+            f"or ask the user; if you meant to count {' or '.join(tables)} "
+            f"rows, {count} instead of COUNT(*).")
+
+
+def declared_clear_warnings(clears) -> list[str]:
+    """One warning text per count-star finding a declared key alone kept
+    quiet (no label: the caller adds `Warning` or `[TrueQuery] warning:`),
+    each with the advice for its own keys; said once each."""
+    out = []
+    for c in clears:
+        [item] = clear_items([c])
+        text = f"{item}: {DECLARED_CLEAR} {clear_advice(c.get('keys'))}"
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def declared_clear_line(items) -> str | None:
+    """The one offline line for results cleared only by a declared key."""
+    if not items:
+        return None
+    return f"{'Not checked':<13}{'; '.join(items)}: {DECLARED_CLEAR}"
 
 
 def render_receipt(receipt: dict) -> str:
@@ -507,6 +618,9 @@ def render_receipt(receipt: dict) -> str:
                      + ("; run `truequery verify --query <file>` on each "
                         "read-only query before giving a number from it"
                         if any(c.get("action", True) for c in todo) else ""))
+    clear = declared_clear_line(nc.get("declared_clears") or [])
+    if clear:
+        lines.append(clear)
     unverified = nc.get("unparsed_files", nc["unverified_files"])
     if unverified:
         lines.append(f"{'Not checked':<13}{_plural(len(unverified), 'file')} "
@@ -521,6 +635,12 @@ def render_receipt(receipt: dict) -> str:
     if oversized:
         lines.append(f"{'Not checked':<13}{_plural(len(oversized), 'file')} "
                      f"over the 10 MB limit: {_listed(oversized)}")
+    odd = nc.get("not_regular_files", [])
+    if odd:
+        lines.append(f"{'Not checked':<13}{_plural(len(odd), 'file')} "
+                     + ("that is not a regular file" if len(odd) == 1
+                        else "that are not regular files")
+                     + f" (a pipe, a device or a folder): {_listed(odd)}")
     macros = nc.get("macro_files", [])
     if macros:
         lines.append(f"{'Not checked':<13}{_plural(len(macros), 'dbt macro file')} "
@@ -637,9 +757,70 @@ def _declared(finding) -> str:
     return f" ({decl})"
 
 
+def _unconfirmed(finding) -> bool:
+    """A key that wasn't re-confirmed on the data (a measured one, or a
+    declared one a verdict would clear a finding on): a warning of its
+    own."""
+    m = getattr(finding, "metrics", None) or {}
+    return finding.status == "not_verified" and m.get("reconfirmed") is False \
+        and m.get("key_source") in ("measured", "contract", "dbt")
+
+
 def result_not_checked_lines(findings) -> list[str]:
     return [f"{'Not checked':<13}{f.rule} on {_subject(f)}: {f.why}"
-            for f in findings if f.status in ("not_applicable", "not_verified")]
+            for f in findings if f.status in ("not_applicable", "not_verified")
+            and not _unconfirmed(f)]
+
+
+def result_not_verified_lines(findings) -> list[str]:
+    """A key that doesn't hold now, or couldn't be checked again: not a
+    finding, not a pass."""
+    return [f"{'Not verified':<13}{f.rule} on {_subject(f)}: {f.why} (fix: {f.fix})"
+            for f in findings if _unconfirmed(f)]
+
+
+_SOURCE_WORDS = {"contract": "a confirmed contract",
+                 "dbt": "a dbt test (not enforced by the database)"}
+
+
+def keys_used_line(findings) -> str | None:
+    """`Keys used` with each table whose key a check rested on and didn't
+    come from the database itself: a contract, a dbt test, or measured
+    facts (when, over how many rows, re-confirmed). None when every key
+    was the database's own."""
+    seen: list[str] = []
+    entries = []
+    for f in findings:
+        m = getattr(f, "metrics", None) or {}
+        entries.append((f, m))
+        if m.get("group_key"):
+            # The other key the GROUP BY holds settled a COUNT (S10).
+            entries.append((f, {**(m.get("group_key_check") or {}),
+                                "table": m.get("table"), "key": m["group_key"],
+                                "key_source": m.get("group_key_source")}))
+    for f, m in entries:
+        source, table, key = m.get("key_source"), m.get("table"), m.get("key")
+        if f.status not in ("pass", "fail") or not table or not key \
+                or source not in ("contract", "dbt", "measured"):
+            continue
+        if m.get("declared_clear") and f.status == "fail" and "rows_now" not in m:
+            continue   # the key settled nothing (the ON or the join's way)
+        if source == "measured":
+            words = (f"measured on {m.get('measured_at')} over "
+                     f"{_plural(m.get('measured_rows') or 0, 'row')}, re-confirmed "
+                     f"now over {_plural(m.get('rows_now') or 0, 'row')}")
+        else:
+            words = _SOURCE_WORDS[source]
+            if m.get("reconfirmed") is True:
+                words += (", re-confirmed on the data now over "
+                          f"{_plural(m.get('rows_now') or 0, 'row')}")
+            elif m.get("reconfirmed") is False and "rows_now" in m:
+                # Checked, and it isn't a key on the data (review S8).
+                words += ", doesn't hold on the data"
+        text = f"{table} ({', '.join(key)}): {words}"
+        if text not in seen:
+            seen.append(text)
+    return f"{'Keys used':<13}" + "; ".join(seen) if seen else None
 
 
 def result_override_lines(overrides) -> list[str]:
@@ -691,7 +872,8 @@ def changed_text(changes) -> str | None:
         return None
 
     def names(items):
-        return ", ".join(path if how == "changed" else f"{path} ({how})"
+        return ", ".join(SA.shown(path) if how == "changed"
+                         else f"{SA.shown(path)} ({how})"
                          for path, how in items)
     parts = []
     if changes.get("git"):
@@ -845,10 +1027,22 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
                          evidence: str | None = None,
                          warnings=(), waivers=None, changed=None,
                          invalid=(), user_config=None,
-                         record_missing: str | None = None) -> str:
-    """The receipt for one `verify --query` run."""
+                         record_missing: str | None = None,
+                         offline_clears=()) -> str:
+    """The receipt for one `verify --query` run. `offline_clears`: static
+    findings a declared key alone kept quiet that no check on the data
+    decided (`sql/count-star-after-left-join`): a warning, and the offline
+    line."""
     lines = ["TrueQuery receipt"]
     lines.extend(f"{'Warning':<13}{w}" for w in warnings)
+    lines.extend(f"{'Warning':<13}{w}"
+                 for w in declared_clear_warnings(offline_clears))
+    # A static finding a declared key kept quiet offline, raised here after
+    # the key's check on the data, is one of the static checks' (S8).
+    static_counts = dict(static_counts)
+    for c in report.result_checks:
+        if c.status == "fail" and (c.metrics or {}).get("declared_clear"):
+            static_counts[c.severity] = static_counts.get(c.severity, 0) + 1
     static = " · ".join(_plural(n, sev) for sev, n in static_counts.items() if n)
     lines.append(f"{'Checked':<13}{report.target}: static checks "
                  f"({static or 'no findings'}), run read-only on "
@@ -862,7 +1056,14 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
     found = result_found_line(checks)
     lines.append(found or f"{'Found':<13}no result findings by the checks "
                  "that ran")
+    keys_line = keys_used_line(checks)
+    if keys_line:
+        lines.append(keys_line)
+    lines.extend(result_not_verified_lines(checks))
     lines.extend(result_not_checked_lines(checks))
+    clear = declared_clear_line(clear_items(offline_clears))
+    if clear:
+        lines.append(clear)
     lines.extend(f"{'Not checked':<13}{text}" for text in invalid)
     lines.extend(result_override_lines(list(overrides)))
     lines.extend(waiver_lines(waivers, report.target))
@@ -877,7 +1078,7 @@ def render_query_receipt(report, static_counts: dict, overrides=(),
         lines.append(f"{'Evidence':<13}{evidence}")
     if cap_line:
         lines.append(f"{'Stopped':<13}{cap_line}")
-    return "\n".join(lines)
+    return "\n".join(SA.shown(line) for line in lines)
 
 
 # -- `truequery verify --reconcile` ---------------------------------------------
@@ -908,4 +1109,4 @@ def render_reconcile_receipt(rec, connection: str, dialect: str,
                  for why in rec.not_checked)
     if evidence:
         lines.append(f"{'Evidence':<13}{evidence}")
-    return "\n".join(lines)
+    return "\n".join(SA.shown(line) for line in lines)

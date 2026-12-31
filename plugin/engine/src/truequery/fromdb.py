@@ -21,6 +21,7 @@ from truequery import facts as F
 from truequery import initfrom as IF
 from truequery import project as P
 from truequery import safewrite
+from truequery import projectread as PR
 
 HEADER = [
     "A draft written by `truequery init --from-db` from the database's",
@@ -154,8 +155,8 @@ def _described(root: str, connection: str) -> tuple[dict, dict]:
         if ext.lower() not in (".yaml", ".yml"):
             continue
         try:
-            with open(os.path.join(cdir, name), encoding="utf-8",
-                      errors="replace") as handle:
+            with PR.open_text(os.path.join(cdir, name),
+                              errors="replace") as handle:
                 text = handle.read()
         except OSError:
             continue
@@ -398,12 +399,14 @@ def schema_report(contracts: list[dict], tables_by_conn: dict) -> list[dict]:
     return out
 
 
-def render_schema(report: list[dict], write_role: list[str]) -> str:
+def render_schema(report: list[dict], write_role: list[str],
+                  more_than_read: tuple | list = ()) -> str:
     label = 13
     lines = ["TrueQuery schema check (the catalog against the contracts)"]
     for name in write_role:
+        words = "can do more than read" if name in more_than_read else "can write"
         lines.append(f"{'Warning':<{label}}connection {name}: connected as a "
-                     "role that can write; reads only, in a read-only "
+                     f"role that {words}; reads only, in a read-only "
                      "transaction (allowed by `allow_write_role` in your "
                      "own config)")
     for r in report:

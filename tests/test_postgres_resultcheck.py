@@ -232,6 +232,10 @@ def test_context_on_postgres(tmp_path, monkeypatch, shop):
                      "run `truequery verify --schema` for the fix and give it "
                      "to the user (don't change DATA.md or their config "
                      "yourself)"),
+    ("createrole", True, "not read: the role can do more than read, so "
+                         "TrueQuery won't use it; run `truequery verify "
+                         "--schema` for the fix and give it to the user "
+                         "(don't change DATA.md or their config yourself)"),
     ("ro", False, "not read: the environment variable TQ_SHOP_DSN isn't set"),
 ])
 def test_context_on_postgres_never_fails(tmp_path, monkeypatch, shop, who, env,
