@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 (2026-12-31)
+
+Launcher hardening, and the checks planned for the next release. dbt
+tests become declared facts, measured keys count in the double-counting
+check, and a key a contract or dbt declares is checked on the data
+before it clears a finding. Also: an offline demo (`uvx truequery
+demo`), a smoke test kit, RIGHT and FULL joins read the right way round
+in `sql/count-star-after-left-join`, and one packaging source for every
+agent. Update the plugin to get the launcher changes: in Claude Code,
+`claude plugin update truequery@analytically`; in Muse,
+`muse plugins marketplace update analytically`, then
+`muse plugins update truequery`.
 
 - **Launcher hardening.** **What changed for you:**
   - The hooks first try to start offline from uv's cache, and go to the

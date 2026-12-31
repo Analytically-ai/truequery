@@ -17,5 +17,5 @@ if not defined TQUVX (
   echo truequery: this TrueQuery package runs its checker with uv's uvx, which isn't installed. Install uv from https://docs.astral.sh/uv/ and try again. 1>&2
   exit /b 127
 )
-"%TQUVX%" --from "truequery==0.5.0" truequery %*
+"%TQUVX%" --from "truequery==0.5.1" truequery %*
 exit /b %ERRORLEVEL%

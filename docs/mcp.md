@@ -53,7 +53,7 @@ Verified live on 2026-11-28 and 2026-12-01. In the 2026-12-01 session, Claude Co
 For Claude Code users without the TrueQuery plugin, add the server from the CLI. This adds it to local scope (you only, in this project, stored in `~/.claude.json`); add `--scope project` to write the project's `.mcp.json` instead, or `--scope user` for all your projects:
 
 ```sh
-claude mcp add --transport stdio truequery -- uvx --from truequery==0.5.0 truequery mcp
+claude mcp add --transport stdio truequery -- uvx --from truequery==0.5.1 truequery mcp
 ```
 
 Or with a `pip`-installed `truequery`:
@@ -71,7 +71,7 @@ Or paste into the project's `.mcp.json` (shared with your team):
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.5.0",
+        "truequery==0.5.1",
         "truequery",
         "mcp"
       ]
@@ -96,7 +96,7 @@ Paste into the project file `.cursor/mcp.json` (`${workspaceFolder}` is the proj
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.5.0",
+        "truequery==0.5.1",
         "truequery",
         "mcp",
         "--root",
@@ -125,7 +125,7 @@ Paste into your personal file `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mc
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.5.0",
+        "truequery==0.5.1",
         "truequery",
         "mcp"
       ]
@@ -142,12 +142,12 @@ Older VS Code setups use `.vscode/mcp.json` or the profile's `mcp.json` (`MCP: O
 
 Docs: <https://learn.chatgpt.com/docs/extend/mcp> (checked 2026-11-28)
 
-Paste into project `.codex/config.toml` (trusted projects) or user `~/.codex/config.toml` (or run `codex mcp add truequery -- uvx --from truequery==0.5.0 truequery mcp`). Uses the folder Codex starts the server in; pass `--root <dir>` if needed:
+Paste into project `.codex/config.toml` (trusted projects) or user `~/.codex/config.toml` (or run `codex mcp add truequery -- uvx --from truequery==0.5.1 truequery mcp`). Uses the folder Codex starts the server in; pass `--root <dir>` if needed:
 
 ```toml
 [mcp_servers.truequery]
 command = "uvx"
-args = ["--from", "truequery==0.5.0", "truequery", "mcp"]
+args = ["--from", "truequery==0.5.1", "truequery", "mcp"]
 ```
 
 With `pip`-installed `truequery`, set `command = "truequery"` and `args = ["mcp"]`.
@@ -165,7 +165,7 @@ Antigravity (CLI: `agy`) replaced Gemini CLI; `truequery mcp --print-config gemi
       "command": "uvx",
       "args": [
         "--from",
-        "truequery==0.5.0",
+        "truequery==0.5.1",
         "truequery",
         "mcp"
       ]
@@ -178,7 +178,7 @@ With `pip`-installed `truequery`, set `"command": "truequery"` and `"args": ["mc
 
 ### Other clients
 
-Windsurf isn't listed: its documentation now redirects to Devin's, and no current official page confirms its config file (checked 2026-11-28). Any client that starts a stdio server with a command and arguments can run `uvx --from truequery==0.5.0 truequery mcp --root <project>`.
+Windsurf isn't listed: its documentation now redirects to Devin's, and no current official page confirms its config file (checked 2026-11-28). Any client that starts a stdio server with a command and arguments can run `uvx --from truequery==0.5.1 truequery mcp --root <project>`.
 
 ## The project root and what can be written
 
@@ -252,5 +252,5 @@ To verify `truequery mcp` live in Claude Code without the TrueQuery plugin:
 
 - **`uvx` not found:** install `uv` (<https://docs.astral.sh/uv/>), or install TrueQuery with `pip install truequery` and use the `"command": "truequery"` form shown above.
 - **Wrong project root:** if a tool reports no project files under the root, pass `--root <path-to-your-project>` in `args` (or use `${workspaceFolder}` in Cursor's project file; Claude Code passes `CLAUDE_PROJECT_DIR`).
-- **`invalid choice: 'mcp'`:** the `truequery` that ran is older than 0.3.0 (`truequery --version`). Upgrade it (`pip install -U truequery`), or pin the version in `uvx` (`uvx --from truequery==0.5.0 truequery mcp`): `uvx` may reuse an older cached copy.
+- **`invalid choice: 'mcp'`:** the `truequery` that ran is older than 0.3.0 (`truequery --version`). Upgrade it (`pip install -U truequery`), or pin the version in `uvx` (`uvx --from truequery==0.5.1 truequery mcp`): `uvx` may reuse an older cached copy.
 - **Local Parquet/CSV verification says the data reader isn't installed:** install DuckDB (`pip install "truequery[data]"`, or with `uvx`, add `--with "duckdb>=1.2.0"`). SQLite needs no extra.
