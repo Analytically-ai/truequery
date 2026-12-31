@@ -1081,6 +1081,7 @@ cases:
   mistake_class: scd-history-without-current-filter
   label: planted
   tricky_control: false
+  in_truequery_scope: false
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_01_planted.sql
@@ -1088,11 +1089,13 @@ cases:
     without is_current = 1, so customers 1 and 3 also count under their old ''basic'' tier (basic 4 instead
     of 2).'
   schema: schemas/sqlite_retail.sql
+  expected_rules: []
 - id: blind_sqlite_01_clean
   target: sqlite
   mistake_class: none
   label: clean
   tricky_control: false
+  in_truequery_scope: false
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_01_clean.sql
@@ -1103,6 +1106,7 @@ cases:
   mistake_class: not-in-subquery-with-null
   label: planted
   tricky_control: false
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_02_planted.sql
@@ -1110,11 +1114,15 @@ cases:
     NOT IN over promo_blackouts.customer_id, which holds a NULL, so the filter is never true and the list
     is empty instead of customers 1, 3 and 4.'
   schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/not-in-nullable-subquery
+  - result/empty-result
 - id: blind_sqlite_02_clean
   target: sqlite
   mistake_class: none
   label: clean
   tricky_control: false
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_02_clean.sql
@@ -1125,17 +1133,21 @@ cases:
   mistake_class: integer-division-ratio
   label: planted
   tricky_control: false
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_03_planted.sql
   description: 'Order completion rate over all real (non-test) customers'' orders, closed accounts'' historical
     orders included. Planted: divides two integers in SQLite, so 5/7 truncates to 0 instead of 0.714.'
   schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/integer-division-truncation
 - id: blind_sqlite_03_clean
   target: sqlite
   mistake_class: none
   label: clean
   tricky_control: true
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_03_clean.sql
@@ -1148,6 +1160,7 @@ cases:
   mistake_class: timestamp-between-date-upper-bound
   label: planted
   tricky_control: false
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_04_planted.sql
@@ -1155,11 +1168,14 @@ cases:
     the text timestamp created_at with BETWEEN ''2026-01-01'' AND ''2026-01-31'', which drops order 102
     created at 2026-01-31 18:45 (6 instead of 7).'
   schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/between-date-on-timestamp
 - id: blind_sqlite_04_clean
   target: sqlite
   mistake_class: none
   label: clean
   tricky_control: true
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/sqlite/blind_sqlite_04_clean.sql
@@ -1172,6 +1188,7 @@ cases:
   mistake_class: join-fanout-sum
   label: planted
   tricky_control: false
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_01_planted.sql
@@ -1179,11 +1196,14 @@ cases:
     shipments.freight_cost after joining shipment_packages, so freight repeats once per package (NORTH
     1100 instead of 700, SOUTH 1450 instead of 650).'
   schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - result/join-fanout
 - id: blind_duckdb_01_clean
   target: duckdb
   mistake_class: none
   label: clean
   tricky_control: false
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_01_clean.sql
@@ -1194,17 +1214,20 @@ cases:
   mistake_class: inner-join-drops-zero-rows
   label: planted
   tricky_control: false
+  in_truequery_scope: false
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_02_planted.sql
   description: 'Average number of carrier events per active shipment. Planted: inner-joins carrier_events,
     so shipment 504 with no events drops out of the average (1.75 instead of 1.4).'
   schema: schemas/duckdb_logistics.sql
+  expected_rules: []
 - id: blind_duckdb_02_clean
   target: duckdb
   mistake_class: none
   label: clean
   tricky_control: true
+  in_truequery_scope: false
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_02_clean.sql
@@ -1216,6 +1239,7 @@ cases:
   mistake_class: avg-case-without-else
   label: planted
   tricky_control: false
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_03_planted.sql
@@ -1223,11 +1247,14 @@ cases:
     WHEN delivered THEN 1 END with no ELSE, so non-delivered rows are NULL and ignored and the rate is
     1.0 instead of 0.6.'
   schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - sql/case-without-else-in-aggregate
 - id: blind_duckdb_03_clean
   target: duckdb
   mistake_class: none
   label: clean
   tricky_control: true
+  in_truequery_scope: true
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_03_clean.sql
@@ -1240,6 +1267,7 @@ cases:
   mistake_class: date-diff-calendar-boundaries
   label: planted
   tricky_control: false
+  in_truequery_scope: false
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_04_planted.sql
@@ -1247,11 +1275,13 @@ cases:
     ...) <= 1, which counts calendar-day boundaries, so shipments taking 29.5 h and 28 h count (3 instead
     of 1).'
   schema: schemas/duckdb_logistics.sql
+  expected_rules: []
 - id: blind_duckdb_04_clean
   target: duckdb
   mistake_class: none
   label: clean
   tricky_control: false
+  in_truequery_scope: false
   added_after_first_run: true
   blind: true
   sql_file: cases/duckdb/blind_duckdb_04_clean.sql

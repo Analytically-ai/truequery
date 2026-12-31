@@ -27,9 +27,15 @@ def test_frozen_hashes_and_case_counts():
     cases = mod.load_cases()
     ids = [c["id"] for c in cases]
     assert len(ids) == len(set(ids))
-    assert sum(1 for c in cases if c["label"] == "planted") >= 40
-    assert sum(1 for c in cases if c["label"] == "clean") >= 40
-    assert set(c["target"] for c in cases) == set(mod.TARGETS)
+    main_cases = [c for c in cases if not c.get("blind")]
+    blind_cases = [c for c in cases if c.get("blind")]
+    assert sum(1 for c in main_cases if c["label"] == "planted") == 50
+    assert sum(1 for c in main_cases if c["label"] == "clean") == 50
+    assert sum(1 for c in blind_cases if c["label"] == "planted") == 8
+    assert sum(1 for c in blind_cases if c["label"] == "clean") == 8
+    assert all(c.get("added_after_first_run") for c in blind_cases)
+    assert all(isinstance(c.get("in_truequery_scope"), bool) for c in blind_cases)
+    assert set(c["target"] for c in main_cases) == set(mod.TARGETS)
     # Every planted case explicitly declares expected_rules (possibly empty).
     for c in cases:
         if c["label"] == "planted":
