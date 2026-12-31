@@ -12,13 +12,18 @@ TrueQuery's CLI with default rule settings (`truequery verify --query` plus
 
 ## Design
 
-- **100 frozen cases** (`50 planted`, `50 clean`) across 5 targets:
+- **100 main frozen cases** (`50 planted`, `50 clean`) across 5 targets:
   - SQLite (`14 planted`, `14 clean`)
   - DuckDB (`12 planted`, `12 clean`)
   - Postgres (`8 planted`, `8 clean`)
   - MySQL (`8 planted`, `8 clean`)
   - dbt sample project (`8 planted`, `8 clean`, static file analysis only — no
     warehouse connection)
+- **16 blind held-out cases** (`8 planted`, `8 clean`: 4 pairs SQLite, 4 pairs
+  DuckDB, tagged `blind: true` and `added_after_first_run: true`), written by
+  an independent session that saw only `RULES.md` and the SQLite/DuckDB schemas
+  (never TrueQuery's rules, code, or existing cases) and frozen before any run.
+  The runner reports the blind 16 separately from the main 100.
 - **Domain business rules:** Every schema and query obeys the written rules in
   [`RULES.md`](RULES.md) (which rows are test, sandbox, internal, archived,
   contractor, or terminated, and when they are excluded).

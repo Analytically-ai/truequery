@@ -56,3 +56,9 @@ TrueQuery flags a case.
 | `mysql_ljoin_01_{planted,clean}` | Reworded the first-line question comment and `cases.yaml` description to "Active FTE timesheets with their approval decision, if approved (NULL otherwise)"; SQL unchanged. | The control shows `NULL` for rejected timesheet 2004, so "if approved (NULL otherwise)" states the exact question answered. | neutral |
 | `dbt_null_01_{planted,clean}`, `postgres_ljoin_01_{planted,clean}` | Marked `added_after_first_run: true` in `cases.yaml`. | Both pairs were substantially rewritten in round 1 (new `stg_suppressed_accounts` model for `dbt_null_01`; ON-clause rewrite for `postgres_ljoin_01`), so they are reported with the post-run set per review round 3. | neutral |
 | `postgres_null_01_clean` | Added `clean_flag_kind: by_design` and `clean_flag_doc: docs/checker.md` metadata in `cases.yaml`. | Distinguishes a clean case flagged within the rule's documented scope (`docs/checker.md`) from a false alarm (`dbt_null_01_clean`) in report notes while counting both as flagged on a clean case. | neutral |
+
+## Blind held-out set (frozen in `truequery-evals` `498799a`, `SHA256SUMS` `ab319ea8…`)
+
+| Case / File | What changed | Why (SQL / domain correctness or review request) | Direction (catch) |
+|---|---|---|---|
+| `cases/sqlite/blind_sqlite_01..04_{planted,clean}.sql`, `cases/duckdb/blind_duckdb_01..04_{planted,clean}.sql`, `cases.yaml` | Added 16 blind held-out cases (8 pairs: 4 SQLite, 4 DuckDB) byte-for-byte from `truequery-evals/w5-2/blind/`, tagged `added_after_first_run: true` and `blind: true` with original SQL and `mistake_class` unchanged. | Independent held-out set written by a fresh session that saw only `RULES.md` and the SQLite/DuckDB schemas (never TrueQuery's rules, cases, or results); reported apart from the main 100 cases. | held-out (reported separately) |

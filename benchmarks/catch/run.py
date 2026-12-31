@@ -449,6 +449,7 @@ def _not_run_row(case: dict) -> dict:
         "tricky_control": bool(case.get("tricky_control")),
         "in_truequery_scope": bool(case.get("in_truequery_scope")),
         "added_after_first_run": bool(case.get("added_after_first_run")),
+        "blind": bool(case.get("blind")),
         "expected_rules": list(case.get("expected_rules") or []),
         "exit_code": None,
         "outcome": "NOT_RUN",
@@ -903,6 +904,7 @@ def _run_db_cases(
                         "added_after_first_run": bool(
                             case.get("added_after_first_run")
                         ),
+                        "blind": bool(case.get("blind")),
                         "expected_rules": expected_rules,
                         "exit_code": code,
                         "outcome": outcome,
@@ -957,6 +959,7 @@ def _run_dbt_cases(
                     "added_after_first_run": bool(
                         case.get("added_after_first_run")
                     ),
+                    "blind": bool(case.get("blind")),
                     "expected_rules": expected_rules,
                     "exit_code": code,
                     "outcome": outcome,
@@ -1019,24 +1022,47 @@ def run_benchmark(
                 target_reasons[target] = reason
                 all_results.extend(_not_run_row(c) for c in t_cases)
 
+    main_selected = [c for c in selected if not c.get("blind")]
+    blind_selected = [c for c in selected if c.get("blind")]
     return {
         "versions": _collect_versions(server_versions),
         "total_frozen_planted": sum(
-            1 for c in selected if c["label"] == "planted"
+            1 for c in main_selected if c["label"] == "planted"
         ),
         "total_frozen_clean": sum(
-            1 for c in selected if c["label"] == "clean"
+            1 for c in main_selected if c["label"] == "clean"
+        ),
+        "blind_frozen_planted": sum(
+            1 for c in blind_selected if c["label"] == "planted"
+        ),
+        "blind_frozen_clean": sum(
+            1 for c in blind_selected if c["label"] == "clean"
         ),
         "target_counts": {
             t: {
                 "planted": sum(
                     1
-                    for c in selected
+                    for c in main_selected
                     if c["target"] == t and c["label"] == "planted"
                 ),
                 "clean": sum(
                     1
-                    for c in selected
+                    for c in main_selected
+                    if c["target"] == t and c["label"] == "clean"
+                ),
+            }
+            for t in TARGETS
+        },
+        "blind_target_counts": {
+            t: {
+                "planted": sum(
+                    1
+                    for c in blind_selected
+                    if c["target"] == t and c["label"] == "planted"
+                ),
+                "clean": sum(
+                    1
+                    for c in blind_selected
                     if c["target"] == t and c["label"] == "clean"
                 ),
             }
@@ -1074,11 +1100,18 @@ def _fmt_counts(t: dict[str, int]) -> str:
 
 
 def render_table(report: dict, *, details: bool = False) -> str:
-    """Render deterministic plain-ASCII benchmark tables."""
+    """Render deterministic plain-ASCII benchmark tables.
+
+    Reports the main 100 cases separately from the blind held-out cases.
+    """
     results = report["results"]
-    executed = [r for r in results if r["outcome"] != "NOT_RUN"]
+    main_results = [r for r in results if not r.get("blind")]
+    blind_results = [r for r in results if r.get("blind")]
+    executed = [r for r in main_results if r["outcome"] != "NOT_RUN"]
+    blind_executed = [r for r in blind_results if r["outcome"] != "NOT_RUN"]
     status_map = report["target_status"]
     counts_map = report["target_counts"]
+    blind_counts_map = report.get("blind_target_counts") or {}
     vers = report.get("versions") or {}
 
     header_cols = (
@@ -1088,10 +1121,18 @@ def render_table(report: dict, *, details: bool = False) -> str:
         "-------  ------  -----  ------  -----  -----  ----------  ----------  ------"
     )
 
+    blind_p = report.get("blind_frozen_planted", 0)
+    blind_c = report.get("blind_frozen_clean", 0)
+    blind_hdr = (
+        f"; blind held-out: {blind_p} planted, {blind_c} clean"
+        if (blind_p or blind_c)
+        else ""
+    )
+
     lines: list[str] = [
         f"TrueQuery Catch Benchmark "
         f"(cases: {report['total_frozen_planted']} planted, "
-        f"{report['total_frozen_clean']} clean)",
+        f"{report['total_frozen_clean']} clean{blind_hdr})",
         (
             f"Versions: truequery={vers.get('truequery', 'unknown')} "
             f"({vers.get('commit', 'unknown')}), "
@@ -1201,26 +1242,106 @@ def render_table(report: dict, *, details: bool = False) -> str:
             rule_str = ",".join(r["rules"]) if r["rules"] else "-"
             lines.append(f"  {r['id']}: {note} (rules={rule_str})")
 
+    if blind_p or blind_c:
+        b_tot = _tally(blind_executed)
+        lines.extend(
+            [
+                "",
+                f"Blind set (held-out: {blind_p} planted, {blind_c} clean) — reported apart from the main set",
+                f"Target    {header_cols}  Status",
+                f"--------  {sep_cols}  -------",
+            ]
+        )
+        b_targets = [
+            t
+            for t in TARGETS
+            if (blind_counts_map.get(t) or {}).get("planted", 0)
+            + (blind_counts_map.get(t) or {}).get("clean", 0)
+            > 0
+        ]
+        b_run = 0
+        for target in b_targets:
+            st = status_map[target]
+            cp = blind_counts_map[target]["planted"]
+            cc = blind_counts_map[target]["clean"]
+            if st == "run":
+                b_run += 1
+                bt = _tally([r for r in blind_executed if r["target"] == target])
+                lines.append(f"{target:<8}  {_fmt_counts(bt)}  {st}")
+            else:
+                lines.append(
+                    f"{target:<8}  {cp:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
+                    f"{cc:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
+                )
+        lines.extend(
+            [
+                f"--------  {sep_cols}  -------",
+                f"{'TOTAL':<8}  {_fmt_counts(b_tot)}  {b_run}/{len(b_targets)} run",
+                "",
+                "Blind set by scope (targets run)",
+                f"Scope                  {header_cols}",
+                f"---------------------  {sep_cols}",
+            ]
+        )
+        b_in = _tally([r for r in blind_executed if r["in_truequery_scope"]])
+        b_out = _tally([r for r in blind_executed if not r["in_truequery_scope"]])
+        lines.extend(
+            [
+                f"{'in_scope (default-on)':<21}  {_fmt_counts(b_in)}",
+                f"{'out_of_scope':<21}  {_fmt_counts(b_out)}",
+                f"---------------------  {sep_cols}",
+                f"{'TOTAL':<21}  {_fmt_counts(b_tot)}",
+                "",
+                "Blind set by mistake class (targets run)",
+                f"Mistake class                      {header_cols}",
+                f"---------------------------------  {sep_cols}",
+            ]
+        )
+        blind_classes = sorted({r["mistake_class"] for r in blind_executed})
+        for mclass in blind_classes:
+            bt = _tally([r for r in blind_executed if r["mistake_class"] == mclass])
+            lines.append(f"{mclass:<33}  {_fmt_counts(bt)}")
+        lines.extend(
+            [
+                f"---------------------------------  {sep_cols}",
+                f"{'TOTAL':<33}  {_fmt_counts(b_tot)}",
+            ]
+        )
+        b_flagged = [
+            r
+            for r in blind_executed
+            if r["label"] == "clean" and r["outcome"] == "FALSE_ALARM"
+        ]
+        if b_flagged:
+            lines.extend(["", "Blind set flagged clean cases (counted in FalseAlarm)"])
+            for r in b_flagged:
+                note = r.get("clean_flag_note") or "false alarm"
+                rule_str = ",".join(r["rules"]) if r["rules"] else "-"
+                lines.append(f"  {r['id']}: {note} (rules={rule_str})")
+
+    def _detail_line(r: dict) -> str:
+        outcome = r["outcome"]
+        outcome_label = "not run" if outcome == "NOT_RUN" else outcome
+        exit_str = "-" if r["exit_code"] is None else str(r["exit_code"])
+        rule_str = ",".join(r["rules"]) if r["rules"] else "-"
+        nc_str = "; ".join(r["not_checked"]) if r.get("not_checked") else "-"
+        note_suffix = (
+            f"  note={r['clean_flag_note']}" if r.get("clean_flag_note") else ""
+        )
+        return (
+            f"  {r['id']:<28}  {r['label']:<7}  {outcome_label:<13}  "
+            f"exit={exit_str}  rules={rule_str}  not_checked={nc_str}"
+            f"{note_suffix}"
+        )
+
     if details:
         lines.extend(["", "Per-case details"])
-        for r in results:
-            outcome = r["outcome"]
-            outcome_label = "not run" if outcome == "NOT_RUN" else outcome
-            exit_str = "-" if r["exit_code"] is None else str(r["exit_code"])
-            rule_str = ",".join(r["rules"]) if r["rules"] else "-"
-            nc_str = (
-                "; ".join(r["not_checked"]) if r.get("not_checked") else "-"
-            )
-            note_suffix = (
-                f"  note={r['clean_flag_note']}"
-                if r.get("clean_flag_note")
-                else ""
-            )
-            lines.append(
-                f"  {r['id']:<28}  {r['label']:<7}  {outcome_label:<13}  "
-                f"exit={exit_str}  rules={rule_str}  not_checked={nc_str}"
-                f"{note_suffix}"
-            )
+        for r in main_results:
+            lines.append(_detail_line(r))
+        if blind_results:
+            lines.extend(["", "Per-case details (blind held-out)"])
+            for r in blind_results:
+                lines.append(_detail_line(r))
     return "\n".join(lines)
 
 
