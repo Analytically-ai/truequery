@@ -7,10 +7,12 @@
 - The GitHub Action runs its Python steps isolated from the checked-out
   repository.
 - TrueQuery's own `git` commands leave `core.fsmonitor` off.
-- `truequery install`, run through the plugin's launcher, writes nothing
-  and says to run it with `uvx --from truequery==<version>` or from a
-  pip install instead: the launcher's environment is temporary, so the
-  hooks it wrote never ran.
+- `truequery install` run from uv's cache (`uvx`, `uv run --with`) writes
+  the hook as `uvx --from truequery==<version> truequery hook …`, not a
+  path in the cache, so `uv cache prune` no longer stops the hooks. Run
+  through the plugin's launcher, it writes nothing and says to install
+  TrueQuery with `uv tool install` or pip first, or to use `uvx`: the
+  launcher's environment is temporary, so the hooks it wrote never ran.
 
 ## 0.5.1 (2026-12-31)
 

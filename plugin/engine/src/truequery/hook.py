@@ -84,42 +84,51 @@ def _quoted(path: str) -> str:
 
 def _hook_command(harness: str) -> str:
     """Absolute path of the checker, so the hook works even when the
-    harness runs hooks with a PATH that lacks the install dir."""
+    harness runs hooks with a PATH that lacks the install dir. A checker in
+    uv's cache (uvx, `uv run --with`) can be removed by `uv cache prune`:
+    then the hook is the uvx command, which uv starts again as needed."""
+    from truequery.datasetup import _in_uv_cache
+    if _in_uv_cache(sys.prefix):
+        return _uvx_hook_command(harness)
     argv0 = sys.argv[0] if sys.argv else ""
     if os.path.isabs(argv0) and _exe_name(argv0) in ("tq", "truequery"):
-        return f"{_quoted(argv0)} hook --harness {harness}"  # running now
-    # `truequery`, not `tq`: other tools ship a `tq` too.
-    found = shutil.which("truequery")
-    if found and os.path.isabs(found):
-        return f"{_quoted(found)} hook --harness {harness}"
-    return f"truequery hook --harness {harness}"
+        path = argv0  # running now
+    else:
+        # `truequery`, not `tq`: other tools ship a `tq` too.
+        found = shutil.which("truequery")
+        path = found if found and os.path.isabs(found) else None
+    if path is None:
+        return f"truequery hook --harness {harness}"
+    if _in_uv_cache(path):
+        return _uvx_hook_command(harness)
+    return f"{_quoted(path)} hook --harness {harness}"
 
 
-def _temporary_checker() -> bool:
-    """True when this `truequery` runs in an environment that is gone after
-    the command: the plugin's launcher, or `uv run --with` (uv builds those
-    in its cache, under builds-v0/). A hook written with its path would
-    never run."""
-    if os.environ.get("TRUEQUERY_LAUNCHER") == "plugin":
-        return True
-    argv0 = sys.argv[0] if sys.argv else ""
-    if not (os.path.isabs(argv0) and _exe_name(argv0) in ("tq", "truequery")):
-        return False
-    parts = os.path.normpath(argv0).replace("\\", "/").split("/")
-    return any(re.fullmatch(r"builds-v\d+", part) for part in parts)
+def _uvx_hook_command(harness: str) -> str:
+    # As the Codex package's hooks.json has it.
+    from truequery import __version__
+    return f"uvx --from truequery=={__version__} truequery hook --harness {harness}"
 
 
-def _temporary_checker_text(args) -> str:
+def _plugin_launcher() -> bool:
+    """True when this `truequery` runs from the plugin's launcher, in an
+    environment uv builds for the one command and removes after it."""
+    return os.environ.get("TRUEQUERY_LAUNCHER") == "plugin"
+
+
+def _plugin_launcher_text(args) -> str:
     from truequery import __version__
     again = "truequery install" + (
         f" --harness {args.harness}" if args.harness != "auto" else "") + (
         " --scope global" if args.scope == "global" else "")
-    return ("truequery install: this truequery runs in a temporary "
-            "environment (the TrueQuery plugin's launcher, or uv run), which "
-            "is gone after the command, so hooks written with its path would "
-            "never run. Nothing was changed. Run install from a lasting copy "
-            f"instead: `uvx --from truequery=={__version__} {again}`, or "
-            f"`pip install truequery=={__version__}` and then `{again}`.")
+    return ("truequery install: this truequery runs from the TrueQuery "
+            "plugin's launcher, in a temporary environment that is gone after "
+            "the command, so hooks written with its path would never run. "
+            "Nothing was changed. Install TrueQuery once with "
+            f"`uv tool install truequery=={__version__}` or "
+            f"`pip install truequery=={__version__}`, then run `{again}`; or "
+            f"run `uvx --from truequery=={__version__} {again}`, which writes "
+            "hooks that start TrueQuery through uvx.")
 
 
 def detect_harness(payload: dict) -> str:
@@ -1142,10 +1151,12 @@ def unverified_block(diagnostics) -> str:
 def _git(root: str, *argv: str, timeout: float = 30) -> str | None:
     """stdout of a read-only, local git command; None on any failure.
     `core.fsmonitor` off: a folder's own `.git/config` can name a command
-    there, which `git status` and `git ls-files` would run."""
+    there, which `git status` and `git ls-files` would run. The empty value
+    turns it off in every git: git 2.36 and later read it as false, and
+    older git reads an empty hook path as none."""
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     try:
-        proc = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", root,
+        proc = subprocess.run(["git", "-c", "core.fsmonitor=", "-C", root,
                                *argv], capture_output=True,
                               text=True, timeout=timeout, env=env)
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -1726,8 +1737,8 @@ def install(args) -> int:
         print("truequery install: the truequery plugin is enabled, and its hooks "
               "are already active; not installing a second copy")
         targets.remove("claude")
-    if targets and _temporary_checker():
-        print(_temporary_checker_text(args), file=sys.stderr)
+    if targets and _plugin_launcher():
+        print(_plugin_launcher_text(args), file=sys.stderr)
         return 2
     for name in targets:
         path = _config_files(name, args)[0]

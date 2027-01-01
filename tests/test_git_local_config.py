@@ -47,7 +47,11 @@ def repo(tmp_path, monkeypatch):
     marker = tmp_path / "RAN.txt"
     # Written as a folder that arrived with its .git would have it.
     with open(root / ".git" / "config", "a", encoding="utf-8") as handle:
-        handle.write(f'[core]\n\tfsmonitor = "echo ran >> \'{marker}\'; false"\n')
+        # Forward slashes: inside double quotes git reads `\U` and the
+        # like in a Windows path as bad escapes. Git for Windows runs the
+        # command with its sh, which takes `C:/...`.
+        handle.write("[core]\n\tfsmonitor = "
+                     f'"echo ran >> \'{marker.as_posix()}\'; false"\n')
     # Changes, so git has something to look at.
     (root / "contracts" / "a.yaml").write_text("version: 2\n# x\n",
                                                encoding="utf-8")
@@ -56,14 +60,27 @@ def repo(tmp_path, monkeypatch):
     return root, marker
 
 
+def _plain_git_runs_it(root, marker):
+    """Plain `git status` runs the command, so the tests below test
+    something. On Windows, skip if this git doesn't (it has a built-in
+    monitor of its own); everywhere else that's a failure."""
+    proc = subprocess.run(["git", "-C", str(root), "status"],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr  # the config is valid
+    if not marker.exists():
+        if os.name == "nt":
+            pytest.skip("this git doesn't run a core.fsmonitor command")
+        pytest.fail("plain git status didn't run the core.fsmonitor command")
+    marker.unlink()
+
+
 def test_the_setup_runs_the_command_in_plain_git(repo):
-    root, marker = repo
-    subprocess.run(["git", "-C", str(root), "status"], capture_output=True)
-    assert marker.exists()  # so the tests below test something
+    _plain_git_runs_it(*repo)
 
 
 def test_git_calls_do_not_run_fsmonitor(repo):
     root, marker = repo
+    _plain_git_runs_it(root, marker)
     assert hook._in_git(str(root))
     assert hook.git_declared_changes(str(root)) == [("contracts/a.yaml",
                                                      "changed")]
@@ -85,6 +102,7 @@ def _hook(root, monkeypatch, payload):
 
 def test_hook_and_review_do_not_run_fsmonitor(repo, monkeypatch, capsys):
     root, marker = repo
+    _plain_git_runs_it(root, marker)
     monkeypatch.chdir(root)
     _hook(root, monkeypatch, {"hook_event_name": "PostToolUse",
                               "tool_name": "Write",
