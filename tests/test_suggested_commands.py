@@ -376,3 +376,166 @@ def test_result_values_stay_on_their_line(data_proj, capsys, monkeypatch):
     assert "TrueQuery receipt" in out
     assert not split_lines(out), out
     assert all(line.isprintable() for line in out.split("\n"))
+
+
+# -- the Stop nudge for a measured key that no longer holds -----------------------
+MEASURED_SQL = ("select c.region, sum(o.amount) as total from orders o "
+                "join customers c on c.id = o.customer_id group by c.region;\n")
+
+
+@pytest.fixture
+def measured_proj(tmp_path, monkeypatch):
+    """A SQLite project whose keys `init --from-db --measure` measured, then
+    a repeated key value added, so the double-counting check can't use it."""
+    import sqlite3
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("MUSE_SESSION_ID", raising=False)
+    monkeypatch.delenv("TRUEQUERY_PLUGIN_VERSION", raising=False)
+    root = tmp_path / "p"
+    (root / ".git").mkdir(parents=True)
+    (root / "data").mkdir()
+    db = root / "data" / "a.sqlite"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "create table customers(id int, region text);"
+        "create table orders(oid int, customer_id int, amount int);")
+    con.executemany("insert into customers values (?,?)",
+                    [(i, "r%d" % (i % 7)) for i in range(1, 301)])
+    con.executemany("insert into orders values (?,?,?)",
+                    [(i, 1 + i % 300, i % 50) for i in range(1, 1201)])
+    con.commit()
+    con.close()
+    (root / "DATA.md").write_text(
+        "# data\n\n```tq-config\nversion: 1\nstack: plain\nconnections:\n"
+        "  lite: {kind: sqlite, path: data/a.sqlite}\n"
+        "default_connection: lite\n```\n", encoding="utf-8")
+    monkeypatch.chdir(root)
+    assert cli.main(["init", "--from-db", "lite", "--measure"]) == 0
+    con = sqlite3.connect(db)
+    con.execute("insert into orders values (1, 3, 99)")
+    con.execute("insert into customers values (1, 'zz')")
+    con.commit()
+    con.close()
+    return root
+
+
+def stop_after_measured(root, monkeypatch, name):
+    edit(root, monkeypatch, name, MEASURED_SQL)
+    return hook_text(root, monkeypatch, {"hook_event_name": "Stop"})
+
+
+@needs_sh
+@pytest.mark.parametrize("name", ["r$(touch RAN).sql", "a;touch RAN;b.sql",
+                                  "-rf.sql", "my file.sql"])
+def test_stop_measured_key_line_names_the_file(measured_proj, monkeypatch,
+                                               name):
+    text = stop_after_measured(measured_proj, monkeypatch, name)
+    assert text and "measured by" in text, text
+    verify = [c for c in commands(text) if c.startswith("truequery verify")]
+    assert verify, text
+    want = ("./" if name.startswith("-") else "") + name
+    for cmd in verify:
+        assert run_line(cmd, measured_proj) == ["verify", "--query", want]
+    assert not (measured_proj / "RAN").exists()
+
+
+@control_file_names
+def test_stop_measured_key_keeps_a_control_name_on_its_line(measured_proj,
+                                                           monkeypatch):
+    text = stop_after_measured(measured_proj, monkeypatch, CONTROL[0])
+    assert text and "measured by" in text, text
+    assert not legit_lines(text)
+    assert all(line.isprintable() for line in text.split("\n"))
+    assert "`truequery verify --query <file>` " + SA.QUOTE_NOTE in text
+
+
+@needs_sh
+@pytest.mark.parametrize("connection", ["lite $HOME", "$GITHUB_TOKEN", "-rf",
+                                        "lite"])
+def test_measure_again_names_the_connection_as_one_word(tmp_path, connection):
+    from truequery import resultcheck as RC
+    _, fix = RC.unconfirmed("orders", ["oid"], {"measured_at": "2027-01-01",
+                                                "measured_rows": 10},
+                            "the check could not run", connection)
+    (cmd,) = re.findall(r"\((truequery init [^)]*)\)", fix)
+    want = ("./" if connection.startswith("-") else "") + connection
+    assert run_line(cmd, tmp_path) == ["init", "--from-db", want, "--measure"]
+
+
+# -- every command the engine writes into a message --------------------------------
+ENGINE = Path(__file__).resolve().parents[1] / "plugin" / "engine" / "src" / "truequery"
+# A `truequery <command>` in an f-string, with what follows it as long as
+# it looks like part of the command: options, quoted words, placeholders.
+_TOKEN = (r"(?:--?[a-z][a-z-]*(?:=\S*)?|\{\d+\}\S*|'[^']*'|\"[^\"]*\""
+          r"|<[a-z. -]+>\S*|\.\.\.)")
+_CMD = re.compile(r"truequery [a-z][a-z-]*(?: [a-z][a-z-]*(?=[ `)]|$))?"
+                  r"(?: " + _TOKEN + r")*")
+# Values these commands may hold as they are, each for a reason.
+PLAIN_BY_CONSTRUCTION = {
+    # A harness name from the fixed list `install --harness` accepts.
+    ("hook.py", "harness"),
+    # Only when every name is its own plain shell word (SA.arg(n) == n).
+    ("cli.py", "' '.join(names)"),
+    # Built with SA.arg just above.
+    ("factstool.py", "option"),
+    # The demo's own file names, fixed in the code.
+    ("demo/runner.py", "PLANTED_NAME"), ("demo/runner.py", "FIXED_NAME"),
+}
+
+
+def raw_names_in_commands(src: str, fname: str) -> list[tuple]:
+    """(file, line, expression, command) for each value put into a
+    suggested command without SA.arg / SA.command."""
+    import ast
+    hits = []
+    for node in ast.walk(ast.parse(src)):
+        if not isinstance(node, ast.JoinedStr):
+            continue
+        exprs, parts = [], []
+        for value in node.values:
+            if isinstance(value, ast.Constant):
+                parts.append(str(value.value).replace("{", "(").replace("}", ")"))
+            else:
+                parts.append("{%d}" % len(exprs))
+                exprs.append(value.value)
+        for match in _CMD.finditer("".join(parts)):
+            for index in re.findall(r"\{(\d+)\}", match.group(0)):
+                expr = exprs[int(index)]
+                first = expr.values[0] if isinstance(expr, ast.BoolOp) else expr
+                func = first.func if isinstance(first, ast.Call) else None
+                if getattr(func, "attr", getattr(func, "id", None)) in (
+                        "arg", "command"):
+                    continue
+                seg = ast.get_source_segment(src, expr)
+                if (fname, seg) not in PLAIN_BY_CONSTRUCTION:
+                    hits.append((fname, node.lineno, seg, match.group(0)))
+    return hits
+
+
+def test_the_scan_finds_a_raw_name_in_a_command():
+    bad = ('def f(rel, connection):\n'
+           '    a = f"run `truequery verify --query {rel}` now"\n'
+           '    b = (f"measure again (truequery init --from-db {connection} "\n'
+           '         "--measure)")\n'
+           '    c = f"(truequery ignore add {rule} {rel}:{line} --reason \\"...\\")"\n'
+           '    return a, b, c\n')
+    found = {(h[2], h[3].split()[1]) for h in raw_names_in_commands(bad, "x.py")}
+    assert found == {("rel", "verify"), ("connection", "init"),
+                     ("rule", "ignore"), ("rel", "ignore"), ("line", "ignore")}
+    good = ('def f(rel, connection):\n'
+            '    a = f"`truequery verify --query {SA.arg(rel)}`"\n'
+            '    b = f"(truequery init --from-db {SA.arg(connection) or \'<c>\'})"\n'
+            '    c = f"truequery install: wrote {rel}"\n'
+            '    return a, b, c\n')
+    assert raw_names_in_commands(good, "x.py") == []
+
+
+def test_no_suggested_command_holds_a_raw_name():
+    hits = []
+    for path in sorted(ENGINE.rglob("*.py")):
+        if path.name == "std_registry.py":
+            continue
+        hits += raw_names_in_commands(path.read_text("utf-8"),
+                                      path.relative_to(ENGINE).as_posix())
+    assert hits == [], hits

@@ -1471,11 +1471,11 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                         "shows which comparison and why; tell the user.")
                 elif stopped == HQ.SKIP_WORDS["a measured key not re-confirmed"]:
                     nudges.append(
-                        f"[TrueQuery] {rel} ran against the data, but the "
+                        f"[TrueQuery] {name} ran against the data, but the "
                         "double-counting check needed a key measured by "
                         "`truequery init --from-db --measure` that doesn't hold "
                         "now, or couldn't be checked again, so it didn't run: "
-                        f"`truequery verify --query {rel}` shows which key and "
+                        f"{verify} shows which key and "
                         "why; tell the user (a key whose values repeat now "
                         "can't be used; if the check couldn't run, measure "
                         "again).")
