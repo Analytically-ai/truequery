@@ -63,15 +63,18 @@ runs:
       shell: bash
       env:
         TQ_SETUP_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+      # Every Python call here runs with -I: the step starts in the checked-out
+      # repository, and without it `python -m venv`, `python -m pip` and
+      # `python -` would first look for those modules in the repository.
       run: |
         VENV_DIR="${RUNNER_TEMP}/truequery-venv"
-        "${TQ_SETUP_PYTHON}" -m venv "${VENV_DIR}"
+        "${TQ_SETUP_PYTHON}" -I -m venv "${VENV_DIR}"
         if [ -x "${VENV_DIR}/bin/python" ]; then
           VENV_PYTHON="${VENV_DIR}/bin/python"
         else
           VENV_PYTHON="${VENV_DIR}/Scripts/python.exe"
         fi
-        "${VENV_PYTHON}" -m pip install --quiet "${GITHUB_ACTION_PATH}/plugin/engine"
+        "${VENV_PYTHON}" -I -m pip install --quiet "${GITHUB_ACTION_PATH}/plugin/engine"
         echo "venv_dir=${VENV_DIR}" >> "${GITHUB_OUTPUT}"
         echo "venv_python=${VENV_PYTHON}" >> "${GITHUB_OUTPUT}"
 
@@ -91,7 +94,7 @@ runs:
         TQ_SUMMARY: ${{ inputs.summary }}
       run: |
         set +e
-        "${TQ_VENV_PYTHON}" - <<'PY'
+        "${TQ_VENV_PYTHON}" -I - <<'PY'
         import os
         import shlex
         import subprocess
