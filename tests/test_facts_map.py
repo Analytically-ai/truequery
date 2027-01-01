@@ -293,7 +293,8 @@ def test_the_same_facts_give_the_same_bytes_in_another_process(mid):
         assert p.returncode == 0, p.stderr
         got.add(p.stdout)
     assert len(got) == 1
-    assert got.pop().decode("utf-8") == mid.page(2)
+    # A child process writes text-mode newlines: "\r\n" on Windows.
+    assert got.pop().decode("utf-8").replace("\r\n", "\n") == mid.page(2)
 
 
 # -- names of any length -------------------------------------------------------------------
