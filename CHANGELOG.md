@@ -8,11 +8,16 @@
   repository.
 - TrueQuery's own `git` commands leave `core.fsmonitor` off.
 - `truequery install` run from uv's cache (`uvx`, `uv run --with`) writes
-  the hook as `uvx --from truequery==<version> truequery hook …`, not a
-  path in the cache, so `uv cache prune` no longer stops the hooks. Run
-  through the plugin's launcher, it writes nothing and says to install
+  the hook as `uvx --quiet --from truequery==<version> truequery hook …`,
+  not a path in the cache, so `uv cache prune` no longer stops the hooks.
+  Run through the plugin's launcher, it writes nothing and says to install
   TrueQuery with `uv tool install` or pip first, or to use `uvx`: the
   launcher's environment is temporary, so the hooks it wrote never ran.
+- Run again over a hook entry of its own with another command (a path
+  that's gone, an older install), `truequery install` replaces it and
+  says so; with the same command it says it's already installed and
+  changes nothing. `truequery status` says when the program a TrueQuery
+  hook entry runs doesn't exist.
 
 ## 0.5.1 (2026-12-31)
 

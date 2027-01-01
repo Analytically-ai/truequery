@@ -20,7 +20,7 @@ import pytest
 import truequery.hook as hook
 from truequery import __version__
 
-UVX = f"uvx --from truequery=={__version__} truequery hook --harness codex"
+UVX = f"uvx --quiet --from truequery=={__version__} truequery hook --harness codex"
 EXE = "truequery.exe" if sys.platform == "win32" else "truequery"
 
 
