@@ -1876,11 +1876,11 @@ def status(args) -> int:
         print(f"truequery status: {name}: {state} — {detail}")
         found_plugin = found_plugin or state == "plugin"
         if state == "tq-install":
+            again = SA.command("truequery install --harness {h}", h=name)
             for program in _missing_programs(name, args):
                 print(f"truequery status: {name}: its hook command runs "
                       f"{SA.shown(program)}, which doesn't exist, so the hook "
-                      f"doesn't run: run `truequery install --harness {name}` "
-                      "again")
+                      f"doesn't run: run {again} again")
     if found_plugin:
         print("truequery status: plugin hooks are active; do not also run "
               "`truequery install` (never double-install)")
