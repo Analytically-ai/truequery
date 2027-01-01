@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- File and connection names are quoted in every command TrueQuery
+  suggests.
+- The GitHub Action runs its Python steps isolated from the checked-out
+  repository.
+- TrueQuery's own `git` commands leave `core.fsmonitor` off.
+- `truequery install`, run through the plugin's launcher, writes nothing
+  and says to run it with `uvx --from truequery==<version>` or from a
+  pip install instead: the launcher's environment is temporary, so the
+  hooks it wrote never ran.
+
 ## 0.5.1 (2026-12-31)
 
 Launcher hardening, database errors shown with less of their text, a
