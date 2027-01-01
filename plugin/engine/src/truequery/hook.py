@@ -1113,10 +1113,13 @@ def unverified_block(diagnostics) -> str:
 
 
 def _git(root: str, *argv: str, timeout: float = 30) -> str | None:
-    """stdout of a read-only, local git command; None on any failure."""
+    """stdout of a read-only, local git command; None on any failure.
+    `core.fsmonitor` off: a folder's own `.git/config` can name a command
+    there, which `git status` and `git ls-files` would run."""
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     try:
-        proc = subprocess.run(["git", "-C", root, *argv], capture_output=True,
+        proc = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", root,
+                               *argv], capture_output=True,
                               text=True, timeout=timeout, env=env)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
