@@ -1529,7 +1529,8 @@ def unconfirmed(name: str, key, metrics: dict, why: str, connection: str) -> tup
         cap = why.split(" was used up", 1)[0] if " was used up" in why else why
         return text, (f"tell the user the key wasn't re-confirmed: {cap} was "
                       "used up first")
-    return text, f"measure again (truequery init --from-db {connection} --measure)"
+    return text, ("measure again (truequery init --from-db "
+                  f"{shellarg.arg(connection) or '<connection>'} --measure)")
 
 
 def declared_unconfirmed(name: str, key, source: str, why: str

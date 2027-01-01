@@ -217,7 +217,7 @@ def _extract_action_python() -> str:
         action = yaml.safe_load(handle)
     run_step = [s for s in action["runs"]["steps"] if s.get("id") == "run"][0]
     script = run_step["run"]
-    marker = '"${TQ_VENV_PYTHON}" - <<\'PY\'\n'
+    marker = '"${TQ_VENV_PYTHON}" -I - <<\'PY\'\n'
     py_start = script.index(marker) + len(marker)
     py_end = script.rindex("\nPY")
     return script[py_start:py_end]
@@ -509,3 +509,147 @@ def test_action_does_not_write_sarif_through_a_link(tmp_path, sarif, link,
     assert (outside / "target.txt").read_text(encoding="utf-8") == \
         "the user's own file\n"
     assert "sarif_file=\n" in output_file.read_text(encoding="utf-8")
+
+
+# -- the Action's Python steps and the checked-out repository ----------------
+# GitHub runs a composite step's `run:` in the checked-out repository, and
+# `python -m x` or `python -` puts the current folder first on sys.path.
+# A repository's own `venv/`, `pip/` or a module named like one the inline
+# script imports must not run in the Action's steps.
+PLANTED = ["venv/__main__.py", "pip/__main__.py", "ensurepip/__main__.py",
+           "shlex.py", "subprocess.py"]
+
+
+def _plant(repo):
+    marker = repo / "RAN.txt"
+    for rel in PLANTED:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"with open({str(marker)!r}, 'a') as f:\n"
+            f"    f.write({rel!r} + '\\n')\n", encoding="utf-8")
+    return marker
+
+
+def _action_step(step_id: str) -> str:
+    with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as handle:
+        action = yaml.safe_load(handle)
+    return [s for s in action["runs"]["steps"] if s.get("id") == step_id][0]["run"]
+
+
+def _run_step(script: str, cwd, env, tmp_path):
+    # As GitHub runs `shell: bash`.
+    path = tmp_path / "step.sh"
+    path.write_text(script, encoding="utf-8")
+    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail",
+                           str(path)], cwd=cwd, env=env, capture_output=True,
+                          text=True, timeout=300)
+
+
+# A Python started at a command's place in a shell line: a variable whose
+# name holds PYTHON (quoted or not, `$X` or `${X}`), or python, python3,
+# python3.12 (bare, by a path, or .exe). What follows it is its first
+# argument, which must be -I.
+_PY_CALL = re.compile(
+    r"""(?:^|[;&|(]\s*|\b(?:then|do|else|exec|time|env)\s+)"""
+    r"""("?\$\{?[A-Za-z_]*PYTHON[A-Za-z_]*\}?"?"""
+    r"""|(?:[\w./${}"-]*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?"?)(?=\s|$)(\s+\S+)?""")
+
+
+def _python_calls_without_i(script: str) -> list[str]:
+    """Each shell line in `script` (a step's `run:`) that starts a Python
+    without -I. Heredoc bodies are the script's own Python, not shell. A
+    Python held in a variable whose name lacks PYTHON isn't seen."""
+    bad, heredoc = [], None
+    for line in script.splitlines():
+        if heredoc is not None:
+            if line.strip() == heredoc:
+                heredoc = None
+            continue
+        match = re.search(r"<<-?\s*'?\"?(\w+)", line)
+        for call in _PY_CALL.finditer(line.strip()):
+            if (call.group(2) or "").strip() != "-I":
+                bad.append(line.strip())
+        if match:
+            heredoc = match.group(1)
+    return bad
+
+
+def test_the_python_call_check_sees_each_form():
+    bad = [
+        'python -m venv x', 'python3 - <<\'PY\'', 'python3.12 -c "x"',
+        '/usr/bin/python3 -m pip install x', '"${TQ_SETUP_PYTHON}" -m venv v',
+        '${VENV_PYTHON} -m pip install .', '$PYTHON -', 'cd x && python -m y',
+        'if true; then python -m y; fi', '"${VENV_DIR}/bin/python" -m pip',
+    ]
+    for line in bad:
+        assert _python_calls_without_i(line) == [line], line
+    good = [
+        'python -I -m venv x', '"${TQ_SETUP_PYTHON}" -I -m venv v',
+        'VENV_PYTHON="${VENV_DIR}/bin/python"', 'if [ -x "${VENV_DIR}/bin/python" ]; then',
+        'echo "venv_python=${VENV_PYTHON}" >> "$GITHUB_OUTPUT"',
+        "python -I - <<'PY'\nimport subprocess\npython -m nothing\nPY",
+    ]
+    for line in good:
+        assert _python_calls_without_i(line) == [], line
+
+
+def test_every_python_call_in_the_action_is_isolated():
+    with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as handle:
+        action = yaml.safe_load(handle)
+    scripts = [s["run"] for s in action["runs"]["steps"] if "run" in s]
+    assert scripts
+    calls = sum(len(_PY_CALL.findall(line.strip()))
+                for script in scripts for line in script.splitlines())
+    assert calls >= 3, "the Action's Python calls weren't found"
+    for script in scripts:
+        assert _python_calls_without_i(script) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the step in bash with a POSIX venv")
+def test_action_venv_step_runs_nothing_from_the_repository(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    marker = _plant(repo)
+    action = tmp_path / "action"
+    (action / "plugin" / "engine").mkdir(parents=True)  # nothing to install
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    env = {**os.environ, "TQ_SETUP_PYTHON": sys.executable,
+           "RUNNER_TEMP": str(runner_temp), "GITHUB_ACTION_PATH": str(action),
+           "GITHUB_OUTPUT": str(tmp_path / "out.txt"),
+           "PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    proc = _run_step(_action_step("venv"), repo, env, tmp_path)
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    # The real venv made the environment, and the real pip read the
+    # (empty) engine folder and said it has nothing to install.
+    assert (runner_temp / "truequery-venv" / "bin" / "python").exists()
+    assert proc.returncode != 0
+    assert "pyproject.toml" in proc.stderr + proc.stdout, (proc.stdout, proc.stderr)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the step in bash with a POSIX venv")
+def test_action_run_step_runs_nothing_from_the_repository(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    marker = _plant(repo)
+    (repo / "bad.sql").write_text("SELECT * FROM a WHERE x = NULL;\n",
+                                  encoding="utf-8")
+    # A stand-in for the venv's `truequery`, which (as a console script)
+    # doesn't put the current folder on sys.path either: -P.
+    venv_dir = tmp_path / "truequery-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "bin" / "truequery").write_text(
+        f'#!/bin/sh\nPYTHONPATH="{ENGINE_SRC}" exec "{sys.executable}" -P '
+        '-m truequery.cli "$@"\n', encoding="utf-8")
+    (venv_dir / "bin" / "truequery").chmod(0o755)
+    output_file = tmp_path / "output.txt"
+    env = {**os.environ, "TQ_VENV_DIR": str(venv_dir),
+           "TQ_VENV_PYTHON": sys.executable, "TQ_PATH": ".",
+           "TQ_COMMAND": "detect", "TQ_FAIL_ON": "error", "TQ_SUMMARY": "false",
+           "GITHUB_WORKSPACE": str(repo), "GITHUB_OUTPUT": str(output_file)}
+    proc = _run_step(_action_step("run"), repo, env, tmp_path)
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    assert "sql/null-equality-comparison" in proc.stdout
+    assert "exit_code=1" in output_file.read_text(encoding="utf-8")

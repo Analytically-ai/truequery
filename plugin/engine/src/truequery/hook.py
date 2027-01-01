@@ -84,15 +84,53 @@ def _quoted(path: str) -> str:
 
 def _hook_command(harness: str) -> str:
     """Absolute path of the checker, so the hook works even when the
-    harness runs hooks with a PATH that lacks the install dir."""
+    harness runs hooks with a PATH that lacks the install dir. A checker in
+    uv's cache (uvx, `uv run --with`) can be removed by `uv cache prune`:
+    then the hook is the uvx command, which uv starts again as needed."""
+    from truequery.datasetup import _in_uv_cache
+    if _in_uv_cache(sys.prefix):
+        return _uvx_hook_command(harness)
     argv0 = sys.argv[0] if sys.argv else ""
     if os.path.isabs(argv0) and _exe_name(argv0) in ("tq", "truequery"):
-        return f"{_quoted(argv0)} hook --harness {harness}"  # running now
-    # `truequery`, not `tq`: other tools ship a `tq` too.
-    found = shutil.which("truequery")
-    if found and os.path.isabs(found):
-        return f"{_quoted(found)} hook --harness {harness}"
-    return f"truequery hook --harness {harness}"
+        path = argv0  # running now
+    else:
+        # `truequery`, not `tq`: other tools ship a `tq` too.
+        found = shutil.which("truequery")
+        path = found if found and os.path.isabs(found) else None
+    if path is None:
+        return f"truequery hook --harness {harness}"
+    if _in_uv_cache(path):
+        return _uvx_hook_command(harness)
+    return f"{_quoted(path)} hook --harness {harness}"
+
+
+def _uvx_hook_command(harness: str) -> str:
+    # As the Codex package's hooks.json has it, plus --quiet: after
+    # `uv cache prune`, uv's "Installed N packages" would reach the agent.
+    from truequery import __version__
+    return (f"uvx --quiet --from truequery=={__version__} truequery hook "
+            f"--harness {harness}")
+
+
+def _plugin_launcher() -> bool:
+    """True when this `truequery` runs from the plugin's launcher, in an
+    environment uv builds for the one command and removes after it."""
+    return os.environ.get("TRUEQUERY_LAUNCHER") == "plugin"
+
+
+def _plugin_launcher_text(args) -> str:
+    from truequery import __version__
+    again = "truequery install" + (
+        f" --harness {args.harness}" if args.harness != "auto" else "") + (
+        " --scope global" if args.scope == "global" else "")
+    return ("truequery install: this truequery runs from the TrueQuery "
+            "plugin's launcher, in a temporary environment that is gone after "
+            "the command, so hooks written with its path would never run. "
+            "Nothing was changed. Install TrueQuery once with "
+            f"`uv tool install truequery=={__version__}` or "
+            f"`pip install truequery=={__version__}`, then run `{again}`; or "
+            f"run `uvx --from truequery=={__version__} {again}`, which writes "
+            "hooks that start TrueQuery through uvx.")
 
 
 def detect_harness(payload: dict) -> str:
@@ -1113,10 +1151,15 @@ def unverified_block(diagnostics) -> str:
 
 
 def _git(root: str, *argv: str, timeout: float = 30) -> str | None:
-    """stdout of a read-only, local git command; None on any failure."""
+    """stdout of a read-only, local git command; None on any failure.
+    `core.fsmonitor` off: a folder's own `.git/config` can name a command
+    there, which `git status` and `git ls-files` would run. The empty value
+    turns it off in every git: git 2.36 and later read it as false, and
+    older git reads an empty hook path as none."""
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     try:
-        proc = subprocess.run(["git", "-C", root, *argv], capture_output=True,
+        proc = subprocess.run(["git", "-c", "core.fsmonitor=", "-C", root,
+                               *argv], capture_output=True,
                               text=True, timeout=timeout, env=env)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -1471,11 +1514,11 @@ def result_stop_text(root: str, session: dict, config: dict | None,
                         "shows which comparison and why; tell the user.")
                 elif stopped == HQ.SKIP_WORDS["a measured key not re-confirmed"]:
                     nudges.append(
-                        f"[TrueQuery] {rel} ran against the data, but the "
+                        f"[TrueQuery] {name} ran against the data, but the "
                         "double-counting check needed a key measured by "
                         "`truequery init --from-db --measure` that doesn't hold "
                         "now, or couldn't be checked again, so it didn't run: "
-                        f"`truequery verify --query {rel}` shows which key and "
+                        f"{verify} shows which key and "
                         "why; tell the user (a key whose values repeat now "
                         "can't be used; if the check couldn't run, measure "
                         "again).")
@@ -1652,20 +1695,74 @@ def _our_commands(config: dict) -> list[str]:
             and _is_ours(h.get("command"))]
 
 
-def _with_our_hooks(config: dict, matcher: str, command: str) -> dict:
-    """config plus one PostToolUse and one Stop entry running command.
-    Idempotent: an existing tq entry is left as it is."""
+def _with_our_hooks(config: dict, matcher: str, command: str
+                    ) -> tuple[dict, list[str], bool]:
+    """(config, replaced, changed): config with one PostToolUse and one
+    Stop entry of ours running `command`. An entry of ours with another
+    command (a path that's gone, an older install) gets this command, its
+    other keys kept; its old command is listed in `replaced`. A second
+    entry of ours in the same event is removed. Other tools' entries are
+    never touched. `changed` is False when the file would be the same."""
     hooks = config.setdefault("hooks", {})
     entry = {"type": "command", "command": command,
              "timeout": TIMEOUT_SECONDS}
+    replaced: list[str] = []
+    changed = False
     for event, group in (("PostToolUse", {"matcher": matcher}),
                          ("Stop", {})):
-        groups = hooks.setdefault(event, [])
-        if not any(_is_ours(h.get("command"))
-                   for g in groups if isinstance(g, dict)
-                   for h in g.get("hooks", []) if isinstance(h, dict)):
+        kept_one, groups = False, []
+        for g in hooks.get(event, []):
+            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+                groups.append(g)
+                continue
+            entries = []
+            for h in g["hooks"]:
+                if isinstance(h, dict) and _is_ours(h.get("command")):
+                    if kept_one:
+                        changed = True  # a second entry of ours
+                        continue
+                    kept_one = True
+                    if h["command"] != command:
+                        if h["command"] not in replaced:
+                            replaced.append(h["command"])
+                        h = {**h, "command": command}
+                        changed = True
+                entries.append(h)
+            if entries or not g["hooks"]:
+                groups.append({**g, "hooks": entries})
+        if not kept_one:
             groups.append({**group, "hooks": [dict(entry)]})
-    return config
+            changed = True
+        hooks[event] = groups
+    return config, replaced, changed
+
+
+def _program(command: str) -> str | None:
+    """The program a hook command starts: its first word, or the quoted
+    path at its start."""
+    command = command.strip()
+    if command.startswith('"'):
+        end = command.find('"', 1)
+        return command[1:end] if end > 0 else None
+    return command.split()[0] if command else None
+
+
+def _missing_programs(name: str, args) -> list[str]:
+    """Programs named by a full path in entries of ours that don't exist
+    (a uv cache that was cleared, a removed install). A bare name (`uvx`,
+    `truequery`) is looked up on PATH when the hook runs: not judged."""
+    out = []
+    for path in _config_files(name, args):
+        try:
+            commands = _our_commands(_read_config(path))
+        except ConfigShapeError:
+            continue
+        for command in commands:
+            program = _program(command)
+            if (program and os.path.isabs(program)
+                    and not os.path.exists(program) and program not in out):
+                out.append(program)
+    return out
 
 
 def _plugin_enabled(args) -> str | None:
@@ -1696,26 +1793,56 @@ def install(args) -> int:
         print("truequery install: the truequery plugin is enabled, and its hooks "
               "are already active; not installing a second copy")
         targets.remove("claude")
+    if targets and _plugin_launcher():
+        print(_plugin_launcher_text(args), file=sys.stderr)
+        return 2
     for name in targets:
-        path = _config_files(name, args)[0]
-        try:
-            config = _read_config(path)
-        except ConfigShapeError as exc:
-            print(f"truequery install: {exc}. Nothing was changed; fix the file "
-                  "and run install again.", file=sys.stderr)
+        found = _config_to_change(name, args)
+        if isinstance(found, ConfigShapeError):
+            print(f"truequery install: {found}. Nothing was changed; fix the "
+                  "file and run install again.", file=sys.stderr)
             return 2
+        path, config = found
         command = _hook_command(name)
+        config, replaced, changed = _with_our_hooks(
+            config, HARNESSES[name][1], command)
+        if not changed:
+            print(f"truequery install: already installed in {SA.shown(path)} "
+                  f"(hook command {SA.shown(command)}); nothing changed")
+            continue
         try:
-            _write_config(path, _with_our_hooks(config, HARNESSES[name][1],
-                                                command), _guard_root(args))
+            _write_config(path, config, _guard_root(args))
         except safewrite.UnsafePathError as exc:
             print(f"truequery install: not written: {exc}. Nothing was "
                   "changed.", file=sys.stderr)
             return 2
+        for old in replaced:
+            print(f"truequery install: replaced {SA.shown(old)} with "
+                  f"{SA.shown(command)}")
         print(f"truequery install: wrote {path}")
         print(f"truequery install: hook command is {command}")
         print(f"truequery install: {HARNESSES[name][2]}")
     return 0
+
+
+def _config_to_change(name: str, args):
+    """(path, config) of the file to write: the first of the harness's
+    files that already holds an entry of ours, else its first file. A
+    ConfigShapeError when the file to write can't be read."""
+    files = _config_files(name, args)
+    first = None
+    for path in files:
+        try:
+            config = _read_config(path)
+        except ConfigShapeError as exc:
+            if path == files[0]:
+                first = exc
+            continue
+        if _our_commands(config):
+            return path, config
+        if path == files[0]:
+            first = (path, config)
+    return first
 
 
 def scan(args) -> dict:
@@ -1748,6 +1875,12 @@ def status(args) -> int:
     for name, (state, detail) in scan(args).items():
         print(f"truequery status: {name}: {state} — {detail}")
         found_plugin = found_plugin or state == "plugin"
+        if state == "tq-install":
+            again = SA.command("truequery install --harness {h}", h=name)
+            for program in _missing_programs(name, args):
+                print(f"truequery status: {name}: its hook command runs "
+                      f"{SA.shown(program)}, which doesn't exist, so the hook "
+                      f"doesn't run: run {again} again")
     if found_plugin:
         print("truequery status: plugin hooks are active; do not also run "
               "`truequery install` (never double-install)")
