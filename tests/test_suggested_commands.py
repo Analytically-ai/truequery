@@ -484,30 +484,101 @@ PLAIN_BY_CONSTRUCTION = {
 }
 
 
+def _string_parts(node, parents) -> tuple[list, list] | None:
+    """(text parts, values) for a string the engine builds: an f-string, a
+    `+` chain of strings, or `"...".format(...)`. Each value stands in the
+    text as `{n}`; None for anything else."""
+    import ast
+    import string
+    parts, exprs = [], []
+
+    def literal(text):
+        parts.append(str(text).replace("{", "(").replace("}", ")"))
+
+    def value(expr):
+        parts.append("{%d}" % len(exprs))
+        exprs.append(expr)
+
+    def flatten(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            literal(n.value)
+        elif isinstance(n, ast.JoinedStr):
+            for v in n.values:
+                literal(v.value) if isinstance(v, ast.Constant) else value(v.value)
+        elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            flatten(n.left)
+            flatten(n.right)
+        else:
+            value(n)
+
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr == "format" \
+            and isinstance(node.func.value, ast.Constant) \
+            and isinstance(node.func.value.value, str):
+        keywords = {k.arg: k.value for k in node.keywords if k.arg}
+        auto = iter(node.args)
+        try:
+            pieces = list(string.Formatter().parse(node.func.value.value))
+        except ValueError:
+            return None
+        for text, field, _, _ in pieces:
+            literal(text)
+            if field is None:
+                continue
+            key = field.split(".")[0].split("[")[0]
+            arg = (next(auto, None) if key == "" else
+                   node.args[int(key)] if key.isdigit() and int(key) < len(node.args)
+                   else keywords.get(key))
+            value(arg if arg is not None else ast.Constant(value=field))
+        return parts, exprs
+    parent = parents.get(node)
+    if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add):
+        return None  # scanned as part of the whole chain
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        flatten(node)
+        if not any(p for p in parts if p and not p.startswith("{")):
+            return None  # not a string
+        return parts, exprs
+    if isinstance(node, ast.JoinedStr):
+        flatten(node)
+        return parts, exprs
+    return None
+
+
+def _quoted_by_shellarg(expr) -> bool:
+    """SA.arg(x) / SA.command(...), or `SA.arg(x) or '<x>'` (the last
+    choice a fixed placeholder)."""
+    import ast
+    if isinstance(expr, ast.BoolOp):
+        last = expr.values[-1]
+        if not (isinstance(last, ast.Constant) and isinstance(last.value, str)):
+            return False
+        return all(_quoted_by_shellarg(v) for v in expr.values[:-1])
+    func = expr.func if isinstance(expr, ast.Call) else None
+    return getattr(func, "attr", getattr(func, "id", None)) in ("arg", "command")
+
+
 def raw_names_in_commands(src: str, fname: str) -> list[tuple]:
     """(file, line, expression, command) for each value put into a
-    suggested command without SA.arg / SA.command."""
+    suggested command without SA.arg / SA.command. Reads the strings the
+    engine builds with f-strings, `+` and `.format`; a command put
+    together in another way (a list joined, `%`) isn't seen."""
     import ast
+    tree = ast.parse(src)
+    parents = {child: node for node in ast.walk(tree)
+               for child in ast.iter_child_nodes(node)}
     hits = []
-    for node in ast.walk(ast.parse(src)):
-        if not isinstance(node, ast.JoinedStr):
+    for node in ast.walk(tree):
+        found = _string_parts(node, parents)
+        if found is None:
             continue
-        exprs, parts = [], []
-        for value in node.values:
-            if isinstance(value, ast.Constant):
-                parts.append(str(value.value).replace("{", "(").replace("}", ")"))
-            else:
-                parts.append("{%d}" % len(exprs))
-                exprs.append(value.value)
+        parts, exprs = found
         for match in _CMD.finditer("".join(parts)):
             for index in re.findall(r"\{(\d+)\}", match.group(0)):
                 expr = exprs[int(index)]
-                first = expr.values[0] if isinstance(expr, ast.BoolOp) else expr
-                func = first.func if isinstance(first, ast.Call) else None
-                if getattr(func, "attr", getattr(func, "id", None)) in (
-                        "arg", "command"):
+                if _quoted_by_shellarg(expr):
                     continue
-                seg = ast.get_source_segment(src, expr)
+                seg = ast.get_source_segment(src, expr) or ast.dump(expr)
                 if (fname, seg) not in PLAIN_BY_CONSTRUCTION:
                     hits.append((fname, node.lineno, seg, match.group(0)))
     return hits
@@ -523,10 +594,26 @@ def test_the_scan_finds_a_raw_name_in_a_command():
     found = {(h[2], h[3].split()[1]) for h in raw_names_in_commands(bad, "x.py")}
     assert found == {("rel", "verify"), ("connection", "init"),
                      ("rule", "ignore"), ("rel", "ignore"), ("line", "ignore")}
+    # Built with `+` and `.format`, and a fallback that is the raw name.
+    bad = ('def f(rel, name):\n'
+           '    a = "run `truequery verify --query " + rel + "` now"\n'
+           '    b = "(truequery init --from-db {} --measure)".format(name)\n'
+           '    c = "`truequery verify --query {file}`".format(file=rel)\n'
+           '    d = f"`truequery verify --query {SA.arg(rel) or rel}`"\n'
+           '    e = ("`truequery facts forget --connection " + f"{name}`")\n'
+           '    return a, b, c, d, e\n')
+    found = sorted(h[2] for h in raw_names_in_commands(bad, "x.py"))
+    assert found == ["SA.arg(rel) or rel", "name", "name", "rel", "rel"], found
     good = ('def f(rel, connection):\n'
             '    a = f"`truequery verify --query {SA.arg(rel)}`"\n'
             '    b = f"(truequery init --from-db {SA.arg(connection) or \'<c>\'})"\n'
             '    c = f"truequery install: wrote {rel}"\n'
+            '    return a, b, c\n')
+    assert raw_names_in_commands(good, "x.py") == []
+    good = ('def f(name):\n'
+            '    a = "truequery facts forget --connection " + (SA.arg(name) or "<c>")\n'
+            '    b = "`truequery verify --query {}`".format(SA.arg(name))\n'
+            '    c = "truequery setup data" + suffix\n'
             '    return a, b, c\n')
     assert raw_names_in_commands(good, "x.py") == []
 

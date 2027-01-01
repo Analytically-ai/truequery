@@ -546,15 +546,64 @@ def _run_step(script: str, cwd, env, tmp_path):
                           text=True, timeout=300)
 
 
+# A Python started at a command's place in a shell line: a variable whose
+# name holds PYTHON (quoted or not, `$X` or `${X}`), or python, python3,
+# python3.12 (bare, by a path, or .exe). What follows it is its first
+# argument, which must be -I.
+_PY_CALL = re.compile(
+    r"""(?:^|[;&|(]\s*|\b(?:then|do|else|exec|time|env)\s+)"""
+    r"""("?\$\{?[A-Za-z_]*PYTHON[A-Za-z_]*\}?"?"""
+    r"""|(?:[\w./${}"-]*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?"?)(?=\s|$)(\s+\S+)?""")
+
+
+def _python_calls_without_i(script: str) -> list[str]:
+    """Each shell line in `script` (a step's `run:`) that starts a Python
+    without -I. Heredoc bodies are the script's own Python, not shell. A
+    Python held in a variable whose name lacks PYTHON isn't seen."""
+    bad, heredoc = [], None
+    for line in script.splitlines():
+        if heredoc is not None:
+            if line.strip() == heredoc:
+                heredoc = None
+            continue
+        match = re.search(r"<<-?\s*'?\"?(\w+)", line)
+        for call in _PY_CALL.finditer(line.strip()):
+            if (call.group(2) or "").strip() != "-I":
+                bad.append(line.strip())
+        if match:
+            heredoc = match.group(1)
+    return bad
+
+
+def test_the_python_call_check_sees_each_form():
+    bad = [
+        'python -m venv x', 'python3 - <<\'PY\'', 'python3.12 -c "x"',
+        '/usr/bin/python3 -m pip install x', '"${TQ_SETUP_PYTHON}" -m venv v',
+        '${VENV_PYTHON} -m pip install .', '$PYTHON -', 'cd x && python -m y',
+        'if true; then python -m y; fi', '"${VENV_DIR}/bin/python" -m pip',
+    ]
+    for line in bad:
+        assert _python_calls_without_i(line) == [line], line
+    good = [
+        'python -I -m venv x', '"${TQ_SETUP_PYTHON}" -I -m venv v',
+        'VENV_PYTHON="${VENV_DIR}/bin/python"', 'if [ -x "${VENV_DIR}/bin/python" ]; then',
+        'echo "venv_python=${VENV_PYTHON}" >> "$GITHUB_OUTPUT"',
+        "python -I - <<'PY'\nimport subprocess\npython -m nothing\nPY",
+    ]
+    for line in good:
+        assert _python_calls_without_i(line) == [], line
+
+
 def test_every_python_call_in_the_action_is_isolated():
     with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as handle:
-        text = handle.read()
-    calls = re.findall(r'"\$\{[A-Z_]*PYTHON\}"( -\S+)*', text)
-    assert calls, "no Python call found in action.yml"
-    for line in re.findall(r'^.*"\$\{[A-Z_]*PYTHON\}".*$', text, re.M):
-        if line.strip().startswith(("if ", "VENV_PYTHON=")):
-            continue
-        assert re.search(r'"\$\{[A-Z_]*PYTHON\}" -I ', line), line
+        action = yaml.safe_load(handle)
+    scripts = [s["run"] for s in action["runs"]["steps"] if "run" in s]
+    assert scripts
+    calls = sum(len(_PY_CALL.findall(line.strip()))
+                for script in scripts for line in script.splitlines())
+    assert calls >= 3, "the Action's Python calls weren't found"
+    for script in scripts:
+        assert _python_calls_without_i(script) == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="runs the step in bash with a POSIX venv")
