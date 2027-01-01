@@ -95,6 +95,33 @@ def _hook_command(harness: str) -> str:
     return f"truequery hook --harness {harness}"
 
 
+def _temporary_checker() -> bool:
+    """True when this `truequery` runs in an environment that is gone after
+    the command: the plugin's launcher, or `uv run --with` (uv builds those
+    in its cache, under builds-v0/). A hook written with its path would
+    never run."""
+    if os.environ.get("TRUEQUERY_LAUNCHER") == "plugin":
+        return True
+    argv0 = sys.argv[0] if sys.argv else ""
+    if not (os.path.isabs(argv0) and _exe_name(argv0) in ("tq", "truequery")):
+        return False
+    parts = os.path.normpath(argv0).replace("\\", "/").split("/")
+    return any(re.fullmatch(r"builds-v\d+", part) for part in parts)
+
+
+def _temporary_checker_text(args) -> str:
+    from truequery import __version__
+    again = "truequery install" + (
+        f" --harness {args.harness}" if args.harness != "auto" else "") + (
+        " --scope global" if args.scope == "global" else "")
+    return ("truequery install: this truequery runs in a temporary "
+            "environment (the TrueQuery plugin's launcher, or uv run), which "
+            "is gone after the command, so hooks written with its path would "
+            "never run. Nothing was changed. Run install from a lasting copy "
+            f"instead: `uvx --from truequery=={__version__} {again}`, or "
+            f"`pip install truequery=={__version__}` and then `{again}`.")
+
+
 def detect_harness(payload: dict) -> str:
     """Muse sets MUSE_SESSION_ID for every hook it runs (its own tools are
     edit_file/write_file/multi_edit/bash); apply_patch payloads are
@@ -1699,6 +1726,9 @@ def install(args) -> int:
         print("truequery install: the truequery plugin is enabled, and its hooks "
               "are already active; not installing a second copy")
         targets.remove("claude")
+    if targets and _temporary_checker():
+        print(_temporary_checker_text(args), file=sys.stderr)
+        return 2
     for name in targets:
         path = _config_files(name, args)[0]
         try:
