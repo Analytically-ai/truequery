@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **`truequery facts map`: every table once, look-alikes grouped.** An
+  agent can see the near-copies, cut-down copies and tables that may hold
+  the same thing side by side before it picks one, instead of one table at
+  a time with `facts table`. Each table in no group is one line (rows,
+  columns, key, links); each table in a group says how it differs from the
+  one beside it (columns in both and only in one, columns that match on
+  their values, the share of key values in both). Groups come from the same
+  lists `facts table` shows, at most 8 tables each. Names and counts only,
+  never a value; pages of at most 4,000 characters; it reads the stored
+  facts and never connects, and keeps the map it worked out beside them
+  (`map.json`) until the facts change. The MCP tool `truequery_facts` takes `question:
+  "map"` (no `text`). The skill starts with it, and the `FACTS:` line of
+  `truequery context` names it beside `facts search`. `facts table` and
+  `facts search` give the same answers as before.
 - File and connection names are quoted in every command TrueQuery
   suggests.
 - The GitHub Action runs its Python steps isolated from the checked-out

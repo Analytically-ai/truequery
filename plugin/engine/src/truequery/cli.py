@@ -997,7 +997,7 @@ def cmd_facts(args: argparse.Namespace) -> int:
 
 # `truequery facts <question>`: the names of its arguments.
 FACTS_QUESTIONS = {"search": ("words",), "table": ("table",),
-                   "path": ("table", "other"), "name": ("name",)}
+                   "path": ("table", "other"), "name": ("name",), "map": ()}
 
 
 def _ask_facts(root: str, args: argparse.Namespace) -> int:
@@ -2355,7 +2355,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_facts = sub.add_parser(
         "facts", help="the facts `truequery init --from-db NAME --measure` "
                       "keeps about a database, outside the project: find a "
-                      "table, its links and how to join two, see what is "
+                      "table, its links and how to join two, a map of every "
+                      "table, see what is "
                       "stored, remove it (never connects)")
     p_facts_sub = p_facts.add_subparsers(dest="facts_command", required=True)
     p_fstat = p_facts_sub.add_parser(
@@ -2379,7 +2380,9 @@ def build_parser() -> argparse.ArgumentParser:
             ("path", "how to join two tables, and which rows that repeats",
              {"table": "one table", "other": "the other table"}),
             ("name", "the closest real names for a table or column that "
-                     "doesn't exist", {"name": "the name that doesn't exist"})):
+                     "doesn't exist", {"name": "the name that doesn't exist"}),
+            ("map", "every table once, by name, with look-alikes grouped and how "
+                    "they differ", {})):
         p_ask = p_facts_sub.add_parser(question, help=about)
         for arg, text in what.items():
             p_ask.add_argument(arg, metavar=arg.upper(), help=text,

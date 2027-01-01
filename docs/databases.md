@@ -769,15 +769,42 @@ when the run then fails. Until then your config already hides them:
 nothing that reads the facts sees a value. `truequery facts forget` removes
 everything at once.
 
-**Ask before you write SQL.** Four questions read the facts file. They
+**Ask before you write SQL.** Five questions read the facts file. They
 never connect to the database, and they work in any agent or terminal:
 
 ```
+truequery facts map                              # every table once, look-alikes grouped
 truequery facts search unpaid orders by region   # tables, columns and values that match
 truequery facts table orders                     # one table (orders.status: one column)
 truequery facts path orders customers            # how to join two tables, in up to 3 steps
 truequery facts name custmer_id                  # the closest real names
 ```
+
+- `map` lists every table once, in the order of their names, so you can
+  see the tables that look alike before you pick one. A table that is in
+  no group gets one line: its rows, columns, key and how many links
+  `table` lists for it. **The rule for a group:** two tables go in one
+  group when `table` lists one of them under the other's look-alikes: a
+  near-copy, a cut-down copy (most of its columns are in the other), or a
+  table that may hold the same thing (see below). The surest pairs join
+  first: near-copies, then cut-down copies, then the others by how alike
+  they look. A pair that would make a group of more than 8 tables doesn't
+  join it; the group names those tables under "Also like". The build keeps
+  at most 5 near-copies for each table; when it found more, the first page
+  says how many pairs it left out, and each group with a table that has 5
+  says that table may have more near-copies than the map shows. Each table of a
+  group says how it differs from the table it was put beside: the columns
+  in both and those only in one, how many columns match on their values,
+  and the share of key values in both. A group stands where its first
+  table's name puts it and a page never cuts it: in a long group the map
+  leaves out column names first, then the keys and the differences. The map holds names and
+  counts only, never a value from the data. A name longer than 80
+  characters is cut in the middle (`…`); `search` with a word of it gives
+  it whole. Like the lists in `table`, a group is a candidate from names,
+  types and values: it doesn't say which table is right. The map is worked
+  out once for each facts file and kept beside it as `map.json` (names and
+  counts only, readable by you alone); a new build or another version of
+  TrueQuery works it out again, and `facts forget` removes it.
 
 - `search` lists the best tables first (at most 25) and puts tables that
   look alike next to each other, with what tells them apart. It matches

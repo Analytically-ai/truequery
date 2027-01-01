@@ -57,8 +57,9 @@ MAX_VALUE_CHARS = 200    # a longer cell is cut
 
 FACTS, STORE, PROGRESS, LOCK = ("facts.json", "store.json", "progress.jsonl",
                                 "lock")
+MAP = "map.json"         # `truequery facts map` as worked out from facts.json
 _ID = re.compile(r"[0-9a-f]{32}")
-_OURS = re.compile(r"(?:facts\.json|store\.json|progress\.jsonl)(?:\.\d+\.tmp)?"
+_OURS = re.compile(r"(?:facts\.json|store\.json|progress\.jsonl|map\.json)(?:\.\d+\.tmp)?"
                    r"|lock")
 
 
@@ -763,6 +764,21 @@ class Store:
         # Written piece by piece: it can be tens of megabytes.
         self._write(FACTS, itertools.chain(json.JSONEncoder(
             indent=1, allow_nan=False).iterencode(doc), "\n"))
+
+    def facts_text(self) -> str | None:
+        """facts.json as it is on disk, to tell one file from another."""
+        return self._read_text(FACTS)
+
+    # map.json: what `facts map` worked out from facts.json, names and
+    # counts only; worked out again when the facts or TrueQuery change.
+    def map_text(self) -> str | None:
+        return self._read_text(MAP)
+
+    def write_map(self, text: str) -> None:
+        """Kept only beside the facts it was worked out from: not when they
+        were forgotten meanwhile (the folder would hold nothing but this)."""
+        if self._read_text(FACTS) is not None:
+            self._write(MAP, text)
 
     # progress.jsonl
     def pieces(self) -> list[dict]:

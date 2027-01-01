@@ -1263,8 +1263,9 @@ def test_context_has_a_line_when_facts_exist(shop, monkeypatch, capsys):
     [line] = [x for x in out.splitlines() if x.startswith("FACTS: ")]
     assert code == 0
     assert re.fullmatch(
-        r"FACTS: shop: 14 tables measured on \d{4}-\d\d-\d\d; `truequery facts search "
-        r"<words>` \(or the MCP tool truequery_facts\) answers questions about them", line)
+        r"FACTS: shop: 14 tables measured on \d{4}-\d\d-\d\d; `truequery facts map` lists "
+        r"every table, `truequery facts search <words>` finds some \(or the MCP tool "
+        r"truequery_facts\)", line)
     _, text, _ = shop.run(None, "context", "--json")
     assert line in json.loads(text)["directives"]
     monkeypatch.chdir(shop.root)               # an empty cache: no facts
@@ -1378,7 +1379,7 @@ def test_mcp_without_facts_leaves_making_them_to_the_user(shop, monkeypatch, tmp
 @pytest.mark.parametrize("arguments, said", [
     ({"question": "path", "text": "orders"}, "needs both tables"),
     ({"question": "table", "text": "orders", "to": "x"}, "goes with question 'path'"),
-    ({"question": "drop", "text": "orders"}, "must be search, table, path or name"),
+    ({"question": "drop", "text": "orders"}, "must be search, table, path, name or map"),
     ({"question": "search", "text": " "}, "must be text"),
     ({"question": "search", "text": "a\nb"}, "control character"),
     ({"question": "search", "text": "a", "page": True}, "number from 1"),
