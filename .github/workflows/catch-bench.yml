@@ -41,12 +41,20 @@ jobs:
           uv pip install --python .bench-venv/bin/python --no-deps -e plugin/engine
       - name: Verify frozen case hashes
         run: .bench-venv/bin/python benchmarks/catch/run.py --verify-hashes
-      - name: Run local targets (no Docker) for Mac byte-for-byte comparison
+      # Owner, 2027-01-01: no result table in the public log and none in an artifact. Each step prints only
+      # pass/fail, the output's sha256 and the Versions line; the tables stay in files on the runner.
+      - name: Local targets (no Docker), twice, and the Mac hash
         run: |
-          .bench-venv/bin/python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt --require-targets | tee local-run-1.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt --require-targets > local-run-1.txt
           .bench-venv/bin/python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt --require-targets > local-run-2.txt
-          diff -u local-run-1.txt local-run-2.txt
-          sha256sum local-run-1.txt
+          grep '^Versions:' local-run-1.txt
+          if ! cmp -s local-run-1.txt local-run-2.txt; then echo "FAIL: the two local runs differ"; exit 1; fi
+          got=$(sed '1,/^Versions:/d' local-run-1.txt | sha256sum | cut -d' ' -f1)
+          want=$(grep -v '^#' benchmarks/catch/EXPECTED-LOCAL-OUTPUT.sha256 | tr -d '[:space:]')
+          echo "local output sha256 (below Versions): $got"
+          echo "expected from macOS (EXPECTED-LOCAL-OUTPUT.sha256): $want"
+          if [ "$got" != "$want" ]; then echo "FAIL: Linux output differs from the macOS output"; exit 1; fi
+          echo "PASS: two runs identical and equal to the macOS output"
       - name: Start MySQL 8.4 (pinned digest)
         run: |
           docker run -d --name tq-bench-my -e MYSQL_ROOT_PASSWORD=ci-only-fixture \
@@ -86,12 +94,14 @@ jobs:
             exit 1
           fi
           echo "TRUEQUERY_BENCH_MYSQL_DSN=mysql://root:ci-only-fixture@127.0.0.1:3307/mysql" >> "$GITHUB_ENV"
-      - name: Run full 5-target catch benchmark twice and check determinism
+      - name: Full 5-target benchmark, twice
         run: |
-          .bench-venv/bin/python benchmarks/catch/run.py --require-targets | tee full-run-1.txt
-          grep -q "5/5 run" full-run-1.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --require-targets > full-run-1.txt
           .bench-venv/bin/python benchmarks/catch/run.py --require-targets > full-run-2.txt
-          diff -u full-run-1.txt full-run-2.txt
-          sha256sum full-run-1.txt
           .bench-venv/bin/python benchmarks/catch/run.py --require-targets --details > full-details.txt
-          cat full-details.txt
+          grep '^Versions:' full-run-1.txt
+          if ! grep -q "5/5 run" full-run-1.txt; then echo "FAIL: not all 5 targets ran"; exit 1; fi
+          if ! cmp -s full-run-1.txt full-run-2.txt; then echo "FAIL: the two full runs differ"; exit 1; fi
+          echo "full output sha256: $(sha256sum full-run-1.txt | cut -d' ' -f1)"
+          echo "details sha256: $(sha256sum full-details.txt | cut -d' ' -f1)"
+          echo "PASS: two full runs identical"

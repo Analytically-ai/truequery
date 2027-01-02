@@ -38,6 +38,9 @@ from urllib.parse import quote
 import yaml
 
 BENCH_DIR = Path(__file__).resolve().parent
+# The blind set's public page, frozen word for word (owner-approved, 2027-01-01). It holds the scope labels
+# the runner reads, so its own bytes are pinned here: a changed label fails --verify-hashes.
+BLIND_README_SHA256 = "351f2482baed95c8277330038eed263cfb276ee5cc228b4ebaf641651c6e4cb5"
 CASES_FILE = BENCH_DIR / "cases.yaml"
 SUMS_FILE = BENCH_DIR / "SHA256SUMS"
 
@@ -276,6 +279,8 @@ def verify_hashes(bench_dir: Path = BENCH_DIR) -> list[str]:
         blind_readme = blind_dir / "README.md"
         if not blind_readme.is_file():
             problems.append("missing blind/README.md")
+        elif hashlib.sha256(blind_readme.read_bytes()).hexdigest() != BLIND_README_SHA256:
+            problems.append("blind hash mismatch: blind/README.md (its scope labels are frozen)")
         else:
             blind_hashes = parse_blind_readme_hashes(blind_dir)
             if "blind-writer-transcript.jsonl" not in blind_hashes:

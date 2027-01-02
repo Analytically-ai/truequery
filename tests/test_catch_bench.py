@@ -752,3 +752,97 @@ def test_gitattributes_prevents_crlf_hash_mismatch(tmp_path):
         stderr=subprocess.DEVNULL,
     )
     assert mod.verify_hashes(clone_dir / "benchmarks" / "catch") == []
+
+
+# The 20 frozen scope labels (evals LABELS.yaml, sha256 37c6b35d…, set before any run on the cases).
+# Kept here as a second copy, so a change to blind/README.md's table can't pass by checking the README
+# against itself.
+FROZEN_BLIND_LABELS = {
+    "blind3_sqlite_01": (False, []),
+    "blind3_sqlite_02": (False, []),
+    "blind3_sqlite_03": (True, ["result/join-fanout"]),
+    "blind3_sqlite_04": (True, ["result/join-fanout"]),
+    "blind3_sqlite_05": (True, ["sql/not-in-nullable-subquery", "result/empty-result"]),
+    "blind3_sqlite_06": (True, ["sql/between-date-on-timestamp"]),
+    "blind3_sqlite_07": (True, ["sql/integer-division-truncation"]),
+    "blind3_sqlite_08": (True, ["sql/left-join-null-rejecting-where"]),
+    "blind3_sqlite_09": (False, []),
+    "blind3_sqlite_10": (False, []),
+    "blind3_duckdb_01": (False, []),
+    "blind3_duckdb_02": (False, []),
+    "blind3_duckdb_03": (False, []),
+    "blind3_duckdb_04": (False, []),
+    "blind3_duckdb_05": (False, []),
+    "blind3_duckdb_06": (False, []),
+    "blind3_duckdb_07": (False, []),
+    "blind3_duckdb_08": (False, []),
+    "blind3_duckdb_09": (True, ["sql/count-star-after-left-join"]),
+    "blind3_duckdb_10": (False, []),
+}
+
+
+def test_blind_readme_bytes_are_pinned():
+    """R6-B1: the README that holds the labels is the approved copy, byte for byte."""
+    mod = _runner()
+    readme = BENCH / "blind" / "README.md"
+    assert hashlib.sha256(readme.read_bytes()).hexdigest() == mod.BLIND_README_SHA256
+
+
+def test_blind_labels_equal_the_frozen_copy():
+    """R6-B1: what the runner reads, and every blind case, equals the frozen labels."""
+    import re
+
+    mod = _runner()
+    assert mod.parse_blind_readme_labels(BENCH / "blind") == FROZEN_BLIND_LABELS
+    blind_cases = [c for c in mod.load_cases() if mod._case_set(c) == "blind_2027_01_01"]
+    assert len(blind_cases) == 40
+    for case in blind_cases:
+        pair_id = re.sub(r"_(planted|clean)$", "", case["id"])
+        assert (case["in_truequery_scope"], case["expected_rules"]) == FROZEN_BLIND_LABELS[pair_id], case["id"]
+
+
+def test_swapped_label_fails_verify_hashes(tmp_path):
+    """R6-B1: the round-5 review's swap (sqlite_07 to no, sqlite_10 to yes) is refused."""
+    mod = _runner()
+    copy = tmp_path / "catch"
+    shutil.copytree(BENCH, copy)
+    readme = copy / "blind" / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    swapped = 0
+    for i, line in enumerate(lines):
+        if line.startswith("| `blind3_sqlite_07`"):
+            cells = line.split("|")
+            cells[2], cells[3] = " no ", " none "
+            lines[i] = "|".join(cells)
+            swapped += 1
+        elif line.startswith("| `blind3_sqlite_10`"):
+            cells = line.split("|")
+            cells[2], cells[3] = " yes ", " `sql/integer-division-truncation` "
+            lines[i] = "|".join(cells)
+            swapped += 1
+    assert swapped == 2
+    readme.write_text("".join(lines), encoding="utf-8")
+    problems = mod.verify_hashes(copy)
+    assert any("blind/README.md" in p for p in problems), problems
+    assert mod.parse_blind_readme_labels(copy / "blind") != FROZEN_BLIND_LABELS
+
+
+def test_workflow_never_prints_or_uploads_result_tables():
+    """R6-B2 (owner, 2027-01-01): the public CI log carries only pass/fail, sha256 and the versions line."""
+    wf = (REPO / ".github" / "workflows" / "catch-bench.yml").read_text(encoding="utf-8")
+    assert "upload-artifact" not in wf
+    assert "tee " not in wf and "| tee" not in wf
+    assert "diff " not in wf
+    assert not any(line.strip().startswith(("cat ", "head ", "tail ", "less ", "more ")) for line in wf.splitlines())
+    for line in wf.splitlines():
+        if "run.py" in line and "--verify-hashes" not in line:
+            assert ">" in line, f"run.py output must go to a file, not the log: {line.strip()}"
+    assert "EXPECTED-LOCAL-OUTPUT.sha256" in wf
+
+
+def test_expected_local_output_hash_is_recorded():
+    """R6-B2: the Mac's hash of the local-target output (below the Versions line) is committed."""
+    text = (BENCH / "EXPECTED-LOCAL-OUTPUT.sha256").read_text(encoding="utf-8")
+    digest = [line for line in text.splitlines() if line and not line.startswith("#")]
+    assert len(digest) == 1 and len(digest[0].strip()) == 64

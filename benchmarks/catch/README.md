@@ -145,9 +145,11 @@ commit (from the actual installed engine source tree only when that tree is its
 own git repository root, marked `+dirty` when modified, `unknown commit` for an
 archive copy without `.git`, or `external` when installed outside a checkout),
 Python patch, SQLite library, `sqlglot`, `duckdb`, and database server
-versions. CI uses `astral-sh/setup-uv@v5` with `uv python install 3.12.12`;
-cross-machine reproducibility across macOS and Linux is checked once CI passes
-on the pushed head, and the Linux SQLite version is recorded then. CI passes
+versions. CI uses `astral-sh/setup-uv@v5` with `uv python install 3.12.12`.
+Cross-machine reproducibility is checked by hash: CI runs the local targets
+twice on Linux and compares the sha256 of the output below the `Versions:` line
+with `EXPECTED-LOCAL-OUTPUT.sha256`, recorded on macOS. The public CI log shows
+only pass or fail, the hashes and the `Versions:` line, never the tables. CI passes
 `TRUEQUERY_BENCH_PG_DSN` and `TRUEQUERY_BENCH_MYSQL_DSN` to exercise the
 pinned Postgres 16 and MySQL 8.4 containers rather than the runner's own
 Docker launcher.
