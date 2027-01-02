@@ -12,18 +12,34 @@ TrueQuery's CLI with default rule settings (`truequery verify --query` plus
 
 ## Design
 
-- **100 main frozen cases** (`50 planted`, `50 clean`) across 5 targets:
-  - SQLite (`14 planted`, `14 clean`)
-  - DuckDB (`12 planted`, `12 clean`)
-  - Postgres (`8 planted`, `8 clean`)
-  - MySQL (`8 planted`, `8 clean`)
-  - dbt sample project (`8 planted`, `8 clean`, static file analysis only — no
-    warehouse connection)
-- **16 blind held-out cases** (`8 planted`, `8 clean`: 4 pairs SQLite, 4 pairs
-  DuckDB, tagged `blind: true` and `added_after_first_run: true`), written by
-  an independent session that saw only `RULES.md` and the SQLite/DuckDB schemas
-  (never TrueQuery's rules, code, or existing cases) and frozen before any run.
-  The runner reports the blind 16 separately from the main 100.
+The benchmark reports three separate sets, in this order (each with its own
+`NotChecked` counts; main totals exclude the other two sets):
+
+1. **Blind set (40 cases, 2027-01-01)** (`20 planted`, `20 clean`: 10 pairs
+   SQLite on `schemas/cloudnote_billing.sql`, 10 pairs DuckDB on
+   `schemas/helphub_support.sql`), written outside the workspace by an isolated
+   headless session that never saw TrueQuery (verified clean transcript in
+   `truequery-evals/w5-2/blind-own-2027-01-01/README.md`), frozen before any
+   run (`truequery-evals` `7953371`), with `expected_rules` and
+   `in_truequery_scope` frozen before any run (`01a90f0`, 7 of 20 pairs in
+   scope). Reported **first and apart**.
+2. **Set B (16 cases by a second writer, not blind: see the addendum)**
+   (`8 planted`, `8 clean`: 4 pairs SQLite, 4 pairs DuckDB), written on
+   2026-12-29 after the first run by a second session that opened only
+   `RULES.md` and the two schemas, but very likely had TrueQuery's workspace
+   notes (rule names and past results) in its context
+   (`truequery-evals/w5-2/blind/ADDENDUM-2027-01-01.md`). Five of its eight
+   pairs repeat main-set mistakes on the same tables. Its scope labels were set
+   by the builder after the cases were written and were not frozen before the
+   first run on these cases. Reported **apart** from the blind set and the main
+   set.
+3. **Main set (100 frozen cases)** (`50 planted`, `50 clean`) across 5 targets:
+   - SQLite (`14 planted`, `14 clean`)
+   - DuckDB (`12 planted`, `12 clean`)
+   - Postgres (`8 planted`, `8 clean`)
+   - MySQL (`8 planted`, `8 clean`)
+   - dbt sample project (`8 planted`, `8 clean`, static file analysis only — no
+     warehouse connection)
 - **Domain business rules:** Every schema and query obeys the written rules in
   [`RULES.md`](RULES.md) (which rows are test, sandbox, internal, archived,
   contractor, or terminated, and when they are excluded).
@@ -119,15 +135,16 @@ databases with read-only roles, and tears the containers down when finished. If
 Docker or a database server is unavailable, `run.py` prints the reason on
 `stderr` and reports `not run` cleanly rather than crashing; schema or fixture
 SQL errors still raise. The table header prints the TrueQuery version and
-commit (from the actual installed engine source tree, marked `+dirty` when
-modified or `external` when installed outside a checkout), Python patch, SQLite
-library, `sqlglot`, `duckdb`, and database server versions. CI uses uv's
-standalone Python `3.12.12` so the bundled SQLite library matches macOS; across
-any two machines, output is byte-for-byte identical in full when the `Versions:`
-line matches and always identical below the `Versions:` line. CI passes
-`TRUEQUERY_BENCH_PG_DSN` and `TRUEQUERY_BENCH_MYSQL_DSN` to exercise the
-pinned Postgres 16 and MySQL 8.4 containers rather than the runner's own
-Docker launcher.
+commit (from the actual installed engine source tree only when that tree is its
+own git repository root, marked `+dirty` when modified, `unknown commit` for an
+archive copy without `.git`, or `external` when installed outside a checkout),
+Python patch, SQLite library, `sqlglot`, `duckdb`, and database server
+versions. CI uses `astral-sh/setup-uv@v5` with `uv python install 3.12.12`;
+full-output byte-for-byte identity across macOS and Linux is checked once CI
+runs on the pushed head, and output below the `Versions:` line always matches
+across machines. CI passes `TRUEQUERY_BENCH_PG_DSN` and
+`TRUEQUERY_BENCH_MYSQL_DSN` to exercise the pinned Postgres 16 and MySQL 8.4
+containers rather than the runner's own Docker launcher.
 
 ## Publishing policy
 

@@ -208,17 +208,31 @@ def _truequery_commit() -> str:
     package that actually runs.
 
     Only attributes a git commit when the imported `truequery` package lives in
-    an editable `plugin/engine/src/truequery` checkout tree; a wheel installed
-    in a virtualenv (even `.venv/` inside this repo) reports `"external"`.
+    an editable `plugin/engine/src/truequery` tree whose immediate repo root IS
+    a git top-level (never walking up into an outer repo). A wheel installed in
+    a virtualenv (even `.venv/` inside this repo) reports `"external"`; an
+    untracked/archive copy with no `.git` of its own reports `"unknown commit"`.
     """
     spec = importlib.util.find_spec("truequery")
     if spec is None or not spec.origin:
-        return "unknown"
+        return "unknown commit"
     pkg_dir = Path(spec.origin).resolve().parent
     if pkg_dir.parts[-4:] != ("plugin", "engine", "src", "truequery"):
         return "external"
     git_cwd = pkg_dir.parents[3]
     try:
+        top_proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(git_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=5,
+        )
+        if top_proc.returncode != 0 or not top_proc.stdout.strip():
+            return "unknown commit"
+        if Path(top_proc.stdout.strip()).resolve() != git_cwd.resolve():
+            return "unknown commit"
         proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             cwd=str(git_cwd),
@@ -228,7 +242,7 @@ def _truequery_commit() -> str:
             timeout=5,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
-            return "external"
+            return "unknown commit"
         sha = proc.stdout.strip()
         dirty_proc = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],
@@ -238,11 +252,27 @@ def _truequery_commit() -> str:
             encoding="utf-8",
             timeout=5,
         )
-        if dirty_proc.returncode == 0 and dirty_proc.stdout.strip():
+        untracked_eng = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--",
+                "plugin/engine/src",
+            ],
+            cwd=str(git_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=5,
+        )
+        if (dirty_proc.returncode == 0 and dirty_proc.stdout.strip()) or (
+            untracked_eng.returncode == 0 and untracked_eng.stdout.strip()
+        ):
             return f"{sha}+dirty"
         return sha
     except (OSError, subprocess.SubprocessError):
-        return "external"
+        return "unknown commit"
 
 
 def _collect_versions(server_versions: dict[str, str]) -> dict[str, str]:
@@ -440,6 +470,15 @@ def _clean_flag_note(case: dict, outcome: str) -> str:
     return "false alarm"
 
 
+def _case_set(case: dict) -> str:
+    """Identify which reporting set a case belongs to:
+    `blind_2027_01_01`, `set_b`, or `main`."""
+    cs = case.get("case_set")
+    if cs in ("blind_2027_01_01", "set_b", "main"):
+        return str(cs)
+    return "set_b" if case.get("blind") else "main"
+
+
 def _not_run_row(case: dict) -> dict:
     return {
         "id": case["id"],
@@ -449,7 +488,7 @@ def _not_run_row(case: dict) -> dict:
         "tricky_control": bool(case.get("tricky_control")),
         "in_truequery_scope": bool(case.get("in_truequery_scope")),
         "added_after_first_run": bool(case.get("added_after_first_run")),
-        "blind": bool(case.get("blind")),
+        "case_set": _case_set(case),
         "expected_rules": list(case.get("expected_rules") or []),
         "exit_code": None,
         "outcome": "NOT_RUN",
@@ -733,55 +772,39 @@ def _run_db_cases(
     *,
     allow_docker: bool,
 ) -> tuple[str, list[dict], str, str]:
-    """Run all cases for one database target.
+    """Run all cases for one database target (supporting multiple schemas).
 
     Returns (status, case_results, server_version, not_run_reason).
     """
     if not cases:
         return "not run", [], "not run", "no cases selected"
 
-    schema_rel = cases[0]["schema"]
-    schema_sql = (BENCH_DIR / schema_rel).read_text(encoding="utf-8")
-
     if target == "duckdb" and importlib.util.find_spec("duckdb") is None:
         reason = "duckdb package is not installed"
         _note_not_run(target, reason)
         return "not run", [], "not run", reason
 
+    # Group cases by schema so each case runs against its own frozen schema.
+    schema_groups: list[tuple[str, list[dict]]] = []
+    by_schema: dict[str, list[dict]] = {}
+    for case in cases:
+        srel = case["schema"]
+        if srel not in by_schema:
+            by_schema[srel] = []
+            schema_groups.append((srel, by_schema[srel]))
+        by_schema[srel].append(case)
+
     docker_container: str | None = None
-    pg_fixture: _PostgresFixture | None = None
-    my_fixture: _MysqlFixture | None = None
-    extra_env: dict[str, str] = {}
+    admin_dsn: str | None = None
+    pg_fixtures: list[_PostgresFixture] = []
+    my_fixtures: list[_MysqlFixture] = []
     server_version = "not run"
 
     with tempfile.TemporaryDirectory(prefix=f"tq-bench-{target}-") as tmp:
         proj = Path(tmp).resolve() / "proj"
         proj.mkdir()
         try:
-            if target == "sqlite":
-                db_path = proj / "data" / "bench.sqlite"
-                db_path.parent.mkdir(parents=True)
-                con = sqlite3.connect(str(db_path))
-                try:
-                    con.executescript(schema_sql)
-                    con.commit()
-                finally:
-                    con.close()
-                server_version = sqlite3.sqlite_version
-                _write_data_md(proj, "sqlite", path="data/bench.sqlite")
-            elif target == "duckdb":
-                import duckdb
-
-                db_path = proj / "data" / "bench.duckdb"
-                db_path.parent.mkdir(parents=True)
-                con = duckdb.connect(str(db_path))
-                try:
-                    con.execute(schema_sql)
-                finally:
-                    con.close()
-                server_version = _pkg_version("duckdb")
-                _write_data_md(proj, "duckdb", path="data/bench.duckdb")
-            elif target == "postgres":
+            if target == "postgres":
                 if importlib.util.find_spec("psycopg") is None:
                     reason = "psycopg package is not installed"
                     _note_not_run(target, reason)
@@ -805,14 +828,10 @@ def _run_db_cases(
                             raise _TargetUnavailable(
                                 f"Docker postgres startup failed: {exc}"
                             ) from exc
-                    pg_fixture = _PostgresFixture(admin_dsn, schema_sql)
                 except _TargetUnavailable as exc:
                     reason = str(exc)
                     _note_not_run(target, reason)
                     return "not run", [], "not run", reason
-                server_version = pg_fixture.server_version
-                extra_env["TQ_BENCH_PG_DSN"] = pg_fixture.ro_dsn
-                _write_data_md(proj, "postgres", dsn_env="TQ_BENCH_PG_DSN")
             elif target == "mysql":
                 if importlib.util.find_spec("pymysql") is None:
                     reason = "pymysql package is not installed"
@@ -835,94 +854,143 @@ def _run_db_cases(
                             raise _TargetUnavailable(
                                 f"Docker mysql startup failed: {exc}"
                             ) from exc
-                    my_fixture = _MysqlFixture(admin_dsn, schema_sql)
                 except _TargetUnavailable as exc:
                     reason = str(exc)
                     _note_not_run(target, reason)
                     return "not run", [], "not run", reason
-                server_version = my_fixture.server_version
-                extra_env["TQ_BENCH_MYSQL_DSN"] = my_fixture.ro_dsn
-                _write_data_md(proj, "mysql", dsn_env="TQ_BENCH_MYSQL_DSN")
-            else:
+            elif target not in ("sqlite", "duckdb"):
                 raise ValueError(f"unsupported DB target: {target}")
 
-            env = _isolated_env(xdg_root, extra_env)
             results: list[dict] = []
-            for case in cases:
-                # Fresh query file & fresh .truequery state per case so retry
-                # counters, session state, or filenames never leak across cases.
-                state_dir = proj / ".truequery"
-                if state_dir.exists():
-                    shutil.rmtree(state_dir)
-                qpath = proj / "query.sql"
-                qpath.write_text(
-                    (BENCH_DIR / case["sql_file"]).read_text(encoding="utf-8"),
-                    encoding="utf-8",
-                    newline="\n",
-                )
-                # Collect static receipt Not checked notices (e.g. recall_limits).
-                rev_code, review_payload, rev_stderr = _run_truequery(
-                    cmd,
-                    ["review", qpath.name, "--dialect", target, "--json"],
-                    proj,
-                    env,
-                )
-                argv = ["verify", "--query", qpath.name, "--json"]
-                if case.get("grain"):
-                    argv.extend(["--grain", str(case["grain"])])
-                code, payload, stderr = _run_truequery(cmd, argv, proj, env)
-                expected_rules = list(case.get("expected_rules") or [])
-                rules = _extract_rules(target, payload)
-                not_checked = _extract_not_checked(
-                    target,
-                    payload,
-                    expected_rules,
-                    review_payload=review_payload,
-                )
-                if rev_code not in (0, 1):
-                    outcome = "ERROR"
-                    err_msg = f"review exited {rev_code}: {rev_stderr}".strip()
-                    if code not in (0, 1) and stderr:
-                        err_msg = f"{err_msg}; verify exited {code}: {stderr}"
-                    stderr = err_msg
-                    if code in (0, 1):
-                        code = rev_code
-                else:
-                    outcome = _score_case(
-                        case["label"], code, rules, expected_rules
+            for s_idx, (schema_rel, group_cases) in enumerate(schema_groups):
+                schema_sql = (BENCH_DIR / schema_rel).read_text(encoding="utf-8")
+                extra_env: dict[str, str] = {}
+                if target == "sqlite":
+                    db_rel = f"data/bench_{s_idx}.sqlite"
+                    db_path = proj / db_rel
+                    db_path.parent.mkdir(parents=True, exist_ok=True)
+                    con = sqlite3.connect(str(db_path))
+                    try:
+                        con.executescript(schema_sql)
+                        con.commit()
+                    finally:
+                        con.close()
+                    server_version = sqlite3.sqlite_version
+                    _write_data_md(proj, "sqlite", path=db_rel)
+                elif target == "duckdb":
+                    import duckdb
+
+                    db_rel = f"data/bench_{s_idx}.duckdb"
+                    db_path = proj / db_rel
+                    db_path.parent.mkdir(parents=True, exist_ok=True)
+                    con = duckdb.connect(str(db_path))
+                    try:
+                        con.execute(schema_sql)
+                    finally:
+                        con.close()
+                    server_version = _pkg_version("duckdb")
+                    _write_data_md(proj, "duckdb", path=db_rel)
+                elif target == "postgres":
+                    try:
+                        assert admin_dsn is not None
+                        pg_fixture = _PostgresFixture(admin_dsn, schema_sql)
+                    except _TargetUnavailable as exc:
+                        reason = str(exc)
+                        _note_not_run(target, reason)
+                        return "not run", [], "not run", reason
+                    pg_fixtures.append(pg_fixture)
+                    server_version = pg_fixture.server_version
+                    extra_env["TQ_BENCH_PG_DSN"] = pg_fixture.ro_dsn
+                    _write_data_md(proj, "postgres", dsn_env="TQ_BENCH_PG_DSN")
+                elif target == "mysql":
+                    try:
+                        assert admin_dsn is not None
+                        my_fixture = _MysqlFixture(admin_dsn, schema_sql)
+                    except _TargetUnavailable as exc:
+                        reason = str(exc)
+                        _note_not_run(target, reason)
+                        return "not run", [], "not run", reason
+                    my_fixtures.append(my_fixture)
+                    server_version = my_fixture.server_version
+                    extra_env["TQ_BENCH_MYSQL_DSN"] = my_fixture.ro_dsn
+                    _write_data_md(proj, "mysql", dsn_env="TQ_BENCH_MYSQL_DSN")
+
+                env = _isolated_env(xdg_root, extra_env)
+                for case in group_cases:
+                    # Fresh query file & fresh .truequery state per case so retry
+                    # counters, session state, or filenames never leak across cases.
+                    state_dir = proj / ".truequery"
+                    if state_dir.exists():
+                        shutil.rmtree(state_dir)
+                    qpath = proj / "query.sql"
+                    qpath.write_text(
+                        (BENCH_DIR / case["sql_file"]).read_text(encoding="utf-8"),
+                        encoding="utf-8",
+                        newline="\n",
                     )
-                results.append(
-                    {
-                        "id": case["id"],
-                        "target": target,
-                        "mistake_class": case["mistake_class"],
-                        "label": case["label"],
-                        "tricky_control": bool(case.get("tricky_control")),
-                        "in_truequery_scope": bool(
-                            case.get("in_truequery_scope")
-                        ),
-                        "added_after_first_run": bool(
-                            case.get("added_after_first_run")
-                        ),
-                        "blind": bool(case.get("blind")),
-                        "expected_rules": expected_rules,
-                        "exit_code": code,
-                        "outcome": outcome,
-                        "clean_flag_note": _clean_flag_note(case, outcome),
-                        "rules": rules,
-                        "not_checked": not_checked,
-                        "stderr": stderr if outcome == "ERROR" else "",
-                    }
-                )
-                qpath.unlink(missing_ok=True)
+                    # Collect static receipt Not checked notices (e.g. recall_limits).
+                    rev_code, review_payload, rev_stderr = _run_truequery(
+                        cmd,
+                        ["review", qpath.name, "--dialect", target, "--json"],
+                        proj,
+                        env,
+                    )
+                    argv = ["verify", "--query", qpath.name, "--json"]
+                    if case.get("grain"):
+                        argv.extend(["--grain", str(case["grain"])])
+                    code, payload, stderr = _run_truequery(cmd, argv, proj, env)
+                    expected_rules = list(case.get("expected_rules") or [])
+                    rules = _extract_rules(target, payload)
+                    not_checked = _extract_not_checked(
+                        target,
+                        payload,
+                        expected_rules,
+                        review_payload=review_payload,
+                    )
+                    if rev_code not in (0, 1):
+                        outcome = "ERROR"
+                        err_msg = f"review exited {rev_code}: {rev_stderr}".strip()
+                        if code not in (0, 1) and stderr:
+                            err_msg = f"{err_msg}; verify exited {code}: {stderr}"
+                        stderr = err_msg
+                        if code in (0, 1):
+                            code = rev_code
+                    else:
+                        outcome = _score_case(
+                            case["label"], code, rules, expected_rules
+                        )
+                    results.append(
+                        {
+                            "id": case["id"],
+                            "target": target,
+                            "mistake_class": case["mistake_class"],
+                            "label": case["label"],
+                            "tricky_control": bool(case.get("tricky_control")),
+                            "in_truequery_scope": bool(
+                                case.get("in_truequery_scope")
+                            ),
+                            "added_after_first_run": bool(
+                                case.get("added_after_first_run")
+                            ),
+                            "case_set": _case_set(case),
+                            "expected_rules": expected_rules,
+                            "exit_code": code,
+                            "outcome": outcome,
+                            "clean_flag_note": _clean_flag_note(case, outcome),
+                            "rules": rules,
+                            "not_checked": not_checked,
+                            "stderr": stderr if outcome == "ERROR" else "",
+                        }
+                    )
+                    qpath.unlink(missing_ok=True)
             return "run", results, server_version, ""
         finally:
-            if pg_fixture is not None:
+            for pg_fixture in pg_fixtures:
                 try:
                     pg_fixture.close()
                 except Exception:
                     pass
-            if my_fixture is not None:
+            for my_fixture in my_fixtures:
                 try:
                     my_fixture.close()
                 except Exception:
@@ -959,7 +1027,7 @@ def _run_dbt_cases(
                     "added_after_first_run": bool(
                         case.get("added_after_first_run")
                     ),
-                    "blind": bool(case.get("blind")),
+                    "case_set": _case_set(case),
                     "expected_rules": expected_rules,
                     "exit_code": code,
                     "outcome": outcome,
@@ -970,6 +1038,24 @@ def _run_dbt_cases(
                 }
             )
         return "run", results, ""
+
+
+def _set_counts(cases: list[dict]) -> dict:
+    return {
+        "planted": sum(1 for c in cases if c["label"] == "planted"),
+        "clean": sum(1 for c in cases if c["label"] == "clean"),
+        "by_target": {
+            t: {
+                "planted": sum(
+                    1 for c in cases if c["target"] == t and c["label"] == "planted"
+                ),
+                "clean": sum(
+                    1 for c in cases if c["target"] == t and c["label"] == "clean"
+                ),
+            }
+            for t in TARGETS
+        },
+    }
 
 
 def run_benchmark(
@@ -1022,55 +1108,32 @@ def run_benchmark(
                 target_reasons[target] = reason
                 all_results.extend(_not_run_row(c) for c in t_cases)
 
-    main_selected = [c for c in selected if not c.get("blind")]
-    blind_selected = [c for c in selected if c.get("blind")]
+    blind_selected = [c for c in selected if _case_set(c) == "blind_2027_01_01"]
+    set_b_selected = [c for c in selected if _case_set(c) == "set_b"]
+    main_selected = [c for c in selected if _case_set(c) == "main"]
+    sorted_results = sorted(all_results, key=lambda r: r["id"])
     return {
         "versions": _collect_versions(server_versions),
+        "blind_2027_01_01_counts": _set_counts(blind_selected),
+        "set_b_counts": _set_counts(set_b_selected),
         "total_frozen_planted": sum(
             1 for c in main_selected if c["label"] == "planted"
         ),
         "total_frozen_clean": sum(
             1 for c in main_selected if c["label"] == "clean"
         ),
-        "blind_frozen_planted": sum(
-            1 for c in blind_selected if c["label"] == "planted"
-        ),
-        "blind_frozen_clean": sum(
-            1 for c in blind_selected if c["label"] == "clean"
-        ),
-        "target_counts": {
-            t: {
-                "planted": sum(
-                    1
-                    for c in main_selected
-                    if c["target"] == t and c["label"] == "planted"
-                ),
-                "clean": sum(
-                    1
-                    for c in main_selected
-                    if c["target"] == t and c["label"] == "clean"
-                ),
-            }
-            for t in TARGETS
-        },
-        "blind_target_counts": {
-            t: {
-                "planted": sum(
-                    1
-                    for c in blind_selected
-                    if c["target"] == t and c["label"] == "planted"
-                ),
-                "clean": sum(
-                    1
-                    for c in blind_selected
-                    if c["target"] == t and c["label"] == "clean"
-                ),
-            }
-            for t in TARGETS
-        },
+        "target_counts": _set_counts(main_selected)["by_target"],
+        "selected_target_counts": _set_counts(selected)["by_target"],
         "target_status": target_status,
         "target_reasons": target_reasons,
-        "results": sorted(all_results, key=lambda r: r["id"]),
+        "results_by_set": {
+            "blind_2027_01_01": [
+                r for r in sorted_results if r["case_set"] == "blind_2027_01_01"
+            ],
+            "set_b": [r for r in sorted_results if r["case_set"] == "set_b"],
+            "main": [r for r in sorted_results if r["case_set"] == "main"],
+        },
+        "results": sorted_results,
     }
 
 
@@ -1099,19 +1162,129 @@ def _fmt_counts(t: dict[str, int]) -> str:
     )
 
 
+def _render_extra_set(
+    lines: list[str],
+    *,
+    title: str,
+    short_title: str,
+    scope_note: str,
+    set_counts: dict,
+    set_results: list[dict],
+    status_map: dict[str, str],
+    header_cols: str,
+    sep_cols: str,
+) -> None:
+    p_cnt = set_counts.get("planted", 0)
+    c_cnt = set_counts.get("clean", 0)
+    if not (p_cnt or c_cnt):
+        return
+    by_target = set_counts.get("by_target") or {}
+    executed = [r for r in set_results if r["outcome"] != "NOT_RUN"]
+    tot = _tally(executed)
+    s_targets = [
+        t
+        for t in TARGETS
+        if (by_target.get(t) or {}).get("planted", 0)
+        + (by_target.get(t) or {}).get("clean", 0)
+        > 0
+    ]
+    lines.extend(
+        [
+            "",
+            title,
+            f"Target    {header_cols}  Status",
+            f"--------  {sep_cols}  -------",
+        ]
+    )
+    run_n = 0
+    for target in s_targets:
+        st = status_map[target]
+        cp = by_target[target]["planted"]
+        cc = by_target[target]["clean"]
+        if st == "run":
+            run_n += 1
+            t_tally = _tally([r for r in executed if r["target"] == target])
+            lines.append(f"{target:<8}  {_fmt_counts(t_tally)}  {st}")
+        else:
+            lines.append(
+                f"{target:<8}  {cp:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
+                f"{cc:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
+            )
+    lines.extend(
+        [
+            f"--------  {sep_cols}  -------",
+            f"{'TOTAL':<8}  {_fmt_counts(tot)}  {run_n}/{len(s_targets)} run",
+            "",
+            f"{short_title} by scope (targets run)",
+            f"Scope                  {header_cols}",
+            f"---------------------  {sep_cols}",
+        ]
+    )
+    s_in = _tally([r for r in executed if r["in_truequery_scope"]])
+    s_out = _tally([r for r in executed if not r["in_truequery_scope"]])
+    lines.extend(
+        [
+            f"{'in_scope (default-on)':<21}  {_fmt_counts(s_in)}",
+            f"{'out_of_scope':<21}  {_fmt_counts(s_out)}",
+            f"---------------------  {sep_cols}",
+            f"{'TOTAL':<21}  {_fmt_counts(tot)}",
+            f"Note: {scope_note}",
+            "",
+            f"{short_title} by mistake class (targets run)",
+            f"Mistake class                         {header_cols}",
+            f"------------------------------------  {sep_cols}",
+        ]
+    )
+    s_classes = sorted({r["mistake_class"] for r in executed})
+    for mclass in s_classes:
+        ct = _tally([r for r in executed if r["mistake_class"] == mclass])
+        lines.append(f"{mclass:<36}  {_fmt_counts(ct)}")
+    lines.extend(
+        [
+            f"------------------------------------  {sep_cols}",
+            f"{'TOTAL':<36}  {_fmt_counts(tot)}",
+        ]
+    )
+    s_flagged = [
+        r for r in executed if r["label"] == "clean" and r["outcome"] == "FALSE_ALARM"
+    ]
+    if s_flagged:
+        lines.extend(["", f"{short_title} flagged clean cases (counted in FalseAlarm)"])
+        for r in s_flagged:
+            note = r.get("clean_flag_note") or "false alarm"
+            rule_str = ",".join(r["rules"]) if r["rules"] else "-"
+            lines.append(f"  {r['id']}: {note} (rules={rule_str})")
+
+
 def render_table(report: dict, *, details: bool = False) -> str:
     """Render deterministic plain-ASCII benchmark tables.
 
-    Reports the main 100 cases separately from the blind held-out cases.
+    Order:
+    1. Blind set (40 cases, 2027-01-01) — first and apart
+    2. Set B (16 cases by a second writer, not blind: see the addendum) — apart
+    3. Main set (100 cases) — main totals exclude both sets above
     """
     results = report["results"]
-    main_results = [r for r in results if not r.get("blind")]
-    blind_results = [r for r in results if r.get("blind")]
+    by_set = report.get("results_by_set") or {
+        "blind_2027_01_01": [
+            r for r in results if r.get("case_set") == "blind_2027_01_01"
+        ],
+        "set_b": [r for r in results if r.get("case_set") == "set_b"],
+        "main": [
+            r
+            for r in results
+            if r.get("case_set", "main") == "main"
+        ],
+    }
+    blind_results = by_set.get("blind_2027_01_01") or []
+    set_b_results = by_set.get("set_b") or []
+    main_results = by_set.get("main") or []
     executed = [r for r in main_results if r["outcome"] != "NOT_RUN"]
-    blind_executed = [r for r in blind_results if r["outcome"] != "NOT_RUN"]
+
     status_map = report["target_status"]
     counts_map = report["target_counts"]
-    blind_counts_map = report.get("blind_target_counts") or {}
+    blind_counts = report.get("blind_2027_01_01_counts") or {}
+    set_b_counts = report.get("set_b_counts") or {}
     vers = report.get("versions") or {}
 
     header_cols = (
@@ -1121,18 +1294,27 @@ def render_table(report: dict, *, details: bool = False) -> str:
         "-------  ------  -----  ------  -----  -----  ----------  ----------  ------"
     )
 
-    blind_p = report.get("blind_frozen_planted", 0)
-    blind_c = report.get("blind_frozen_clean", 0)
-    blind_hdr = (
-        f"; blind held-out: {blind_p} planted, {blind_c} clean"
-        if (blind_p or blind_c)
-        else ""
-    )
+    hdr_parts: list[str] = []
+    if blind_counts.get("planted") or blind_counts.get("clean"):
+        hdr_parts.append(
+            f"Blind set (40 cases, 2027-01-01): "
+            f"{blind_counts.get('planted', 0)} planted, "
+            f"{blind_counts.get('clean', 0)} clean"
+        )
+    if set_b_counts.get("planted") or set_b_counts.get("clean"):
+        hdr_parts.append(
+            f"Set B (16 cases by a second writer, not blind: see the addendum): "
+            f"{set_b_counts.get('planted', 0)} planted, "
+            f"{set_b_counts.get('clean', 0)} clean"
+        )
+    if report.get("total_frozen_planted") or report.get("total_frozen_clean"):
+        hdr_parts.append(
+            f"Main set: {report['total_frozen_planted']} planted, "
+            f"{report['total_frozen_clean']} clean"
+        )
 
     lines: list[str] = [
-        f"TrueQuery Catch Benchmark "
-        f"(cases: {report['total_frozen_planted']} planted, "
-        f"{report['total_frozen_clean']} clean{blind_hdr})",
+        f"TrueQuery Catch Benchmark ({'; '.join(hdr_parts)})",
         (
             f"Versions: truequery={vers.get('truequery', 'unknown')} "
             f"({vers.get('commit', 'unknown')}), "
@@ -1143,178 +1325,134 @@ def render_table(report: dict, *, details: bool = False) -> str:
             f"postgres={vers.get('postgres', 'not run')}, "
             f"mysql={vers.get('mysql', 'not run')}"
         ),
-        "",
-        "By target",
-        f"Target    {header_cols}  Status",
-        f"--------  {sep_cols}  -------",
     ]
 
-    run_targets = 0
-    for target in TARGETS:
-        st = status_map[target]
-        c_planted = counts_map[target]["planted"]
-        c_clean = counts_map[target]["clean"]
-        if st == "run":
-            run_targets += 1
-            t = _tally([r for r in executed if r["target"] == target])
-            lines.append(f"{target:<8}  {_fmt_counts(t)}  {st}")
-        else:
-            lines.append(
-                f"{target:<8}  {c_planted:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
-                f"{c_clean:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
-            )
-
-    tot = _tally(executed)
-    lines.extend(
-        [
-            f"--------  {sep_cols}  -------",
-            f"{'TOTAL':<8}  {_fmt_counts(tot)}  {run_targets}/{len(TARGETS)} run",
-        ]
+    # 1. Blind set (40 cases, 2027-01-01) — FIRST and apart.
+    _render_extra_set(
+        lines,
+        title="Blind set (40 cases, 2027-01-01) — reported first and apart",
+        short_title="Blind set (40 cases, 2027-01-01)",
+        scope_note="scope labels frozen before first run (truequery-evals 01a90f0).",
+        set_counts=blind_counts,
+        set_results=blind_results,
+        status_map=status_map,
+        header_cols=header_cols,
+        sep_cols=sep_cols,
     )
 
-    reasons_map = report.get("target_reasons") or {}
-    not_run_notes = [
-        f"  {t}: {reasons_map[t]}"
-        for t in TARGETS
-        if status_map.get(t) != "run" and reasons_map.get(t)
-    ]
-    if not_run_notes:
-        lines.append("Not run reasons:")
-        lines.extend(not_run_notes)
-
-    lines.extend(
-        [
-            "",
-            "By scope (targets run)",
-            f"Scope                  {header_cols}",
-            f"---------------------  {sep_cols}",
-        ]
+    # 2. Set B (16 cases by a second writer, not blind) — SECOND and apart.
+    _render_extra_set(
+        lines,
+        title="Set B (16 cases by a second writer, not blind: see the addendum)",
+        short_title="Set B",
+        scope_note="scope labels set by the builder after the cases were written; not frozen before the first run.",
+        set_counts=set_b_counts,
+        set_results=set_b_results,
+        status_map=status_map,
+        header_cols=header_cols,
+        sep_cols=sep_cols,
     )
 
-    in_scope_t = _tally([r for r in executed if r["in_truequery_scope"]])
-    out_scope_t = _tally([r for r in executed if not r["in_truequery_scope"]])
-    orig_t = _tally(
-        [r for r in executed if not r.get("added_after_first_run")]
-    )
-    post_t = _tally([r for r in executed if r.get("added_after_first_run")])
-    lines.extend(
-        [
-            f"{'in_scope (default-on)':<21}  {_fmt_counts(in_scope_t)}",
-            f"{'out_of_scope':<21}  {_fmt_counts(out_scope_t)}",
-            f"---------------------  {sep_cols}",
-            f"{'TOTAL':<21}  {_fmt_counts(tot)}",
-            "",
-            "By set (targets run)",
-            f"Set                    {header_cols}",
-            f"---------------------  {sep_cols}",
-            f"{'original_frozen':<21}  {_fmt_counts(orig_t)}",
-            f"{'added_after_first_run':<21}  {_fmt_counts(post_t)}",
-            f"---------------------  {sep_cols}",
-            f"{'TOTAL':<21}  {_fmt_counts(tot)}",
-            "",
-            "By mistake class (targets run)",
-            f"Mistake class                  {header_cols}",
-            f"-----------------------------  {sep_cols}",
-        ]
-    )
-
-    for mclass in MISTAKE_CLASSES:
-        rows = [r for r in executed if r["mistake_class"] == mclass]
-        if not rows:
-            continue
-        t = _tally(rows)
-        lines.append(f"{mclass:<29}  {_fmt_counts(t)}")
-
-    lines.extend(
-        [
-            f"-----------------------------  {sep_cols}",
-            f"{'TOTAL':<29}  {_fmt_counts(tot)}",
-        ]
-    )
-
-    flagged_clean = [
-        r for r in executed if r["label"] == "clean" and r["outcome"] == "FALSE_ALARM"
-    ]
-    if flagged_clean:
-        lines.extend(["", "Flagged clean cases (counted in FalseAlarm)"])
-        for r in flagged_clean:
-            note = r.get("clean_flag_note") or "false alarm"
-            rule_str = ",".join(r["rules"]) if r["rules"] else "-"
-            lines.append(f"  {r['id']}: {note} (rules={rule_str})")
-
-    if blind_p or blind_c:
-        b_tot = _tally(blind_executed)
+    # 3. Main set (100 cases) — totals exclude Blind set and Set B.
+    if report.get("total_frozen_planted") or report.get("total_frozen_clean"):
         lines.extend(
             [
                 "",
-                f"Blind set (held-out: {blind_p} planted, {blind_c} clean) — reported apart from the main set",
+                "Main set — By target",
                 f"Target    {header_cols}  Status",
                 f"--------  {sep_cols}  -------",
             ]
         )
-        b_targets = [
-            t
-            for t in TARGETS
-            if (blind_counts_map.get(t) or {}).get("planted", 0)
-            + (blind_counts_map.get(t) or {}).get("clean", 0)
-            > 0
-        ]
-        b_run = 0
-        for target in b_targets:
+
+        run_targets = 0
+        for target in TARGETS:
             st = status_map[target]
-            cp = blind_counts_map[target]["planted"]
-            cc = blind_counts_map[target]["clean"]
+            c_planted = counts_map[target]["planted"]
+            c_clean = counts_map[target]["clean"]
             if st == "run":
-                b_run += 1
-                bt = _tally([r for r in blind_executed if r["target"] == target])
-                lines.append(f"{target:<8}  {_fmt_counts(bt)}  {st}")
+                run_targets += 1
+                t = _tally([r for r in executed if r["target"] == target])
+                lines.append(f"{target:<8}  {_fmt_counts(t)}  {st}")
             else:
                 lines.append(
-                    f"{target:<8}  {cp:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
-                    f"{cc:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
+                    f"{target:<8}  {c_planted:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
+                    f"{c_clean:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
                 )
+
+        tot = _tally(executed)
         lines.extend(
             [
                 f"--------  {sep_cols}  -------",
-                f"{'TOTAL':<8}  {_fmt_counts(b_tot)}  {b_run}/{len(b_targets)} run",
+                f"{'TOTAL':<8}  {_fmt_counts(tot)}  {run_targets}/{len(TARGETS)} run",
+            ]
+        )
+
+        reasons_map = report.get("target_reasons") or {}
+        not_run_notes = [
+            f"  {t}: {reasons_map[t]}"
+            for t in TARGETS
+            if status_map.get(t) != "run" and reasons_map.get(t)
+        ]
+        if not_run_notes:
+            lines.append("Not run reasons:")
+            lines.extend(not_run_notes)
+
+        lines.extend(
+            [
                 "",
-                "Blind set by scope (targets run)",
+                "Main set — By scope (targets run)",
                 f"Scope                  {header_cols}",
                 f"---------------------  {sep_cols}",
             ]
         )
-        b_in = _tally([r for r in blind_executed if r["in_truequery_scope"]])
-        b_out = _tally([r for r in blind_executed if not r["in_truequery_scope"]])
+
+        in_scope_t = _tally([r for r in executed if r["in_truequery_scope"]])
+        out_scope_t = _tally([r for r in executed if not r["in_truequery_scope"]])
+        orig_t = _tally(
+            [r for r in executed if not r.get("added_after_first_run")]
+        )
+        post_t = _tally([r for r in executed if r.get("added_after_first_run")])
         lines.extend(
             [
-                f"{'in_scope (default-on)':<21}  {_fmt_counts(b_in)}",
-                f"{'out_of_scope':<21}  {_fmt_counts(b_out)}",
+                f"{'in_scope (default-on)':<21}  {_fmt_counts(in_scope_t)}",
+                f"{'out_of_scope':<21}  {_fmt_counts(out_scope_t)}",
                 f"---------------------  {sep_cols}",
-                f"{'TOTAL':<21}  {_fmt_counts(b_tot)}",
+                f"{'TOTAL':<21}  {_fmt_counts(tot)}",
                 "",
-                "Blind set by mistake class (targets run)",
-                f"Mistake class                      {header_cols}",
-                f"---------------------------------  {sep_cols}",
+                "Main set — By set (targets run)",
+                f"Set                    {header_cols}",
+                f"---------------------  {sep_cols}",
+                f"{'original_frozen':<21}  {_fmt_counts(orig_t)}",
+                f"{'added_after_first_run':<21}  {_fmt_counts(post_t)}",
+                f"---------------------  {sep_cols}",
+                f"{'TOTAL':<21}  {_fmt_counts(tot)}",
+                "",
+                "Main set — By mistake class (targets run)",
+                f"Mistake class                  {header_cols}",
+                f"-----------------------------  {sep_cols}",
             ]
         )
-        blind_classes = sorted({r["mistake_class"] for r in blind_executed})
-        for mclass in blind_classes:
-            bt = _tally([r for r in blind_executed if r["mistake_class"] == mclass])
-            lines.append(f"{mclass:<33}  {_fmt_counts(bt)}")
+
+        for mclass in MISTAKE_CLASSES:
+            rows = [r for r in executed if r["mistake_class"] == mclass]
+            if not rows:
+                continue
+            t = _tally(rows)
+            lines.append(f"{mclass:<29}  {_fmt_counts(t)}")
+
         lines.extend(
             [
-                f"---------------------------------  {sep_cols}",
-                f"{'TOTAL':<33}  {_fmt_counts(b_tot)}",
+                f"-----------------------------  {sep_cols}",
+                f"{'TOTAL':<29}  {_fmt_counts(tot)}",
             ]
         )
-        b_flagged = [
-            r
-            for r in blind_executed
-            if r["label"] == "clean" and r["outcome"] == "FALSE_ALARM"
+
+        flagged_clean = [
+            r for r in executed if r["label"] == "clean" and r["outcome"] == "FALSE_ALARM"
         ]
-        if b_flagged:
-            lines.extend(["", "Blind set flagged clean cases (counted in FalseAlarm)"])
-            for r in b_flagged:
+        if flagged_clean:
+            lines.extend(["", "Flagged clean cases (counted in FalseAlarm)"])
+            for r in flagged_clean:
                 note = r.get("clean_flag_note") or "false alarm"
                 rule_str = ",".join(r["rules"]) if r["rules"] else "-"
                 lines.append(f"  {r['id']}: {note} (rules={rule_str})")
@@ -1335,12 +1473,22 @@ def render_table(report: dict, *, details: bool = False) -> str:
         )
 
     if details:
-        lines.extend(["", "Per-case details"])
-        for r in main_results:
-            lines.append(_detail_line(r))
         if blind_results:
-            lines.extend(["", "Per-case details (blind held-out)"])
+            lines.extend(["", "Per-case details — Blind set (40 cases, 2027-01-01)"])
             for r in blind_results:
+                lines.append(_detail_line(r))
+        if set_b_results:
+            lines.extend(
+                [
+                    "",
+                    "Per-case details — Set B (16 cases by a second writer, not blind: see the addendum)",
+                ]
+            )
+            for r in set_b_results:
+                lines.append(_detail_line(r))
+        if main_results:
+            lines.extend(["", "Per-case details — Main set"])
+            for r in main_results:
                 lines.append(_detail_line(r))
     return "\n".join(lines)
 
@@ -1426,14 +1574,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(render_table(report, details=args.details))
     if args.require_targets:
+        sel_counts = report.get("selected_target_counts") or report["target_counts"]
         failed_targets = [
             t
             for t in targets
-            if (
-                report["target_counts"][t]["planted"]
-                + report["target_counts"][t]["clean"]
-            )
-            > 0
+            if (sel_counts[t]["planted"] + sel_counts[t]["clean"]) > 0
             and report["target_status"].get(t) != "run"
         ]
         if failed_targets:

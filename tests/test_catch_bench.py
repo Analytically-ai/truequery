@@ -27,14 +27,17 @@ def test_frozen_hashes_and_case_counts():
     cases = mod.load_cases()
     ids = [c["id"] for c in cases]
     assert len(ids) == len(set(ids))
-    main_cases = [c for c in cases if not c.get("blind")]
-    blind_cases = [c for c in cases if c.get("blind")]
+    main_cases = [c for c in cases if mod._case_set(c) == "main"]
+    set_b_cases = [c for c in cases if mod._case_set(c) == "set_b"]
+    blind_cases = [c for c in cases if mod._case_set(c) == "blind_2027_01_01"]
     assert sum(1 for c in main_cases if c["label"] == "planted") == 50
     assert sum(1 for c in main_cases if c["label"] == "clean") == 50
-    assert sum(1 for c in blind_cases if c["label"] == "planted") == 8
-    assert sum(1 for c in blind_cases if c["label"] == "clean") == 8
-    assert all(c.get("added_after_first_run") for c in blind_cases)
-    assert all(isinstance(c.get("in_truequery_scope"), bool) for c in blind_cases)
+    assert sum(1 for c in set_b_cases if c["label"] == "planted") == 8
+    assert sum(1 for c in set_b_cases if c["label"] == "clean") == 8
+    assert sum(1 for c in blind_cases if c["label"] == "planted") == 20
+    assert sum(1 for c in blind_cases if c["label"] == "clean") == 20
+    assert all(c.get("added_after_first_run") for c in set_b_cases + blind_cases)
+    assert all(isinstance(c.get("in_truequery_scope"), bool) for c in set_b_cases + blind_cases)
     assert set(c["target"] for c in main_cases) == set(mod.TARGETS)
     # Every planted case explicitly declares expected_rules (possibly empty).
     for c in cases:
@@ -78,10 +81,10 @@ def test_runner_deterministic_on_three_cases(capsys):
     assert "TrueQuery Catch Benchmark" in first
     assert "Versions: truequery=" in first
     assert f"sqlite={sqlite3.sqlite_version}" in first
-    assert "By scope (targets run)" in first
+    assert "Main set — By scope (targets run)" in first
     assert "in_scope (default-on)" in first
     assert "out_of_scope" in first
-    assert "By set (targets run)" in first
+    assert "Main set — By set (targets run)" in first
     assert "original_frozen" in first
     assert "added_after_first_run" in first
     assert "Other" in first and "Quiet" in first and "Errors" in first
@@ -285,6 +288,8 @@ def test_truequery_commit_reports_external_and_dirty(monkeypatch, tmp_path):
     )
 
     def _fake_git(cmd, **kw):
+        if "--show-toplevel" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{REPO}\n", stderr="")
         if "rev-parse" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="abc1234\n", stderr="")
         if "status" in cmd:
@@ -293,6 +298,25 @@ def test_truequery_commit_reports_external_and_dirty(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mod.subprocess, "run", _fake_git)
     assert mod._truequery_commit() == "abc1234+dirty"
+
+    # 4. An engine copy with NO .git of its own nested inside another git repo
+    #    must report "unknown commit", never the outer repo's commit!
+    outer = tmp_path / "outer_repo"
+    nested = outer / "copy" / "plugin" / "engine" / "src" / "truequery"
+    nested.mkdir(parents=True)
+    nested_init = nested / "__init__.py"
+    nested_init.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        mod.importlib.util, "find_spec", lambda name: _FakeSpec(str(nested_init))
+    )
+
+    def _fake_outer_git(cmd, **kw):
+        if "--show-toplevel" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{outer}\n", stderr="")
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(mod.subprocess, "run", _fake_outer_git)
+    assert mod._truequery_commit() == "unknown commit"
 
 
 def test_case_paths_security_l4(tmp_path):
@@ -492,6 +516,66 @@ def test_clean_flag_wording_in_table_and_details():
     assert "Flagged clean cases (counted in FalseAlarm)" in table
     assert "postgres_null_01_clean: flagged by design (the check's documented scope: docs/checker.md)" in table
     assert "dbt_null_01_clean: false alarm" in table
+
+
+def test_report_order_blind_first_then_set_b_then_main():
+    """Round 4: Blind set (40 cases, 2027-01-01) prints first, Set B (not blind,
+    with scope-label timing note) prints second, and Main set prints third with
+    totals excluding both."""
+    mod = _runner()
+    row_blind = {
+        "id": "blind3_sqlite_03_planted", "target": "sqlite",
+        "mistake_class": "fx_join_missing_key_fanout", "label": "planted",
+        "tricky_control": False, "in_truequery_scope": True,
+        "added_after_first_run": True, "case_set": "blind_2027_01_01",
+        "expected_rules": ["result/join-fanout"], "exit_code": 1,
+        "outcome": "CAUGHT", "clean_flag_note": "",
+        "rules": ["result/join-fanout"], "not_checked": [], "stderr": "",
+    }
+    row_set_b = {
+        "id": "blind_duckdb_01_planted", "target": "duckdb",
+        "mistake_class": "join-fanout-sum", "label": "planted",
+        "tricky_control": False, "in_truequery_scope": True,
+        "added_after_first_run": True, "case_set": "set_b",
+        "expected_rules": ["result/join-fanout"], "exit_code": 1,
+        "outcome": "CAUGHT", "clean_flag_note": "",
+        "rules": ["result/join-fanout"], "not_checked": [], "stderr": "",
+    }
+    row_main = {
+        "id": "sqlite_fanout_01_planted", "target": "sqlite",
+        "mistake_class": "join_fanout", "label": "planted",
+        "tricky_control": False, "in_truequery_scope": True,
+        "added_after_first_run": False, "case_set": "main",
+        "expected_rules": ["result/join-fanout"], "exit_code": 1,
+        "outcome": "CAUGHT", "clean_flag_note": "",
+        "rules": ["result/join-fanout"], "not_checked": [], "stderr": "",
+    }
+    zero_t = {t: {"planted": 0, "clean": 0} for t in mod.TARGETS}
+    report = {
+        "versions": {"truequery": "0.5.1", "commit": "abc1234", "python": "3.12.12",
+                     "sqlite": "3.50.4", "sqlglot": "30.22.0", "duckdb": "2.0.1",
+                     "postgres": "not run", "mysql": "not run"},
+        "blind_2027_01_01_counts": {"planted": 1, "clean": 0, "by_target": {**zero_t, "sqlite": {"planted": 1, "clean": 0}}},
+        "set_b_counts": {"planted": 1, "clean": 0, "by_target": {**zero_t, "duckdb": {"planted": 1, "clean": 0}}},
+        "total_frozen_planted": 1,
+        "total_frozen_clean": 0,
+        "target_counts": {**zero_t, "sqlite": {"planted": 1, "clean": 0}},
+        "target_status": {t: "run" if t in ("sqlite", "duckdb") else "not run" for t in mod.TARGETS},
+        "target_reasons": {},
+        "results_by_set": {
+            "blind_2027_01_01": [row_blind],
+            "set_b": [row_set_b],
+            "main": [row_main],
+        },
+        "results": [row_blind, row_set_b, row_main],
+    }
+    table = mod.render_table(report, details=True)
+    idx_blind = table.index("\nBlind set (40 cases, 2027-01-01) — reported first and apart\n")
+    idx_set_b = table.index("\nSet B (16 cases by a second writer, not blind: see the addendum)\n")
+    idx_main = table.index("\nMain set — By target\n")
+    assert idx_blind < idx_set_b < idx_main
+    assert "scope labels set by the builder after the cases were written; not frozen before the first run." in table
+    assert "scope labels frozen before first run (truequery-evals 01a90f0)." in table
 
 
 def test_gitattributes_prevents_crlf_hash_mismatch(tmp_path):
