@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import sqlite3
@@ -64,9 +65,90 @@ MISTAKE_CLASSES = (
 )
 
 
+_TRANSCRIPT_HASH_RE = re.compile(
+    r"sha256 of that file:\s*`([0-9a-f]{64})`"
+)
+_CASE_HASH_LINE_RE = re.compile(r"^([0-9a-f]{64})  (\S+)$")
+_LABEL_ROW_RE = re.compile(
+    r"^\|\s*`([^`]+)`\s*\|\s*(yes|no)\s*\|\s*([^|]+?)\s*\|"
+)
+
+
+def parse_blind_readme_hashes(blind_dir: Path) -> dict[str, str]:
+    """Parse every frozen sha256 recorded in `benchmarks/catch/blind/README.md`
+    (the writer transcript hash plus every entry under `## Case hashes`)."""
+    readme = blind_dir / "README.md"
+    if not readme.is_file():
+        return {}
+    text = readme.read_text(encoding="utf-8")
+    hashes: dict[str, str] = {}
+    m_tr = _TRANSCRIPT_HASH_RE.search(text)
+    if m_tr:
+        hashes["blind-writer-transcript.jsonl"] = m_tr.group(1)
+    in_section = False
+    in_fence = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "## Case hashes":
+            in_section = True
+            continue
+        if in_section and line.startswith("## "):
+            break
+        if in_section and line.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_section and in_fence:
+            m = _CASE_HASH_LINE_RE.match(line)
+            if m:
+                hashes[m.group(2)] = m.group(1)
+    return hashes
+
+
+def parse_blind_readme_labels(blind_dir: Path) -> dict[str, tuple[bool, list[str]]]:
+    """Parse the frozen per-pair scope labels table from `blind/README.md`."""
+    readme = blind_dir / "README.md"
+    if not readme.is_file():
+        return {}
+    labels: dict[str, tuple[bool, list[str]]] = {}
+    for raw in readme.read_text(encoding="utf-8").splitlines():
+        m = _LABEL_ROW_RE.match(raw.strip())
+        if not m:
+            continue
+        pair_id = m.group(1).strip()
+        in_scope = m.group(2).strip().lower() == "yes"
+        rules_cell = m.group(3).strip()
+        if rules_cell.lower() == "none":
+            rules: list[str] = []
+        else:
+            rules = re.findall(r"`([^`]+)`", rules_cell)
+        labels[pair_id] = (in_scope, rules)
+    return labels
+
+
 def load_cases(cases_file: Path = CASES_FILE) -> list[dict]:
     doc = yaml.safe_load(cases_file.read_text(encoding="utf-8"))
-    return list(doc["cases"])
+    cases = list(doc["cases"])
+    blind_dir = cases_file.parent / "blind"
+    blind_cases_file = blind_dir / "cases.yaml"
+    if blind_cases_file.is_file():
+        blind_doc = yaml.safe_load(blind_cases_file.read_text(encoding="utf-8"))
+        labels = parse_blind_readme_labels(blind_dir)
+        for raw in blind_doc["cases"]:
+            entry = dict(raw)
+            cid = str(entry["id"])
+            pair_id = re.sub(r"_(planted|clean)$", "", cid)
+            in_scope, exp_rules = labels.get(pair_id, (False, []))
+            entry["sql_file"] = f"blind/{entry['sql_file']}"
+            if entry.get("schema"):
+                entry["schema"] = f"blind/{entry['schema']}"
+            entry["case_set"] = "blind_2027_01_01"
+            entry["added_after_first_run"] = True
+            entry["in_truequery_scope"] = in_scope
+            entry["expected_rules"] = (
+                list(exp_rules) if entry.get("label") == "planted" else []
+            )
+            cases.append(entry)
+    return cases
 
 
 def _validate_case_path(
@@ -121,6 +203,10 @@ def validate_case_paths(
                 _, _, rel = line.partition("  ")
                 if rel:
                     recorded.add(rel)
+        blind_dir = bench_dir / "blind"
+        if blind_dir.is_dir():
+            for rel in parse_blind_readme_hashes(blind_dir):
+                recorded.add(f"blind/{rel}")
     problems: list[str] = []
     for case in cases:
         cid = str(case.get("id") or "<unknown>")
@@ -172,6 +258,41 @@ def verify_hashes(bench_dir: Path = BENCH_DIR) -> list[str]:
                     on_disk.add(path.relative_to(bench_dir).as_posix())
     for extra in sorted(on_disk - recorded):
         problems.append(f"unhashed file in frozen area: {extra}")
+
+    # Verify the blind set folder against every hash in blind/README.md
+    # (both the transcript hash and the Case hashes block).
+    blind_dir = bench_dir / "blind"
+    if blind_dir.is_dir():
+        blind_readme = blind_dir / "README.md"
+        if not blind_readme.is_file():
+            problems.append("missing blind/README.md")
+        else:
+            blind_hashes = parse_blind_readme_hashes(blind_dir)
+            if "blind-writer-transcript.jsonl" not in blind_hashes:
+                problems.append(
+                    "blind/README.md missing transcript sha256"
+                )
+            if len(blind_hashes) < 2:
+                problems.append("blind/README.md missing Case hashes entries")
+            for rel, expected in sorted(blind_hashes.items()):
+                full_rel = f"blind/{rel}"
+                recorded.add(full_rel)
+                target = blind_dir / rel
+                if not target.is_file():
+                    problems.append(f"missing blind frozen file: {full_rel}")
+                    continue
+                actual = hashlib.sha256(target.read_bytes()).hexdigest()
+                if actual != expected:
+                    problems.append(f"blind hash mismatch: {full_rel}")
+            blind_on_disk: set[str] = set()
+            for path in blind_dir.rglob("*"):
+                if path.is_file() and "__pycache__" not in path.parts:
+                    rel_b = path.relative_to(blind_dir).as_posix()
+                    if rel_b != "README.md":
+                        blind_on_disk.add(rel_b)
+            for extra in sorted(blind_on_disk - set(blind_hashes)):
+                problems.append(f"unhashed file in blind/: blind/{extra}")
+
     cases_file = bench_dir / "cases.yaml"
     if cases_file.is_file():
         try:
@@ -351,6 +472,7 @@ def _run_truequery(
 
 
 def _extract_rules(target: str, payload: dict | None) -> list[str]:
+    """Extract warning/error rule IDs (never advisory-only findings)."""
     if not isinstance(payload, dict):
         return []
     rules: list[str] = []
@@ -365,9 +487,45 @@ def _extract_rules(target: str, payload: dict | None) -> list[str]:
         if sev in ("error", "warning") and item.get("rule"):
             rules.append(str(item["rule"]))
     for chk in payload.get("result_checks") or []:
-        if chk.get("status") == "fail" and chk.get("rule"):
+        if (
+            chk.get("status") == "fail"
+            and chk.get("severity") != "advisory"
+            and chk.get("rule")
+        ):
             rules.append(str(chk["rule"]))
     return sorted(set(rules))
+
+
+def _extract_advisories(
+    target: str,
+    payload: dict | None,
+    review_payload: dict | None = None,
+) -> list[str]:
+    """Extract advisory-level rule IDs so advisories are reported in their
+    own column without ever counting as catches."""
+    advisories: list[str] = []
+    if target == "dbt":
+        if isinstance(payload, dict):
+            for item in payload.get("findings") or []:
+                if item.get("severity") == "advisory" and item.get("rule"):
+                    advisories.append(str(item["rule"]))
+        return sorted(set(advisories))
+    if isinstance(review_payload, dict):
+        for item in review_payload.get("findings") or []:
+            if item.get("severity") == "advisory" and item.get("rule"):
+                advisories.append(str(item["rule"]))
+    if isinstance(payload, dict):
+        for item in payload.get("static_findings") or []:
+            if item.get("severity") == "advisory" and item.get("rule"):
+                advisories.append(str(item["rule"]))
+        for chk in payload.get("result_checks") or []:
+            if (
+                chk.get("status") == "fail"
+                and chk.get("severity") == "advisory"
+                and chk.get("rule")
+            ):
+                advisories.append(str(chk["rule"]))
+    return sorted(set(advisories))
 
 
 def _extract_receipt_not_checked(payload: dict | None) -> list[str]:
@@ -494,6 +652,8 @@ def _not_run_row(case: dict) -> dict:
         "outcome": "NOT_RUN",
         "clean_flag_note": "",
         "rules": [],
+        "advisory_rules": [],
+        "advisory_only": False,
         "not_checked": [],
         "stderr": "",
     }
@@ -941,6 +1101,9 @@ def _run_db_cases(
                     code, payload, stderr = _run_truequery(cmd, argv, proj, env)
                     expected_rules = list(case.get("expected_rules") or [])
                     rules = _extract_rules(target, payload)
+                    advisory_rules = _extract_advisories(
+                        target, payload, review_payload=review_payload
+                    )
                     not_checked = _extract_not_checked(
                         target,
                         payload,
@@ -959,6 +1122,9 @@ def _run_db_cases(
                         outcome = _score_case(
                             case["label"], code, rules, expected_rules
                         )
+                    advisory_only = bool(
+                        advisory_rules and not rules and code == 0
+                    )
                     results.append(
                         {
                             "id": case["id"],
@@ -978,6 +1144,8 @@ def _run_db_cases(
                             "outcome": outcome,
                             "clean_flag_note": _clean_flag_note(case, outcome),
                             "rules": rules,
+                            "advisory_rules": advisory_rules,
+                            "advisory_only": advisory_only,
                             "not_checked": not_checked,
                             "stderr": stderr if outcome == "ERROR" else "",
                         }
@@ -1014,8 +1182,10 @@ def _run_dbt_cases(
             code, payload, stderr = _run_truequery(cmd, argv, proj, env)
             expected_rules = list(case.get("expected_rules") or [])
             rules = _extract_rules("dbt", payload)
+            advisory_rules = _extract_advisories("dbt", payload)
             not_checked = _extract_not_checked("dbt", payload, expected_rules)
             outcome = _score_case(case["label"], code, rules, expected_rules)
+            advisory_only = bool(advisory_rules and not rules and code == 0)
             results.append(
                 {
                     "id": case["id"],
@@ -1033,6 +1203,8 @@ def _run_dbt_cases(
                     "outcome": outcome,
                     "clean_flag_note": _clean_flag_note(case, outcome),
                     "rules": rules,
+                    "advisory_rules": advisory_rules,
+                    "advisory_only": advisory_only,
                     "not_checked": not_checked,
                     "stderr": stderr if outcome == "ERROR" else "",
                 }
@@ -1143,12 +1315,14 @@ def _tally(rows: list[dict]) -> dict[str, int]:
     clean = [r for r in executed if r["label"] == "clean"]
     return {
         "planted": len(planted),
+        "in_scope_pairs": sum(1 for r in planted if r.get("in_truequery_scope")),
         "caught": sum(1 for r in planted if r["outcome"] == "CAUGHT"),
         "other": sum(1 for r in planted if r["outcome"] == "OTHER_FINDING"),
         "missed": sum(1 for r in planted if r["outcome"] == "MISSED"),
         "clean": len(clean),
         "quiet": sum(1 for r in clean if r["outcome"] == "QUIET"),
         "false_alarm": sum(1 for r in clean if r["outcome"] == "FALSE_ALARM"),
+        "advisory_notes": sum(1 for r in executed if r.get("advisory_only")),
         "not_checked": sum(1 for r in executed if r.get("not_checked")),
         "errors": sum(1 for r in executed if r["outcome"] == "ERROR"),
     }
@@ -1158,7 +1332,16 @@ def _fmt_counts(t: dict[str, int]) -> str:
     return (
         f"{t['planted']:>7}  {t['caught']:>6}  {t['other']:>5}  {t['missed']:>6}  "
         f"{t['clean']:>5}  {t['quiet']:>5}  {t['false_alarm']:>10}  "
-        f"{t['not_checked']:>10}  {t['errors']:>6}"
+        f"{t['advisory_notes']:>8}  {t['not_checked']:>10}  {t['errors']:>6}"
+    )
+
+
+def _fmt_blind_counts(t: dict[str, int]) -> str:
+    return (
+        f"{t['planted']:>7}  {t['in_scope_pairs']:>7}  "
+        f"{t['caught']:>6}  {t['other']:>5}  {t['missed']:>6}  "
+        f"{t['clean']:>5}  {t['quiet']:>5}  {t['false_alarm']:>10}  "
+        f"{t['advisory_notes']:>8}  {t['not_checked']:>10}  {t['errors']:>6}"
     )
 
 
@@ -1173,6 +1356,7 @@ def _render_extra_set(
     status_map: dict[str, str],
     header_cols: str,
     sep_cols: str,
+    show_in_scope_col: bool = False,
 ) -> None:
     p_cnt = set_counts.get("planted", 0)
     c_cnt = set_counts.get("clean", 0)
@@ -1188,12 +1372,24 @@ def _render_extra_set(
         + (by_target.get(t) or {}).get("clean", 0)
         > 0
     ]
+    if show_in_scope_col:
+        target_hdr = (
+            "Planted  InScope  Caught  Other  Missed  Clean  Quiet  "
+            "FalseAlarm  AdvNotes  NotChecked  Errors"
+        )
+        target_sep = (
+            "-------  -------  ------  -----  ------  -----  -----  "
+            "----------  --------  ----------  ------"
+        )
+    else:
+        target_hdr = header_cols
+        target_sep = sep_cols
     lines.extend(
         [
             "",
             title,
-            f"Target    {header_cols}  Status",
-            f"--------  {sep_cols}  -------",
+            f"Target    {target_hdr}  Status",
+            f"--------  {target_sep}  -------",
         ]
     )
     run_n = 0
@@ -1204,16 +1400,23 @@ def _render_extra_set(
         if st == "run":
             run_n += 1
             t_tally = _tally([r for r in executed if r["target"] == target])
-            lines.append(f"{target:<8}  {_fmt_counts(t_tally)}  {st}")
-        else:
-            lines.append(
-                f"{target:<8}  {cp:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
-                f"{cc:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
+            row_str = (
+                _fmt_blind_counts(t_tally)
+                if show_in_scope_col
+                else _fmt_counts(t_tally)
             )
+            lines.append(f"{target:<8}  {row_str}  {st}")
+        else:
+            in_col = f"  {'-':>7}" if show_in_scope_col else ""
+            lines.append(
+                f"{target:<8}  {cp:>7}{in_col}  {'-':>6}  {'-':>5}  {'-':>6}  "
+                f"{cc:>5}  {'-':>5}  {'-':>10}  {'-':>8}  {'-':>10}  {'-':>6}  not run"
+            )
+    tot_row = _fmt_blind_counts(tot) if show_in_scope_col else _fmt_counts(tot)
     lines.extend(
         [
-            f"--------  {sep_cols}  -------",
-            f"{'TOTAL':<8}  {_fmt_counts(tot)}  {run_n}/{len(s_targets)} run",
+            f"--------  {target_sep}  -------",
+            f"{'TOTAL':<8}  {tot_row}  {run_n}/{len(s_targets)} run",
             "",
             f"{short_title} by scope (targets run)",
             f"Scope                  {header_cols}",
@@ -1259,10 +1462,10 @@ def _render_extra_set(
 def render_table(report: dict, *, details: bool = False) -> str:
     """Render deterministic plain-ASCII benchmark tables.
 
-    Order:
+    Order (per owner reporting decisions):
     1. Blind set (40 cases, 2027-01-01) — first and apart
-    2. Set B (16 cases by a second writer, not blind: see the addendum) — apart
-    3. Main set (100 cases) — main totals exclude both sets above
+    2. Main set (written by the TrueQuery team) — totals exclude Blind set and Set B
+    3. Set B (16 cases by a second writer, not blind: see the addendum) — excluded from public numbers
     """
     results = report["results"]
     by_set = report.get("results_by_set") or {
@@ -1288,10 +1491,10 @@ def render_table(report: dict, *, details: bool = False) -> str:
     vers = report.get("versions") or {}
 
     header_cols = (
-        "Planted  Caught  Other  Missed  Clean  Quiet  FalseAlarm  NotChecked  Errors"
+        "Planted  Caught  Other  Missed  Clean  Quiet  FalseAlarm  AdvNotes  NotChecked  Errors"
     )
     sep_cols = (
-        "-------  ------  -----  ------  -----  -----  ----------  ----------  ------"
+        "-------  ------  -----  ------  -----  -----  ----------  --------  ----------  ------"
     )
 
     hdr_parts: list[str] = []
@@ -1301,16 +1504,16 @@ def render_table(report: dict, *, details: bool = False) -> str:
             f"{blind_counts.get('planted', 0)} planted, "
             f"{blind_counts.get('clean', 0)} clean"
         )
-    if set_b_counts.get("planted") or set_b_counts.get("clean"):
-        hdr_parts.append(
-            f"Set B (16 cases by a second writer, not blind: see the addendum): "
-            f"{set_b_counts.get('planted', 0)} planted, "
-            f"{set_b_counts.get('clean', 0)} clean"
-        )
     if report.get("total_frozen_planted") or report.get("total_frozen_clean"):
         hdr_parts.append(
-            f"Main set: {report['total_frozen_planted']} planted, "
+            f"Main set (written by the TrueQuery team): {report['total_frozen_planted']} planted, "
             f"{report['total_frozen_clean']} clean"
+        )
+    if set_b_counts.get("planted") or set_b_counts.get("clean"):
+        hdr_parts.append(
+            f"Set B (16 cases by a second writer, not blind: see the addendum; excluded from public numbers): "
+            f"{set_b_counts.get('planted', 0)} planted, "
+            f"{set_b_counts.get('clean', 0)} clean"
         )
 
     lines: list[str] = [
@@ -1332,33 +1535,21 @@ def render_table(report: dict, *, details: bool = False) -> str:
         lines,
         title="Blind set (40 cases, 2027-01-01) — reported first and apart",
         short_title="Blind set (40 cases, 2027-01-01)",
-        scope_note="scope labels frozen before first run (truequery-evals 01a90f0).",
+        scope_note="scope labels frozen before first run (benchmarks/catch/blind/README.md; truequery-evals 01a90f0).",
         set_counts=blind_counts,
         set_results=blind_results,
         status_map=status_map,
         header_cols=header_cols,
         sep_cols=sep_cols,
+        show_in_scope_col=True,
     )
 
-    # 2. Set B (16 cases by a second writer, not blind) — SECOND and apart.
-    _render_extra_set(
-        lines,
-        title="Set B (16 cases by a second writer, not blind: see the addendum)",
-        short_title="Set B",
-        scope_note="scope labels set by the builder after the cases were written; not frozen before the first run.",
-        set_counts=set_b_counts,
-        set_results=set_b_results,
-        status_map=status_map,
-        header_cols=header_cols,
-        sep_cols=sep_cols,
-    )
-
-    # 3. Main set (100 cases) — totals exclude Blind set and Set B.
+    # 2. Main set (written by the TrueQuery team) — SECOND; totals exclude Blind set and Set B.
     if report.get("total_frozen_planted") or report.get("total_frozen_clean"):
         lines.extend(
             [
                 "",
-                "Main set — By target",
+                "Main set (written by the TrueQuery team) — By target",
                 f"Target    {header_cols}  Status",
                 f"--------  {sep_cols}  -------",
             ]
@@ -1376,7 +1567,7 @@ def render_table(report: dict, *, details: bool = False) -> str:
             else:
                 lines.append(
                     f"{target:<8}  {c_planted:>7}  {'-':>6}  {'-':>5}  {'-':>6}  "
-                    f"{c_clean:>5}  {'-':>5}  {'-':>10}  {'-':>10}  {'-':>6}  not run"
+                    f"{c_clean:>5}  {'-':>5}  {'-':>10}  {'-':>8}  {'-':>10}  {'-':>6}  not run"
                 )
 
         tot = _tally(executed)
@@ -1400,7 +1591,7 @@ def render_table(report: dict, *, details: bool = False) -> str:
         lines.extend(
             [
                 "",
-                "Main set — By scope (targets run)",
+                "Main set (written by the TrueQuery team) — By scope (targets run)",
                 f"Scope                  {header_cols}",
                 f"---------------------  {sep_cols}",
             ]
@@ -1419,7 +1610,7 @@ def render_table(report: dict, *, details: bool = False) -> str:
                 f"---------------------  {sep_cols}",
                 f"{'TOTAL':<21}  {_fmt_counts(tot)}",
                 "",
-                "Main set — By set (targets run)",
+                "Main set (written by the TrueQuery team) — By set (targets run)",
                 f"Set                    {header_cols}",
                 f"---------------------  {sep_cols}",
                 f"{'original_frozen':<21}  {_fmt_counts(orig_t)}",
@@ -1427,7 +1618,7 @@ def render_table(report: dict, *, details: bool = False) -> str:
                 f"---------------------  {sep_cols}",
                 f"{'TOTAL':<21}  {_fmt_counts(tot)}",
                 "",
-                "Main set — By mistake class (targets run)",
+                "Main set (written by the TrueQuery team) — By mistake class (targets run)",
                 f"Mistake class                  {header_cols}",
                 f"-----------------------------  {sep_cols}",
             ]
@@ -1457,25 +1648,50 @@ def render_table(report: dict, *, details: bool = False) -> str:
                 rule_str = ",".join(r["rules"]) if r["rules"] else "-"
                 lines.append(f"  {r['id']}: {note} (rules={rule_str})")
 
+    # 3. Set B (not blind, excluded from public numbers) — THIRD and apart.
+    if set_b_counts.get("planted") or set_b_counts.get("clean"):
+        lines.extend(
+            [
+                "",
+                "Methodology note: an earlier 16-case set (Set B) was set aside because its writer had seen TrueQuery's documentation; see benchmarks/catch/blind/README.md. Set B is excluded from public numbers and shown below for completeness only.",
+            ]
+        )
+    _render_extra_set(
+        lines,
+        title="Set B (16 cases by a second writer, not blind: see the addendum)",
+        short_title="Set B",
+        scope_note="scope labels set by the builder after the cases were written; not frozen before the first run.",
+        set_counts=set_b_counts,
+        set_results=set_b_results,
+        status_map=status_map,
+        header_cols=header_cols,
+        sep_cols=sep_cols,
+    )
+
     def _detail_line(r: dict) -> str:
         outcome = r["outcome"]
         outcome_label = "not run" if outcome == "NOT_RUN" else outcome
         exit_str = "-" if r["exit_code"] is None else str(r["exit_code"])
         rule_str = ",".join(r["rules"]) if r["rules"] else "-"
+        adv_str = ",".join(r["advisory_rules"]) if r.get("advisory_rules") else "-"
         nc_str = "; ".join(r["not_checked"]) if r.get("not_checked") else "-"
         note_suffix = (
             f"  note={r['clean_flag_note']}" if r.get("clean_flag_note") else ""
         )
         return (
             f"  {r['id']:<28}  {r['label']:<7}  {outcome_label:<13}  "
-            f"exit={exit_str}  rules={rule_str}  not_checked={nc_str}"
-            f"{note_suffix}"
+            f"exit={exit_str}  rules={rule_str}  advisories={adv_str}  "
+            f"not_checked={nc_str}{note_suffix}"
         )
 
     if details:
         if blind_results:
             lines.extend(["", "Per-case details — Blind set (40 cases, 2027-01-01)"])
             for r in blind_results:
+                lines.append(_detail_line(r))
+        if main_results:
+            lines.extend(["", "Per-case details — Main set (written by the TrueQuery team)"])
+            for r in main_results:
                 lines.append(_detail_line(r))
         if set_b_results:
             lines.extend(
@@ -1485,10 +1701,6 @@ def render_table(report: dict, *, details: bool = False) -> str:
                 ]
             )
             for r in set_b_results:
-                lines.append(_detail_line(r))
-        if main_results:
-            lines.extend(["", "Per-case details — Main set"])
-            for r in main_results:
                 lines.append(_detail_line(r))
     return "\n".join(lines)
 

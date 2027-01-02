@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -81,12 +83,13 @@ def test_runner_deterministic_on_three_cases(capsys):
     assert "TrueQuery Catch Benchmark" in first
     assert "Versions: truequery=" in first
     assert f"sqlite={sqlite3.sqlite_version}" in first
-    assert "Main set — By scope (targets run)" in first
+    assert "Main set (written by the TrueQuery team) — By scope (targets run)" in first
     assert "in_scope (default-on)" in first
     assert "out_of_scope" in first
-    assert "Main set — By set (targets run)" in first
+    assert "Main set (written by the TrueQuery team) — By set (targets run)" in first
     assert "original_frozen" in first
     assert "added_after_first_run" in first
+    assert "AdvNotes" in first
     assert "Other" in first and "Quiet" in first and "Errors" in first
     assert "CLEAN_OK" not in first
     assert "QUIET" in first
@@ -518,10 +521,11 @@ def test_clean_flag_wording_in_table_and_details():
     assert "dbt_null_01_clean: false alarm" in table
 
 
-def test_report_order_blind_first_then_set_b_then_main():
-    """Round 4: Blind set (40 cases, 2027-01-01) prints first, Set B (not blind,
-    with scope-label timing note) prints second, and Main set prints third with
-    totals excluding both."""
+def test_report_order_blind_first_then_main_then_set_b():
+    """Owner reporting decisions: Blind set (40 cases, 2027-01-01) prints first
+    (with InScope pairs and AdvNotes), Main set (written by the TrueQuery team)
+    prints second with totals excluding Blind set and Set B, and Set B prints
+    third (not blind, excluded from public numbers, with timing note)."""
     mod = _runner()
     row_blind = {
         "id": "blind3_sqlite_03_planted", "target": "sqlite",
@@ -530,16 +534,18 @@ def test_report_order_blind_first_then_set_b_then_main():
         "added_after_first_run": True, "case_set": "blind_2027_01_01",
         "expected_rules": ["result/join-fanout"], "exit_code": 1,
         "outcome": "CAUGHT", "clean_flag_note": "",
-        "rules": ["result/join-fanout"], "not_checked": [], "stderr": "",
+        "rules": ["result/join-fanout"], "advisory_rules": [],
+        "advisory_only": False, "not_checked": [], "stderr": "",
     }
     row_set_b = {
-        "id": "blind_duckdb_01_planted", "target": "duckdb",
-        "mistake_class": "join-fanout-sum", "label": "planted",
-        "tricky_control": False, "in_truequery_scope": True,
+        "id": "blind_duckdb_03_planted", "target": "duckdb",
+        "mistake_class": "avg-case-without-else", "label": "planted",
+        "tricky_control": False, "in_truequery_scope": False,
         "added_after_first_run": True, "case_set": "set_b",
-        "expected_rules": ["result/join-fanout"], "exit_code": 1,
-        "outcome": "CAUGHT", "clean_flag_note": "",
-        "rules": ["result/join-fanout"], "not_checked": [], "stderr": "",
+        "expected_rules": [], "exit_code": 0,
+        "outcome": "MISSED", "clean_flag_note": "",
+        "rules": [], "advisory_rules": ["sql/case-without-else-in-aggregate"],
+        "advisory_only": True, "not_checked": [], "stderr": "",
     }
     row_main = {
         "id": "sqlite_fanout_01_planted", "target": "sqlite",
@@ -548,7 +554,8 @@ def test_report_order_blind_first_then_set_b_then_main():
         "added_after_first_run": False, "case_set": "main",
         "expected_rules": ["result/join-fanout"], "exit_code": 1,
         "outcome": "CAUGHT", "clean_flag_note": "",
-        "rules": ["result/join-fanout"], "not_checked": [], "stderr": "",
+        "rules": ["result/join-fanout"], "advisory_rules": [],
+        "advisory_only": False, "not_checked": [], "stderr": "",
     }
     zero_t = {t: {"planted": 0, "clean": 0} for t in mod.TARGETS}
     report = {
@@ -571,11 +578,83 @@ def test_report_order_blind_first_then_set_b_then_main():
     }
     table = mod.render_table(report, details=True)
     idx_blind = table.index("\nBlind set (40 cases, 2027-01-01) — reported first and apart\n")
+    idx_main = table.index("\nMain set (written by the TrueQuery team) — By target\n")
     idx_set_b = table.index("\nSet B (16 cases by a second writer, not blind: see the addendum)\n")
-    idx_main = table.index("\nMain set — By target\n")
-    assert idx_blind < idx_set_b < idx_main
+    assert idx_blind < idx_main < idx_set_b
+    assert "InScope" in table
+    assert "AdvNotes" in table
+    assert "benchmarks/catch/blind/README.md" in table
     assert "scope labels set by the builder after the cases were written; not frozen before the first run." in table
-    assert "scope labels frozen before first run (truequery-evals 01a90f0)." in table
+    assert "scope labels frozen before first run (benchmarks/catch/blind/README.md; truequery-evals 01a90f0)." in table
+    assert "advisories=sql/case-without-else-in-aggregate" in table
+
+
+def test_blind_readme_hashes_and_transcript_match_files_byte_for_byte(tmp_path):
+    """Every sha256 in benchmarks/catch/blind/README.md (46 frozen case/schema/rule/verify
+    files plus blind-writer-transcript.jsonl) matches the file on disk byte for byte,
+    and changing even 1 byte in any file fails verify_hashes()."""
+    mod = _runner()
+    blind_dir = BENCH / "blind"
+    readme = blind_dir / "README.md"
+    assert readme.is_file()
+
+    hashes = mod.parse_blind_readme_hashes(blind_dir)
+    assert "blind-writer-transcript.jsonl" in hashes
+    # 46 frozen files (40 SQL + 2 schemas + cases.yaml + RULES.md + VERIFY.md + verify.py) + 1 transcript = 47
+    assert len(hashes) == 47
+    for rel, expected in sorted(hashes.items()):
+        fpath = blind_dir / rel
+        assert fpath.is_file(), f"missing blind file: {rel}"
+        actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        assert actual == expected, f"sha256 mismatch for blind/{rel}: {actual} != {expected}"
+
+    # Verify a 1-byte change in any blind SQL file, cases.yaml, or transcript fails verify_hashes().
+    for tamper_rel in (
+        "cases/sqlite/blind3_sqlite_01_planted.sql",
+        "cases.yaml",
+        "blind-writer-transcript.jsonl",
+    ):
+        copy_dir = tmp_path / f"tamper_{Path(tamper_rel).stem}"
+        shutil.copytree(BENCH, copy_dir)
+        assert mod.verify_hashes(copy_dir) == []
+        target = copy_dir / "blind" / tamper_rel
+        data = bytearray(target.read_bytes())
+        data[-1] = (data[-1] + 1) % 256
+        target.write_bytes(bytes(data))
+        problems = mod.verify_hashes(copy_dir)
+        assert any(f"blind hash mismatch: blind/{tamper_rel}" in p for p in problems), problems
+
+
+def test_blind_labels_set_b_owner_decisions_and_readme_link():
+    mod = _runner()
+    labels = mod.parse_blind_readme_labels(BENCH / "blind")
+    assert len(labels) == 20
+    in_scope_pairs = [k for k, (flag, _) in labels.items() if flag]
+    assert len(in_scope_pairs) == 7
+    assert sum(1 for k in in_scope_pairs if k.startswith("blind3_sqlite_")) == 6
+    assert sum(1 for k in in_scope_pairs if k.startswith("blind3_duckdb_")) == 1
+
+    # Owner decision 4: blind_duckdb_03 is out of scope (advisory-only rule).
+    by_id = {c["id"]: c for c in mod.load_cases()}
+    for cid in ("blind_duckdb_03_planted", "blind_duckdb_03_clean"):
+        assert by_id[cid]["in_truequery_scope"] is False
+        assert by_id[cid]["expected_rules"] == []
+
+    # Advisory-only findings are excluded from _extract_rules, captured by _extract_advisories,
+    # and never count as CAUGHT.
+    payload = {
+        "static_findings": [
+            {"rule": "sql/case-without-else-in-aggregate", "severity": "advisory"}
+        ],
+        "result_checks": [],
+    }
+    assert mod._extract_rules("duckdb", payload) == []
+    assert mod._extract_advisories("duckdb", payload) == ["sql/case-without-else-in-aggregate"]
+    assert mod._score_case("planted", 0, [], ["sql/case-without-else-in-aggregate"]) == "MISSED"
+
+    # Main catch README links Set B's methodology note to blind/README.md.
+    main_readme = (BENCH / "README.md").read_text(encoding="utf-8")
+    assert "[`blind/README.md`](blind/README.md)" in main_readme
 
 
 def test_gitattributes_prevents_crlf_hash_mismatch(tmp_path):

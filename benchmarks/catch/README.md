@@ -12,34 +12,35 @@ TrueQuery's CLI with default rule settings (`truequery verify --query` plus
 
 ## Design
 
-The benchmark reports three separate sets, in this order (each with its own
-`NotChecked` counts; main totals exclude the other two sets):
+The public table reports two sets of cases, in this order (each with its own
+`NotChecked` and `AdvNotes` counts; main totals exclude all other sets):
 
 1. **Blind set (40 cases, 2027-01-01)** (`20 planted`, `20 clean`: 10 pairs
-   SQLite on `schemas/cloudnote_billing.sql`, 10 pairs DuckDB on
-   `schemas/helphub_support.sql`), written outside the workspace by an isolated
-   headless session that never saw TrueQuery (verified clean transcript in
-   `truequery-evals/w5-2/blind-own-2027-01-01/README.md`), frozen before any
-   run (`truequery-evals` `7953371`), with `expected_rules` and
-   `in_truequery_scope` frozen before any run (`01a90f0`, 7 of 20 pairs in
-   scope). Reported **first and apart**.
-2. **Set B (16 cases by a second writer, not blind: see the addendum)**
-   (`8 planted`, `8 clean`: 4 pairs SQLite, 4 pairs DuckDB), written on
-   2026-12-29 after the first run by a second session that opened only
-   `RULES.md` and the two schemas, but very likely had TrueQuery's workspace
-   notes (rule names and past results) in its context
-   (`truequery-evals/w5-2/blind/ADDENDUM-2027-01-01.md`). Five of its eight
-   pairs repeat main-set mistakes on the same tables. Its scope labels were set
-   by the builder after the cases were written and were not frozen before the
-   first run on these cases. Reported **apart** from the blind set and the main
-   set.
-3. **Main set (100 frozen cases)** (`50 planted`, `50 clean`) across 5 targets:
+   SQLite on `blind/schemas/cloudnote_billing.sql`, 10 pairs DuckDB on
+   `blind/schemas/helphub_support.sql`), living untouched in
+   [`blind/`](blind/) alongside its public methodology page
+   ([`blind/README.md`](blind/README.md)), sanitized writer transcript
+   (`blind/blind-writer-transcript.jsonl`), business rules (`blind/RULES.md`),
+   and frozen hashes. Its scope labels (`7` of `20` pairs in default-on scope:
+   `6` SQLite, `1` DuckDB) are read directly from the frozen labels table in
+   [`blind/README.md`](blind/README.md). Reported **first and apart**.
+2. **Main set (100 frozen cases, written by the TrueQuery team)** (`50 planted`,
+   `50 clean`) across 5 targets:
    - SQLite (`14 planted`, `14 clean`)
    - DuckDB (`12 planted`, `12 clean`)
    - Postgres (`8 planted`, `8 clean`)
    - MySQL (`8 planted`, `8 clean`)
    - dbt sample project (`8 planted`, `8 clean`, static file analysis only — no
      warehouse connection)
+
+**Methodology note (Set B):** An earlier 16-case set (8 pairs: 4 SQLite, 4
+DuckDB) was set aside because its writer had seen TrueQuery's documentation —
+see [`blind/README.md`](blind/README.md) (and
+`truequery-evals/w5-2/blind/ADDENDUM-2027-01-01.md`). It stays in the
+repository and in the runner's output labelled *"Set B (16 cases by a second
+writer, not blind: see the addendum)"*, but is **excluded from every public
+number**. Its scope labels were set by the builder after the cases were
+written and were not frozen before the first run on those cases.
 - **Domain business rules:** Every schema and query obeys the written rules in
   [`RULES.md`](RULES.md) (which rows are test, sandbox, internal, archived,
   contractor, or terminated, and when they are excluded).
@@ -74,14 +75,16 @@ The benchmark reports three separate sets, in this order (each with its own
 - **Original data only:** every schema, table, row, and query is written from
   scratch for this benchmark using invented names.
 - **Frozen with change log:** `cases.yaml`, `RULES.md`, `schemas/`, `cases/`,
-  `dbt_project/`, and `SHA256SUMS` are verified by `run.py` on every
-  invocation. Any post-run edit to a case or schema is logged in
+  `dbt_project/`, and `SHA256SUMS` — plus every frozen file and transcript
+  hash in [`blind/README.md`](blind/README.md) — are verified by `run.py` on
+  every invocation. Any post-run edit to a case or schema is logged in
   [`CHANGES.md`](CHANGES.md).
 
 ## Outcome definitions
 
 - **`Caught` (`CAUGHT`):** A `planted` case where TrueQuery exited `1` and at
-  least one fired rule matches that case's `expected_rules` in `cases.yaml`.
+  least one warning- or error-level fired rule matches that case's
+  `expected_rules`. Advisory-only findings never count as catches.
 - **`Other` (`OTHER_FINDING`):** A `planted` case where TrueQuery exited `1`,
   but only with rule(s) outside `expected_rules` (flagged, not caught for its
   stated mistake).
@@ -95,6 +98,10 @@ The benchmark reports three separate sets, in this order (each with its own
     column that is 100% NULL as documented in `docs/checker.md`;
   - **false alarm** — e.g. `dbt_null_01_clean`, where `sql/not-in-nullable-subquery`
     fires despite an explicit `IS NOT NULL` guard.
+- **`AdvNotes` (Advisory notes):** Number of executed cases (planted and clean
+  both) that exited `0` with no warning or error findings but received at
+  least one advisory-level finding, so advisories stay visible without
+  counting as catches or false alarms.
 - **`NotChecked`:** Number of executed cases (counting both `planted` and
   `clean`) where TrueQuery itself reported at least one query-level
   `Not checked` notice in its JSON output — from `truequery review --json`
