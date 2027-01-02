@@ -585,7 +585,7 @@ def test_report_order_blind_first_then_main_then_set_b():
     assert "AdvNotes" in table
     assert "benchmarks/catch/blind/README.md" in table
     assert "scope labels set by the builder after the cases were written; not frozen before the first run." in table
-    assert "scope labels frozen before first run (benchmarks/catch/blind/README.md; truequery-evals 01a90f0)." in table
+    assert "scope labels frozen before any run (see blind/README.md)." in table
     assert "advisories=sql/case-without-else-in-aggregate" in table
 
 
@@ -655,6 +655,77 @@ def test_blind_labels_set_b_owner_decisions_and_readme_link():
     # Main catch README links Set B's methodology note to blind/README.md.
     main_readme = (BENCH / "README.md").read_text(encoding="utf-8")
     assert "[`blind/README.md`](blind/README.md)" in main_readme
+
+
+def test_blind_labels_match_readme_table_for_both_planted_and_clean():
+    """Item 4 & 6: independently parse blind/README.md's labels table and assert
+    every one of the 40 loaded blind cases (both planted and clean) carries its
+    pair's exact in_truequery_scope and expected_rules, and that NotChecked
+    counts clean cases whose pair's expected rule was not_applicable."""
+    import re
+
+    mod = _runner()
+    readme_text = (BENCH / "blind" / "README.md").read_text(encoding="utf-8")
+    expected_from_readme: dict[str, tuple[bool, list[str]]] = {}
+    for line in readme_text.splitlines():
+        m = re.match(r"^\|\s*`(blind3_[^`]+)`\s*\|\s*(yes|no)\s*\|\s*([^|]+?)\s*\|", line.strip())
+        if not m:
+            continue
+        pair_id = m.group(1)
+        in_scope = m.group(2) == "yes"
+        cell = m.group(3).strip()
+        rules = [] if cell.lower() == "none" else re.findall(r"`([^`]+)`", cell)
+        expected_from_readme[pair_id] = (in_scope, rules)
+
+    assert len(expected_from_readme) == 20
+    blind_cases = [c for c in mod.load_cases() if mod._case_set(c) == "blind_2027_01_01"]
+    assert len(blind_cases) == 40
+    for case in blind_cases:
+        pair_id = re.sub(r"_(planted|clean)$", "", case["id"])
+        exp_scope, exp_rules = expected_from_readme[pair_id]
+        assert case["in_truequery_scope"] is exp_scope, case["id"]
+        assert case["expected_rules"] == exp_rules, case["id"]
+
+    # Clean case whose pair's expected rule is not_applicable is counted in NotChecked.
+    payload = {
+        "result_checks": [
+            {"rule": "result/join-fanout", "status": "not_applicable", "why": "expression spans tables"}
+        ]
+    }
+    clean_case = next(c for c in blind_cases if c["id"] == "blind3_sqlite_03_clean")
+    assert clean_case["expected_rules"] == ["result/join-fanout"]
+    nc = mod._extract_not_checked("sqlite", payload, clean_case["expected_rules"])
+    assert any("result/join-fanout" in item for item in nc)
+
+
+def test_no_private_paths_or_commits_in_public_benchmark_files():
+    """Item 3 & 7: no private repo paths, internal filenames, or private
+    eval commits appear in reader-visible benchmark files or runner output."""
+    forbidden = (
+        "truequery-evals",
+        "cc_wkdir",
+        "REVIEW-W5-2",
+        "ADDENDUM-2027",
+        "W5-2-BLIND",
+        "01a90f0",
+        "7953371",
+        "498799a",
+        "ab319ea8",
+        "573f8f2",
+        "476f249",
+        "3a9355c",
+        "always matches across machines",
+    )
+    public_files = (
+        BENCH / "README.md",
+        BENCH / "CHANGES.md",
+        BENCH / "run.py",
+        REPO / "CHANGELOG.md",
+    )
+    for path in public_files:
+        text = path.read_text(encoding="utf-8")
+        for needle in forbidden:
+            assert needle not in text, f"forbidden private ref {needle!r} in {path.name}"
 
 
 def test_gitattributes_prevents_crlf_hash_mismatch(tmp_path):

@@ -127,7 +127,19 @@ def parse_blind_readme_labels(blind_dir: Path) -> dict[str, tuple[bool, list[str
 
 def load_cases(cases_file: Path = CASES_FILE) -> list[dict]:
     doc = yaml.safe_load(cases_file.read_text(encoding="utf-8"))
-    cases = list(doc["cases"])
+    cases = [dict(c) for c in doc["cases"]]
+    # A pair's expected_rules apply to both its planted and clean cases so
+    # NotChecked counts a clean case whose pair's rule was not applied.
+    pair_rules: dict[str, list[str]] = {}
+    for c in cases:
+        if c.get("label") == "planted":
+            pair_id = re.sub(r"_planted$", "", str(c["id"]))
+            pair_rules[pair_id] = list(c.get("expected_rules") or [])
+    for c in cases:
+        if c.get("label") == "clean" and "expected_rules" not in c:
+            pair_id = re.sub(r"_clean$", "", str(c["id"]))
+            c["expected_rules"] = list(pair_rules.get(pair_id) or [])
+
     blind_dir = cases_file.parent / "blind"
     blind_cases_file = blind_dir / "cases.yaml"
     if blind_cases_file.is_file():
@@ -144,9 +156,7 @@ def load_cases(cases_file: Path = CASES_FILE) -> list[dict]:
             entry["case_set"] = "blind_2027_01_01"
             entry["added_after_first_run"] = True
             entry["in_truequery_scope"] = in_scope
-            entry["expected_rules"] = (
-                list(exp_rules) if entry.get("label") == "planted" else []
-            )
+            entry["expected_rules"] = list(exp_rules)
             cases.append(entry)
     return cases
 
@@ -1535,7 +1545,7 @@ def render_table(report: dict, *, details: bool = False) -> str:
         lines,
         title="Blind set (40 cases, 2027-01-01) — reported first and apart",
         short_title="Blind set (40 cases, 2027-01-01)",
-        scope_note="scope labels frozen before first run (benchmarks/catch/blind/README.md; truequery-evals 01a90f0).",
+        scope_note="scope labels frozen before any run (see blind/README.md).",
         set_counts=blind_counts,
         set_results=blind_results,
         status_map=status_map,

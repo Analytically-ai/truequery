@@ -1,11 +1,10 @@
 # Post-Run Case & Schema Changes (`benchmarks/catch/`)
 
-Every change below was made after the initial PR #99 run (`573f8f2`), strictly
-on SQL/domain-correctness grounds or explicit review requests
-(`cc_wkdir/handoff/REVIEW-W5-2-RESULT.md`). No change was made based on whether
-TrueQuery flags a case.
+Every change below was made after the initial benchmark run, strictly on
+SQL/domain-correctness grounds or explicit review requests. No change was made
+based on whether TrueQuery flags a case.
 
-## Round 1 (on `573f8f2`)
+## Round 1
 
 | Case / File | What changed | Why (SQL / domain correctness or review request) | Direction (catch) |
 |---|---|---|---|
@@ -29,7 +28,7 @@ TrueQuery flags a case.
 | `dbt_math_01_planted`, `dbt_ljoin_01_planted`, `duckdb_null_01_planted` | Updated descriptions (removed false "divide-by-zero risk", clarified "Every account, with its paid invoices", clarified reporting zero rows as a fact). | Aligns descriptions with exact SQL behavior. | neutral |
 | `cases.yaml` | Added `expected_rules` per planted case; aligned `in_truequery_scope` strictly to default-on rules/result checks; renamed class 10 to `sql_logic_and_predicates`. | Ties each planted catch to the finding(s) describing its stated mistake and separates default-on scope from out-of-scope cases. | away (unrelated findings no longer count as caught) |
 
-## Round 2 (on `476f249`)
+## Round 2
 
 | Case / File | What changed | Why (SQL / domain correctness or review request) | Direction (catch) |
 |---|---|---|---|
@@ -49,7 +48,7 @@ TrueQuery flags a case.
 | 36 SQL files across `cases/` and `dbt_project/models/marts/` | Neutralized all remaining first-line SQL comments that named the bug or fix (e.g., `(WHERE turns LEFT JOIN into INNER)`, `(proper IS NULL check)`, `(properly parenthesized)`, `(filter in ON clause)`). | Completes comment neutralization across all 100 SQL files (round 1 had missed ~36 files). | neutral |
 | `cases.yaml` | Marked the 3 post-run replacement pairs (`dbt_logic_01`, `dbt_logic_02`, `duckdb_math_01`) with `added_after_first_run: true`; moved `dbt_logic_01_{planted,clean}` from `sql_logic_and_predicates` to `null_semantics`; noted in `dbt_logic_01_planted` description that the bug manifests when an account has zero invoices. | Keeps post-run replacement cases separately visible in the report and files `COUNT(*)` after `LEFT JOIN` under the same class as `mysql_null_01`. | neutral |
 
-## Round 3 (on `3a9355c`)
+## Round 3
 
 | Case / File | What changed | Why (SQL / domain correctness or review request) | Direction (catch) |
 |---|---|---|---|
@@ -57,15 +56,15 @@ TrueQuery flags a case.
 | `dbt_null_01_{planted,clean}`, `postgres_ljoin_01_{planted,clean}` | Marked `added_after_first_run: true` in `cases.yaml`. | Both pairs were substantially rewritten in round 1 (new `stg_suppressed_accounts` model for `dbt_null_01`; ON-clause rewrite for `postgres_ljoin_01`), so they are reported with the post-run set per review round 3. | neutral |
 | `postgres_null_01_clean` | Added `clean_flag_kind: by_design` and `clean_flag_doc: docs/checker.md` metadata in `cases.yaml`. | Distinguishes a clean case flagged within the rule's documented scope (`docs/checker.md`) from a false alarm (`dbt_null_01_clean`) in report notes while counting both as flagged on a clean case. | neutral |
 
-## Set B — 16 cases by a second writer, not blind (`truequery-evals` `498799a`, `SHA256SUMS` `ab319ea8…`; see `ADDENDUM-2027-01-01.md`)
+## Set B — 16 cases by a second writer, not blind (see [`blind/README.md`](blind/README.md))
 
 | Case / File | What changed | Why (SQL / domain correctness or review request) | Direction (catch) |
 |---|---|---|---|
-| `cases/sqlite/blind_sqlite_01..04_{planted,clean}.sql`, `cases/duckdb/blind_duckdb_01..04_{planted,clean}.sql`, `cases.yaml` | Added 16 cases (8 pairs: 4 SQLite, 4 DuckDB) byte-for-byte from `truequery-evals/w5-2/blind/`, tagged `case_set: set_b` and `added_after_first_run: true` with original SQL and `mistake_class` unchanged. | Written on 2026-12-29 by a second session that opened only `RULES.md` and the two schemas, but very likely had TrueQuery's workspace notes (rule names and past results) in its context (`truequery-evals/w5-2/blind/ADDENDUM-2027-01-01.md`); 5 of its 8 pairs repeat main-set mistakes on the same tables. Reported apart from both the blind set and the main 100 as Set B (not blind). | reported apart (Set B, not blind) |
-| `cases.yaml` (Set B 16 entries) | Scope labels (`in_truequery_scope` and `expected_rules`) were set by the builder after the cases were written and were not frozen before the first run on these cases. Per owner decision (2027-01-01), `blind_duckdb_03` (`avg-case-without-else`) is out of scope (`in_truequery_scope: false`, `expected_rules: []`) because its rule (`sql/case-without-else-in-aggregate`) is advisory-only, and Set B is excluded from every public number. | Recorded honestly per review round 4 and owner reporting decisions (2027-01-01). | scope labels not frozen before first run; `blind_duckdb_03` out of scope |
+| `cases/sqlite/blind_sqlite_01..04_{planted,clean}.sql`, `cases/duckdb/blind_duckdb_01..04_{planted,clean}.sql`, `cases.yaml` | Added 16 cases (8 pairs: 4 SQLite, 4 DuckDB) tagged `case_set: set_b` and `added_after_first_run: true` with original SQL and `mistake_class` unchanged. | Set aside because its writer had seen TrueQuery's documentation — see [`blind/README.md`](blind/README.md). Excluded from every public number and reported apart from both the blind set and the main set. | reported apart (Set B, not blind) |
+| `cases.yaml` (Set B 16 entries) | Scope labels (`in_truequery_scope` and `expected_rules`) were set by the builder after the cases were written and were not frozen before the first run on these cases. `blind_duckdb_03` (`avg-case-without-else`) is out of scope (`in_truequery_scope: false`, `expected_rules: []`) because its rule (`sql/case-without-else-in-aggregate`) is advisory-only, and Set B is excluded from every public number. | Recorded honestly per review and reporting decisions. | scope labels not frozen before first run; `blind_duckdb_03` out of scope |
 
-## Blind set (40 cases, 2027-01-01) — `benchmarks/catch/blind/` (frozen in `truequery-evals` `7953371`, labels frozen before any run in `01a90f0`)
+## Blind set (40 cases, 2027-01-01) — `benchmarks/catch/blind/` (frozen before any run; see [`blind/README.md`](blind/README.md))
 
 | Case / File | What changed | Why (SQL / domain correctness or review request) | Direction (catch) |
 |---|---|---|---|
-| `blind/` (`README.md`, `blind-writer-transcript.jsonl`, `cases.yaml`, `RULES.md`, `VERIFY.md`, `verify.py`, `schemas/{cloudnote_billing,helphub_support}.sql`, `cases/{sqlite,duckdb}/blind3_*.sql`) | Copied byte-for-byte from `cc_wkdir/handoff/W5-2-BLIND-2027-01-01/` into its own folder `benchmarks/catch/blind/` without merging its `RULES.md`, schemas, or `cases.yaml` into the main set (removed the earlier round 4 duplicates from `cases/` and `schemas/`). `run.py` reads the 40 blind cases from `blind/cases.yaml`, reads frozen scope labels (`7` of `20` pairs in scope) from `blind/README.md`, and verifies every hash in `blind/README.md` (including the transcript hash). | Independent blind held-out set written outside the workspace with verified clean transcript (`blind/README.md`) and pre-registered scope labels frozen before any TrueQuery run. Reported first and apart from the main set (written by the TrueQuery team) and Set B. | blind held-out (reported first & apart) |
+| `blind/` (`README.md`, `blind-writer-transcript.jsonl`, `cases.yaml`, `RULES.md`, `VERIFY.md`, `verify.py`, `schemas/{cloudnote_billing,helphub_support}.sql`, `cases/{sqlite,duckdb}/blind3_*.sql`) | Added the frozen blind set in its own folder `benchmarks/catch/blind/` without merging its `RULES.md`, schemas, or `cases.yaml` into the main set. `run.py` reads the 40 blind cases from `blind/cases.yaml`, reads frozen scope labels (`7` of `20` pairs in scope) from [`blind/README.md`](blind/README.md), and verifies every hash in [`blind/README.md`](blind/README.md) (including the transcript hash). | Frozen before any run — see [`blind/README.md`](blind/README.md). Reported first and apart from the main set (written by the TrueQuery team) and Set B. | blind held-out (reported first & apart) |

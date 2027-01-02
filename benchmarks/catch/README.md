@@ -17,13 +17,11 @@ The public table reports two sets of cases, in this order (each with its own
 
 1. **Blind set (40 cases, 2027-01-01)** (`20 planted`, `20 clean`: 10 pairs
    SQLite on `blind/schemas/cloudnote_billing.sql`, 10 pairs DuckDB on
-   `blind/schemas/helphub_support.sql`), living untouched in
-   [`blind/`](blind/) alongside its public methodology page
-   ([`blind/README.md`](blind/README.md)), sanitized writer transcript
-   (`blind/blind-writer-transcript.jsonl`), business rules (`blind/RULES.md`),
-   and frozen hashes. Its scope labels (`7` of `20` pairs in default-on scope:
-   `6` SQLite, `1` DuckDB) are read directly from the frozen labels table in
-   [`blind/README.md`](blind/README.md). Reported **first and apart**.
+   `blind/schemas/helphub_support.sql`), frozen before any run in
+   [`blind/`](blind/) — see [`blind/README.md`](blind/README.md) for how it
+   was written, its published transcript, its frozen hashes, and its frozen
+   scope labels (`7` of `20` pairs in default-on scope: `6` SQLite, `1`
+   DuckDB). Reported **first and apart**.
 2. **Main set (100 frozen cases, written by the TrueQuery team)** (`50 planted`,
    `50 clean`) across 5 targets:
    - SQLite (`14 planted`, `14 clean`)
@@ -35,12 +33,11 @@ The public table reports two sets of cases, in this order (each with its own
 
 **Methodology note (Set B):** An earlier 16-case set (8 pairs: 4 SQLite, 4
 DuckDB) was set aside because its writer had seen TrueQuery's documentation —
-see [`blind/README.md`](blind/README.md) (and
-`truequery-evals/w5-2/blind/ADDENDUM-2027-01-01.md`). It stays in the
-repository and in the runner's output labelled *"Set B (16 cases by a second
-writer, not blind: see the addendum)"*, but is **excluded from every public
-number**. Its scope labels were set by the builder after the cases were
-written and were not frozen before the first run on those cases.
+see [`blind/README.md`](blind/README.md). It stays in the repository and in
+the runner's output labelled *"Set B (16 cases by a second writer, not blind:
+see the addendum)"*, but is **excluded from every public number**. Its scope
+labels were set by the builder after the cases were written and were not
+frozen before the first run on those cases.
 - **Domain business rules:** Every schema and query obeys the written rules in
   [`RULES.md`](RULES.md) (which rows are test, sandbox, internal, archived,
   contractor, or terminated, and when they are excluded).
@@ -110,7 +107,9 @@ written and were not frozen before the first run on those cases.
   and any unparsed or skipped files, excluding project-wide `data`/`metadata`
   lines) and, on database targets, from `truequery verify --query --json`
   (`not_verified` checks, `scopes_not_checked`, probe caps, or
-  `not_applicable` on an expected rule).
+  `not_applicable` on an expected rule). A pair's expected rules apply to both
+  its `planted` and `clean` cases, so `NotChecked` also counts a clean case
+  whose pair's expected rule was not applied.
 - **`Errors` (`ERROR`):** Number of executed cases where TrueQuery exited with
   a code other than `0` or `1` (including a failing static `review` pass or a
   command timeout).
@@ -147,11 +146,11 @@ own git repository root, marked `+dirty` when modified, `unknown commit` for an
 archive copy without `.git`, or `external` when installed outside a checkout),
 Python patch, SQLite library, `sqlglot`, `duckdb`, and database server
 versions. CI uses `astral-sh/setup-uv@v5` with `uv python install 3.12.12`;
-full-output byte-for-byte identity across macOS and Linux is checked once CI
-runs on the pushed head, and output below the `Versions:` line always matches
-across machines. CI passes `TRUEQUERY_BENCH_PG_DSN` and
-`TRUEQUERY_BENCH_MYSQL_DSN` to exercise the pinned Postgres 16 and MySQL 8.4
-containers rather than the runner's own Docker launcher.
+cross-machine reproducibility across macOS and Linux is checked once CI passes
+on the pushed head, and the Linux SQLite version is recorded then. CI passes
+`TRUEQUERY_BENCH_PG_DSN` and `TRUEQUERY_BENCH_MYSQL_DSN` to exercise the
+pinned Postgres 16 and MySQL 8.4 containers rather than the runner's own
+Docker launcher.
 
 ## Publishing policy
 
