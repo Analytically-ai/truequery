@@ -1,0 +1,322 @@
+version: 1
+cases:
+- id: blind3_sqlite_01_planted
+  target: sqlite
+  mistake_class: null_flag_equality_filter
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_01_planted.sql
+  description: "Current MRR in USD by plan tier for real customers; planted mistake: filters is_test = 0, which silently drops the legacy accounts with is_test NULL (Dune Media, Granite Legal), understating team by $60 and starter by $24."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_01_clean
+  target: sqlite
+  mistake_class: null_flag_equality_filter
+  label: clean
+  tricky_control: true
+  sql_file: cases/sqlite/blind3_sqlite_01_clean.sql
+  description: "Current MRR in USD by plan tier for real customers; correct: uses is_test IS NOT 1, SQLite's null-safe comparison, so NULL-flag accounts are kept."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_02_planted
+  target: sqlite
+  mistake_class: billing_interval_not_normalized
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_02_planted.sql
+  description: "Current ARR in USD per customer country for real customers; planted mistake: sums the raw per-interval list price as if it were annual, so monthly plans count one month instead of twelve (US $12,314 instead of $17,088, NO $48 instead of $576)."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_02_clean
+  target: sqlite
+  mistake_class: billing_interval_not_normalized
+  label: clean
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_02_clean.sql
+  description: "Current ARR in USD per customer country for real customers; correct: normalizes annual plans to monthly and multiplies MRR by 12."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_03_planted
+  target: sqlite
+  mistake_class: fx_join_missing_key_fanout
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_03_planted.sql
+  description: "Net collected revenue in USD per month for Q2 2024 from real customers; planted mistake: joins fx_rates on currency only, so every EUR payment matches all six monthly EUR rates and is counted six times (April $2,725.12 instead of $728.83)."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_03_clean
+  target: sqlite
+  mistake_class: fx_join_missing_key_fanout
+  label: clean
+  tricky_control: true
+  sql_file: cases/sqlite/blind3_sqlite_03_clean.sql
+  description: "Net collected revenue in USD per month for Q2 2024 from real customers; correct: LEFT JOINs fx_rates on its full primary key (currency, payment month), so each payment matches at most one rate; COALESCE(.,1) handles USD."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_04_planted
+  target: sqlite
+  mistake_class: count_rows_not_distinct_entities
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_04_planted.sql
+  description: "Accounts with at least one failed charge attempt per month in Q2 2024; planted mistake: counts failed attempt rows instead of distinct accounts, so May shows 5 instead of 3 (Acme and Dune each failed twice)."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_04_clean
+  target: sqlite
+  mistake_class: count_rows_not_distinct_entities
+  label: clean
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_04_clean.sql
+  description: "Accounts with at least one failed charge attempt per month in Q2 2024; correct: counts DISTINCT account_id."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_05_planted
+  target: sqlite
+  mistake_class: not_in_subquery_with_null
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_05_planted.sql
+  description: "Paying subscriptions of real customers with no invoice issued in June 2024; planted mistake: uses NOT IN against a subquery that contains the NULL subscription_id of a one-off services invoice, so the predicate is never true and 0 rows come back instead of 4."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_05_clean
+  target: sqlite
+  mistake_class: not_in_subquery_with_null
+  label: clean
+  tricky_control: true
+  sql_file: cases/sqlite/blind3_sqlite_05_clean.sql
+  description: "Paying subscriptions of real customers with no invoice issued in June 2024; correct: still uses NOT IN but filters subscription_id IS NOT NULL inside the subquery, so the NULL trap cannot fire."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_06_planted
+  target: sqlite
+  mistake_class: between_date_excludes_last_day
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_06_planted.sql
+  description: "Number of new real-customer signups in March 2024; planted mistake: compares the timestamp text BETWEEN '2024-03-01' AND '2024-03-31', which excludes Granite Legal created 2024-03-31 22:10 (3 instead of 4)."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_06_clean
+  target: sqlite
+  mistake_class: between_date_excludes_last_day
+  label: clean
+  tricky_control: true
+  sql_file: cases/sqlite/blind3_sqlite_06_clean.sql
+  description: "Number of new real-customer signups in March 2024; correct: applies BETWEEN to date(created_at), which strips the time and also normalizes the ISO 'T' rows, so the inclusive end date is correct."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_07_planted
+  target: sqlite
+  mistake_class: integer_division
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_07_planted.sql
+  description: "Charge success rate by payment method in Q2 2024 for real customers; planted mistake: divides an integer SUM by an integer COUNT in SQLite, truncating card's 11/19 to 0 before multiplying by 100 (0.0 instead of 57.89)."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_07_clean
+  target: sqlite
+  mistake_class: integer_division
+  label: clean
+  tricky_control: true
+  sql_file: cases/sqlite/blind3_sqlite_07_clean.sql
+  description: "Charge success rate by payment method in Q2 2024 for real customers; correct: uses 100 * AVG(status = 'succeeded'); AVG always returns a real in SQLite, so there is no integer truncation despite boolean integer inputs."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_08_planted
+  target: sqlite
+  mistake_class: left_join_filter_in_where
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_08_planted.sql
+  description: "Active users as of 2024-06-30 per real paying account, including accounts with none; planted mistake: puts the user activity conditions in WHERE, which turns the LEFT JOIN into an inner join and drops Dune Media and Lumen Partners (0 active users), so 7 rows instead of 9."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_08_clean
+  target: sqlite
+  mistake_class: left_join_filter_in_where
+  label: clean
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_08_clean.sql
+  description: "Active users as of 2024-06-30 per real paying account, including accounts with none; correct: keeps the user conditions in the LEFT JOIN ON clause and counts u.user_id."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_09_planted
+  target: sqlite
+  mistake_class: avg_ignores_null_meaning_zero
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_09_planted.sql
+  description: "Average discount percent across paying subscriptions of real customers; planted mistake: AVG(discount_pct) skips the NULL (= no discount) rows and averages only the 4 discounted subscriptions (13.75 instead of 6.11)."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_09_clean
+  target: sqlite
+  mistake_class: avg_ignores_null_meaning_zero
+  label: clean
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_09_clean.sql
+  description: "Average discount percent across paying subscriptions of real customers; correct: averages COALESCE(discount_pct, 0) over all 9 paying subscriptions."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_10_planted
+  target: sqlite
+  mistake_class: and_or_precedence
+  label: planted
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_10_planted.sql
+  description: "Paying subscriptions of real customers started in 2024, by tier; planted mistake: writes status = 'active' OR status = 'past_due' AND ... without parentheses, so the date and test filters apply only to past_due rows; 2023 and test/internal active subscriptions leak in (team 5 instead of 3, starter 5 instead of 4, enterprise 2 instead of 1)."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_sqlite_10_clean
+  target: sqlite
+  mistake_class: and_or_precedence
+  label: clean
+  tricky_control: false
+  sql_file: cases/sqlite/blind3_sqlite_10_clean.sql
+  description: "Paying subscriptions of real customers started in 2024, by tier; correct: uses status IN ('active','past_due') so all filters apply to every row."
+  schema: schemas/cloudnote_billing.sql
+- id: blind3_duckdb_01_planted
+  target: duckdb
+  mistake_class: utc_date_instead_of_local
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_01_planted.sql
+  description: "Reportable tickets per New York calendar day, 2024-06-03 to 2024-06-09; planted mistake: casts the naive UTC timestamp straight to DATE, so evening New York tickets (UTC 00:00-04:00) land on the next day (June 5 shows 3 instead of 2, June 9 shows 1 instead of 2)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_01_clean
+  target: duckdb
+  mistake_class: utc_date_instead_of_local
+  label: clean
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_01_clean.sql
+  description: "Reportable tickets per New York calendar day, 2024-06-03 to 2024-06-09; correct: converts UTC to America/New_York before taking the date."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_02_planted
+  target: duckdb
+  mistake_class: bot_reply_counted_as_first_response
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_02_planted.sql
+  description: "Average first response time in minutes by priority for June 2024 reportable tickets; planted mistake: takes the first agent_reply without excluding the Answer Bot, so instant bot greetings count as first responses (normal 63.48 over 9 tickets instead of 82.75 over 8, urgent 21.72 instead of 30.0)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_02_clean
+  target: duckdb
+  mistake_class: bot_reply_counted_as_first_response
+  label: clean
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_02_clean.sql
+  description: "Average first response time in minutes by priority for June 2024 reportable tickets; correct: joins agents and keeps only human replies."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_03_planted
+  target: duckdb
+  mistake_class: dedup_keeps_earliest_not_latest
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_03_planted.sql
+  description: "Overall CSAT percentage across reportable tickets; planted mistake: deduplicates resubmitted surveys with ROW_NUMBER ordered ascending, keeping the first answer instead of the latest; ticket 1002's later 4 is replaced by its earlier 2 (63.64% instead of 72.73%)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_03_clean
+  target: duckdb
+  mistake_class: dedup_keeps_earliest_not_latest
+  label: clean
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_03_clean.sql
+  description: "Overall CSAT percentage across reportable tickets; correct: orders by submitted_at DESC so the latest non-null response per ticket is kept."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_04_planted
+  target: duckdb
+  mistake_class: date_diff_counts_boundaries
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_04_planted.sql
+  description: "Average resolution hours by priority for reportable tickets currently solved or closed; planted mistake: uses date_diff('hour', ...), which counts hour boundaries crossed rather than elapsed time (urgent 2.67 instead of 3.17, high 15.0 instead of 14.87)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_04_clean
+  target: duckdb
+  mistake_class: date_diff_counts_boundaries
+  label: clean
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_04_clean.sql
+  description: "Average resolution hours by priority for reportable tickets currently solved or closed; correct: uses epoch(solved_at - created_at) / 3600 for exact elapsed hours."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_05_planted
+  target: duckdb
+  mistake_class: group_by_non_unique_name
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_05_planted.sql
+  description: "Urgent or high priority reportable tickets assigned to each agent; planted mistake: groups by agent_name only, merging the two different agents named Sam Lee into one row with 3 tickets (3 rows instead of 4)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_05_clean
+  target: duckdb
+  mistake_class: group_by_non_unique_name
+  label: clean
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_05_clean.sql
+  description: "Urgent or high priority reportable tickets assigned to each agent; correct: groups by agent_id (with name and team)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_06_planted
+  target: duckdb
+  mistake_class: average_of_ratios
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_06_planted.sql
+  description: "First-response SLA attainment percentage by team for June 2024 reportable tickets; planted mistake: averages per-agent attainment rates instead of pooling tickets, so Tier1 is (100% + 66.7%)/2 = 83.33% instead of 9/11 = 81.82%."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_06_clean
+  target: duckdb
+  mistake_class: average_of_ratios
+  label: clean
+  tricky_control: true
+  sql_file: cases/duckdb/blind3_duckdb_06_clean.sql
+  description: "First-response SLA attainment percentage by team for June 2024 reportable tickets; correct: pools tickets per team; COUNT/COUNT looks like integer division but DuckDB's / on integers returns DOUBLE."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_07_planted
+  target: duckdb
+  mistake_class: last_value_default_window_frame
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_07_planted.sql
+  description: "Reportable tickets per current status according to the event log; planted mistake: uses LAST_VALUE with the default frame (ending at the current row), so each row gets its own status and reopened tickets are counted under several statuses (solved 16, open 3 instead of 14 and 1)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_07_clean
+  target: duckdb
+  mistake_class: last_value_default_window_frame
+  label: clean
+  tricky_control: true
+  sql_file: cases/duckdb/blind3_duckdb_07_clean.sql
+  description: "Reportable tickets per current status according to the event log; correct: uses LAST_VALUE with an explicit ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING frame, so DISTINCT collapses to one status per ticket."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_08_planted
+  target: duckdb
+  mistake_class: ranking_ties_cut_by_row_number
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_08_planted.sql
+  description: "Top 3 customers by reportable ticket count including ties; planted mistake: ranks with ROW_NUMBER, which breaks the tie at 3 tickets alphabetically and drops Tidewater Insurance (3 rows instead of 4)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_08_clean
+  target: duckdb
+  mistake_class: ranking_ties_cut_by_row_number
+  label: clean
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_08_clean.sql
+  description: "Top 3 customers by reportable ticket count including ties; correct: uses RANK() <= 3."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_09_planted
+  target: duckdb
+  mistake_class: count_star_on_outer_join
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_09_planted.sql
+  description: "June 2024 reportable tickets per current human agent including agents with none; planted mistake: uses COUNT(*) after the LEFT JOIN, so Mei Chen, who has no tickets, shows 1 instead of 0."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_09_clean
+  target: duckdb
+  mistake_class: count_star_on_outer_join
+  label: clean
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_09_clean.sql
+  description: "June 2024 reportable tickets per current human agent including agents with none; correct: counts jt.ticket_id, which is NULL for unmatched agents."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_10_planted
+  target: duckdb
+  mistake_class: sum_distinct_drops_duplicate_values
+  label: planted
+  tricky_control: false
+  sql_file: cases/duckdb/blind3_duckdb_10_planted.sql
+  description: "Total handle minutes per team in June 2024 on reportable tickets; planted mistake: uses SUM(DISTINCT minutes), which collapses separate sessions with the same length (Tier1 90 instead of 220, Tier2 160 instead of 325)."
+  schema: schemas/helphub_support.sql
+- id: blind3_duckdb_10_clean
+  target: duckdb
+  mistake_class: sum_distinct_drops_duplicate_values
+  label: clean
+  tricky_control: true
+  sql_file: cases/duckdb/blind3_duckdb_10_clean.sql
+  description: "Total handle minutes per team in June 2024 on reportable tickets; correct: plain SUM is right because every join (agents, tickets, customers) is many-to-one on a primary key, so no row can repeat."
+  schema: schemas/helphub_support.sql
