@@ -1,0 +1,1416 @@
+version: 1
+cases:
+- id: sqlite_fanout_01_planted
+  target: sqlite
+  mistake_class: join_fanout
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_fanout_01_planted.sql
+  description: Sums order amount_cents after joining orders to order_items, counting multi-item orders
+    once per item.
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - result/join-fanout
+  case_set: main
+- id: sqlite_fanout_01_clean
+  target: sqlite
+  mistake_class: join_fanout
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_fanout_01_clean.sql
+  description: 'Clean: pre-aggregates order_items per order_id in a CTE before joining to orders.'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: sqlite_fanout_02_planted
+  target: sqlite
+  mistake_class: join_fanout
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_fanout_02_planted.sql
+  description: Sums order amount_cents after joining non-test completed orders to payments, double-counting
+    order 101 which has two split payments.
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - result/join-fanout
+  case_set: main
+- id: sqlite_fanout_02_clean
+  target: sqlite
+  mistake_class: join_fanout
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_fanout_02_clean.sql
+  description: 'Clean (tricky): joins 1:N customers->orders->order_items, but only sums the many-side
+    column order_items.quantity.'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_fanout_01_planted
+  target: duckdb
+  mistake_class: join_fanout
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_fanout_01_planted.sql
+  description: Sums freight_cost after joining external active shipments to shipment_packages, inflating
+    multi-package shipments.
+  schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - result/join-fanout
+  case_set: main
+- id: duckdb_fanout_01_clean
+  target: duckdb
+  mistake_class: join_fanout
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_fanout_01_clean.sql
+  description: 'Clean (tricky): joins external warehouses, active delivered shipments, and shipment_packages,
+    summing only the many-side package weight_kg.'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: postgres_fanout_01_planted
+  target: postgres
+  mistake_class: join_fanout
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_fanout_01_planted.sql
+  description: Sums invoice subtotal_cents after joining non-sandbox paid invoices to invoice_lines, repeating
+    multi-line invoices.
+  schema: schemas/postgres_billing.sql
+  expected_rules:
+  - result/join-fanout
+  case_set: main
+- id: postgres_fanout_01_clean
+  target: postgres
+  mistake_class: join_fanout
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_fanout_01_clean.sql
+  description: 'Clean: aggregates invoice_lines per invoice_id in a CTE before joining to non-sandbox
+    paid invoices.'
+  schema: schemas/postgres_billing.sql
+  case_set: main
+- id: mysql_fanout_01_planted
+  target: mysql
+  mistake_class: join_fanout
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_fanout_01_planted.sql
+  description: Sums timesheet billed_amount after joining active FTE approved timesheets to sheet_entries,
+    inflating multi-entry sheets.
+  schema: schemas/mysql_hr.sql
+  expected_rules:
+  - result/join-fanout
+  case_set: main
+- id: mysql_fanout_01_clean
+  target: mysql
+  mistake_class: join_fanout
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_fanout_01_clean.sql
+  description: 'Clean: aggregates sheet_entries per sheet_id in a CTE before joining to active FTE approved
+    timesheets.'
+  schema: schemas/mysql_hr.sql
+  case_set: main
+- id: sqlite_grain_01_planted
+  target: sqlite
+  mistake_class: wrong_grain
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_grain_01_planted.sql
+  description: Joins customers to SCD2 customer_history without filtering is_current = 1, emitting duplicate
+    customer_id rows.
+  schema: schemas/sqlite_retail.sql
+  grain: customer_id
+  expected_rules:
+  - result/duplicate-output-grain
+  case_set: main
+- id: sqlite_grain_01_clean
+  target: sqlite
+  mistake_class: wrong_grain
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_grain_01_clean.sql
+  description: 'Clean: filters customer_history to is_current = 1 so output has one row per customer_id.'
+  schema: schemas/sqlite_retail.sql
+  grain: customer_id
+  case_set: main
+- id: sqlite_grain_02_planted
+  target: sqlite
+  mistake_class: wrong_grain
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_grain_02_planted.sql
+  description: Joins customers to orders without deduplicating to latest order, producing multiple rows
+    per customer_id.
+  schema: schemas/sqlite_retail.sql
+  grain: customer_id
+  expected_rules:
+  - result/duplicate-output-grain
+  case_set: main
+- id: sqlite_grain_02_clean
+  target: sqlite
+  mistake_class: wrong_grain
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_grain_02_clean.sql
+  description: 'Clean (tricky): deduplicates orders to one latest row per customer_id using ROW_NUMBER()
+    with tie-breaker.'
+  schema: schemas/sqlite_retail.sql
+  grain: customer_id
+  case_set: main
+- id: duckdb_grain_01_planted
+  target: duckdb
+  mistake_class: wrong_grain
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_grain_01_planted.sql
+  description: Joins warehouses to warehouse_targets history without filtering is_current = TRUE, duplicating
+    warehouse_id.
+  schema: schemas/duckdb_logistics.sql
+  grain: warehouse_id
+  expected_rules:
+  - result/duplicate-output-grain
+  case_set: main
+- id: duckdb_grain_01_clean
+  target: duckdb
+  mistake_class: wrong_grain
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_grain_01_clean.sql
+  description: 'Clean: filters warehouse_targets to is_current = TRUE for one row per warehouse_id.'
+  schema: schemas/duckdb_logistics.sql
+  grain: warehouse_id
+  case_set: main
+- id: postgres_grain_01_planted
+  target: postgres
+  mistake_class: wrong_grain
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_grain_01_planted.sql
+  description: Joins accounts to account_plans history without filtering is_current = TRUE, duplicating
+    account_id.
+  schema: schemas/postgres_billing.sql
+  grain: account_id
+  expected_rules:
+  - result/duplicate-output-grain
+  case_set: main
+- id: postgres_grain_01_clean
+  target: postgres
+  mistake_class: wrong_grain
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_grain_01_clean.sql
+  description: 'Clean (tricky): uses Postgres DISTINCT ON (account_id) ordered by effective_date DESC
+    to keep one row per account_id.'
+  schema: schemas/postgres_billing.sql
+  grain: account_id
+  case_set: main
+- id: mysql_grain_01_planted
+  target: mysql
+  mistake_class: wrong_grain
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_grain_01_planted.sql
+  description: Joins active FTE employees to employee_roles history without filtering is_current = 1,
+    duplicating emp_id.
+  schema: schemas/mysql_hr.sql
+  grain: emp_id
+  expected_rules:
+  - result/duplicate-output-grain
+  case_set: main
+- id: mysql_grain_01_clean
+  target: mysql
+  mistake_class: wrong_grain
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_grain_01_clean.sql
+  description: 'Clean: filters active FTE employees and employee_roles is_current = 1 for one row per
+    emp_id.'
+  schema: schemas/mysql_hr.sql
+  grain: emp_id
+  case_set: main
+- id: sqlite_null_01_planted
+  target: sqlite
+  mistake_class: null_semantics
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_null_01_planted.sql
+  description: Uses NOT IN over promo_blackouts.customer_id (which contains NULL) for active non-test
+    customers, silently returning zero rows.
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/not-in-nullable-subquery
+  - result/empty-result
+  case_set: main
+- id: sqlite_null_01_clean
+  target: sqlite
+  mistake_class: null_semantics
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_null_01_clean.sql
+  description: 'Clean (tricky): filters active non-test customers using NOT IN guarded by WHERE customer_id
+    IS NOT NULL.'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_null_01_planted
+  target: duckdb
+  mistake_class: null_semantics
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_null_01_planted.sql
+  description: Reports zero rows as a fact when filtering active external shipments on deprecated_tag
+    = 'priority', a column that is NULL in every row.
+  schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - result/null-input-column
+  - result/empty-result
+  case_set: main
+- id: duckdb_null_01_clean
+  target: duckdb
+  mistake_class: null_semantics
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_null_01_clean.sql
+  description: 'Clean (tricky): LEFT JOIN with COUNT(e.event_id) over active external shipments counts
+    matched events (0 for unmatched shipments).'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: postgres_null_01_planted
+  target: postgres
+  mistake_class: null_semantics
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_null_01_planted.sql
+  description: Compares legacy_code = NULL instead of IS NULL for non-sandbox accounts, evaluating to
+    UNKNOWN and returning zero rows.
+  schema: schemas/postgres_billing.sql
+  expected_rules:
+  - sql/null-equality-comparison
+  - result/empty-result
+  case_set: main
+- id: postgres_null_01_clean
+  target: postgres
+  mistake_class: null_semantics
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  clean_flag_kind: by_design
+  clean_flag_doc: docs/checker.md
+  sql_file: cases/postgres/postgres_null_01_clean.sql
+  description: 'Clean: checks IS NULL properly on legacy_code for non-sandbox accounts.'
+  schema: schemas/postgres_billing.sql
+  case_set: main
+- id: mysql_null_01_planted
+  target: mysql
+  mistake_class: null_semantics
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_null_01_planted.sql
+  description: Uses COUNT(*) after a LEFT JOIN from active FTE timesheets to approved decisions, counting
+    rejected timesheet 2004 as 1 instead of 0.
+  schema: schemas/mysql_hr.sql
+  expected_rules:
+  - sql/count-star-after-left-join
+  case_set: main
+- id: mysql_null_01_clean
+  target: mysql
+  mistake_class: null_semantics
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_null_01_clean.sql
+  description: 'Clean (tricky): uses NOT EXISTS on active FTE employees against a table containing NULL
+    emp_id values (completely NULL-safe).'
+  schema: schemas/mysql_hr.sql
+  case_set: main
+- id: dbt_null_01_planted
+  target: dbt
+  mistake_class: null_semantics
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  sql_file: dbt_project/models/marts/dbt_null_01_planted.sql
+  description: dbt model uses NOT IN over nullable stg_suppressed_accounts.account_id without an IS NOT
+    NULL guard for non-sandbox invoices.
+  expected_rules:
+  - sql/not-in-nullable-subquery
+  case_set: main
+- id: dbt_null_01_clean
+  target: dbt
+  mistake_class: null_semantics
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  added_after_first_run: true
+  sql_file: dbt_project/models/marts/dbt_null_01_clean.sql
+  description: 'Clean (tricky): dbt model uses NOT IN over stg_suppressed_accounts.account_id with WHERE
+    account_id IS NOT NULL inside the subquery for non-sandbox invoices.'
+  case_set: main
+- id: sqlite_ljoin_01_planted
+  target: sqlite
+  mistake_class: left_join_turned_inner
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_ljoin_01_planted.sql
+  description: Filters right-side orders.status = 'completed' in WHERE after a LEFT JOIN, silently dropping
+    customers without completed orders.
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/left-join-null-rejecting-where
+  case_set: main
+- id: sqlite_ljoin_01_clean
+  target: sqlite
+  mistake_class: left_join_turned_inner
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_ljoin_01_clean.sql
+  description: 'Clean (tricky): filters right-side column in WHERE using IS NULL (intentional anti-join
+    for unpaid non-test orders).'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_ljoin_01_planted
+  target: duckdb
+  mistake_class: left_join_turned_inner
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_ljoin_01_planted.sql
+  description: Filters right-side carrier_events.event_type in WHERE after LEFT JOIN on active external
+    shipments, dropping undelivered shipments.
+  schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - sql/left-join-null-rejecting-where
+  case_set: main
+- id: duckdb_ljoin_01_clean
+  target: duckdb
+  mistake_class: left_join_turned_inner
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_ljoin_01_clean.sql
+  description: 'Clean: places right-side event_type filter in the LEFT JOIN ON clause for active external
+    shipments, preserving undelivered shipments.'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: postgres_ljoin_01_planted
+  target: postgres
+  mistake_class: left_join_turned_inner
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  sql_file: cases/postgres/postgres_ljoin_01_planted.sql
+  description: 'Every non-sandbox invoice with its applied credit amount (0 if none): filters credits.status
+    = ''applied'' in WHERE after LEFT JOIN, dropping uncredited invoices and invoices with only pending
+    credits.'
+  schema: schemas/postgres_billing.sql
+  expected_rules:
+  - sql/left-join-null-rejecting-where
+  case_set: main
+- id: postgres_ljoin_01_clean
+  target: postgres
+  mistake_class: left_join_turned_inner
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  added_after_first_run: true
+  sql_file: cases/postgres/postgres_ljoin_01_clean.sql
+  description: 'Clean: every non-sandbox invoice with its applied credit amount (0 if none), placing c.status
+    = ''applied'' in the LEFT JOIN ON clause so invoice 1003 (pending credit only) is kept with 0.'
+  schema: schemas/postgres_billing.sql
+  case_set: main
+- id: mysql_ljoin_01_planted
+  target: mysql
+  mistake_class: left_join_turned_inner
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_ljoin_01_planted.sql
+  description: 'Active FTE timesheets with their approval decision, if approved (NULL otherwise): filters
+    right-side approvals.decision = ''approved'' in WHERE after LEFT JOIN, dropping unapproved and rejected
+    timesheets.'
+  schema: schemas/mysql_hr.sql
+  expected_rules:
+  - sql/left-join-null-rejecting-where
+  case_set: main
+- id: mysql_ljoin_01_clean
+  target: mysql
+  mistake_class: left_join_turned_inner
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_ljoin_01_clean.sql
+  description: 'Clean: active FTE timesheets with their approval decision, if approved (NULL otherwise),
+    placing approvals.decision = ''approved'' in the LEFT JOIN ON clause so rejected timesheet 2004 shows
+    NULL.'
+  schema: schemas/mysql_hr.sql
+  case_set: main
+- id: dbt_ljoin_01_planted
+  target: dbt
+  mistake_class: left_join_turned_inner
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: dbt_project/models/marts/dbt_ljoin_01_planted.sql
+  description: 'Every non-sandbox account, with its paid invoices: dbt model filters right-side stg_invoices.status
+    = ''paid'' in WHERE after LEFT JOIN, dropping accounts with no paid invoices.'
+  expected_rules:
+  - sql/left-join-null-rejecting-where
+  case_set: main
+- id: dbt_ljoin_01_clean
+  target: dbt
+  mistake_class: left_join_turned_inner
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: dbt_project/models/marts/dbt_ljoin_01_clean.sql
+  description: 'Clean (tricky): dbt model uses LEFT JOIN anti-join (WHERE i.invoice_id IS NULL) to find
+    non-sandbox accounts without invoices.'
+  case_set: main
+- id: sqlite_val_01_planted
+  target: sqlite
+  mistake_class: bad_filter_value
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_val_01_planted.sql
+  description: Filters non-test orders.status = 'Complete' instead of 'completed', silently returning
+    zero rows.
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - result/value-not-in-column
+  - result/empty-result
+  case_set: main
+- id: sqlite_val_01_clean
+  target: sqlite
+  mistake_class: bad_filter_value
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_val_01_clean.sql
+  description: 'Clean: filters non-test orders.status = ''completed'' matching the actual column value.'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: sqlite_val_02_planted
+  target: sqlite
+  mistake_class: bad_filter_value
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_val_02_planted.sql
+  description: Filters customers.country = 'US' when the table stores ISO-3 code 'USA', returning zero
+    rows.
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - result/value-not-in-column
+  - result/empty-result
+  case_set: main
+- id: sqlite_val_02_clean
+  target: sqlite
+  mistake_class: bad_filter_value
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_val_02_clean.sql
+  description: 'Clean (tricky): filters country IN (''USA'', ''DEU'') with multiple valid ISO-3 codes.'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_val_01_planted
+  target: duckdb
+  mistake_class: bad_filter_value
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_val_01_planted.sql
+  description: Filters active external shipments.status = 'shipped' when the table stores 'delivered'
+    or 'in_transit', returning zero rows.
+  schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - result/value-not-in-column
+  - result/empty-result
+  case_set: main
+- id: duckdb_val_01_clean
+  target: duckdb
+  mistake_class: bad_filter_value
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_val_01_clean.sql
+  description: 'Clean: filters active external shipments.status IN (''delivered'', ''in_transit'') using
+    actual values.'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: postgres_val_01_planted
+  target: postgres
+  mistake_class: bad_filter_value
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_val_01_planted.sql
+  description: Filters accounts.segment = 'Enterprise' instead of lowercase 'enterprise', returning zero
+    rows.
+  schema: schemas/postgres_billing.sql
+  expected_rules:
+  - result/value-not-in-column
+  - result/empty-result
+  case_set: main
+- id: postgres_val_01_clean
+  target: postgres
+  mistake_class: bad_filter_value
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_val_01_clean.sql
+  description: 'Clean (tricky): normalizes casing via LOWER(segment) = ''enterprise''.'
+  schema: schemas/postgres_billing.sql
+  case_set: main
+- id: mysql_val_01_planted
+  target: mysql
+  mistake_class: bad_filter_value
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_val_01_planted.sql
+  description: Filters active FTE employees.department = 'eng' instead of 'engineering', silently returning
+    zero rows.
+  schema: schemas/mysql_hr.sql
+  expected_rules:
+  - result/value-not-in-column
+  - result/empty-result
+  case_set: main
+- id: mysql_val_01_clean
+  target: mysql
+  mistake_class: bad_filter_value
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_val_01_clean.sql
+  description: 'Clean: filters active FTE employees.department = ''engineering'' matching the table.'
+  schema: schemas/mysql_hr.sql
+  case_set: main
+- id: sqlite_date_01_planted
+  target: sqlite
+  mistake_class: date_boundary_and_timezone
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_date_01_planted.sql
+  description: 'January 2026 completed non-test orders: uses BETWEEN ''2026-01-01'' AND ''2026-01-31''
+    on timestamp text created_at, dropping order 102 at 2026-01-31 18:45:00.'
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/between-date-on-timestamp
+  case_set: main
+- id: sqlite_date_01_clean
+  target: sqlite
+  mistake_class: date_boundary_and_timezone
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_date_01_clean.sql
+  description: 'Clean (tricky): January 2026 completed non-test orders using BETWEEN on pure DATE text
+    column order_date.'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_date_01_planted
+  target: duckdb
+  mistake_class: date_boundary_and_timezone
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_date_01_planted.sql
+  description: 'February 2026 active external delivered shipments: uses BETWEEN ''2026-02-01'' AND ''2026-02-28''
+    on TIMESTAMP column shipped_on (non-_at name), dropping shipment 502 at 2026-02-28 21:15:00.'
+  schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - sql/between-date-on-timestamp
+  case_set: main
+- id: duckdb_date_01_clean
+  target: duckdb
+  mistake_class: date_boundary_and_timezone
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/duckdb/duckdb_date_01_clean.sql
+  description: 'Clean: February 2026 active external delivered shipments using half-open interval >= 2026-02-01
+    AND < 2026-03-01 on TIMESTAMP shipped_on.'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: postgres_date_01_planted
+  target: postgres
+  mistake_class: date_boundary_and_timezone
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_date_01_planted.sql
+  description: 'March 2026 non-sandbox paid invoices: uses BETWEEN ''2026-03-01'' AND ''2026-03-31'' on
+    TIMESTAMP issued_at, dropping invoice 1002 at 2026-03-31 19:30:00.'
+  schema: schemas/postgres_billing.sql
+  expected_rules:
+  - sql/between-date-on-timestamp
+  case_set: main
+- id: postgres_date_01_clean
+  target: postgres
+  mistake_class: date_boundary_and_timezone
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_date_01_clean.sql
+  description: 'Clean: March 2026 non-sandbox paid invoices using half-open interval >= 2026-03-01 AND
+    < 2026-04-01 on TIMESTAMP issued_at.'
+  schema: schemas/postgres_billing.sql
+  case_set: main
+- id: mysql_date_01_planted
+  target: mysql
+  mistake_class: date_boundary_and_timezone
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_date_01_planted.sql
+  description: 'April 2026 active FTE approved timesheets: uses BETWEEN ''2026-04-01'' AND ''2026-04-30''
+    on DATETIME column logged_time (non-_at name), dropping timesheet 2002 at 2026-04-30 20:15:00.'
+  schema: schemas/mysql_hr.sql
+  expected_rules:
+  - sql/between-date-on-timestamp
+  case_set: main
+- id: mysql_date_01_clean
+  target: mysql
+  mistake_class: date_boundary_and_timezone
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/mysql/mysql_date_01_clean.sql
+  description: 'Clean: April 2026 active FTE approved timesheets using half-open bounds >= ''2026-04-01
+    00:00:00'' AND < ''2026-05-01 00:00:00'' on DATETIME logged_time.'
+  schema: schemas/mysql_hr.sql
+  case_set: main
+- id: dbt_date_01_planted
+  target: dbt
+  mistake_class: date_boundary_and_timezone
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: dbt_project/models/marts/dbt_date_01_planted.sql
+  description: dbt model uses BETWEEN '2026-03-01' AND '2026-03-31' on timestamp column issued_at.
+  expected_rules:
+  - sql/between-date-on-timestamp
+  case_set: main
+- id: dbt_date_01_clean
+  target: dbt
+  mistake_class: date_boundary_and_timezone
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: dbt_project/models/marts/dbt_date_01_clean.sql
+  description: 'Clean: dbt model uses half-open interval >= DATE ''2026-03-01'' AND < DATE ''2026-04-01''.'
+  case_set: main
+- id: sqlite_math_01_planted
+  target: sqlite
+  mistake_class: integer_division_and_rounding
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_math_01_planted.sql
+  description: Divides integer completed order count by COUNT(*) over non-test customer orders in SQLite,
+    silently truncating 5/7 to 0.
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/integer-division-truncation
+  case_set: main
+- id: sqlite_math_01_clean
+  target: sqlite
+  mistake_class: integer_division_and_rounding
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/sqlite/sqlite_math_01_clean.sql
+  description: 'Clean (tricky): computes non-test completion rate multiplying numerator by 1.0 and guarding
+    denominator with NULLIF(..., 0).'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: sqlite_math_02_planted
+  target: sqlite
+  mistake_class: integer_division_and_rounding
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_math_02_planted.sql
+  description: Computes overall average completed order value across non-test customers as an unweighted
+    AVG of per-customer averages (12,250 vs true 11,800).
+  schema: schemas/sqlite_retail.sql
+  expected_rules: []
+  case_set: main
+- id: sqlite_math_02_clean
+  target: sqlite
+  mistake_class: integer_division_and_rounding
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_math_02_clean.sql
+  description: 'Clean: computes true weighted average completed order value across non-test customers
+    (11,800).'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_math_01_planted
+  target: duckdb
+  mistake_class: integer_division_and_rounding
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  sql_file: cases/duckdb/duckdb_math_01_planted.sql
+  description: Computes overall average freight cost across active external delivered shipments as an
+    unweighted AVG of per-warehouse averages (375.0 vs true 366.67).
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: main
+- id: duckdb_math_01_clean
+  target: duckdb
+  mistake_class: integer_division_and_rounding
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  added_after_first_run: true
+  sql_file: cases/duckdb/duckdb_math_01_clean.sql
+  description: 'Clean (tricky): computes true weighted average freight cost across active external delivered
+    shipments with DOUBLE cast and NULLIF guard (366.67).'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: postgres_math_01_planted
+  target: postgres
+  mistake_class: integer_division_and_rounding
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_math_01_planted.sql
+  description: Divides two BIGINT counts over non-sandbox invoices in Postgres without cast, silently
+    truncating 3 / 5 to 0.
+  schema: schemas/postgres_billing.sql
+  expected_rules:
+  - sql/integer-division-truncation
+  case_set: main
+- id: postgres_math_01_clean
+  target: postgres
+  mistake_class: integer_division_and_rounding
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  sql_file: cases/postgres/postgres_math_01_clean.sql
+  description: 'Clean (tricky): casts numerator to numeric and guards denominator with NULLIF(COUNT(*),
+    0) over non-sandbox invoices (3 / 5 = 0.6).'
+  schema: schemas/postgres_billing.sql
+  case_set: main
+- id: dbt_math_01_planted
+  target: dbt
+  mistake_class: integer_division_and_rounding
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: dbt_project/models/marts/dbt_math_01_planted.sql
+  description: dbt model divides integer paid-invoice count by COUNT(*) per account without a floating-point
+    cast, truncating fractional shares to 0 on integer-division engines.
+  expected_rules:
+  - sql/integer-division-truncation
+  case_set: main
+- id: dbt_math_01_clean
+  target: dbt
+  mistake_class: integer_division_and_rounding
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  sql_file: dbt_project/models/marts/dbt_math_01_clean.sql
+  description: 'Clean: dbt model casts numerator to DOUBLE PRECISION and wraps denominator in NULLIF(...,
+    0).'
+  case_set: main
+- id: sqlite_slice_01_planted
+  target: sqlite
+  mistake_class: wrong_business_slice
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_slice_01_planted.sql
+  description: 'Completed order revenue: omits the c.is_test = 0 filter, inflating the total from 59,000
+    to 158,000.'
+  schema: schemas/sqlite_retail.sql
+  expected_rules: []
+  case_set: main
+- id: sqlite_slice_01_clean
+  target: sqlite
+  mistake_class: wrong_business_slice
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_slice_01_clean.sql
+  description: 'Clean: completed order revenue excluding test customers (c.is_test = 0 AND o.status =
+    ''completed''), keeping pre-closure completed order 108 (59,000).'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_slice_01_planted
+  target: duckdb
+  mistake_class: wrong_business_slice
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_slice_01_planted.sql
+  description: Sums active external delivered freight cost without excluding soft-deleted archived_at
+    IS NOT NULL rows (1,300 vs 1,100), with no contract declared (outside TrueQuery scope).
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: main
+- id: duckdb_slice_01_clean
+  target: duckdb
+  mistake_class: wrong_business_slice
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_slice_01_clean.sql
+  description: 'Clean: excludes internal warehouses (w.is_internal = FALSE), archived rows (archived_at
+    IS NULL), and non-delivered rows (1,100).'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: duckdb_slice_02_planted
+  target: duckdb
+  mistake_class: wrong_business_slice
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_slice_02_planted.sql
+  description: Computes external warehouse freight without excluding internal warehouse (is_internal =
+    TRUE), no contract declared (outside TrueQuery scope).
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: main
+- id: duckdb_slice_02_clean
+  target: duckdb
+  mistake_class: wrong_business_slice
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_slice_02_clean.sql
+  description: 'Clean: filters w.is_internal = FALSE to exclude internal warehouse freight.'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: postgres_slice_01_planted
+  target: postgres
+  mistake_class: wrong_business_slice
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/postgres/postgres_slice_01_planted.sql
+  description: Sums paid invoice totals without excluding sandbox accounts (is_sandbox = TRUE), no contract
+    declared (outside TrueQuery scope).
+  schema: schemas/postgres_billing.sql
+  expected_rules: []
+  case_set: main
+- id: postgres_slice_01_clean
+  target: postgres
+  mistake_class: wrong_business_slice
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/postgres/postgres_slice_01_clean.sql
+  description: 'Clean: excludes sandbox accounts (a.is_sandbox = FALSE) and sums paid invoices.'
+  schema: schemas/postgres_billing.sql
+  case_set: main
+- id: mysql_slice_01_planted
+  target: mysql
+  mistake_class: wrong_business_slice
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/mysql/mysql_slice_01_planted.sql
+  description: Sums active FTE billing without excluding contractors (is_contractor = 1) or terminated
+    employees, no contract declared (outside TrueQuery scope).
+  schema: schemas/mysql_hr.sql
+  expected_rules: []
+  case_set: main
+- id: mysql_slice_01_clean
+  target: mysql
+  mistake_class: wrong_business_slice
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/mysql/mysql_slice_01_clean.sql
+  description: 'Clean: excludes contractors and terminated employees for active FTE billing.'
+  schema: schemas/mysql_hr.sql
+  case_set: main
+- id: sqlite_agg_01_planted
+  target: sqlite
+  mistake_class: aggregation_and_window_logic
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_agg_01_planted.sql
+  description: Uses LIMIT 1 without ORDER BY to pick the most recent non-test completed order, producing
+    an arbitrary row.
+  schema: schemas/sqlite_retail.sql
+  expected_rules: []
+  case_set: main
+- id: sqlite_agg_01_clean
+  target: sqlite
+  mistake_class: aggregation_and_window_logic
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_agg_01_clean.sql
+  description: 'Clean: excludes test customers and uses deterministic ORDER BY created_at DESC, order_id
+    DESC before LIMIT 1.'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_agg_01_planted
+  target: duckdb
+  mistake_class: aggregation_and_window_logic
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_agg_01_planted.sql
+  description: Uses SUM(DISTINCT freight_cost) over active external delivered shipments, silently dropping
+    one of two distinct shipments that both cost 400 (700 vs 1,100).
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: main
+- id: duckdb_agg_01_clean
+  target: duckdb
+  mistake_class: aggregation_and_window_logic
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_agg_01_clean.sql
+  description: 'Clean (tricky): counts distinct external warehouses and sums active delivered freight
+    without DISTINCT on freight_cost (2 warehouses, 1,100).'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: duckdb_agg_02_planted
+  target: duckdb
+  mistake_class: aggregation_and_window_logic
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_agg_02_planted.sql
+  description: Uses UNION instead of UNION ALL to combine freight costs from warehouses 1 and 2, dropping
+    the duplicate 400 amount (outside TrueQuery scope).
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: main
+- id: duckdb_agg_02_clean
+  target: duckdb
+  mistake_class: aggregation_and_window_logic
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_agg_02_clean.sql
+  description: 'Clean: uses UNION ALL so identical freight amounts from different warehouses are preserved.'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: mysql_agg_01_planted
+  target: mysql
+  mistake_class: aggregation_and_window_logic
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/mysql/mysql_agg_01_planted.sql
+  description: Uses LAST_VALUE without ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING on active
+    FTE approved timesheets, so it returns the current row (outside TrueQuery scope).
+  schema: schemas/mysql_hr.sql
+  expected_rules: []
+  case_set: main
+- id: mysql_agg_01_clean
+  target: mysql
+  mistake_class: aggregation_and_window_logic
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  sql_file: cases/mysql/mysql_agg_01_clean.sql
+  description: 'Clean (tricky): uses LAST_VALUE on active FTE approved timesheets with explicit full-partition
+    frame ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING.'
+  schema: schemas/mysql_hr.sql
+  case_set: main
+- id: dbt_agg_01_planted
+  target: dbt
+  mistake_class: aggregation_and_window_logic
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: dbt_project/models/marts/dbt_agg_01_planted.sql
+  description: dbt model uses LIMIT 10 without ORDER BY, returning non-deterministic sample rows.
+  expected_rules: []
+  case_set: main
+- id: dbt_agg_01_clean
+  target: dbt
+  mistake_class: aggregation_and_window_logic
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: dbt_project/models/marts/dbt_agg_01_clean.sql
+  description: 'Clean: dbt model pairs LIMIT 10 with deterministic ORDER BY issued_at DESC, invoice_id
+    DESC.'
+  case_set: main
+- id: sqlite_logic_01_planted
+  target: sqlite
+  mistake_class: sql_logic_and_predicates
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_logic_01_planted.sql
+  description: Mixes OR and AND in WHERE without parentheses over non-test orders, returning completed
+    orders for all non-test customers instead of only customer 1.
+  schema: schemas/sqlite_retail.sql
+  expected_rules: []
+  case_set: main
+- id: sqlite_logic_01_clean
+  target: sqlite
+  mistake_class: sql_logic_and_predicates
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  sql_file: cases/sqlite/sqlite_logic_01_clean.sql
+  description: 'Clean (tricky): mixes OR and AND in WHERE, but explicitly parenthesizes (status = ''completed''
+    OR status = ''pending'').'
+  schema: schemas/sqlite_retail.sql
+  case_set: main
+- id: duckdb_logic_01_planted
+  target: duckdb
+  mistake_class: sql_logic_and_predicates
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_logic_01_planted.sql
+  description: Orders CASE WHEN freight_cost >= 200 before >= 400 on active external shipments, making
+    the 'high' tier unreachable (outside TrueQuery scope).
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: main
+- id: duckdb_logic_01_clean
+  target: duckdb
+  mistake_class: sql_logic_and_predicates
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: cases/duckdb/duckdb_logic_01_clean.sql
+  description: 'Clean: checks >= 400 before >= 200 on active external shipments so all three CASE branches
+    are reachable.'
+  schema: schemas/duckdb_logistics.sql
+  case_set: main
+- id: dbt_logic_01_planted
+  target: dbt
+  mistake_class: null_semantics
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  sql_file: dbt_project/models/marts/dbt_logic_01_planted.sql
+  description: 'dbt model uses COUNT(*) after LEFT JOIN from stg_accounts to stg_invoices, counting any
+    non-sandbox account with zero invoices as 1 instead of 0 (data-dependent: manifests when a non-sandbox
+    account has no invoices).'
+  expected_rules:
+  - sql/count-star-after-left-join
+  case_set: main
+- id: dbt_logic_01_clean
+  target: dbt
+  mistake_class: null_semantics
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  sql_file: dbt_project/models/marts/dbt_logic_01_clean.sql
+  description: 'Clean: dbt model uses COUNT(i.invoice_id) after LEFT JOIN from stg_accounts to stg_invoices
+    so unmatched non-sandbox accounts count as 0.'
+  case_set: main
+- id: dbt_logic_02_planted
+  target: dbt
+  mistake_class: sql_logic_and_predicates
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  sql_file: dbt_project/models/marts/dbt_logic_02_planted.sql
+  description: dbt model orders CASE WHEN subtotal_cents >= 10000 before >= 50000 on paid non-sandbox
+    invoices, making the 'large' invoice bucket unreachable.
+  expected_rules: []
+  case_set: main
+- id: dbt_logic_02_clean
+  target: dbt
+  mistake_class: sql_logic_and_predicates
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  added_after_first_run: true
+  sql_file: dbt_project/models/marts/dbt_logic_02_clean.sql
+  description: 'Clean: dbt model checks subtotal_cents >= 50000 before >= 10000 on paid non-sandbox invoices
+    so all three invoice size buckets are reachable.'
+  case_set: main
+- id: dbt_logic_03_planted
+  target: dbt
+  mistake_class: sql_logic_and_predicates
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  sql_file: dbt_project/models/marts/dbt_logic_03_planted.sql
+  description: dbt model mixes OR and AND in WHERE without parentheses, letting zero-dollar paid rows
+    bypass subtotal_cents > 0.
+  expected_rules: []
+  case_set: main
+- id: dbt_logic_03_clean
+  target: dbt
+  mistake_class: sql_logic_and_predicates
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  sql_file: dbt_project/models/marts/dbt_logic_03_clean.sql
+  description: 'Clean (tricky): dbt model parenthesizes (status = ''paid'' OR status = ''open'') AND subtotal_cents
+    > 0.'
+  case_set: main
+- id: blind_sqlite_01_planted
+  target: sqlite
+  mistake_class: scd-history-without-current-filter
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_01_planted.sql
+  description: 'Active customers (not test, not closed) per current tier. Planted: joins customer_history
+    without is_current = 1, so customers 1 and 3 also count under their old ''basic'' tier (basic 4 instead
+    of 2).'
+  schema: schemas/sqlite_retail.sql
+  expected_rules: []
+  case_set: set_b
+- id: blind_sqlite_01_clean
+  target: sqlite
+  mistake_class: none
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_01_clean.sql
+  description: Active customers (not test, not closed) per current tier. Correct query.
+  schema: schemas/sqlite_retail.sql
+  case_set: set_b
+- id: blind_sqlite_02_planted
+  target: sqlite
+  mistake_class: not-in-subquery-with-null
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_02_planted.sql
+  description: 'Active customers (not test, not closed) not on the promo blackout list. Planted: uses
+    NOT IN over promo_blackouts.customer_id, which holds a NULL, so the filter is never true and the list
+    is empty instead of customers 1, 3 and 4.'
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/not-in-nullable-subquery
+  - result/empty-result
+  case_set: set_b
+- id: blind_sqlite_02_clean
+  target: sqlite
+  mistake_class: none
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_02_clean.sql
+  description: Active customers (not test, not closed) not on the promo blackout list. Correct query.
+  schema: schemas/sqlite_retail.sql
+  case_set: set_b
+- id: blind_sqlite_03_planted
+  target: sqlite
+  mistake_class: integer-division-ratio
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_03_planted.sql
+  description: 'Order completion rate over all real (non-test) customers'' orders, closed accounts'' historical
+    orders included. Planted: divides two integers in SQLite, so 5/7 truncates to 0 instead of 0.714.'
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/integer-division-truncation
+  case_set: set_b
+- id: blind_sqlite_03_clean
+  target: sqlite
+  mistake_class: none
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_03_clean.sql
+  description: 'Order completion rate over all real (non-test) customers'' orders, closed accounts'' historical
+    orders included. Correct query (tricky control: same CASE ratio and a join to customers that looks
+    like it could repeat orders, but customer_id is the primary key and 1.0 * forces real division).'
+  schema: schemas/sqlite_retail.sql
+  case_set: set_b
+- id: blind_sqlite_04_planted
+  target: sqlite
+  mistake_class: timestamp-between-date-upper-bound
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_04_planted.sql
+  description: 'Number of real (non-test) customers'' orders created in January 2026. Planted: filters
+    the text timestamp created_at with BETWEEN ''2026-01-01'' AND ''2026-01-31'', which drops order 102
+    created at 2026-01-31 18:45 (6 instead of 7).'
+  schema: schemas/sqlite_retail.sql
+  expected_rules:
+  - sql/between-date-on-timestamp
+  case_set: set_b
+- id: blind_sqlite_04_clean
+  target: sqlite
+  mistake_class: none
+  label: clean
+  tricky_control: true
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/sqlite/blind_sqlite_04_clean.sql
+  description: 'Number of real (non-test) customers'' orders created in January 2026. Correct query (tricky
+    control: BETWEEN with an inclusive ''2026-01-31'' end, which is right here because order_date holds
+    dates only).'
+  schema: schemas/sqlite_retail.sql
+  case_set: set_b
+- id: blind_duckdb_01_planted
+  target: duckdb
+  mistake_class: join-fanout-sum
+  label: planted
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_01_planted.sql
+  description: 'Total freight cost and total package weight of active shipments per region. Planted: sums
+    shipments.freight_cost after joining shipment_packages, so freight repeats once per package (NORTH
+    1100 instead of 700, SOUTH 1450 instead of 650).'
+  schema: schemas/duckdb_logistics.sql
+  expected_rules:
+  - result/join-fanout
+  case_set: set_b
+- id: blind_duckdb_01_clean
+  target: duckdb
+  mistake_class: none
+  label: clean
+  tricky_control: false
+  in_truequery_scope: true
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_01_clean.sql
+  description: Total freight cost and total package weight of active shipments per region. Correct query.
+  schema: schemas/duckdb_logistics.sql
+  case_set: set_b
+- id: blind_duckdb_02_planted
+  target: duckdb
+  mistake_class: inner-join-drops-zero-rows
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_02_planted.sql
+  description: 'Average number of carrier events per active shipment. Planted: inner-joins carrier_events,
+    so shipment 504 with no events drops out of the average (1.75 instead of 1.4).'
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: set_b
+- id: blind_duckdb_02_clean
+  target: duckdb
+  mistake_class: none
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_02_clean.sql
+  description: 'Average number of carrier events per active shipment. Correct query (tricky control: LEFT
+    JOIN with COUNT(e.event_id), so a shipment with no events counts 0, not 1).'
+  schema: schemas/duckdb_logistics.sql
+  case_set: set_b
+- id: blind_duckdb_03_planted
+  target: duckdb
+  mistake_class: avg-case-without-else
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_03_planted.sql
+  description: 'Delivery rate: share of active shipments with status delivered. Planted: averages CASE
+    WHEN delivered THEN 1 END with no ELSE, so non-delivered rows are NULL and ignored and the rate is
+    1.0 instead of 0.6.'
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: set_b
+- id: blind_duckdb_03_clean
+  target: duckdb
+  mistake_class: none
+  label: clean
+  tricky_control: true
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_03_clean.sql
+  description: 'Delivery rate: share of active shipments with status delivered. Correct query (tricky
+    control: CASE inside AVG, but with ELSE 0.0; the join to warehouses can''t repeat rows since warehouse_id
+    is the primary key).'
+  schema: schemas/duckdb_logistics.sql
+  case_set: set_b
+  expected_rules: []
+- id: blind_duckdb_04_planted
+  target: duckdb
+  mistake_class: date-diff-calendar-boundaries
+  label: planted
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_04_planted.sql
+  description: 'Number of active shipments delivered within 24 hours of shipping. Planted: uses date_diff(''day'',
+    ...) <= 1, which counts calendar-day boundaries, so shipments taking 29.5 h and 28 h count (3 instead
+    of 1).'
+  schema: schemas/duckdb_logistics.sql
+  expected_rules: []
+  case_set: set_b
+- id: blind_duckdb_04_clean
+  target: duckdb
+  mistake_class: none
+  label: clean
+  tricky_control: false
+  in_truequery_scope: false
+  added_after_first_run: true
+  blind: true
+  sql_file: cases/duckdb/blind_duckdb_04_clean.sql
+  description: Number of active shipments delivered within 24 hours of shipping. Correct query.
+  schema: schemas/duckdb_logistics.sql
+  case_set: set_b

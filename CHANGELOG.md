@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Public deterministic catch benchmark in `benchmarks/catch/`:** a blind
+  set of 40 frozen cases (`20 planted`, `20 clean` across SQLite and DuckDB,
+  frozen before any run with its published transcript and hashes in
+  `benchmarks/catch/blind/README.md`) reported first and apart, plus a main
+  set of 100 frozen SQL cases written by the TrueQuery team (`50 planted`,
+  `50 clean` including tricky-but-correct controls) across SQLite, DuckDB,
+  PostgreSQL, MySQL, and a static dbt sample project (and 16 non-blind Set B
+  cases kept in the repo but excluded from public numbers). Includes
+  per-domain rules (`RULES.md`), SHA-256 verification (`SHA256SUMS` plus every
+  hash in `blind/README.md`), and a CLI runner (`benchmarks/catch/run.py`)
+  that scores expected-rule catches, other findings, misses, quiet controls,
+  false alarms, advisory notes (`AdvNotes`), TrueQuery `Not checked` notices,
+  and CLI errors with no model calls. Nothing in the `truequery` package
+  changed.
 - **`truequery facts map`: every table once, look-alikes grouped.** An
   agent can see the near-copies, cut-down copies and tables that may hold
   the same thing side by side before it picks one, instead of one table at

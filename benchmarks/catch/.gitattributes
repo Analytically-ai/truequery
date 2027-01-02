@@ -1,0 +1,2 @@
+# Keep exact LF bytes on Windows checkouts so SHA256SUMS always match.
+* -text

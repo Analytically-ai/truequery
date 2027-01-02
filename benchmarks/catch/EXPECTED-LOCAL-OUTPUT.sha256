@@ -1,0 +1,4 @@
+# sha256 of `run.py --no-docker --targets sqlite,duckdb,dbt --require-targets` stdout, the lines below
+# `Versions:` only, recorded on macOS (uv Python 3.12.12, SQLite 3.50.4, sqlglot 30.22.0, duckdb 2.0.1).
+# CI on Linux must produce the same hash. Record a new one (on the Mac) whenever the table's format changes.
+78b8e68e415ed7e71d32ab3e14a8b14837f492fa58d78b5086f9f01343b07c2b

@@ -1,0 +1,107 @@
+name: catch-bench
+
+on:
+  workflow_dispatch:
+  # A hand-started run works only once this file is on the default branch, so
+  # a pull request that changes the benchmark runs it too.
+  pull_request:
+    paths:
+      - "benchmarks/catch/**"
+      - ".github/workflows/catch-bench.yml"
+
+concurrency:
+  group: catch-bench-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  catch-benchmark:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.9.2"
+          enable-cache: false
+      - name: Install uv Python 3.12.12 and pinned benchmark dependencies
+        run: |
+          uv python install 3.12.12
+          uv venv --python 3.12.12 .bench-venv
+          uv pip install --python .bench-venv/bin/python \
+            sqlglot==30.22.0 \
+            PyYAML==6.0.3 \
+            duckdb==2.0.1 \
+            psycopg==3.3.10 \
+            psycopg-binary==3.3.10 \
+            PyMySQL==1.2.4
+          uv pip install --python .bench-venv/bin/python --no-deps -e plugin/engine
+      - name: Verify frozen case hashes
+        run: .bench-venv/bin/python benchmarks/catch/run.py --verify-hashes
+      # Owner, 2027-01-01: no result table in the public log and none in an artifact. Each step prints only
+      # pass/fail, the output's sha256 and the Versions line; the tables stay in files on the runner.
+      - name: Local targets (no Docker), twice, and the Mac hash
+        run: |
+          .bench-venv/bin/python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt --require-targets > local-run-1.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --no-docker --targets sqlite,duckdb,dbt --require-targets > local-run-2.txt
+          grep '^Versions:' local-run-1.txt
+          if ! cmp -s local-run-1.txt local-run-2.txt; then echo "FAIL: the two local runs differ"; exit 1; fi
+          got=$(sed '1,/^Versions:/d' local-run-1.txt | sha256sum | cut -d' ' -f1)
+          want=$(grep -v '^#' benchmarks/catch/EXPECTED-LOCAL-OUTPUT.sha256 | tr -d '[:space:]')
+          echo "local output sha256 (below Versions): $got"
+          echo "expected from macOS (EXPECTED-LOCAL-OUTPUT.sha256): $want"
+          if [ "$got" != "$want" ]; then echo "FAIL: Linux output differs from the macOS output"; exit 1; fi
+          echo "PASS: two runs identical and equal to the macOS output"
+      - name: Start MySQL 8.4 (pinned digest)
+        run: |
+          docker run -d --name tq-bench-my -e MYSQL_ROOT_PASSWORD=ci-only-fixture \
+            -p 127.0.0.1:3307:3306 \
+            mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+      - name: Start Postgres 16 (pinned digest)
+        run: |
+          docker run -d --name tq-bench-pg -e POSTGRES_PASSWORD=ci-only-fixture \
+            -p 127.0.0.1:5432:5432 \
+            postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          ready=0
+          for i in $(seq 1 60); do
+            if docker exec tq-bench-pg pg_isready -U postgres -h 127.0.0.1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "Postgres 16 did not become ready in time" >&2
+            exit 1
+          fi
+          echo "TRUEQUERY_BENCH_PG_DSN=postgresql://postgres:ci-only-fixture@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
+      - name: Wait for MySQL 8.4
+        run: |
+          ready=0
+          for i in $(seq 1 120); do
+            if docker exec tq-bench-my mysql -h 127.0.0.1 -uroot -pci-only-fixture \
+              -e 'SELECT 1' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "MySQL 8.4 did not become ready in time" >&2
+            exit 1
+          fi
+          echo "TRUEQUERY_BENCH_MYSQL_DSN=mysql://root:ci-only-fixture@127.0.0.1:3307/mysql" >> "$GITHUB_ENV"
+      - name: Full 5-target benchmark, twice
+        run: |
+          .bench-venv/bin/python benchmarks/catch/run.py --require-targets > full-run-1.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --require-targets > full-run-2.txt
+          .bench-venv/bin/python benchmarks/catch/run.py --require-targets --details > full-details.txt
+          grep '^Versions:' full-run-1.txt
+          if ! grep -q "5/5 run" full-run-1.txt; then echo "FAIL: not all 5 targets ran"; exit 1; fi
+          if ! cmp -s full-run-1.txt full-run-2.txt; then echo "FAIL: the two full runs differ"; exit 1; fi
+          echo "full output sha256: $(sha256sum full-run-1.txt | cut -d' ' -f1)"
+          echo "details sha256: $(sha256sum full-details.txt | cut -d' ' -f1)"
+          echo "PASS: two full runs identical"
